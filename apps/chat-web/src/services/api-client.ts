@@ -1095,9 +1095,10 @@ export class ApiClient {
     }
   }
 
-  async approvePlan(planId: string): Promise<any> {
-    return this.request<any>(`/api/plans/${planId}/approve`, {
+  async approvePlan(planId: string, planHash?: string): Promise<any> {
+    return this.request<any>(`/api/plans/${encodeURIComponent(planId)}/approve`, {
       method: 'POST',
+      ...(planHash !== undefined ? { body: JSON.stringify({ planHash }) } : {}),
     });
   }
 

@@ -192,7 +192,7 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
       },
     });
 
-    const approved = await service1.approveAndStart(plan.id, userId);
+    const approved = await service1.approveAndStart(plan.id, userId, { planHash: plan.plan_hash });
     expect(approved.success).toBe(true);
 
     await vi.waitFor(async () => {
@@ -400,7 +400,7 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
         }),
       },
     });
-    await idleService.approveAndStart(idlePlan.id, userId);
+    await idleService.approveAndStart(idlePlan.id, userId, { planHash: idlePlan.plan_hash });
     await vi.waitFor(async () => {
       expect(idleService.getExecutionStatus(idlePlan.id)?.status).toBe('reconciliation_required');
       expect((await planRepo.getPlan(idlePlan.id))?.status).toBe('reconciliation_required');
@@ -446,7 +446,7 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
         }),
       },
     });
-    await inflightService.approveAndStart(inflightPlan.id, userId);
+    await inflightService.approveAndStart(inflightPlan.id, userId, { planHash: inflightPlan.plan_hash });
     await started;
     const stopInflight = await inflightService.stop(inflightPlan.id, userId);
     expect(stopInflight).toMatchObject({ status: 'reconciliation_required', pausedStepId: 'w_flight' });
@@ -498,7 +498,9 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
       },
     });
 
-    const extApproveRes = await service.approveAndStart(missingExtPlan.id, userId);
+    const extApproveRes = await service.approveAndStart(missingExtPlan.id, userId, {
+      planHash: missingExtPlan.plan_hash,
+    });
     expect(extApproveRes).toMatchObject({ success: false, status: 409 });
     expect(adapterCalls).toBe(0);
 

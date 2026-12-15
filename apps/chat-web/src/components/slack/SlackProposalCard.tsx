@@ -223,7 +223,10 @@ export function SlackProposalCard({ proposal, navigate, onUpdated }: SlackPropos
           );
         } else if (res.plan) {
           const resolvedId = res.planId ?? res.plan.id ?? res.proposal?.activePlanId ?? '';
-          const resolvedHash = res.planHash ?? res.plan.planHash ?? res.proposal?.planHash ?? '';
+          const resolvedHash =
+            [res.planHash, res.plan.planHash, res.proposal?.planHash].find(
+              (v): v is string => typeof v === 'string' && v.trim().length > 0,
+            ) ?? '';
           setHasPreparedOnce(true);
           setPlanPreview({
             proposalId: startId,
@@ -253,8 +256,12 @@ export function SlackProposalCard({ proposal, navigate, onUpdated }: SlackPropos
 
   const handleApprove = async () => {
     const planId = isPreviewCurrent ? planPreview?.id : undefined;
-    if (!planId) {
-      setError('Vui lòng bấm "Xem trước kế hoạch" để kiểm tra chi tiết trước khi phê duyệt.');
+    const planHash =
+      isPreviewCurrent && typeof planPreview?.planHash === 'string' && planPreview.planHash.trim().length > 0
+        ? planPreview.planHash
+        : undefined;
+    if (!planId || !planHash) {
+      setError('Bản xem trước thiếu mã xác thực hợp lệ. Vui lòng bấm "Xem trước kế hoạch" lại trước khi phê duyệt.');
       return;
     }
     if (busy) return;
@@ -263,13 +270,13 @@ export function SlackProposalCard({ proposal, navigate, onUpdated }: SlackPropos
     setError('');
     setNotice('');
     try {
-      await apiClient.approvePlan(planId);
+      await apiClient.approvePlan(planId, planHash);
       if (owns()) {
         setNotice('Đã gửi lệnh phê duyệt và bắt đầu thực thi kế hoạch.');
       }
     } catch {
       if (owns()) {
-        setError('Chưa phê duyệt được kế hoạch. Nguồn tin nhắn có thể đã thay đổi.');
+        setError('Chưa phê duyệt được kế hoạch. Nguồn tin nhắn hoặc bản xem trước có thể đã thay đổi.');
       }
     } finally {
       if (owns()) setBusy(false);

@@ -177,6 +177,9 @@ export class PlanRepo {
     userId: string,
     jiraGuard?: PlanJiraGuard
   ): Promise<boolean> {
+    if (!isUuid(planId) || typeof expectedHash !== 'string' || expectedHash.length === 0) {
+      return false;
+    }
     return this.transaction(async (client) => {
       const context = await guardPlanInTransaction(client, this.slack, planId, 'planning');
       if (!context.allowed) return false;

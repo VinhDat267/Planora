@@ -82,8 +82,23 @@ export async function loadConversationHistory(id: string, isCurrent: () => boole
       const alreadyExecuted = activePlan?.id && (current.executionSnapshot?.plan.id === activePlan.id ||
         (current.activePlan?.id === activePlan.id && ['executing', 'partial', 'reconciliation_required', 'completed', 'stopped', 'failed'].includes(current.planStatus)));
       if (activePlan && !['answer', 'schedule_proposal', 'schedule_state', 'schedule_discarded'].includes(latest?.metadata?.type ?? '') && current.planRevision === revision && !alreadyExecuted && !current.isPlanning) {
-        store.setActivePlan(activePlan);
-        const status = activePlan.status;
+        const matchingPlanMsg = saved.find(
+          (message) => message.metadata?.type === 'plan' && message.metadata.planId === activePlan.id,
+        );
+        const messagePlanHash =
+          typeof matchingPlanMsg?.metadata?.planHash === 'string' && matchingPlanMsg.metadata.planHash.trim()
+            ? matchingPlanMsg.metadata.planHash
+            : typeof matchingPlanMsg?.metadata?.plan?.planHash === 'string' && matchingPlanMsg.metadata.plan.planHash.trim()
+              ? matchingPlanMsg.metadata.plan.planHash
+              : undefined;
+        const hydratedPlan =
+          typeof activePlan.planHash === 'string' && activePlan.planHash.trim()
+            ? activePlan
+            : messagePlanHash
+              ? { ...activePlan, planHash: messagePlanHash }
+              : activePlan;
+        store.setActivePlan(hydratedPlan);
+        const status = hydratedPlan.status;
         store.setPlanStatus(!status || status === 'pending' ? 'preview' : status === 'approved' ? 'executing' : status);
       }
     } catch (error) {

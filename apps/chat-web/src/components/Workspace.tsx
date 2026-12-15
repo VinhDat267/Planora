@@ -52,6 +52,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({ authToken, user, onLogout,
   }, [route.kind]);
   const workspaceMounted = useRef(true);
   const unsentDraftRequest = useRef<string | null>(null);
+  const reloadingPreviewRef = useRef(false);
   useEffect(() => {
     workspaceMounted.current = true;
     return () => {
@@ -212,20 +213,73 @@ export const Workspace: React.FC<WorkspaceProps> = ({ authToken, user, onLogout,
   const handleApprovePlan = async () => {
     if (!activePlan?.id || planStatus === 'approving') return;
 
-    setPlanStatus('approving');
+    setActionError(null);
     const planId = activePlan.id;
     const owner = conversationId;
     const revision = useChatStore.getState().planRevision;
+    const planHash =
+      typeof activePlan.planHash === 'string' && activePlan.planHash.trim().length > 0
+        ? activePlan.planHash
+        : undefined;
+
+    if (!planHash) {
+      if (reloadingPreviewRef.current) return;
+      let refreshedHash: string | undefined;
+      if (owner) {
+        reloadingPreviewRef.current = true;
+        try {
+          const refreshed = await apiClient.getActivePlan(owner);
+          const current = useChatStore.getState();
+          if (
+            !workspaceMounted.current ||
+            current.conversationId !== owner ||
+            current.activePlan?.id !== planId ||
+            current.planRevision !== revision
+          ) {
+            return;
+          }
+          if (refreshed) {
+            setActivePlan(refreshed);
+            if (typeof refreshed.planHash === 'string' && refreshed.planHash.trim().length > 0) {
+              refreshedHash = refreshed.planHash;
+            }
+          }
+        } catch {
+          const current = useChatStore.getState();
+          if (
+            !workspaceMounted.current ||
+            current.conversationId !== owner ||
+            current.activePlan?.id !== planId ||
+            current.planRevision !== revision
+          ) {
+            return;
+          }
+        } finally {
+          reloadingPreviewRef.current = false;
+        }
+      }
+      setPlanStatus('preview');
+      setActionError(
+        refreshedHash
+          ? 'Bản xem trước thiếu mã xác thực nên đã được làm mới. Vui lòng xem lại kế hoạch và bấm Duyệt kế hoạch lần nữa.'
+          : 'Bản xem trước thiếu mã xác thực hợp lệ. Vui lòng tải lại hội thoại hoặc tạo lại kế hoạch trước khi duyệt.',
+      );
+      return;
+    }
+
+    setPlanStatus('approving');
     try {
-      await apiClient.approvePlan(planId);
+      await apiClient.approvePlan(planId, planHash);
     } catch (err: any) {
       const current = useChatStore.getState();
       if (!workspaceMounted.current || current.conversationId !== owner || current.activePlan?.id !== planId || current.planRevision !== revision || current.planStatus !== 'approving') return;
       setPlanStatus('preview');
+      const msg = `[Lỗi phê duyệt kế hoạch]: ${userErrorMessage(err, 'Phê duyệt thất bại')}`;
+      setActionError(msg);
       useChatStore.getState().addMessage({
         id: `err-${Date.now()}`,
         role: 'system',
-        content: `[Lỗi phê duyệt kế hoạch]: ${userErrorMessage(err, 'Phê duyệt thất bại')}`,
+        content: msg,
       });
     }
   };

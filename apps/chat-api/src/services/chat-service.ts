@@ -2402,7 +2402,7 @@ export class ChatService {
       if ('type' in prepared) proposal = prepared; else response = prepared;
     }
     const emit = (event: string, payload: Record<string, unknown>) => this.eventEmitter.emit(event, { conversationId, ...payload, ...correlation });
-    let planId: string | null = null, messageId = '', labels: Record<string, string> = {};
+    let planId: string | null = null, planHash: string | undefined, messageId = '', labels: Record<string, string> = {};
     if (response.kind === 'plan') {
       const labelOptions =
         trelloTeamBoards || githubTeamRepos || telegramChats || notionDatabases
@@ -2432,7 +2432,7 @@ export class ChatService {
         return { planId: null };
       }
       if (response.kind === 'plan') {
-        const planHash = createHash('sha256')
+        planHash = createHash('sha256')
           .update(JSON.stringify(response))
           .digest('hex');
         planId = `plan_${Date.now()}`;
@@ -2446,13 +2446,25 @@ export class ChatService {
             expiresAt,
             resourceLabels: labels,
           };
-          planId = (target.slackWritePlan ? await this.planRepo.createSlackWritePlan(data,target.userId) : target.slackReadPlan ? await this.planRepo.createSlackReadPlan(data,target.userId) : target.slackContext ? await this.planRepo.createSlackPlan(data,{segments:target.slackContext.segments},client,signal) :
-            client ? await this.planRepo.createPlan(data, client) : await this.planRepo.createPlan(data)).id;
+          const savedPlan = target.slackWritePlan
+            ? await this.planRepo.createSlackWritePlan(data, target.userId)
+            : target.slackReadPlan
+              ? await this.planRepo.createSlackReadPlan(data, target.userId)
+              : target.slackContext
+                ? await this.planRepo.createSlackPlan(data, { segments: target.slackContext.segments }, client, signal)
+                : client
+                  ? await this.planRepo.createPlan(data, client)
+                  : await this.planRepo.createPlan(data);
+          planId = savedPlan.id;
+          if (typeof savedPlan.plan_hash === 'string' && savedPlan.plan_hash.length > 0) {
+            planHash = savedPlan.plan_hash;
+          }
         }
         const sourceRefs = (response as any).sourceRefs;
         await save('assistant', `Kế hoạch: ${response.summary}`, {
           type: 'plan',
           planId,
+          ...(planHash ? { planHash } : {}),
           plan: target.slackReadPlan || target.slackWritePlan ? withoutConnections(response) : response,
           resourceLabels: labels,
           ...(sourceRefs ? { sourceRefs } : {}),
@@ -2493,6 +2505,7 @@ export class ChatService {
       if (response.kind === 'plan') {
         emit('plan_preview', {
           planId,
+          ...(planHash ? { planHash } : {}),
           plan: response,
           resourceLabels: labels,
           ...((response as any).sourceRefs ? { sourceRefs: (response as any).sourceRefs } : {}),

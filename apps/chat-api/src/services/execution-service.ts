@@ -13,7 +13,7 @@ import {
   type ToolDefinition,
   type WorkspaceMode,
 } from '@wap/tool-schemas';
-import { createHash } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { readableRecoveryPlan, recoveryConflict, restoredProgress, validateRecoveryAction, verifiedRecoveryPlan, verifiedRecoverySteps } from './execution-recovery.js';
 import { AdapterFactory, type AdapterContext } from './adapter-factory.js';
@@ -41,10 +41,12 @@ export interface ApproveResult {
   success: boolean;
   status: number;
   error?: string;
+  code?: string;
   planId?: string;
 }
 
 export interface ExecutionServiceOptions {
+  runtimeMode?: 'sandbox' | 'live';
   slackRead?: SlackReadRuntime;
   slackWrite?: SlackWriteRuntime;
   planRepo: PlanRepo;
@@ -95,8 +97,10 @@ export class ExecutionService {
   private slackWrite?: SlackWriteRuntime;
   private toolCatalog?: ReadonlyMap<string, ToolDefinition>;
   private pluginRegistry?: PluginRegistry;
+  private runtimeMode: 'sandbox' | 'live';
 
   constructor(options: ExecutionServiceOptions) {
+    this.runtimeMode = options.runtimeMode ?? 'sandbox';
     this.slackRead=options.slackRead;this.slackWrite=options.slackWrite;
     this.planRepo = options.planRepo;
     this.stepRepo = options.stepRepo;
@@ -334,7 +338,11 @@ export class ExecutionService {
     return { ...plan, conversation };
   }
 
-  async approveAndStart(planId: string, userId: string): Promise<ApproveResult> {
+  async approveAndStart(
+    planId: string,
+    userId: string,
+    options?: { planHash?: string },
+  ): Promise<ApproveResult> {
     let planRow;
     try {
       planRow = await this.getOwnedPlan(planId, userId);
@@ -354,6 +362,45 @@ export class ExecutionService {
     let planJson: any;
     try {
       planJson = typeof planRow.plan_json === 'string' ? JSON.parse(planRow.plan_json) : planRow.plan_json;
+    } catch {
+      return { success: false, status: 409, error: 'Plan integrity check failed' };
+    }
+
+    // End-to-end planHash verification (Task 1D) before integrity/guard checks
+    const suppliedHash = options?.planHash;
+    if (suppliedHash !== undefined) {
+      const isValidFormat = typeof suppliedHash === 'string' && /^[0-9a-f]{64}$/.test(suppliedHash);
+      const storedHash = typeof planRow.plan_hash === 'string' ? planRow.plan_hash : '';
+      const isStoredValid = /^[0-9a-f]{64}$/.test(storedHash);
+      const suppliedBuf = isValidFormat ? Buffer.from(suppliedHash, 'utf8') : null;
+      const storedBuf = isStoredValid ? Buffer.from(storedHash, 'utf8') : null;
+      if (
+        !suppliedBuf ||
+        !storedBuf ||
+        suppliedBuf.length !== storedBuf.length ||
+        !timingSafeEqual(suppliedBuf, storedBuf)
+      ) {
+        return {
+          success: false,
+          status: 409,
+          code: 'PLAN_HASH_MISMATCH',
+          error: 'PLAN_HASH_MISMATCH',
+        };
+      }
+    } else {
+      const requiresPlanHash =
+        this.runtimeMode === 'live' || planHasPluginBindingsOrExternalSteps(planJson);
+      if (requiresPlanHash) {
+        return {
+          success: false,
+          status: 400,
+          code: 'PLAN_HASH_REQUIRED',
+          error: 'PLAN_HASH_REQUIRED',
+        };
+      }
+    }
+
+    try {
       const planText = planRow.plan_text || JSON.stringify(planJson);
       const actualHash = createHash('sha256').update(planText).digest('hex');
       if (actualHash !== planRow.plan_hash || !isDeepStrictEqual(JSON.parse(planText), planJson)) {
@@ -486,8 +533,9 @@ export class ExecutionService {
       };
     }
 
-    // 1. Optimistic Locking: only succeeds if current status is 'pending' and not expired
-    const approved = await this.planRepo.approvePlan(planId, planRow.plan_hash, userId, jiraGuard);
+    // 1. Optimistic Locking: only succeeds if current status is 'pending', plan_hash matches, and not expired
+    const verifiedHash = suppliedHash ?? planRow.plan_hash;
+    const approved = await this.planRepo.approvePlan(planId, verifiedHash, userId, jiraGuard);
     if (!approved) {
       return {
         success: false,
@@ -521,7 +569,7 @@ export class ExecutionService {
         }
       }
 
-      const run = this.executePlan(convId, planId, steps, userId, context, planRow.plan_hash, planRow.conversation);
+      const run = this.executePlan(convId, planId, steps, userId, context, verifiedHash, planRow.conversation);
       this.activeRuns.set(planId, run);
       this.queuedStarts.delete(planId);
       run.catch((err) => {

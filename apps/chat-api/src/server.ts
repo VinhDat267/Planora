@@ -1325,6 +1325,7 @@ async function bootstrap() {
 
   // 6. ExecutionService
   const executionService = new ExecutionService({
+    runtimeMode: env.RUNTIME_MODE,
     pluginRegistry,
     slackRead:personalSlackReads?.execution,
     slackWrite:personalSlackWrites,

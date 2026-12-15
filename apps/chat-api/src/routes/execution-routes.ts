@@ -108,7 +108,24 @@ export function createExecutionRoutes(options: ExecutionRoutesOptions): Router {
         return;
       }
       await guardPlan(planId, userId, req);
-      const result = await executionService.approveAndStart(planId, userId);
+      const rawPlanHash = req.body?.planHash;
+      let planHash: string | undefined;
+      if (rawPlanHash !== undefined) {
+        if (typeof rawPlanHash !== 'string' || rawPlanHash.trim().length === 0) {
+          res.status(400).json({
+            success: false,
+            status: 400,
+            code: 'PLAN_HASH_INVALID',
+            error: 'PLAN_HASH_INVALID',
+          });
+          return;
+        }
+        planHash = rawPlanHash;
+      }
+      const result =
+        planHash !== undefined
+          ? await executionService.approveAndStart(planId, userId, { planHash })
+          : await executionService.approveAndStart(planId, userId);
       res.status(result.status).json(result);
     } catch (err: any) {
       if (err instanceof ConversationAccessDeniedError) {

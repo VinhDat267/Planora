@@ -103,7 +103,7 @@ it('late plan for A cannot change B cockpit moment', async () => {
 });
 it('late cancellation for A cannot clear the selected B plan', async () => {
   let finish!:()=>void; vi.mocked(apiClient.rejectPlan).mockImplementation(()=>new Promise(resolve=>{finish=()=>resolve(undefined); }));
-  useChatStore.setState({conversationId:'A',activePlan:plan,planStatus:'preview'});
+  useChatStore.setState({conversationId:'A',activePlan:{...plan,planHash:'a'.repeat(64)},planStatus:'preview'});
   render(<Workspace authToken="test" user={null} authError={null} onClearAuthError={() => {}} onLogout={() => {}} route={{kind:'conversation',conversationId:'A'}} navigate={() => {}} />);
   fireEvent.click(screen.getByRole('button',{name:'Hủy'}));
   act(()=>useChatStore.setState({conversationId:'B',activePlan:{...plan,id:'plan-B'},planStatus:'preview'}));
@@ -111,7 +111,7 @@ it('late cancellation for A cannot clear the selected B plan', async () => {
 });
 it.each(['executing','completed'] as const)('a late approval error cannot restore preview after authoritative SSE %s',async phase=>{
   let fail!:(error:Error)=>void; vi.mocked(apiClient.approvePlan).mockImplementation(()=>new Promise((_resolve,reject)=>{fail=reject;}));
-  useChatStore.setState({conversationId:'A',activePlan:plan,planStatus:'preview'});
+  useChatStore.setState({conversationId:'A',activePlan:{...plan,planHash:'a'.repeat(64)},planStatus:'preview'});
   render(<Workspace authToken="test" user={null} authError={null} onClearAuthError={() => {}} onLogout={() => {}} route={{kind:'conversation',conversationId:'A'}} navigate={() => {}} />);
   fireEvent.click(screen.getByRole('button',{name:'Duyệt kế hoạch'}));
   act(()=>useChatStore.getState().setPlanStatus(phase));
@@ -120,7 +120,7 @@ it.each(['executing','completed'] as const)('a late approval error cannot restor
 });
 it.each(['executing','completed'] as const)('late approval success preserves authoritative SSE %s',async phase=>{
   let finish!:()=>void; vi.mocked(apiClient.approvePlan).mockImplementation(()=>new Promise(resolve=>{finish=()=>resolve(undefined);}));
-  useChatStore.setState({conversationId:'A',activePlan:plan,planStatus:'preview'});
+  useChatStore.setState({conversationId:'A',activePlan:{...plan,planHash:'a'.repeat(64)},planStatus:'preview'});
   render(<Workspace authToken="test" user={null} authError={null} onClearAuthError={() => {}} onLogout={() => {}} route={{kind:'conversation',conversationId:'A'}} navigate={() => {}} />);
   fireEvent.click(screen.getByRole('button',{name:'Duyệt kế hoạch'})); act(()=>useChatStore.getState().setPlanStatus(phase));
   await act(async()=>finish()); expect(useChatStore.getState().planStatus).toBe(phase); expect(screen.queryByRole('button',{name:'Duyệt kế hoạch'})).toBeNull();

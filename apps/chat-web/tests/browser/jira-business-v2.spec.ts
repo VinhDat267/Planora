@@ -390,6 +390,7 @@ test.describe('JIRA Business-Ready v2 & 6-Pillar UI/UX E2E Suite', () => {
     const activePlanPayload = {
       id: planId,
       status: 'pending',
+      planHash: 'a'.repeat(64),
       summary: 'Tạo, chuyển trạng thái và cập nhật issue Jira',
       steps,
       resourceLabels: {

@@ -341,6 +341,7 @@ export function createConversationRoutes(options: ConversationRoutesOptions): Ro
         convId: planRow.conv_id,
         status: planRow.status,
         ...parsed,
+        planHash: planRow.plan_hash,
         resourceLabels: planRow.resource_labels ?? {},
       });
     } catch (err: any) {

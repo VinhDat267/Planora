@@ -277,11 +277,13 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     );
 
     let savedPlanId = '';
+    let savedPlanHash = '';
     const chat = new ChatService({
       pluginRegistry: registry,
       msgRepo: {
         createMessage: async (_c: string, role: string, content: string, metadata?: any) => {
           if (metadata?.planId) savedPlanId = metadata.planId;
+          if (metadata?.planHash) savedPlanHash = metadata.planHash;
           return { id: randomUUID(), role, content, metadata };
         },
         listMessages: async () => [],
@@ -310,27 +312,27 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
 
     // 1. Missing pluginRegistry -> 409
     const noRegExec = makeExecService(undefined);
-    expect((await noRegExec.approveAndStart(savedPlanId, ownerId)).status).toBe(409);
+    expect((await noRegExec.approveAndStart(savedPlanId, ownerId, { planHash: savedPlanHash })).status).toBe(409);
 
     // 2. Credential version bumped -> 409
     state.billingIdentityVersion = 2;
     const exec = makeExecService(registry);
-    expect((await exec.approveAndStart(savedPlanId, ownerId)).status).toBe(409);
+    expect((await exec.approveAndStart(savedPlanId, ownerId, { planHash: savedPlanHash })).status).toBe(409);
     state.billingIdentityVersion = 1;
 
     // 3. Slug renamed & reused by another connector UUID -> 409
     state.crmOwnerKey = KEY_B;
-    expect((await exec.approveAndStart(savedPlanId, ownerId)).status).toBe(409);
+    expect((await exec.approveAndStart(savedPlanId, ownerId, { planHash: savedPlanHash })).status).toBe(409);
     state.crmOwnerKey = KEY_A;
 
     // 4. Policy sideEffect changed -> 409
     state.billingSideEffect = 'read';
-    expect((await exec.approveAndStart(savedPlanId, ownerId)).status).toBe(409);
+    expect((await exec.approveAndStart(savedPlanId, ownerId, { planHash: savedPlanHash })).status).toBe(409);
     state.billingSideEffect = 'write';
 
     // 5. approvedDefinitionHash changed -> 409
     state.billingDefHash = '0'.repeat(64);
-    expect((await exec.approveAndStart(savedPlanId, ownerId)).status).toBe(409);
+    expect((await exec.approveAndStart(savedPlanId, ownerId, { planHash: savedPlanHash })).status).toBe(409);
 
     expect((await planRepo.getPlan(savedPlanId))?.status).toBe('pending');
     expect(await stepRepo.listSteps(savedPlanId)).toHaveLength(0);
@@ -351,7 +353,7 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     const { plan, registry } = await seedBoundPlan(state);
     const service = makeExecService(registry);
 
-    const approved = await service.approveAndStart(plan.id, ownerId);
+    const approved = await service.approveAndStart(plan.id, ownerId, { planHash: plan.plan_hash });
     expect(approved.success).toBe(true);
 
     await vi.waitFor(async () => {
@@ -491,7 +493,7 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     const { plan, registry } = await seedBoundPlan(state);
     const service = makeExecService(registry);
 
-    expect((await service.approveAndStart(plan.id, ownerId)).success).toBe(true);
+    expect((await service.approveAndStart(plan.id, ownerId, { planHash: plan.plan_hash })).success).toBe(true);
     await vi.waitFor(async () => {
       expect((await planRepo.getPlan(plan.id))?.status).toBe('reconciliation_required');
     });
@@ -676,7 +678,9 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       },
     });
 
-    const approved = await execService.approveAndStart(savedPlanId, ownerId);
+    const approved = await execService.approveAndStart(savedPlanId, ownerId, {
+      planHash: persistedPlan.plan_hash,
+    });
     expect(approved).toMatchObject({ success: true, status: 200 });
 
     await vi.waitFor(async () => {

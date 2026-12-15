@@ -223,6 +223,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
       (snapshot.execution.status !== 'completed' || !snapshot.steps.some(step => step.status === 'unknown' || step.status === 'failed'));
     const plan: ActivePlan = {
       id: snapshot.plan.id,
+      ...(snapshot.plan.planHash ? { planHash: snapshot.plan.planHash } : {}),
       summary: snapshot.plan.summary || 'Quy trình đã lưu',
       steps: snapshot.plan.steps || snapshot.steps.map(row => ({ id: row.stepId, tool: row.tool, description: row.stepId, args: {} })),
       resourceLabels: snapshot.plan.resourceLabels,

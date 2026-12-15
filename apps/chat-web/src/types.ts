@@ -32,7 +32,7 @@ export interface ChatMessage {
   status?: MessageStatus;
   timestamp?: string;
   created_at?: string;
-  metadata?: { type?: string; planId?: string; plan?: ActivePlan; resourceLabels?: Record<string, string>; requestId?: string; replyToMessageId?: string;
+  metadata?: { type?: string; planId?: string; planHash?: string; plan?: ActivePlan; resourceLabels?: Record<string, string>; requestId?: string; replyToMessageId?: string;
     reason?: string; suggestion?: string; unavailableServices?: Array<{ id: string; name: string }>;
     options?: string[]; context?: string; lookups?: AnswerLookup[]; usedDirectory?: string[];
     proposal?: ScheduleResponse; schedule?: ScheduleView; previous?: ScheduleProposalMetadata['previous']; services?: string[]; nextRuns?: string[];
@@ -120,6 +120,7 @@ export interface ActivePlan {
   };
   resourceLabels?: Record<string, string>;
   id?: string;
+  planHash?: string;
   status?: PlanStatus | 'pending' | 'approved';
   kind?: 'plan';
   summary: string;
