@@ -247,6 +247,21 @@ describe('Task 1E Phase 1 Exit Gate: Single-Module Plugin Registration End-to-En
       .send({ credentials: { apiKey: 'demo-secret-token' }, allowedScope: ['proj-alpha'] });
     expect(saveRes.status).toBe(200);
 
+    // Immediately after saving credentials (before POST /test), status MUST be unchecked / not connected
+    const preTestServicesRes = await request(app)
+      .get('/api/services')
+      .set('Authorization', `Bearer ${token}`);
+    expect(preTestServicesRes.status).toBe(200);
+    const preTestDemo = preTestServicesRes.body.services.find((s: any) => s.id === 'demo');
+    expect(preTestDemo).toMatchObject({
+      id: 'demo',
+      pluginId: 'demo',
+      configured: true,
+      connected: false,
+      connectionStatus: 'unchecked',
+      allowedScope: ['proj-alpha'],
+    });
+
     const testRes = await request(app)
       .post('/api/services/demo/test')
       .set('Authorization', `Bearer ${token}`)
@@ -265,6 +280,7 @@ describe('Task 1E Phase 1 Exit Gate: Single-Module Plugin Registration End-to-En
       name: 'Demo Tracker',
       configured: true,
       connected: true,
+      connectionStatus: 'healthy',
       scopeCandidates: true,
       ui: demoPlugin.ui,
     });

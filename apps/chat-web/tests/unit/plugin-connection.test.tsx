@@ -1,12 +1,13 @@
 /** @vitest-environment jsdom */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import {
   CUSTOM_SETTINGS_COMPONENTS,
   PluginConnection,
   resolveCustomSettingsComponent,
 } from '../../src/pages/Settings/PluginConnection';
 import { SettingsPage } from '../../src/pages/Settings/SettingsPage';
+import { useSettings } from '../../src/pages/Settings/useSettings';
 import { apiClient } from '../../src/services/api-client';
 import type { ServiceInfo, User } from '../../src/types';
 
@@ -275,4 +276,95 @@ describe('Task 1E: Generic PluginConnection.tsx & Settings manifest integration'
       expect(screen.getByText('<script>alert("xss")</script>')).toBeInTheDocument();
     },
   );
+
+  it('prevents calling saveCredentials for unconfigured zero-field plugins and saves scope via saveServiceScope once configured', async () => {
+    const saveCredsSpy = vi.spyOn(apiClient, 'saveCredentials').mockResolvedValue({
+      success: true,
+      message: 'should not happen',
+    });
+    const saveScopeSpy = vi.spyOn(apiClient, 'saveServiceScope').mockResolvedValue({
+      success: true,
+      message: 'Allowed scope saved for demo_oauth',
+    });
+    const refreshSpy = vi.fn().mockResolvedValue(undefined);
+
+    // 1. Standalone PluginConnection: unconfigured zero-field plugin must not allow saving via POST /credentials
+    const unconfiguredOAuth = demoOAuthService({ configured: false, connected: false });
+    const { rerender, container } = render(
+      <PluginConnection
+        service={unconfiguredOAuth}
+        manifest={unconfiguredOAuth.ui!}
+        refresh={refreshSpy}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: 'Lưu thay đổi' })).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Thêm Room ID'), { target: { value: 'room-1' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Thêm' }));
+    const formEl = container.querySelector('form');
+    expect(formEl).not.toBeNull();
+    fireEvent.submit(formEl!);
+    expect(saveCredsSpy).not.toHaveBeenCalled();
+    expect(saveScopeSpy).not.toHaveBeenCalled();
+
+    // 2. Standalone PluginConnection: configured zero-field plugin saves scope via saveServiceScope
+    const configuredOAuth = demoOAuthService({
+      configured: true,
+      connected: true,
+      connectionStatus: 'healthy',
+      allowedScope: ['room-1'],
+    });
+    rerender(
+      <PluginConnection
+        service={configuredOAuth}
+        manifest={configuredOAuth.ui!}
+        refresh={refreshSpy}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText('Thêm Room ID'), { target: { value: 'room-2' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Thêm' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Lưu thay đổi' }));
+    await waitFor(() =>
+      expect(saveScopeSpy).toHaveBeenCalledWith('demo_oauth', ['room-1', 'room-2']),
+    );
+    expect(saveCredsSpy).not.toHaveBeenCalled();
+
+    // 3. SettingsPage + useSettings: configured zero-field plugin also routes through saveServiceScope, never saveCredentials
+    saveScopeSpy.mockClear();
+    vi.spyOn(apiClient, 'getServices').mockResolvedValue({
+      services: [configuredOAuth],
+      canConfigure: true,
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ status: 'not_connected', boards: [], repos: [], chats: [], connections: [], sites: [], workspaces: [] }))),
+    );
+    render(<SettingsPage user={adminUser} navigate={vi.fn()} onLogout={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: /Demo Chat OAuth —/ }));
+    const dialog = await screen.findByRole('dialog', { name: 'Demo Chat OAuth' });
+    fireEvent.change(within(dialog).getByLabelText('Thêm Room ID'), { target: { value: 'room-3' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Thêm' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Lưu thay đổi' }));
+    await waitFor(() =>
+      expect(saveScopeSpy).toHaveBeenCalledWith('demo_oauth', ['room-1', 'room-3']),
+    );
+    expect(saveCredsSpy).not.toHaveBeenCalled();
+
+    // 4. Direct useSettings.saveServiceChanges guard on unconfigured zero-field plugin refuses without calling saveCredentials
+    saveScopeSpy.mockClear();
+    vi.spyOn(apiClient, 'getServices').mockResolvedValue({
+      services: [unconfiguredOAuth],
+      canConfigure: true,
+    });
+    const { result } = renderHook(() => useSettings(adminUser));
+    await waitFor(() => expect(result.current.list.length).toBe(1));
+    act(() => {
+      result.current.actions.openServiceDrawer('demo_oauth');
+    });
+    await act(async () => {
+      await result.current.actions.saveServiceChanges();
+    });
+    expect(result.current.errors['demo_oauth']).toMatch(/kết nối/i);
+    expect(saveCredsSpy).not.toHaveBeenCalled();
+    expect(saveScopeSpy).not.toHaveBeenCalled();
+  });
 });

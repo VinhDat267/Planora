@@ -105,6 +105,11 @@ export function useSettings(user: User | null) {
   const saveServiceChanges = async () => {
     if (!active || !draft || !canEdit || pending.current.has(active.id)) return;
     const id = active.id, owner = epoch.current;
+    const hasKeyInputs = active.keyInputs.length > 0;
+    if (!hasKeyInputs && !active.configured) {
+      setErrors(e => ({ ...e, [id]: 'Dịch vụ này kết nối qua tài khoản; hãy kết nối trước khi lưu phạm vi.' }));
+      return;
+    }
     const credentials = Object.fromEntries(active.keyInputs.map(f => [f.key, draft.credentials[f.key] ?? '']));
     const scopes = [...draft.scopes];
     let error = '';
@@ -112,11 +117,13 @@ export function useSettings(user: User | null) {
     else if (active.scopePattern && scopes.some(s => !new RegExp(active.scopePattern!).test(s))) error = active.scopeError ?? 'Định dạng nơi được dùng không hợp lệ.';
     else { const invalid = active.keyInputs.find(field => field.pattern && credentials[field.key] && !new RegExp(field.pattern).test(credentials[field.key])); if (invalid) error = invalid.formatHint; }
     const changingKeys = Object.values(credentials).some(v => v !== '');
-    if (!error && (changingKeys || !active.configured) && Object.values(credentials).some(v => !v.trim())) error = 'Muốn đổi khoá, nhập lại đủ các ô khoá.';
+    if (!error && hasKeyInputs && (changingKeys || !active.configured) && Object.values(credentials).some(v => !v.trim())) error = 'Muốn đổi khoá, nhập lại đủ các ô khoá.';
     if (error) { setErrors(e => ({ ...e, [id]: error })); return; }
     clearFeedback(id); pending.current.add(id); setBusy(b => ({ ...b, [id]: 'save' }));
     try {
-      const data = changingKeys || !active.configured ? await apiClient.saveCredentials(id, credentials, scopes) : await apiClient.saveServiceScope(id, scopes);
+      const data = hasKeyInputs && (changingKeys || !active.configured)
+        ? await apiClient.saveCredentials(id, credentials, scopes)
+        : await apiClient.saveServiceScope(id, scopes);
       if (data?.success !== true) throw new Error(data?.error || data?.message || 'Không thể lưu cấu hình');
       if (owner !== epoch.current) return;
       // W3-00b: only this service and values still equal to the submission.

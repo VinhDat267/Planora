@@ -161,7 +161,9 @@ function GenericManifestPluginConnection({
   const hasScopeSection = Boolean(
     service.scopeCandidates || service.scopeKey || service.scopeLabel || effectiveDraft.scopes.length > 0,
   );
-  const canSave = fields.length > 0 || Boolean(service.scopeKey) || Boolean(service.scopeCandidates);
+  const canSave =
+    fields.length > 0 ||
+    (Boolean(service.configured) && (Boolean(service.scopeKey) || Boolean(service.scopeCandidates)));
   const badge = badgeForService(service);
   const previewNote =
     manifest?.previewHints && typeof manifest.previewHints.note === 'string'
@@ -234,7 +236,11 @@ function GenericManifestPluginConnection({
   };
 
   const handleSave = async () => {
-    if (!canEdit || effectiveBusy) return;
+    if (!canSave || !canEdit || effectiveBusy) return;
+    if (fields.length === 0 && !service.configured) {
+      setLocalError('Dịch vụ này kết nối qua tài khoản; hãy kết nối trước khi lưu phạm vi.');
+      return;
+    }
     if (onSave) {
       await onSave();
       return;
@@ -258,7 +264,7 @@ function GenericManifestPluginConnection({
       return;
     }
     const changingKeys = Object.values(credentials).some((v) => v !== '');
-    if ((changingKeys || !service.configured) && Object.values(credentials).some((v) => !v.trim())) {
+    if (fields.length > 0 && (changingKeys || !service.configured) && Object.values(credentials).some((v) => !v.trim())) {
       setLocalError('Muốn đổi khoá, nhập lại đủ các ô khoá.');
       return;
     }
@@ -267,7 +273,7 @@ function GenericManifestPluginConnection({
     setLocalBusy('save');
     try {
       const data =
-        changingKeys || !service.configured
+        fields.length > 0 && (changingKeys || !service.configured)
           ? await apiClient.saveCredentials(service.id, credentials, scopes)
           : await apiClient.saveServiceScope(service.id, scopes);
       if (data?.success !== true) {
@@ -355,6 +361,7 @@ function GenericManifestPluginConnection({
 
   const onFormSubmit = (event: FormEvent) => {
     event.preventDefault();
+    if (!canSave) return;
     void handleSave();
   };
 

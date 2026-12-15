@@ -954,14 +954,16 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
               hasValidCredentials(credentialFields, storedConfig) &&
               normalizeAllowedScope(pluginDef, storedScope),
           );
-          const isConfigured = hasRuntimeTools || storedConfigured;
-          const isConnected = hasRuntimeTools
-            ? (check ? check.connectionStatus === 'healthy' : true)
-            : storedConfigured && check?.connectionStatus === 'healthy';
-          const connectionStatus = hasRuntimeTools
-            ? (check?.connectionStatus ?? 'healthy')
-            : storedConfigured
-              ? (check?.connectionStatus ?? 'unchecked')
+          const isConfigured = storedConfigured || hasRuntimeTools;
+          const isConnected = storedConfigured
+            ? check?.connectionStatus === 'healthy'
+            : hasRuntimeTools
+              ? (check ? check.connectionStatus === 'healthy' : true)
+              : false;
+          const connectionStatus = storedConfigured
+            ? (check?.connectionStatus ?? 'unchecked')
+            : hasRuntimeTools
+              ? (check?.connectionStatus ?? 'healthy')
               : 'unconfigured';
 
           services.push({
