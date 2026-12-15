@@ -16,6 +16,7 @@ import {
   type WorkItemReportChoice,
   type ToolDefinition,
   type PlannerResponse,
+  type PluginRoutingMetadata,
   type ServiceDefinition,
   type GatherRule,
   type AnswerLookup,
@@ -23,7 +24,7 @@ import {
 } from '@wap/tool-schemas';
 import type { LLMProvider, ChatMessage, PlanningPhaseMetrics } from './types.js';
 import { WorkingMemory } from './working-memory.js';
-import { routeIntent, unavailableServiceReason, type RoutedIntent } from './router.js';
+import { routeIntent, unavailableServiceReason, type RouteIntentOptions, type RoutedIntent } from './router.js';
 import { validatePlan, validateAnswer, type ValidationResult } from './validator.js';
 import { validateSchedule } from './schedule-validator.js';
 import { buildSystemPrompt } from './prompts/system-prompt.js';
@@ -76,6 +77,10 @@ export interface AIPlannerOptions {
   directoryBudgetMs?: number;
   /** Scheduled workflows (SCHEDULES_ENABLED): off, the prompt is unchanged and a schedule is never accepted. */
   schedules?: boolean;
+  /** Dynamic routing metadata from registered plugins. */
+  pluginRouting?: readonly PluginRoutingMetadata[];
+  /** Server-configured trusted replacement allowlist for routeIntent RF-5 guard. */
+  trustedReplacements?: RouteIntentOptions['trustedReplacements'];
 }
 
 export interface GatherSearchRequest {
@@ -280,6 +285,7 @@ export class AIPlanner {
   private directoryBudgetMs: number;
   private schedules: boolean;
   private reportEvidenceStore: ReportArtifactStore;
+  private routeOptions?: RouteIntentOptions;
 
   constructor(options: AIPlannerOptions) {
     this.schedules = options.schedules ?? false;
@@ -296,6 +302,13 @@ export class AIPlanner {
     this.requireGroundedResources = options.requireGroundedResources ?? true;
     this.readAnswers = options.readAnswers ?? false;
     this.reportEvidenceStore = options.reportEvidenceStore ?? new ReportArtifactStore();
+    this.routeOptions =
+      options.pluginRouting || options.trustedReplacements
+        ? {
+            ...(options.pluginRouting ? { pluginRouting: options.pluginRouting } : {}),
+            ...(options.trustedReplacements ? { trustedReplacements: options.trustedReplacements } : {}),
+          }
+        : undefined;
   }
 
   getReportEvidenceStore(): ReportArtifactStore {
@@ -616,7 +629,7 @@ export class AIPlanner {
 
   /** The services a schedule's request needs, by the same router as planning; the model never names them. */
   routeSchedule(request: string): RoutedIntent {
-    return routeIntent(request, this.toolCatalog, this.serviceRegistry);
+    return routeIntent(request, this.toolCatalog, this.serviceRegistry, this.routeOptions);
   }
 
   /**
@@ -626,9 +639,9 @@ export class AIPlanner {
    * that created it may have named before one was unconfigured.
    */
   private route(text: string, input: ProcessMessageInput): RoutedIntent {
-    const route = routeIntent(text, this.toolCatalog, this.serviceRegistry);
+    const route = routeIntent(text, this.toolCatalog, this.serviceRegistry, this.routeOptions);
     if (!input.schedule) return route;
-    const current = text === input.userMessage ? route : routeIntent(input.userMessage, this.toolCatalog, this.serviceRegistry);
+    const current = text === input.userMessage ? route : routeIntent(input.userMessage, this.toolCatalog, this.serviceRegistry, this.routeOptions);
     if (current.unavailable.length > 0) return current;
     const routed = route.unavailable.length > 0 ? current.services : route.services;
     return { services: [...new Set([...routed, ...input.schedule.services])], unavailable: [] };

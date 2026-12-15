@@ -19,6 +19,8 @@ import {
   type PersonalCalendarItem,
   type PersonalSpreadsheetItem,
   type PluginRuntimeContext,
+  type ServiceDefinition,
+  type ServicePlugin,
 } from '@wap/tool-schemas';
 import type { PluginRegistry } from '../services/plugins/registry.js';
 import { createHash } from 'node:crypto';
@@ -29,7 +31,9 @@ import {
   isServiceAccountService,
   MYSHEETS_DRIVE_WRITE_TOOLS,
   normalizeAllowedScope,
+  pluginToServiceDefinition,
 } from '../services/registered-services.js';
+import type { ServiceTransport } from '../services/transports/types.js';
 import { isAdmin } from '../auth/jwt.js';
 import type { NotionConnectionRepo } from '../db/repositories/notion-connection-repo.js';
 import { createNotionConnectionLookup } from '../services/notion/connection-reference.js';
@@ -144,6 +148,20 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
       : mode === 'organization'
         ? `org:${workspaceId ?? 'none'}:${service}`
         : `legacy:${service}`;
+
+  const resolveServiceOrPlugin = (service: string): {
+    definition: ServiceDefinition;
+    transport?: ServiceTransport;
+    plugin?: ServicePlugin;
+  } | undefined => {
+    const legacy = getRegisteredService(service);
+    if (legacy) return legacy;
+    const plugin = options.pluginRegistry?.get(service);
+    if (!plugin) return undefined;
+    const kind = plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
+    if (kind === 'legacy_bridge' || kind === 'external') return undefined;
+    return { definition: pluginToServiceDefinition(plugin), plugin };
+  };
 
   const getContext = (req: Request) => {
     const mode = req.workspace?.mode ?? 'legacy';
@@ -905,9 +923,50 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
             auth && 'credentialFields' in auth && Array.isArray(auth.credentialFields)
               ? auth.credentialFields
               : [];
-          const isConnected = Boolean(resolved && resolved.tools.length > 0);
+
+          let record: any = null;
+          if (credentialFields.length > 0 && credentialRepo) {
+            if (mode === 'personal' && userId) {
+              record = await credentialRepo.getPersonalCredentials(plugin.id, userId);
+            } else if (mode === 'organization') {
+              record = await credentialRepo.getCredentials(plugin.id, workspaceId);
+            } else {
+              record = await credentialRepo.getCredentials(plugin.id, null);
+            }
+          }
+          let storedConfig: Record<string, any> | null = null;
+          if (record && encryptionKey) {
+            try {
+              storedConfig = decryptCredentials(record.config, encryptionKey);
+            } catch {
+              console.warn(`[services] Cannot decrypt stored credentials for plugin '${plugin.id}'; listing it as unconfigured.`);
+            }
+          }
+          const storedScope = storedConfig?.allowedScope as Record<string, unknown> | undefined;
+          const storedEntries = storedScope?.[scopeKey];
+          const savedCheck = checks.get(checkKey(plugin.id, mode, workspaceId, userId));
+          const check =
+            savedCheck?.credentialVersion === (record ? versionOf(record.config) : null) ? savedCheck : undefined;
+          const hasRuntimeTools = Boolean(resolved && resolved.tools.length > 0);
+          const pluginDef = pluginToServiceDefinition(plugin);
+          const storedConfigured = Boolean(
+            storedConfig &&
+              hasValidCredentials(credentialFields, storedConfig) &&
+              normalizeAllowedScope(pluginDef, storedScope),
+          );
+          const isConfigured = hasRuntimeTools || storedConfigured;
+          const isConnected = hasRuntimeTools
+            ? (check ? check.connectionStatus === 'healthy' : true)
+            : storedConfigured && check?.connectionStatus === 'healthy';
+          const connectionStatus = hasRuntimeTools
+            ? (check?.connectionStatus ?? 'healthy')
+            : storedConfigured
+              ? (check?.connectionStatus ?? 'unchecked')
+              : 'unconfigured';
+
           services.push({
             id: plugin.id,
+            pluginId: plugin.id,
             name: plugin.displayName,
             description: plugin.description,
             scopes,
@@ -916,11 +975,13 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
             credentialFields,
             connection: plugin.ui.connectMode === 'oauth2' ? ('personal' as const) : ('shared' as const),
             tools: resolved ? resolved.tools.map((tool) => tool.name) : [],
-            configured: isConnected,
+            configured: isConfigured,
             connected: isConnected,
-            connectionStatus: isConnected ? 'healthy' : 'unconfigured',
-            lastCheckedAt: null,
-            allowedScope: [],
+            connectionStatus,
+            lastCheckedAt: check?.lastCheckedAt ?? null,
+            allowedScope: Array.isArray(storedEntries) ? storedEntries : [],
+            ...(plugin.ui ? { ui: plugin.ui } : {}),
+            ...(typeof plugin.listScopeCandidates === 'function' ? { scopeCandidates: true } : {}),
           });
         }
       }
@@ -949,30 +1010,67 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
         res.status(400).json({ error: 'Không gian cá nhân dùng MyCalendar/MySheets qua OAuth.', code: 'USE_PERSONAL_OAUTH' });
         return;
       }
-      if (!getRegisteredService(service)) {
+      const target = resolveServiceOrPlugin(service);
+      if (!target) {
         res.status(400).json({ error: `Unsupported service: ${service}` });
         return;
       }
 
+      const needsStoredCred = target.transport || target.definition.credentialFields.length > 0;
       let record: any = null;
-      if (mode === 'personal' && userId) {
-        record = await credentialRepo?.getPersonalCredentials(service, userId);
-      } else if (mode === 'organization') {
-        record = await credentialRepo?.getCredentials(service, workspaceId);
-      } else {
-        record = await credentialRepo?.getCredentials(service, null);
+      if (needsStoredCred) {
+        if (mode === 'personal' && userId) {
+          record = await credentialRepo?.getPersonalCredentials(service, userId);
+        } else if (mode === 'organization') {
+          record = await credentialRepo?.getCredentials(service, workspaceId);
+        } else {
+          record = await credentialRepo?.getCredentials(service, null);
+        }
       }
 
       credentialVersion = record ? versionOf(record.config) : null;
-      if (!record || !encryptionKey) {
+      if (needsStoredCred && (!record || !encryptionKey)) {
         if ((generations.get(key) ?? 0) === generation) {
           checks.set(key, { credentialVersion, connectionStatus: 'unconfigured', lastCheckedAt: new Date().toISOString() });
         }
         res.status(409).json({ service, status: 'unconfigured', message: `${service} credentials are not configured` });
         return;
       }
-      const config = decryptCredentials(record.config, encryptionKey);
-      const result = await verifyService(service, config, fetchFn, options.trelloApiBaseUrl);
+      const config = record && encryptionKey ? decryptCredentials(record.config, encryptionKey) : {};
+      let result: { healthy: boolean; message: string; latencyMs: number };
+      if (target.transport) {
+        result = await verifyService(service, config, fetchFn, options.trelloApiBaseUrl);
+      } else if (typeof target.plugin?.testConnection === 'function') {
+        const started = performance.now();
+        const checked = await target.plugin.testConnection({
+          userId,
+          workspaceMode: mode,
+          workspaceId,
+          credentials: config,
+          signal: AbortSignal.timeout(10_000),
+          fetchFn,
+        });
+        result = {
+          healthy: checked.healthy,
+          message: checked.message,
+          latencyMs: Math.round(performance.now() - started),
+        };
+      } else {
+        const started = performance.now();
+        const runtime = await target.plugin!.resolveRuntime({
+          userId,
+          workspaceMode: mode,
+          workspaceId,
+          phase: 'catalog',
+          signal: AbortSignal.timeout(10_000),
+        });
+        const healthy = Boolean(runtime && runtime.tools.length > 0);
+        result = {
+          healthy,
+          message: healthy ? `Successfully connected to ${service}` : `Provider rejected ${service} credentials`,
+          latencyMs: Math.round(performance.now() - started),
+        };
+      }
       if ((generations.get(key) ?? 0) === generation) {
         checks.set(key, {
           credentialVersion,
@@ -1014,9 +1112,13 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
       }
 
       const { credentials, allowedScope } = req.body || {};
-      const registration = getRegisteredService(service);
+      const registration = resolveServiceOrPlugin(service);
       if (!registration) {
         res.status(400).json({ error: 'Unsupported service' });
+        return;
+      }
+      if (registration.plugin && registration.definition.credentialFields.length === 0) {
+        res.status(400).json({ error: 'Plugin does not support credential fields' });
         return;
       }
 
@@ -1128,9 +1230,10 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
       const { mode, workspaceId, isAdminUser } = getContext(req);
       const userId = (req as any).user?.id;
       const service = String(req.params.service);
-      const registration = getRegisteredService(service);
-      const list = registration?.transport.listScopeCandidates;
-      if (!registration || !list) {
+      const registration = resolveServiceOrPlugin(service);
+      const list = registration?.transport?.listScopeCandidates;
+      const pluginList = registration?.plugin?.listScopeCandidates;
+      if (!registration || (!list && !pluginList)) {
         res.status(404).json({ error: 'Dịch vụ này chưa hỗ trợ chọn từ danh sách.', code: 'SCOPE_CANDIDATES_UNSUPPORTED' });
         return;
       }
@@ -1140,9 +1243,12 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
       }
       const fields = registration.definition.credentialFields;
       const supplied = req.body?.credentials && typeof req.body.credentials === 'object' ? req.body.credentials : {};
-      let config: Record<string, unknown> | null = hasValidCredentials(fields, supplied)
-        ? Object.fromEntries(fields.map(({ key }) => [key, supplied[key]]))
-        : null;
+      let config: Record<string, unknown> | null =
+        fields.length === 0
+          ? {}
+          : hasValidCredentials(fields, supplied)
+            ? Object.fromEntries(fields.map(({ key }) => [key, supplied[key]]))
+            : null;
       if (!config) {
         if (mode === 'personal' && !userId) {
           res.status(401).json({ error: 'Phiên đăng nhập không hợp lệ.' });
@@ -1162,7 +1268,17 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
         res.status(400).json({ error: 'Nhập khoá truy cập trước để tải danh sách.', code: 'CREDENTIALS_REQUIRED' });
         return;
       }
-      const result = await list(config, fetchFn, AbortSignal.timeout(10_000));
+      const result = list
+        ? await list(config, fetchFn, AbortSignal.timeout(10_000))
+        : await pluginList!({
+            userId,
+            workspaceMode: mode,
+            workspaceId,
+            credentials: config,
+            query: typeof req.body?.query === 'string' ? req.body.query : undefined,
+            signal: AbortSignal.timeout(10_000),
+            fetchFn,
+          });
       if (!result.ok) {
         res.status(result.status).json({ error: result.error, code: result.code });
         return;
@@ -1192,7 +1308,7 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
         res.status(400).json({ error: 'Không gian cá nhân dùng MyCalendar/MySheets qua OAuth.', code: 'USE_PERSONAL_OAUTH' });
         return;
       }
-      const registration = getRegisteredService(service);
+      const registration = resolveServiceOrPlugin(service);
       if (!registration) {
         res.status(400).json({ error: 'Unsupported service' });
         return;

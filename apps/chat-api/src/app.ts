@@ -62,7 +62,10 @@ import type { NotionTokenManager } from './services/notion/token-manager.js';
 import type { JiraTokenManager } from './services/jira/jira-token-manager.js';
 import { JiraOAuthClient } from './services/jira/jira-oauth-client.js';
 import type { JiraOAuthRepo } from './db/repositories/jira-oauth-repo.js';
+import type { PluginRouteDeps } from '@wap/tool-schemas';
 import type { PluginRegistry } from './services/plugins/registry.js';
+
+const VALID_PLUGIN_ID = /^[a-z][a-z0-9_-]{0,63}$/;
 
 /** Gmail as each member's own connection (GMAIL_ENABLED). Absent or disabled: the routes do not exist. */
 export interface GmailAppOptions {
@@ -367,7 +370,8 @@ export function createApp(options: AppOptions): Express {
       req.path.startsWith('/api/connections/telegram') ||
       req.path.startsWith('/api/connections/notion') ||
       req.path.startsWith('/api/connections/mynotion') ||
-      req.path.startsWith('/api/connections/myjira')
+      req.path.startsWith('/api/connections/myjira') ||
+      req.path.startsWith('/api/plugins/')
     ) {
       const origins = [
         options.appBaseUrl,
@@ -402,6 +406,10 @@ export function createApp(options: AppOptions): Express {
   });
 
   // Health check
+  const nonLegacyPlugins = (options.pluginRegistry?.list() ?? []).filter((plugin) => {
+    const kind = plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
+    return kind !== 'legacy_bridge';
+  });
   app.get('/api/health', (_req, res) => {
     // With GMAIL_ENABLED / MYCALENDAR_ENABLED / MYSHEETS_ENABLED off the public health answer stays exactly as before; absent means false.
     res.status(200).json({ status: 'ok', version: 'v3', runtimeMode: options.runtimeMode ?? 'sandbox',
@@ -411,7 +419,16 @@ export function createApp(options: AppOptions): Express {
       ...(options.chatService?.hasSlackReads?.() ? { myslackEnabled: true } : {}),
       ...(options.chatService?.hasSlackWrites?.() ? { myslackWritesEnabled: true } : {}),
       ...(jiraRoutes ? { jiraEnabled: isMyJiraAvailable(jiraRoutes) } : {}),
-      ...(options.schedules ? { schedulesEnabled: true } : {}) });
+      ...(options.schedules ? { schedulesEnabled: true } : {}),
+      ...(nonLegacyPlugins.length > 0
+        ? {
+            plugins: nonLegacyPlugins.map((plugin) => ({
+              id: plugin.id,
+              kind: plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native'),
+              hasRoutes: typeof plugin.routes === 'function',
+            })),
+          }
+        : {}) });
   });
 
   // Auth routes (public login/refresh, protected /me)
@@ -519,6 +536,39 @@ export function createApp(options: AppOptions): Express {
     app.use('/api/connections/myjira', (_req: Request, res: Response) => {
       res.status(503).json({ error: 'Kết nối Jira chưa sẵn sàng.', code: 'JIRA_UNCONFIGURED' });
     });
+  }
+
+  // Safely mount plugin-provided Express routers under /api/plugins/<pluginId>.
+  // Validates plugin.id strictly so path traversal or core-route shadowing is impossible.
+  if (options.pluginRegistry) {
+    const pluginRouteDeps: PluginRouteDeps = {
+      sessionRepo,
+      credentialRepo: options.credentialRepo,
+      encryptionKey: options.encryptionKey,
+      fetchFn: options.serviceFetchFn,
+      appBaseUrl: options.appBaseUrl,
+      workspaceRepo: options.workspaceRepo,
+      pool: dbPool,
+      runtimeMode: options.runtimeMode ?? 'sandbox',
+      onCredentialsChanged: options.onCredentialsChanged,
+    };
+    for (const plugin of options.pluginRegistry.list()) {
+      if (typeof plugin.id !== 'string' || !VALID_PLUGIN_ID.test(plugin.id)) {
+        throw new Error(`Invalid plugin.id for route mounting: '${String(plugin.id)}'`);
+      }
+      if (typeof plugin.routes !== 'function') {
+        continue;
+      }
+      const pluginKind = plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
+      if (pluginKind === 'external') {
+        throw new Error(`External plugin '${plugin.id}' cannot mount Express routes`);
+      }
+      const pluginRouter = plugin.routes(pluginRouteDeps);
+      if (typeof pluginRouter !== 'function') {
+        throw new Error(`Plugin '${plugin.id}' routes() must return an Express Router`);
+      }
+      app.use(`/api/plugins/${plugin.id}`, withAuthAndWorkspace, pluginRouter as any);
+    }
   }
 
   // Only schedule paths pass through this auth check, so other /api requests are not checked twice.

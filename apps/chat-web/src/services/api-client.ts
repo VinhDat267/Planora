@@ -1198,9 +1198,15 @@ export class ApiClient {
     credentials: Record<string, string>,
     scope: string[]
   ): Promise<any> {
-    return this.request<any>(`/api/services/${service}/credentials`, {
+    return this.request<any>(`/api/services/${encodeURIComponent(service)}/credentials`, {
       method: 'POST',
       body: JSON.stringify({ credentials, allowedScope: scope }),
+    });
+  }
+
+  async disconnectService(service: string): Promise<{ success: true; message: string }> {
+    return this.request<{ success: true; message: string }>(`/api/services/${encodeURIComponent(service)}`, {
+      method: 'DELETE',
     });
   }
 }

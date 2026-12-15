@@ -1,0 +1,471 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
+import request from 'supertest';
+import { describe, expect, it, vi } from 'vitest';
+import type { PlanResponse } from '@wap/tool-schemas';
+import { routeIntent } from '@wap/planner';
+import { createApp } from '../../src/app.js';
+import { generateTokens } from '../../src/auth/jwt.js';
+import { runtimeToolCatalog, serviceRegistryForRuntime } from '../../src/config/gmail-tools-runtime.js';
+import { ExecutionService } from '../../src/services/execution-service.js';
+import { bindPlanToRuntime } from '../../src/services/plugins/plan-binding.js';
+import { createPluginRegistry, extractPluginRoutingMetadata } from '../../src/services/plugins/register.js';
+import { createDemoPlugin, encryptDemoConfig } from './fixtures/demo-plugin.js';
+
+const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
+const JWT_SECRET = 'plugin-single-module-jwt-secret-at-least-32-chars';
+const ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+function listSourceFiles(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) return listSourceFiles(full);
+    return /\.(?:ts|tsx)$/.test(full) ? [full] : [];
+  });
+}
+
+function findDemoLiteralsInSource(source: string): string[] {
+  const hits: string[] = [];
+  const tree = ts.createSourceFile('src.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  function visit(node: ts.Node) {
+    if (ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {
+      if (/^demo(?:\.[\w]+)?$/i.test(node.text)) hits.push(node.text);
+    }
+    if ((ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node)) && ts.isIdentifier(node.name) && node.name.text === 'demo') {
+      hits.push(node.name.text);
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(tree);
+  return hits;
+}
+
+function createInMemoryRepos(userId: string) {
+  const convId = randomUUID();
+  const plans = new Map<string, any>();
+  const steps = new Map<string, any>();
+  const creds = new Map<string, any>();
+
+  const credentialRepo: any = {
+    getCredentials: vi.fn(async (service: string, scopeId?: string | null) => creds.get(`${service}:${scopeId ?? 'legacy'}`) ?? null),
+    getPersonalCredentials: vi.fn(async (service: string, uid: string) => creds.get(`${service}:personal:${uid}`) ?? null),
+    getPersonalConnectionStatus: vi.fn(async () => null),
+    saveCredentials: vi.fn(async (service: string, config: string) => {
+      const row = { id: `cred-${service}`, service, user_id: null, config, status: 'active' };
+      creds.set(`${service}:legacy`, row);
+      return row;
+    }),
+    upsertCredentials: vi.fn(async (service: string, config: string, status: string, _email?: string, workspaceId?: string | null) => {
+      const row = { id: `cred-${service}`, service, user_id: null, config, status };
+      creds.set(`${service}:${workspaceId ?? 'legacy'}`, row);
+      return row;
+    }),
+    upsertPersonalCredentials: vi.fn(async (input: { service: string; userId: string; config: string; status: string }) => {
+      const row = { id: `cred-${input.service}`, service: input.service, user_id: input.userId, config: input.config, status: input.status };
+      creds.set(`${input.service}:personal:${input.userId}`, row);
+      return row;
+    }),
+    deleteCredentials: vi.fn(async (service: string, workspaceId?: string | null) => {
+      creds.delete(`${service}:${workspaceId ?? 'legacy'}`);
+    }),
+    deletePersonalCredentials: vi.fn(async (service: string, uid: string) => {
+      creds.delete(`${service}:personal:${uid}`);
+    }),
+  };
+
+  const convRepo: any = {
+    getConversation: vi.fn(async (id: string) => (id === convId ? { id: convId, user_id: userId, workspace_mode: 'legacy' } : null)),
+  };
+
+  const planRepo: any = {
+    createPlan: vi.fn(async (data: any) => {
+      const id = randomUUID();
+      const row = {
+        id,
+        conv_id: data.convId,
+        plan_json: data.planJson,
+        plan_text: data.planText,
+        plan_hash: data.planHash,
+        status: 'pending',
+        expires_at: data.expiresAt,
+        decided_at: null,
+        created_at: new Date(),
+        revision: '1',
+      };
+      plans.set(id, row);
+      return { ...row };
+    }),
+    getPlan: vi.fn(async (id: string) => (plans.has(id) ? { ...plans.get(id) } : null)),
+    approvePlan: vi.fn(async (planId: string, expectedHash: string, uid: string) => {
+      const p = plans.get(planId);
+      if (!p || p.plan_hash !== expectedHash || uid !== userId || p.status !== 'pending') return false;
+      p.status = 'approved';
+      p.decided_at = new Date();
+      p.revision = String(Number(p.revision) + 1);
+      return true;
+    }),
+    updatePlanStatus: vi.fn(async (planId: string, status: string) => {
+      const p = plans.get(planId);
+      if (p) {
+        p.status = status;
+        p.revision = String(Number(p.revision) + 1);
+      }
+    }),
+  };
+
+  const stepRepo: any = {
+    createStep: vi.fn(async (data: any) => {
+      const id = randomUUID();
+      const row = {
+        id,
+        plan_id: data.planId,
+        step_id: data.stepId,
+        tool: data.tool,
+        args_json: data.argsJson ?? {},
+        status: 'pending',
+        output_json: null,
+        error_json: null,
+      };
+      steps.set(id, row);
+      return { ...row };
+    }),
+    updateStepStatus: vi.fn(async (id: string, status: string, outputJson?: any, errorJson?: any) => {
+      const s = steps.get(id);
+      if (s) {
+        s.status = status;
+        if (outputJson !== undefined) s.output_json = outputJson;
+        if (errorJson !== undefined) s.error_json = errorJson;
+      }
+      return s;
+    }),
+    listSteps: vi.fn(async (planId: string) => [...steps.values()].filter((s) => s.plan_id === planId)),
+  };
+
+  return { convId, credentialRepo, convRepo, planRepo, stepRepo, creds };
+}
+
+describe('Task 1E Phase 1 Exit Gate: Single-Module Plugin Registration End-to-End', () => {
+  it('contains zero hardcoded references to "demo" anywhere in core source directories', () => {
+    const coreDirs = [
+      'packages/tool-schemas/src',
+      'packages/planner/src',
+      'packages/executor/src',
+      'apps/chat-api/src',
+      'apps/chat-web/src',
+    ];
+    const matches = coreDirs.flatMap((dir) =>
+      listSourceFiles(join(REPO_ROOT, dir)).flatMap((filePath) =>
+        findDemoLiteralsInSource(readFileSync(filePath, 'utf8')).map(
+          (lit) => `${relative(REPO_ROOT, filePath).replaceAll('\\', '/')}: ${lit}`,
+        ),
+      ),
+    );
+    expect(matches).toEqual([]);
+  });
+
+  it('registers demo plugin in 1 module and proves GET /api/services, safe route mounting + strict CORS, dynamic routeIntent, bindPlanToRuntime, planHash approval, and StepRunner timeout safety', async () => {
+    const userId = 'user-demo';
+    const token = generateTokens({ id: userId, email: 'demo@example.test', name: 'Demo User' }, JWT_SECRET).accessToken;
+    const repos = createInMemoryRepos(userId);
+    const seenDispatches: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    let forcePostDispatchTimeout = false;
+
+    const demoPlugin = createDemoPlugin({
+      credentialRepo: repos.credentialRepo,
+      encryptionKey: ENCRYPTION_KEY,
+      onExecute: async (tool, args) => {
+        seenDispatches.push({ tool, args });
+        if (forcePostDispatchTimeout) {
+          // Real AbortSignal timeout after dispatch -> StepRunner must classify write as 'unknown'
+          const timeoutSignal = AbortSignal.timeout(15);
+          await new Promise((_, reject) => {
+            timeoutSignal.addEventListener('abort', () => reject(timeoutSignal.reason), { once: true });
+          });
+        }
+        return { itemId: 'demo-item-42', dispatched: true, ...args };
+      },
+    });
+
+    const pluginRegistry = createPluginRegistry({
+      legacyBridgeDeps: {
+        credentialRepo: repos.credentialRepo,
+        encryptionKey: ENCRYPTION_KEY,
+      },
+      extraPlugins: [demoPlugin],
+    });
+
+    // Seed encrypted credentials for 'demo' via POST /api/services/demo/credentials
+    const adapterFactory = {
+      getAdapterForService: vi.fn(async () => {
+        throw new Error('Legacy AdapterFactory must NOT be called for native plugin demo');
+      }),
+    };
+
+    const executionService = new ExecutionService({
+      runtimeMode: 'live',
+      pluginRegistry,
+      planRepo: repos.planRepo,
+      stepRepo: repos.stepRepo,
+      convRepo: repos.convRepo,
+      adapterFactory: adapterFactory as any,
+      enforceReportGrounding: false,
+    });
+
+    const app = createApp({
+      jwtSecret: JWT_SECRET,
+      runtimeMode: 'live',
+      appBaseUrl: 'https://app.planora.test',
+      credentialRepo: repos.credentialRepo,
+      encryptionKey: ENCRYPTION_KEY,
+      serviceAdminUserIds: [userId],
+      convRepo: repos.convRepo,
+      planRepo: repos.planRepo,
+      executionService,
+      pluginRegistry,
+    });
+
+    // 1. Save credentials & verify GET /api/services + scope-candidates + test
+    const badCandidatesRes = await request(app)
+      .post('/api/services/demo/scope-candidates')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ credentials: { apiKey: 'invalid-key' } });
+    expect(badCandidatesRes.status).toBe(401);
+
+    const candidatesRes = await request(app)
+      .post('/api/services/demo/scope-candidates')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ credentials: { apiKey: 'demo-secret-token' } });
+    expect(candidatesRes.status).toBe(200);
+    expect(candidatesRes.body.items.map((i: any) => i.id)).toEqual(['proj-alpha', 'proj-beta']);
+
+    const saveRes = await request(app)
+      .post('/api/services/demo/credentials')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ credentials: { apiKey: 'demo-secret-token' }, allowedScope: ['proj-alpha'] });
+    expect(saveRes.status).toBe(200);
+
+    const testRes = await request(app)
+      .post('/api/services/demo/test')
+      .set('Authorization', `Bearer ${token}`)
+      .send({});
+    expect(testRes.status).toBe(200);
+    expect(testRes.body.status).toBe('healthy');
+
+    const servicesRes = await request(app)
+      .get('/api/services')
+      .set('Authorization', `Bearer ${token}`);
+    expect(servicesRes.status).toBe(200);
+    const demoEntry = servicesRes.body.services.find((s: any) => s.id === 'demo');
+    expect(demoEntry).toMatchObject({
+      id: 'demo',
+      pluginId: 'demo',
+      name: 'Demo Tracker',
+      configured: true,
+      connected: true,
+      scopeCandidates: true,
+      ui: demoPlugin.ui,
+    });
+    expect(JSON.stringify(servicesRes.body)).not.toContain('demo-secret-token');
+
+    // 2. Safe route mounting under /api/plugins/demo/* without widening CORS + non-secret health flags
+    const unauthPluginRes = await request(app).get('/api/plugins/demo/ping');
+    expect(unauthPluginRes.status).toBe(401);
+
+    const pingRes = await request(app)
+      .get('/api/plugins/demo/ping')
+      .set('Authorization', `Bearer ${token}`)
+      .set('Origin', 'https://evil-plugin.example');
+    expect(pingRes.status).toBe(200);
+    expect(pingRes.body).toEqual({
+      ok: true,
+      plugin: 'demo',
+      userId,
+      workspaceMode: 'legacy',
+    });
+    expect(pingRes.headers['access-control-allow-origin']).toBeUndefined();
+
+    const allowedOriginRes = await request(app)
+      .get('/api/plugins/demo/ping')
+      .set('Authorization', `Bearer ${token}`)
+      .set('Origin', 'https://app.planora.test');
+    expect(allowedOriginRes.status).toBe(200);
+    expect(allowedOriginRes.headers['access-control-allow-origin']).toBe('https://app.planora.test');
+
+    const healthRes = await request(app).get('/api/health');
+    expect(healthRes.status).toBe(200);
+    expect(healthRes.body.plugins).toContainEqual({
+      id: 'demo',
+      kind: 'native',
+      hasRoutes: true,
+    });
+    expect(JSON.stringify(healthRes.body)).not.toContain('demo-secret-token');
+    expect(JSON.stringify(healthRes.body)).not.toContain(JWT_SECRET);
+    expect(JSON.stringify(healthRes.body)).not.toContain(ENCRYPTION_KEY);
+
+    // 3. Dynamic routeIntent routing using PluginRoutingMetadata
+    const catalog = await runtimeToolCatalog('live', repos.credentialRepo, ENCRYPTION_KEY, {
+      userId,
+      workspaceMode: 'legacy',
+      gmailEnabled: false,
+      pluginRegistry,
+    });
+    const serviceReg = serviceRegistryForRuntime(false, false, false, false, pluginRegistry);
+    const pluginRouting = extractPluginRoutingMetadata(pluginRegistry);
+    expect(
+      routeIntent('Tạo demo item mới trong dự án alpha', catalog, serviceReg, {
+        pluginRouting,
+        trustedReplacements: pluginRegistry.getTrustedReplacements(),
+      }),
+    ).toEqual({ services: ['demo'], unavailable: [] });
+
+    // 4. bindPlanToRuntime pins bindings['native:demo'] & stepPolicies before planHash
+    const runtime = await pluginRegistry.resolve({
+      userId,
+      workspaceMode: 'legacy',
+      phase: 'planning',
+    });
+    const rawPlan: PlanResponse = {
+      kind: 'plan',
+      thinking: 'Dispatch demo item',
+      summary: 'Create demo item',
+      warnings: [],
+      steps: [
+        {
+          id: 'step_1',
+          tool: 'demo.dispatch_item',
+          description: 'Dispatch demo item',
+          args: { projectId: 'proj-alpha', title: 'Alpha release' },
+          dependsOn: [],
+        },
+      ],
+    };
+    const boundPlan = bindPlanToRuntime(rawPlan, runtime);
+    expect(boundPlan.connections?.bindings?.['native:demo']).toMatchObject({
+      pluginId: 'demo',
+      bindingKey: 'native:demo',
+      credentialId: 'cred-demo',
+    });
+    expect(boundPlan.connections?.stepPolicies?.step_1).toEqual({
+      toolName: 'demo.dispatch_item',
+      sideEffect: 'write',
+      requiresApproval: true,
+      riskLevel: 'high',
+      pluginId: 'demo',
+      bindingKey: 'native:demo',
+    });
+
+    const planText = JSON.stringify(boundPlan);
+    const planHash = createHash('sha256').update(planText).digest('hex');
+    const savedPlan = await repos.planRepo.createPlan({
+      convId: repos.convId,
+      planJson: boundPlan,
+      planText,
+      planHash,
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+
+    // 5a. ExecutionService + StepRunner enforces planHash and executes via getBoundAdapter
+    const missingHashRes = await request(app)
+      .post(`/api/plans/${savedPlan.id}/approve`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({});
+    expect(missingHashRes.status).toBe(400);
+    expect(missingHashRes.body.code).toBe('PLAN_HASH_REQUIRED');
+
+    const wrongHashRes = await request(app)
+      .post(`/api/plans/${savedPlan.id}/approve`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ planHash: '0'.repeat(64) });
+    expect(wrongHashRes.status).toBe(409);
+    expect(wrongHashRes.body.code).toBe('PLAN_HASH_MISMATCH');
+
+    const approveRes = await request(app)
+      .post(`/api/plans/${savedPlan.id}/approve`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ planHash });
+    expect(approveRes.status).toBe(200);
+
+    await vi.waitFor(async () => {
+      const row = await repos.planRepo.getPlan(savedPlan.id);
+      expect(row?.status).toBe('completed');
+    });
+    expect(seenDispatches).toEqual([
+      { tool: 'demo.dispatch_item', args: { projectId: 'proj-alpha', title: 'Alpha release' } },
+    ]);
+    expect(adapterFactory.getAdapterForService).not.toHaveBeenCalled();
+
+    // 5b. Post-dispatch timeout on write tool -> 'unknown' & 'reconciliation_required'
+    forcePostDispatchTimeout = true;
+    const timeoutPlan = await repos.planRepo.createPlan({
+      convId: repos.convId,
+      planJson: boundPlan,
+      planText,
+      planHash,
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    const timeoutApproveRes = await request(app)
+      .post(`/api/plans/${timeoutPlan.id}/approve`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ planHash });
+    expect(timeoutApproveRes.status).toBe(200);
+
+    await vi.waitFor(async () => {
+      const row = await repos.planRepo.getPlan(timeoutPlan.id);
+      expect(row?.status).toBe('reconciliation_required');
+    });
+    const timeoutSteps = await repos.stepRepo.listSteps(timeoutPlan.id);
+    expect(timeoutSteps[0]?.status).toBe('unknown');
+
+    const retryAllowed = await executionService
+      .retryStep(timeoutPlan.id, 'step_1', userId)
+      .then(() => true)
+      .catch(() => false);
+    expect(retryAllowed).toBe(false);
+  });
+
+  it('fails closed when mounting a plugin with an unsafe plugin.id in app.ts', () => {
+    const badPlugin = {
+      ...createDemoPlugin(),
+      id: '../auth',
+    };
+    const fakeRegistry = {
+      list: () => [badPlugin],
+      get: () => badPlugin,
+    } as any;
+
+    expect(() =>
+      createApp({
+        jwtSecret: JWT_SECRET,
+        pluginRegistry: fakeRegistry,
+      }),
+    ).toThrow(/plugin\.id/i);
+  });
+
+  it('fails closed when an external plugin attempts to mount Express routes in app.ts', () => {
+    const extWithRoutes = {
+      ...createDemoPlugin(),
+      id: 'ext_bad',
+      kind: 'external' as const,
+    };
+    const fakeRegistry = {
+      list: () => [extWithRoutes],
+      get: () => extWithRoutes,
+    } as any;
+
+    expect(() =>
+      createApp({
+        jwtSecret: JWT_SECRET,
+        pluginRegistry: fakeRegistry,
+      }),
+    ).toThrow(/External plugin/i);
+  });
+
+  it('encrypts demo config helper cleanly without leaving plain secrets', () => {
+    const enc = encryptDemoConfig('demo-k', ['proj-alpha'], ENCRYPTION_KEY);
+    expect(enc).toMatch(/^v1:/);
+    expect(enc).not.toContain('demo-k');
+  });
+});

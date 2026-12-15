@@ -93,7 +93,7 @@ import { JiraHistorySanitizer } from './services/jira/jira-history-sanitizer.js'
 import { JiraPlanBinder } from './services/jira/jira-plan-binding.js';
 import { JiraLeaseManager } from './services/jira/jira-lease-manager.js';
 import { JiraDispatchGuard } from './services/jira/jira-dispatch-guard.js';
-import { createPluginRegistry } from './services/plugins/register.js';
+import { createPluginRegistry, extractPluginRoutingMetadata } from './services/plugins/register.js';
 import {
   createBoundMySlackAdapter,
   wrapLlmProviderForLegacyBridge,
@@ -940,6 +940,8 @@ async function bootstrap() {
       pluginRegistry,
     }),
     serviceRegistry: serviceRegistryForRuntime(gmailAvailable || isNineServiceSandbox, mycalendarAvailable, mysheetsAvailable, jiraPlanningAllowed, pluginRegistry),
+    pluginRouting: extractPluginRoutingMetadata(pluginRegistry),
+    trustedReplacements: pluginRegistry.getTrustedReplacements(),
     gatherSearch,
     requireGroundedResources: env.RUNTIME_MODE === 'live',
     timeZone: env.APP_TIME_ZONE,

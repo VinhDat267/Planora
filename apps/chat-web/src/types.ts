@@ -1,4 +1,4 @@
-import type { AnswerLookup, CalendarDigestDelivery, JiraPlanConnection, ReportEvidence, ScheduleResponse, ScheduleView, ScheduleProposalMetadata, SlackPlanBindings } from '@wap/tool-schemas';
+import type { AnswerLookup, CalendarDigestDelivery, JiraPlanConnection, PluginUiManifest, ReportEvidence, ScheduleResponse, ScheduleView, ScheduleProposalMetadata, SlackPlanBindings } from '@wap/tool-schemas';
 export type MessageRole = 'user' | 'assistant' | 'system';
 export interface AuthMessageResponse {
   message: string;
@@ -236,7 +236,10 @@ export interface ServiceInfo {
   selectedDatabases?: Array<{ id: string; title: string; url?: string }>;
   statusReason?: string;
   id: string;
+  pluginId?: string;
   name: string;
+  description?: string;
+  ui?: PluginUiManifest;
   connected: boolean;
   configured?: boolean;
   tools?: string[];

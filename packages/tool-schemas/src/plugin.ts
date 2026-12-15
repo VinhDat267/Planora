@@ -61,12 +61,33 @@ export interface PluginUiManifest {
 }
 
 export interface PluginRoutingMetadata {
+  pluginId?: string;
+  displayName?: string;
+  pluginKind?: PluginKind;
+  connection?: 'shared' | 'personal';
+  scopeKey?: string;
   keywords: string[];
   fallbackKeywords?: string[];
   intentPatterns?: RegExp[];
   replacesPluginId?: string;
+  trustedReplacement?: boolean;
   preferPersonalOverShared?: boolean;
 }
+
+export interface PluginRouteDeps {
+  sessionRepo?: unknown;
+  credentialRepo?: unknown;
+  encryptionKey?: string;
+  fetchFn?: typeof fetch;
+  appBaseUrl?: string;
+  workspaceRepo?: unknown;
+  pool?: unknown;
+  runtimeMode?: 'sandbox' | 'live';
+  onCredentialsChanged?: (service: string, workspaceId?: string | null, userId?: string) => void;
+  [key: string]: unknown;
+}
+
+export type PluginRouteHandler = (req: any, res: any, next: (err?: any) => void) => unknown;
 
 export interface PluginRuntimeContext {
   userId?: string;
@@ -145,6 +166,7 @@ export interface PluginScopeContext {
   workspaceId?: string | null;
   bindingKey?: string;
   credentialId?: string;
+  credentials?: Record<string, unknown>;
   query?: string;
   signal?: AbortSignal;
   fetchFn?: typeof fetch;
@@ -234,6 +256,10 @@ export interface ServicePlugin {
   resolveRuntime(ctx: PluginRuntimeContext): Promise<ResolvedPluginRuntime | null>;
   auth?: PluginAuthSpec;
   listScopeCandidates?(ctx: PluginScopeContext): Promise<ScopeCandidateResult>;
+  testConnection?(
+    ctx: PluginScopeContext & { credentials?: Record<string, unknown> },
+  ): Promise<{ healthy: boolean; message: string }>;
+  routes?(deps: PluginRouteDeps): PluginRouteHandler;
   digestSource?: DigestSourceCapability;
   digestDestination?: DigestDestinationCapability;
 }

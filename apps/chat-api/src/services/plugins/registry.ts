@@ -70,6 +70,7 @@ function assertValidBindingKey(plugin: ServicePlugin, bindingKey: string): void 
  */
 export class PluginRegistry {
   private readonly plugins = new Map<string, ServicePlugin>();
+  private readonly trustedReplacements: Array<{ pluginId: string; replacesPluginId: string }> = [];
 
   register(plugin: ServicePlugin): this {
     if (!isPlainRecord(plugin) || typeof plugin.resolveRuntime !== 'function') {
@@ -99,6 +100,31 @@ export class PluginRegistry {
 
   list(): readonly ServicePlugin[] {
     return [...this.plugins.values()];
+  }
+
+  allowTrustedReplacement(pluginId: string, replacesPluginId: string): this {
+    if (
+      typeof pluginId !== 'string' ||
+      !VALID_PLUGIN_ID.test(pluginId) ||
+      pluginId === 'external' ||
+      typeof replacesPluginId !== 'string' ||
+      !VALID_PLUGIN_ID.test(replacesPluginId) ||
+      pluginId === replacesPluginId
+    ) {
+      throw new Error(`Invalid trusted replacement rule '${String(pluginId)}' -> '${String(replacesPluginId)}'`);
+    }
+    const plugin = this.plugins.get(pluginId);
+    if (plugin && resolvePluginKind(plugin) === 'external') {
+      throw new Error(`External plugin '${pluginId}' cannot be authorized as a trusted replacement`);
+    }
+    if (!this.trustedReplacements.some((r) => r.pluginId === pluginId && r.replacesPluginId === replacesPluginId)) {
+      this.trustedReplacements.push({ pluginId, replacesPluginId });
+    }
+    return this;
+  }
+
+  getTrustedReplacements(): ReadonlyArray<{ pluginId: string; replacesPluginId: string }> {
+    return [...this.trustedReplacements];
   }
 
   async resolve(ctx: PluginRuntimeContext): Promise<MergedPluginRuntime> {
