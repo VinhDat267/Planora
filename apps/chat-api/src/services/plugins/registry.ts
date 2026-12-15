@@ -11,7 +11,7 @@ import type {
 
 const VALID_PLUGIN_ID = /^[a-z][a-z0-9_-]{0,63}$/;
 const EXT_BINDING_KEY_PATTERN =
-  /^ext:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  /^ext:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const VALID_PLUGIN_KINDS = new Set<PluginKind>(['native', 'legacy_bridge', 'external']);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -36,9 +36,13 @@ function assertSafeKey(key: string, label: string): void {
   }
 }
 
+function resolvePluginKind(plugin: ServicePlugin): PluginKind {
+  return plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
+}
+
 function assertValidBindingKey(plugin: ServicePlugin, bindingKey: string): void {
   assertSafeKey(bindingKey, 'bindingKey');
-  const isExternal = plugin.kind === 'external' || plugin.id === 'external';
+  const isExternal = resolvePluginKind(plugin) === 'external';
   if (isExternal) {
     if (!EXT_BINDING_KEY_PATTERN.test(bindingKey)) {
       throw new Error(
@@ -76,6 +80,11 @@ export class PluginRegistry {
     }
     if (plugin.kind !== undefined && !VALID_PLUGIN_KINDS.has(plugin.kind)) {
       throw new Error(`Invalid plugin.kind '${String(plugin.kind)}' for plugin '${plugin.id}'`);
+    }
+    if (plugin.id === 'external' && plugin.kind !== undefined && plugin.kind !== 'external') {
+      throw new Error(
+        `Plugin 'external' must use kind 'external' (received '${plugin.kind}')`,
+      );
     }
     if (this.plugins.has(plugin.id)) {
       throw new Error(`Duplicate plugin.id '${plugin.id}'`);
@@ -166,7 +175,7 @@ export class PluginRegistry {
         bindingOwners.set(bindingKey, { plugin, runtime });
       }
 
-      const pluginKind: PluginKind = plugin.kind ?? 'native';
+      const pluginKind = resolvePluginKind(plugin);
       const declaredToolsInPlugin = new Set<string>();
 
       for (const rawTool of runtime.tools) {

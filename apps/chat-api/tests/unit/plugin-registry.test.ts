@@ -116,6 +116,16 @@ describe('ServicePlugin contracts & PluginRegistry', () => {
       const badPlugin = makePlugin({ id: 'acme-crm', kind: 'unknown_kind' as any });
       expect(() => registry.register(badPlugin)).toThrow();
     });
+
+    it('rejects plugin.id === "external" with non-external kind', () => {
+      const registry = new PluginRegistry();
+      expect(() =>
+        registry.register(makePlugin({ id: 'external', kind: 'native' })),
+      ).toThrow(/external/i);
+      expect(() =>
+        registry.register(makePlugin({ id: 'external', kind: 'legacy_bridge' })),
+      ).toThrow(/external/i);
+    });
   });
 
   describe('resolve() merging & routing', () => {
@@ -315,6 +325,44 @@ describe('ServicePlugin contracts & PluginRegistry', () => {
         })),
       );
       await expect(registryId.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toThrow(/bindingKey/i);
+    });
+
+    it('classifies { id: "external" } with omitted kind as external in pluginKindByTool', async () => {
+      const registry = new PluginRegistry();
+      const uuid = '11111111-1111-4111-8111-111111111111';
+      const bindingKey = `ext:${uuid}`;
+      registry.register(
+        makePlugin({ id: 'external' }, async () => ({
+          pluginId: 'external',
+          tools: [makeTool('ext.crm.list', 'external', 'read')],
+          bindings: { [bindingKey]: makeBinding('external', bindingKey) },
+          toolBindings: { 'ext.crm.list': bindingKey },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+
+      const runtime = await registry.resolve({ userId: 'u1', workspaceMode: 'personal' });
+      expect(runtime.pluginKindByTool.get('ext.crm.list')).toBe('external');
+    });
+
+    it.each([
+      'EXT:11111111-1111-4111-8111-111111111111',
+      'Ext:11111111-1111-4111-8111-111111111111',
+      'ext:11111111-1111-4111-8111-11111111111A',
+      'ext:AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE',
+    ])('rejects non-canonical uppercase ext bindingKey %j', async (badKey) => {
+      const registry = new PluginRegistry();
+      registry.register(
+        makePlugin({ id: 'external', kind: 'external' }, async () => ({
+          pluginId: 'external',
+          tools: [makeTool('ext.crm.list', 'external', 'read')],
+          bindings: { [badKey]: makeBinding('external', badKey) },
+          toolBindings: { 'ext.crm.list': badKey },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+
+      await expect(registry.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toThrow(/bindingKey/i);
     });
 
     it('rejects native/legacy_bridge plugin using wrong namespace bindingKey (e.g. ext:<uuid>, other plugin id, trailing colon)', async () => {
