@@ -583,4 +583,70 @@ describe('0A resolved-args (@wap/executor)', () => {
     expect(missingField.error?.details?.requestSent).toBe(false);
     expect(dispatched).toHaveLength(1);
   });
+
+  it('enforces anyOf required and not required combinations when a nullable $ref resolves to null', async () => {
+    const extPatch: ToolDefinition = {
+      name: 'ext.fixture.patch',
+      service: 'ext',
+      description: 'Patch either dueDate (nullable) or title, but never both',
+      sideEffect: 'write',
+      riskLevel: 'medium',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          dueDate: { type: ['string', 'null'] },
+          title: { type: 'string', minLength: 1 },
+        },
+        anyOf: [{ required: ['dueDate'] }, { required: ['title'] }],
+        not: { required: ['dueDate', 'title'] },
+      },
+      outputSchema: {
+        type: 'object',
+        properties: { ok: { type: 'boolean' } },
+      },
+    };
+    const dispatched: Array<Record<string, any>> = [];
+    const runner = new StepRunner({
+      catalog: new Map([[extPatch.name, extPatch]]),
+      getAdapter: () => ({
+        execute: async (_tool, args) => {
+          dispatched.push(args);
+          return { ok: true };
+        },
+      }),
+    });
+
+    const outputs = new Map<string, any>([['s1', { dueDate: null }]]);
+
+    // { dueDate: null } satisfies anyOf: [{ required: ['dueDate'] }] and does not trigger not
+    const onlyDueDate = await runner.executeStep(
+      {
+        id: 'p_ok',
+        tool: 'ext.fixture.patch',
+        description: 'Clear dueDate only',
+        args: { dueDate: { $ref: 's1.output.dueDate' } },
+        dependsOn: ['s1'],
+      },
+      outputs,
+    );
+    expect(onlyDueDate.status).toBe('success');
+    expect(dispatched).toEqual([{ dueDate: null }]);
+
+    // { dueDate: null, title: 'edit' } must be blocked by not: { required: ['dueDate', 'title'] }
+    const forbiddenCombo = await runner.executeStep(
+      {
+        id: 'p_forbidden',
+        tool: 'ext.fixture.patch',
+        description: 'Clear dueDate and edit title simultaneously',
+        args: { dueDate: { $ref: 's1.output.dueDate' }, title: 'edit' },
+        dependsOn: ['s1'],
+      },
+      outputs,
+    );
+    expect(forbiddenCombo.status).toBe('failed');
+    expect(forbiddenCombo.error?.category).toBe('VALIDATION');
+    expect(forbiddenCombo.error?.details?.requestSent).toBe(false);
+    expect(dispatched).toHaveLength(1);
+  });
 });

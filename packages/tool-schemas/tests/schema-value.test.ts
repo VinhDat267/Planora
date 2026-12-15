@@ -242,7 +242,45 @@ describe('0A schema-value two-phase validator (@wap/tool-schemas)', () => {
       },
     };
     expect(validateSchemaValue({ title: null }, nonNullableRequiredSchema, 'args', 'resolved')).toContain(
-      "missing required argument 'title'",
+      'args.title must be a string',
+    );
+  });
+
+  it('handles nullable properties inside anyOf required branches and not required combinations', () => {
+    const anyOfSchema = {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        dueDate: { type: ['string', 'null'] },
+        title: { type: 'string', minLength: 1 },
+      },
+      anyOf: [{ required: ['dueDate'] }, { required: ['title'] }],
+    };
+
+    expect(validateSchemaValue({ dueDate: null }, anyOfSchema, 'args', 'plan')).toBeNull();
+    expect(validateSchemaValue({ dueDate: null }, anyOfSchema, 'args', 'resolved')).toBeNull();
+    expect(validateSchemaValue({ title: 'Edit' }, anyOfSchema, 'args', 'resolved')).toBeNull();
+    expect(validateSchemaValue({}, anyOfSchema, 'args', 'resolved')).not.toBeNull();
+    expect(validateSchemaValue({ dueDate: undefined }, anyOfSchema, 'args', 'resolved')).not.toBeNull();
+    expect(validateSchemaValue({ title: null }, anyOfSchema, 'args', 'resolved')).toContain('must be a string');
+
+    const notSchema = {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        dueDate: { type: ['string', 'null'] },
+        title: { type: 'string', minLength: 1 },
+      },
+      not: { required: ['dueDate', 'title'] },
+    };
+
+    expect(validateSchemaValue({ dueDate: null }, notSchema, 'args', 'resolved')).toBeNull();
+    expect(validateSchemaValue({ title: 'edit' }, notSchema, 'args', 'resolved')).toBeNull();
+    expect(validateSchemaValue({ dueDate: null, title: 'edit' }, notSchema, 'args', 'plan')).toContain(
+      'forbidden schema combination',
+    );
+    expect(validateSchemaValue({ dueDate: null, title: 'edit' }, notSchema, 'args', 'resolved')).toContain(
+      'forbidden schema combination',
     );
   });
 });

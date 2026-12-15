@@ -351,5 +351,58 @@ describe('0A validator-phases (@wap/planner)', () => {
         extendedCatalog,
       ),
     ).toMatchObject({ valid: false, layer: 'schema' });
+
+    const extPatch: ToolDefinition = {
+      name: 'ext.fixture.patch',
+      service: 'ext',
+      description: 'Patch dueDate or title, never both',
+      sideEffect: 'write',
+      riskLevel: 'medium',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          dueDate: { type: ['string', 'null'] },
+          title: { type: 'string', minLength: 1 },
+        },
+        anyOf: [{ required: ['dueDate'] }, { required: ['title'] }],
+        not: { required: ['dueDate', 'title'] },
+      },
+      outputSchema: {
+        type: 'object',
+        properties: { ok: { type: 'boolean' } },
+      },
+    };
+    const patchCatalog = [...extendedCatalog, extPatch];
+
+    expect(
+      validatePlan(
+        makePlan([
+          {
+            id: 'p_ok',
+            tool: 'ext.fixture.patch',
+            description: 'Clear dueDate only',
+            args: { dueDate: null },
+            dependsOn: [],
+          },
+        ]),
+        patchCatalog,
+      ),
+    ).toMatchObject({ valid: true });
+
+    expect(
+      validatePlan(
+        makePlan([
+          {
+            id: 'p_forbidden',
+            tool: 'ext.fixture.patch',
+            description: 'Clear dueDate and edit title simultaneously',
+            args: { dueDate: null, title: 'edit' },
+            dependsOn: [],
+          },
+        ]),
+        patchCatalog,
+      ),
+    ).toMatchObject({ valid: false, layer: 'schema' });
   });
 });

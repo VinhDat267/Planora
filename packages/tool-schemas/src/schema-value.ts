@@ -159,16 +159,6 @@ export function validateRecipientArray(value: unknown, schema: JSONSchema, path:
   return null;
 }
 
-function schemaAllowsNull(propSchema: unknown): boolean {
-  if (!isPlainObject(propSchema)) return false;
-  if (propSchema.type === 'null') return true;
-  if (Array.isArray(propSchema.type) && propSchema.type.includes('null')) return true;
-  if (Object.hasOwn(propSchema, 'const') && propSchema.const === null) return true;
-  if (Array.isArray(propSchema.enum) && propSchema.enum.includes(null)) return true;
-  if (Array.isArray(propSchema.anyOf) && propSchema.anyOf.some((branch) => schemaAllowsNull(branch))) return true;
-  return false;
-}
-
 /**
  * Validates a value against a JSON Schema subset in either `'plan'` mode
  * (permitting single validated `$ref` / `$template` placeholders) or `'resolved'`
@@ -309,12 +299,7 @@ export function validateSchemaValue(
     }
     const properties = isPlainObject(schema.properties) ? schema.properties : {};
     for (const required of schema.required || []) {
-      const propSchema = Object.hasOwn(properties, required) ? properties[required] : undefined;
-      if (
-        !Object.hasOwn(value, required) ||
-        value[required] === undefined ||
-        (value[required] === null && !schemaAllowsNull(propSchema))
-      ) {
+      if (!Object.hasOwn(value, required) || value[required] === undefined) {
         return `${path} is missing required argument '${required}'`;
       }
     }
