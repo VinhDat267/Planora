@@ -69,8 +69,7 @@ import type { JiraPolicyService } from './jira/jira-policy-service.js';
 import { validateJiraApprovalBinding } from './jira/jira-approval-guard.js';
 import type { PluginRegistry } from './plugins/registry.js';
 import {
-  bindPlanToRuntime,
-  hasNonLegacyPlugins,
+  bindPlanWithScopedRegistry,
   stripForgedPluginBindings,
 } from './plugins/plan-binding.js';
 
@@ -2363,37 +2362,26 @@ export class ChatService {
     }
     if (response.kind === 'plan') {
       response = stripForgedPluginBindings(response);
-      const hasExtStep = response.steps.some(
-        (step) => typeof step?.tool === 'string' && step.tool.startsWith('ext.'),
-      );
-      if (hasExtStep && !this.pluginRegistry) {
+      try {
+        response = await bindPlanWithScopedRegistry(response, this.pluginRegistry, () => ({
+          userId: target.userId,
+          workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
+          workspaceId: actor.workspaceId ?? null,
+          phase: 'planning',
+          actorId: target.userId,
+          conversationId,
+          signal,
+          isFeatureEnabled: (flag: string) =>
+            flag === 'jiraContext' || flag === 'jiraPlanningAllowed'
+              ? Boolean(conv?.jira_context)
+              : false,
+        }));
+      } catch (err: any) {
+        if (signal?.aborted) throw err;
         response = {
           kind: 'refusal',
-          reason: 'Plugin registry không khả dụng để xác minh kết nối mở rộng của kế hoạch.',
+          reason: `Không thể ràng buộc kết nối plugin cho kế hoạch: ${err?.message || 'Lỗi xác thực kết nối'}`,
         };
-      } else if (this.pluginRegistry && (hasExtStep || hasNonLegacyPlugins(this.pluginRegistry))) {
-        try {
-          const runtime = await this.pluginRegistry.resolve({
-            userId: target.userId,
-            workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
-            workspaceId: actor.workspaceId ?? null,
-            phase: 'planning',
-            actorId: target.userId,
-            conversationId,
-            signal,
-            isFeatureEnabled: (flag: string) =>
-              flag === 'jiraContext' || flag === 'jiraPlanningAllowed'
-                ? Boolean(conv?.jira_context)
-                : false,
-          });
-          response = bindPlanToRuntime(response, runtime);
-        } catch (err: any) {
-          if (signal?.aborted) throw err;
-          response = {
-            kind: 'refusal',
-            reason: `Không thể ràng buộc kết nối plugin cho kế hoạch: ${err?.message || 'Lỗi xác thực kết nối'}`,
-          };
-        }
       }
     }
     let proposal: ScheduleProposalMetadata | null = null;

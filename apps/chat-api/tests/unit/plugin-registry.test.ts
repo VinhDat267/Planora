@@ -126,6 +126,20 @@ describe('ServicePlugin contracts & PluginRegistry', () => {
         registry.register(makePlugin({ id: 'external', kind: 'legacy_bridge' })),
       ).toThrow(/external/i);
     });
+
+    it('rejects external plugin registration when allowTrustedReplacement was called before register(), and vice versa (Finding 3)', () => {
+      const regBefore = new PluginRegistry();
+      regBefore.allowTrustedReplacement('ext_host', 'slack');
+      expect(() =>
+        regBefore.register(makePlugin({ id: 'ext_host', kind: 'external' })),
+      ).toThrow(/external/i);
+
+      const regAfter = new PluginRegistry();
+      regAfter.register(makePlugin({ id: 'ext_host', kind: 'external' }));
+      expect(() =>
+        regAfter.allowTrustedReplacement('ext_host', 'slack'),
+      ).toThrow(/external/i);
+    });
   });
 
   describe('resolve() merging & routing', () => {
@@ -564,6 +578,142 @@ describe('ServicePlugin contracts & PluginRegistry', () => {
         registry.resolve({ userId: 'u1', workspaceMode: 'personal', signal: controller.signal }),
       ).rejects.toThrow();
       expect(called).toBe(false);
+    });
+
+    it('rejects Map/Set/class instances for runtime.bindings, toolBindings, and approvedDefinitionHashes while allowing class instances for ServicePlugin and ResolvedPluginRuntime (Finding 5)', async () => {
+      const makeAlphaTool = () => makeTool('alpha.read', 'alpha', 'read');
+      const validBinding = makeBinding('alpha', 'native:alpha');
+
+      const mapBindingsReg = new PluginRegistry();
+      mapBindingsReg.register(
+        makePlugin({ id: 'alpha' }, async () => ({
+          pluginId: 'alpha',
+          tools: [makeAlphaTool()],
+          bindings: new Map([['native:alpha', validBinding]]) as any,
+          toolBindings: { 'alpha.read': 'native:alpha' },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      await expect(mapBindingsReg.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toThrow(/bindings/i);
+
+      const mapToolBindingsReg = new PluginRegistry();
+      mapToolBindingsReg.register(
+        makePlugin({ id: 'alpha' }, async () => ({
+          pluginId: 'alpha',
+          tools: [makeAlphaTool()],
+          bindings: { 'native:alpha': validBinding },
+          toolBindings: new Map([['alpha.read', 'native:alpha']]) as any,
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      await expect(mapToolBindingsReg.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toThrow(/toolBindings/i);
+
+      const mapHashesReg = new PluginRegistry();
+      mapHashesReg.register(
+        makePlugin({ id: 'alpha' }, async () => ({
+          pluginId: 'alpha',
+          tools: [makeAlphaTool()],
+          bindings: { 'native:alpha': validBinding },
+          toolBindings: { 'alpha.read': 'native:alpha' },
+          approvedDefinitionHashes: new Map([['alpha.read', 'a'.repeat(64)]]) as any,
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      await expect(mapHashesReg.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toThrow(/approvedDefinitionHashes/i);
+
+      class ClassRuntime implements ResolvedPluginRuntime {
+        pluginId = 'alpha';
+        tools = [makeAlphaTool()];
+        bindings = { 'native:alpha': validBinding };
+        toolBindings = { 'alpha.read': 'native:alpha' };
+        approvedDefinitionHashes = { 'alpha.read': 'a'.repeat(64) };
+        async createAdapter(): Promise<AdapterExecutor> {
+          return { execute: async () => ({ ok: true }) };
+        }
+      }
+      class ClassPlugin implements ServicePlugin {
+        id = 'alpha';
+        kind = 'native' as const;
+        displayName = 'Class Alpha';
+        description = 'Class plugin';
+        ui = { category: 'dev', iconKey: 'alpha', connectMode: 'shared_credentials' as const };
+        async resolveRuntime() {
+          return new ClassRuntime();
+        }
+      }
+
+      const classReg = new PluginRegistry();
+      classReg.register(new ClassPlugin());
+      const classResolved = await classReg.resolve({ userId: 'u1', workspaceMode: 'personal' });
+      expect(classResolved.tools.map((t) => t.name)).toEqual(['alpha.read']);
+      expect(classResolved.approvedDefinitionHashes.get('alpha.read')).toBe('a'.repeat(64));
+    });
+  });
+
+  describe('resolveForPlugins() scoped resolution and fault isolation (Finding 1)', () => {
+    it('resolves only selected pluginIds/kinds without invoking unrelated plugins, and isolates throwing plugins when faultIsolate=true', async () => {
+      const registry = new PluginRegistry();
+      let legacyCalls = 0;
+      let brokenCalls = 0;
+      let notesCalls = 0;
+
+      registry.register(
+        makePlugin({ id: 'legacy-slack', kind: 'legacy_bridge' }, async () => {
+          legacyCalls += 1;
+          return {
+            pluginId: 'legacy-slack',
+            tools: [makeTool('legacy_slack.send', 'legacy-slack', 'write')],
+            bindings: { 'native:legacy-slack': makeBinding('legacy-slack', 'native:legacy-slack') },
+            toolBindings: { 'legacy_slack.send': 'native:legacy-slack' },
+            createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+          };
+        }),
+      );
+      registry.register(
+        makePlugin({ id: 'broken', kind: 'native' }, async () => {
+          brokenCalls += 1;
+          throw new Error('broken plugin backend down');
+        }),
+      );
+      registry.register(
+        makePlugin({ id: 'notes', kind: 'native' }, async () => {
+          notesCalls += 1;
+          return {
+            pluginId: 'notes',
+            tools: [makeTool('notes.create', 'notes', 'write')],
+            bindings: { 'native:notes': makeBinding('notes', 'native:notes') },
+            toolBindings: { 'notes.create': 'native:notes' },
+            createAdapter: async () => ({ execute: async () => ({ id: 'n1' }) }),
+          };
+        }),
+      );
+
+      // 1. Scoped to non-legacy kinds with faultIsolate: true -> skips legacy_bridge & isolates broken
+      const nonLegacyScoped = await registry.resolveForPlugins(
+        { userId: 'u1', workspaceMode: 'personal' },
+        { kinds: new Set(['native', 'external']), faultIsolate: true },
+      );
+      expect(legacyCalls).toBe(0);
+      expect(brokenCalls).toBe(1);
+      expect(notesCalls).toBe(1);
+      expect(nonLegacyScoped.runtime.tools.map((t) => t.name)).toEqual(['notes.create']);
+      expect(nonLegacyScoped.errorsByPlugin.get('broken')?.message).toMatch(/broken plugin backend down/);
+      expect(nonLegacyScoped.errorsByPlugin.has('notes')).toBe(false);
+
+      // 2. Scoped to specific pluginIds -> skips both legacy_bridge AND broken
+      const notesOnly = await registry.resolveForPlugins(
+        { userId: 'u1', workspaceMode: 'personal' },
+        { pluginIds: new Set(['notes']) },
+      );
+      expect(legacyCalls).toBe(0);
+      expect(brokenCalls).toBe(1);
+      expect(notesCalls).toBe(2);
+      expect(notesOnly.runtime.tools.map((t) => t.name)).toEqual(['notes.create']);
+
+      // 3. Default resolve() stays strict fail-closed
+      await expect(registry.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toThrow(
+        /broken plugin backend down/,
+      );
     });
   });
 

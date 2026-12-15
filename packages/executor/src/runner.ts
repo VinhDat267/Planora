@@ -84,6 +84,21 @@ function preDispatchValidationError(message: string): Error {
   });
 }
 
+function canAssignDetailsProperty(err: object): boolean {
+  let current: object | null = err;
+  while (current !== null) {
+    const desc = Object.getOwnPropertyDescriptor(current, 'details');
+    if (desc) {
+      if ('get' in desc || 'set' in desc) {
+        return typeof desc.set === 'function';
+      }
+      return desc.writable === true;
+    }
+    current = Object.getPrototypeOf(current);
+  }
+  return Object.isExtensible(err);
+}
+
 function throwIfAbortedPreDispatch(signal: AbortSignal): void {
   if (!signal.aborted) return;
   throw Object.assign(new Error('Execution aborted before dispatch'), {
@@ -316,8 +331,23 @@ export class StepRunner {
             ? { ...preDispatchErr.details, requestSent: false }
             : { requestSent: false };
         if (preDispatchErr && typeof preDispatchErr === 'object') {
-          preDispatchErr.details = details;
-          throw preDispatchErr;
+          if (canAssignDetailsProperty(preDispatchErr)) {
+            preDispatchErr.details = details;
+            throw preDispatchErr;
+          }
+          const message =
+            typeof preDispatchErr.message === 'string' && preDispatchErr.message.length > 0
+              ? preDispatchErr.message
+              : String(preDispatchErr);
+          const cloned: any = new Error(message);
+          if (preDispatchErr.name !== undefined) cloned.name = preDispatchErr.name;
+          if (preDispatchErr.category !== undefined) cloned.category = preDispatchErr.category;
+          if (preDispatchErr.code !== undefined) cloned.code = preDispatchErr.code;
+          if (preDispatchErr.status !== undefined) cloned.status = preDispatchErr.status;
+          if (preDispatchErr.statusCode !== undefined) cloned.statusCode = preDispatchErr.statusCode;
+          if (typeof preDispatchErr.stack === 'string') cloned.stack = preDispatchErr.stack;
+          cloned.details = details;
+          throw cloned;
         }
         const wrapped: any = new Error(String(preDispatchErr));
         wrapped.details = details;

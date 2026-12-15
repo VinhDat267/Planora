@@ -1,12 +1,13 @@
-import type {
-  AdapterExecutor,
-  GenericConnectionBinding,
-  PluginExecutionContext,
-  PluginKind,
-  PluginRuntimeContext,
-  ResolvedPluginRuntime,
-  ServicePlugin,
-  ToolDefinition,
+import {
+  isPlainObject,
+  type AdapterExecutor,
+  type GenericConnectionBinding,
+  type PluginExecutionContext,
+  type PluginKind,
+  type PluginRuntimeContext,
+  type ResolvedPluginRuntime,
+  type ServicePlugin,
+  type ToolDefinition,
 } from '@wap/tool-schemas';
 
 const VALID_PLUGIN_ID = /^[a-z][a-z0-9_-]{0,63}$/;
@@ -26,8 +27,24 @@ export interface MergedPluginRuntime {
   createAdapter(bindingKey: string, execCtx: PluginExecutionContext): Promise<AdapterExecutor>;
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
+export interface ResolveForPluginsOptions {
+  pluginIds?: ReadonlySet<string>;
+  kinds?: ReadonlySet<PluginKind>;
+  faultIsolate?: boolean;
+}
+
+export interface ScopedPluginResolution {
+  readonly runtime: MergedPluginRuntime;
+  readonly errorsByPlugin: ReadonlyMap<string, Error>;
+  readonly resolvedPluginIds: ReadonlySet<string>;
+}
+
+function isObjectLike(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function toError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
 }
 
 function assertSafeKey(key: string, label: string): void {
@@ -73,7 +90,7 @@ export class PluginRegistry {
   private readonly trustedReplacements: Array<{ pluginId: string; replacesPluginId: string }> = [];
 
   register(plugin: ServicePlugin): this {
-    if (!isPlainRecord(plugin) || typeof plugin.resolveRuntime !== 'function') {
+    if (!isObjectLike(plugin) || typeof plugin.resolveRuntime !== 'function') {
       throw new Error('Invalid ServicePlugin: missing resolveRuntime()');
     }
     if (typeof plugin.id !== 'string' || !VALID_PLUGIN_ID.test(plugin.id)) {
@@ -85,6 +102,14 @@ export class PluginRegistry {
     if (plugin.id === 'external' && plugin.kind !== undefined && plugin.kind !== 'external') {
       throw new Error(
         `Plugin 'external' must use kind 'external' (received '${plugin.kind}')`,
+      );
+    }
+    if (
+      resolvePluginKind(plugin) === 'external' &&
+      this.trustedReplacements.some((rule) => rule.pluginId === plugin.id)
+    ) {
+      throw new Error(
+        `External plugin '${plugin.id}' cannot be authorized as a trusted replacement`,
       );
     }
     if (this.plugins.has(plugin.id)) {
@@ -128,16 +153,59 @@ export class PluginRegistry {
   }
 
   async resolve(ctx: PluginRuntimeContext): Promise<MergedPluginRuntime> {
+    const { runtime } = await this.resolveForPlugins(ctx, { faultIsolate: false });
+    return runtime;
+  }
+
+  async resolveForPlugins(
+    ctx: PluginRuntimeContext,
+    options: ResolveForPluginsOptions = {},
+  ): Promise<ScopedPluginResolution> {
     ctx.signal?.throwIfAborted();
 
     const runtimeCtx: PluginRuntimeContext = Object.freeze({ ...ctx });
-    const registered = [...this.plugins.values()];
-    const resolvedEntries = await Promise.all(
-      registered.map(async (plugin) => ({
-        plugin,
-        runtime: await plugin.resolveRuntime(runtimeCtx),
-      })),
-    );
+    const selected = [...this.plugins.values()].filter((plugin) => {
+      if (options.pluginIds && !options.pluginIds.has(plugin.id)) {
+        return false;
+      }
+      if (options.kinds && !options.kinds.has(resolvePluginKind(plugin))) {
+        return false;
+      }
+      return true;
+    });
+
+    const faultIsolate = options.faultIsolate === true;
+    const errorsByPlugin = new Map<string, Error>();
+    const resolvedPluginIds = new Set<string>();
+
+    let resolvedEntries: Array<{
+      plugin: ServicePlugin;
+      runtime: ResolvedPluginRuntime | null;
+      rejected?: unknown;
+    }>;
+
+    if (faultIsolate) {
+      const settled = await Promise.allSettled(
+        selected.map(async (plugin) => ({
+          plugin,
+          runtime: await plugin.resolveRuntime(runtimeCtx),
+        })),
+      );
+      ctx.signal?.throwIfAborted();
+      resolvedEntries = settled.map((result, idx) =>
+        result.status === 'fulfilled'
+          ? result.value
+          : { plugin: selected[idx]!, runtime: null, rejected: result.reason },
+      );
+    } else {
+      const entries = await Promise.all(
+        selected.map(async (plugin) => ({
+          plugin,
+          runtime: await plugin.resolveRuntime(runtimeCtx),
+        })),
+      );
+      resolvedEntries = entries;
+    }
 
     const tools: ToolDefinition[] = [];
     const toolMap = new Map<string, ToolDefinition>();
@@ -151,11 +219,15 @@ export class PluginRegistry {
       { plugin: ServicePlugin; runtime: ResolvedPluginRuntime }
     >();
 
-    for (const { plugin, runtime } of resolvedEntries) {
+    const validateAndMergePlugin = (
+      plugin: ServicePlugin,
+      runtime: ResolvedPluginRuntime | null,
+    ): void => {
       if (runtime === null) {
-        continue;
+        resolvedPluginIds.add(plugin.id);
+        return;
       }
-      if (!isPlainRecord(runtime)) {
+      if (!isObjectLike(runtime)) {
         throw new Error(`Plugin '${plugin.id}' returned an invalid runtime`);
       }
       if (runtime.pluginId !== plugin.id) {
@@ -166,21 +238,23 @@ export class PluginRegistry {
       if (typeof runtime.createAdapter !== 'function') {
         throw new Error(`Plugin '${plugin.id}' runtime is missing createAdapter()`);
       }
-      if (!isPlainRecord(runtime.bindings)) {
+      if (!isPlainObject(runtime.bindings)) {
         throw new Error(`Plugin '${plugin.id}' runtime.bindings must be a plain object`);
       }
       if (!Array.isArray(runtime.tools)) {
         throw new Error(`Plugin '${plugin.id}' runtime.tools must be an array`);
       }
-      if (!isPlainRecord(runtime.toolBindings)) {
+      if (!isPlainObject(runtime.toolBindings)) {
         throw new Error(`Plugin '${plugin.id}' runtime.toolBindings must be a plain object`);
       }
 
+      const stagedBindings: Array<[string, GenericConnectionBinding]> = [];
+      const stagedBindingKeys = new Set<string>();
       for (const [bindingKey, binding] of Object.entries(runtime.bindings)) {
         assertValidBindingKey(plugin, bindingKey);
-        if (!isPlainRecord(binding)) {
+        if (!isPlainObject(binding)) {
           throw new Error(
-            `Plugin '${plugin.id}' binding '${bindingKey}' must be an object`,
+            `Plugin '${plugin.id}' binding '${bindingKey}' must be a plain object`,
           );
         }
         if (binding.bindingKey !== bindingKey) {
@@ -193,19 +267,25 @@ export class PluginRegistry {
             `Plugin '${plugin.id}' binding '${bindingKey}' has mismatched binding.pluginId '${String(binding.pluginId)}'`,
           );
         }
-        if (bindingOwners.has(bindingKey) || Object.hasOwn(bindings, bindingKey)) {
+        if (
+          bindingOwners.has(bindingKey) ||
+          Object.hasOwn(bindings, bindingKey) ||
+          stagedBindingKeys.has(bindingKey)
+        ) {
           throw new Error(`Duplicate bindingKey '${bindingKey}'`);
         }
 
-        bindings[bindingKey] = binding as unknown as GenericConnectionBinding;
-        bindingOwners.set(bindingKey, { plugin, runtime });
+        stagedBindingKeys.add(bindingKey);
+        stagedBindings.push([bindingKey, binding as unknown as GenericConnectionBinding]);
       }
 
       const pluginKind = resolvePluginKind(plugin);
       const declaredToolsInPlugin = new Set<string>();
+      const stagedTools: ToolDefinition[] = [];
+      const stagedToolBindings: Array<[string, string]> = [];
 
       for (const rawTool of runtime.tools) {
-        if (!isPlainRecord(rawTool) || typeof rawTool.name !== 'string') {
+        if (!isObjectLike(rawTool) || typeof rawTool.name !== 'string') {
           throw new Error(`Plugin '${plugin.id}' declared an invalid tool entry`);
         }
         const toolName = rawTool.name;
@@ -236,11 +316,8 @@ export class PluginRegistry {
 
         const tool = rawTool as unknown as ToolDefinition;
         declaredToolsInPlugin.add(toolName);
-        tools.push(tool);
-        toolMap.set(toolName, tool);
-        toolBindings[toolName] = targetBindingKey;
-        pluginByTool.set(toolName, plugin);
-        pluginKindByTool.set(toolName, pluginKind);
+        stagedTools.push(tool);
+        stagedToolBindings.push([toolName, targetBindingKey]);
       }
 
       for (const [toolName, targetBindingKey] of Object.entries(runtime.toolBindings)) {
@@ -260,8 +337,9 @@ export class PluginRegistry {
         }
       }
 
+      const stagedHashes: Array<[string, string]> = [];
       if (runtime.approvedDefinitionHashes !== undefined) {
-        if (!isPlainRecord(runtime.approvedDefinitionHashes)) {
+        if (!isPlainObject(runtime.approvedDefinitionHashes)) {
           throw new Error(
             `Plugin '${plugin.id}' runtime.approvedDefinitionHashes must be a plain object`,
           );
@@ -278,12 +356,47 @@ export class PluginRegistry {
               `Plugin '${plugin.id}' approvedDefinitionHashes['${toolName}'] must be a non-empty string`,
             );
           }
-          approvedDefinitionHashes.set(toolName, hash);
+          stagedHashes.push([toolName, hash]);
         }
+      }
+
+      // Commit atomically once the plugin's entire runtime passes validation
+      for (const [bindingKey, binding] of stagedBindings) {
+        bindings[bindingKey] = binding;
+        bindingOwners.set(bindingKey, { plugin, runtime });
+      }
+      for (const tool of stagedTools) {
+        tools.push(tool);
+        toolMap.set(tool.name, tool);
+        pluginByTool.set(tool.name, plugin);
+        pluginKindByTool.set(tool.name, pluginKind);
+      }
+      for (const [toolName, targetBindingKey] of stagedToolBindings) {
+        toolBindings[toolName] = targetBindingKey;
+      }
+      for (const [toolName, hash] of stagedHashes) {
+        approvedDefinitionHashes.set(toolName, hash);
+      }
+      resolvedPluginIds.add(plugin.id);
+    };
+
+    for (const entry of resolvedEntries) {
+      if ('rejected' in entry && entry.rejected !== undefined) {
+        errorsByPlugin.set(entry.plugin.id, toError(entry.rejected));
+        continue;
+      }
+      if (faultIsolate) {
+        try {
+          validateAndMergePlugin(entry.plugin, entry.runtime);
+        } catch (err) {
+          errorsByPlugin.set(entry.plugin.id, toError(err));
+        }
+      } else {
+        validateAndMergePlugin(entry.plugin, entry.runtime);
       }
     }
 
-    return {
+    const mergedRuntime: MergedPluginRuntime = {
       tools,
       toolMap,
       bindings,
@@ -304,6 +417,12 @@ export class PluginRegistry {
         }
         return adapter;
       },
+    };
+
+    return {
+      runtime: mergedRuntime,
+      errorsByPlugin,
+      resolvedPluginIds,
     };
   }
 }

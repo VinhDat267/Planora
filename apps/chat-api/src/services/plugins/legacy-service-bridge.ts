@@ -294,9 +294,7 @@ async function resolveOptInServiceEntry(
         : typeof deps.enableMySheetsDriveWriteTools === 'boolean'
           ? deps.enableMySheetsDriveWriteTools
           : ctx.isFeatureEnabled
-            ? ctx.isFeatureEnabled('enableMySheetsDriveWriteTools') ||
-              process.env.ENABLE_MYSHEETS_DRIVE_WRITE_TOOLS === 'true' ||
-              process.env.ENABLE_MYSHEETS_DRIVE_WRITE_TOOLS === 'on'
+            ? ctx.isFeatureEnabled('enableMySheetsDriveWriteTools') === true
             : undefined;
     return resolveMySheetsCatalogEntry(deps.credentialRepo, deps.encryptionKey, {
       userId: ctx.userId,

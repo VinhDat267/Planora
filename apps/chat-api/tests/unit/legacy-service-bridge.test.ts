@@ -1204,6 +1204,53 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
     const latestServerSrc = readFileSync(join(REPO_ROOT, 'apps/chat-api/src/server.ts'), 'utf8');
     expect(latestServerSrc).toContain('createBoundMySlackAdapter(');
   });
+
+  it('Finding 5: honors ctx.isFeatureEnabled("enableMySheetsDriveWriteTools") === false without falling back to process.env', async () => {
+    const fixtures = createFixtureCredsAndRepos();
+    process.env.ENABLE_MYSHEETS_DRIVE_WRITE_TOOLS = 'true';
+
+    const registry = createPluginRegistry({
+      legacyBridgeDeps: {
+        credentialRepo: fixtures.credentialRepo,
+        encryptionKey: ENCRYPTION_KEY,
+        mysheetsEnabled: true,
+        mysheetsOAuthClientId: 'mysheets-client-valid',
+        // enableMySheetsDriveWriteTools intentionally omitted (undefined)
+      },
+    });
+
+    // When ctx.isFeatureEnabled is provided and returns false -> drive write tools MUST stay blocked even when env is 'true'
+    const deniedRuntime = await registry.resolve({
+      userId: 'user-a',
+      workspaceMode: 'personal',
+      isFeatureEnabled: (flag) => flag === 'mysheets',
+    });
+    for (const writeTool of FOUR_DRIVE_WRITE_TOOLS) {
+      expect(deniedRuntime.toolMap.has(writeTool)).toBe(false);
+    }
+    for (const readTool of TWO_DRIVE_READ_TOOLS) {
+      expect(deniedRuntime.toolMap.has(readTool)).toBe(true);
+    }
+
+    // When ctx.isFeatureEnabled returns true for enableMySheetsDriveWriteTools -> drive write tools are allowed
+    const allowedRuntime = await registry.resolve({
+      userId: 'user-a',
+      workspaceMode: 'personal',
+      isFeatureEnabled: (flag) => flag === 'mysheets' || flag === 'enableMySheetsDriveWriteTools',
+    });
+    for (const writeTool of FOUR_DRIVE_WRITE_TOOLS) {
+      expect(allowedRuntime.toolMap.has(writeTool)).toBe(true);
+    }
+
+    // When ctx.isFeatureEnabled is omitted -> falls back to env === 'true'
+    const envFallbackRuntime = await registry.resolve({
+      userId: 'user-a',
+      workspaceMode: 'personal',
+    });
+    for (const writeTool of FOUR_DRIVE_WRITE_TOOLS) {
+      expect(envFallbackRuntime.toolMap.has(writeTool)).toBe(true);
+    }
+  });
 });
 
 const SLACK_TOOLS_FIXTURE: ToolDefinition[] = ALL_TOOLS.filter((t) => t.service === 'slack');

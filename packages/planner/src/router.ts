@@ -188,28 +188,29 @@ function resolveDynamicPluginRouting(
     }
     const pluginId = meta.pluginId;
     const isExternal = meta.pluginKind === 'external' || pluginId === 'external';
+    if (isExternal) {
+      continue;
+    }
     candidateMetaById.set(pluginId, meta);
 
-    if (meta.preferPersonalOverShared === true && !isExternal) {
+    if (meta.preferPersonalOverShared === true) {
       preferPersonalIds.add(pluginId);
     }
 
     const existingIdx = indexById.get(pluginId);
     if (existingIdx !== undefined) {
-      if (!isExternal) {
-        const existing = effectiveServices[existingIdx]!;
-        effectiveServices[existingIdx] = {
-          ...existing,
-          intentKeywords: mergeUniqueStrings(existing.intentKeywords, meta.keywords),
-          fallbackIntentKeywords: mergeUniqueStrings(
-            existing.fallbackIntentKeywords ?? [],
-            meta.fallbackKeywords,
-          ),
-          ...(mergeUniquePatterns(existing.intentPatterns, meta.intentPatterns)
-            ? { intentPatterns: mergeUniquePatterns(existing.intentPatterns, meta.intentPatterns) }
-            : {}),
-        };
-      }
+      const existing = effectiveServices[existingIdx]!;
+      effectiveServices[existingIdx] = {
+        ...existing,
+        intentKeywords: mergeUniqueStrings(existing.intentKeywords, meta.keywords),
+        fallbackIntentKeywords: mergeUniqueStrings(
+          existing.fallbackIntentKeywords ?? [],
+          meta.fallbackKeywords,
+        ),
+        ...(mergeUniquePatterns(existing.intentPatterns, meta.intentPatterns)
+          ? { intentPatterns: mergeUniquePatterns(existing.intentPatterns, meta.intentPatterns) }
+          : {}),
+      };
       continue;
     }
 
@@ -479,7 +480,12 @@ export function routeIntent(
     const unavailable = fallback.filter((service) => !available.has(service.id)).map(({ id, name }) => ({ id, name }));
     return unavailable.length > 0 ? { services: [], unavailable } : { services: fallback.map((service) => service.id), unavailable: [] };
   }
-  return { services: effectiveServices.filter((service) => service.connection !== 'personal' && available.has(service.id)).map((service) => service.id), unavailable: [] };
+  const availableShared = applyTrustedReplacements(
+    effectiveServices.filter((service) => service.connection !== 'personal' && available.has(service.id)),
+    effectiveServices,
+    trustedReplacements,
+  ).filter((service) => service.connection !== 'personal' && available.has(service.id));
+  return { services: availableShared.map((service) => service.id), unavailable: [] };
 }
 
 /** "A", "A và B", "A, B và C": the refusal names every service the request still needs. */

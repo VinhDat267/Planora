@@ -272,4 +272,76 @@ describe('Task 1E: Dynamic routeIntent PluginRoutingMetadata & Trusted Override 
     });
     expect(generatePlan).not.toHaveBeenCalled();
   });
+
+  it('Finding 3: removes replaced target services on no-keyword-match fallback and skips synthesizing ServiceDefinition for external plugins', () => {
+    const legacySvc: ServiceDefinition = {
+      id: 'legacy_crm',
+      name: 'Legacy CRM',
+      description: 'Legacy CRM',
+      connection: 'shared',
+      scopes: [],
+      scopeKey: 'crm_accounts',
+      scopeLabel: 'Account',
+      credentialFields: [],
+      intentKeywords: ['legacy crm'],
+    };
+    const legacyTool: ToolDefinition = { ...demoTool, name: 'legacy_crm.list', service: 'legacy_crm' };
+    const v2Tool: ToolDefinition = { ...demoTool, name: 'crm_v2.list', service: 'crm_v2' };
+    const extTool: ToolDefinition = { ...demoTool, name: 'ext.chat.send', service: 'external' };
+
+    const trustedV2: PluginRoutingMetadata = {
+      pluginId: 'crm_v2',
+      displayName: 'CRM V2',
+      pluginKind: 'native',
+      keywords: ['crm v2'],
+      replacesPluginId: 'legacy_crm',
+      trustedReplacement: true,
+    };
+    const extHostRouting: PluginRoutingMetadata = {
+      pluginId: 'ext_host',
+      displayName: 'External Host',
+      pluginKind: 'external',
+      keywords: ['ext chat'],
+    };
+    const extIdRouting: PluginRoutingMetadata = {
+      pluginId: 'external',
+      displayName: 'External',
+      keywords: ['ext ping'],
+    };
+
+    // 1. No-keyword-match fallback must expose crm_v2 and drop replaced legacy_crm
+    const fallbackWithV2 = routeIntent(
+      'Xin chào, hôm nay cần làm gì?',
+      [legacyTool, v2Tool],
+      [legacySvc],
+      {
+        pluginRouting: [trustedV2],
+        trustedReplacements: [{ pluginId: 'crm_v2', replacesPluginId: 'legacy_crm' }],
+      },
+    );
+    expect(fallbackWithV2.services).toEqual(['crm_v2']);
+
+    // When crm_v2 is unavailable, no-keyword-match fallback must NOT fall back to replaced legacy_crm or advertise unavailable crm_v2
+    const fallbackWithoutV2 = routeIntent(
+      'Xin chào, hôm nay cần làm gì?',
+      [legacyTool],
+      [legacySvc],
+      {
+        pluginRouting: [trustedV2],
+        trustedReplacements: [{ pluginId: 'crm_v2', replacesPluginId: 'legacy_crm' }],
+      },
+    );
+    expect(fallbackWithoutV2.services).toEqual([]);
+
+    // 2. External plugin entries in pluginRouting must NOT synthesize a shared ServiceDefinition
+    const extKeywordMatch = routeIntent('Hãy chạy ext chat và ext ping', [extTool], [], {
+      pluginRouting: [extHostRouting, extIdRouting],
+    });
+    expect(extKeywordMatch).toEqual({ services: [], unavailable: [] });
+
+    const extNoKeywordFallback = routeIntent('Xin chào', [extTool], [], {
+      pluginRouting: [extHostRouting, extIdRouting],
+    });
+    expect(extNoKeywordFallback).toEqual({ services: [], unavailable: [] });
+  });
 });

@@ -521,4 +521,66 @@ describe('Task 1C: StepRunner bound dispatch & pinned stepPolicies', () => {
     expect(boundExecuteSpy).not.toHaveBeenCalled();
     expect(legacyExecuteSpy).not.toHaveBeenCalled();
   });
+
+  it('Finding 4: handles frozen or non-writable pre-dispatch errors on write tools as failed with requestSent=false (never unknown)', async () => {
+    const frozenBoundRunner = new StepRunner({
+      catalog: runtimeCatalog,
+      stepPolicies: {
+        s_write: {
+          toolName: 'ext.billing.refund',
+          sideEffect: 'write',
+          requiresApproval: true,
+          pluginId: 'external',
+          bindingKey: KEY_B,
+        },
+      },
+      getBoundAdapter: async () => {
+        throw Object.freeze(Object.assign(new Error('frozen'), { category: 'AUTH_ERROR' }));
+      },
+    });
+
+    const frozenRes = await frozenBoundRunner.executeStep(
+      {
+        id: 's_write',
+        tool: 'ext.billing.refund',
+        description: 'Frozen pre-dispatch error on write tool',
+        args: { invoiceId: 'inv_1', amount: 10 },
+        dependsOn: [],
+      },
+      new Map(),
+    );
+    expect(frozenRes.status).toBe('failed');
+    expect(frozenRes.error?.category).toBe('AUTH_ERROR');
+    expect(frozenRes.error?.message).toBe('frozen');
+    expect(frozenRes.error?.details?.requestSent).toBe(false);
+
+    const nonWritableDetailsRunner = new StepRunner({
+      catalog: runtimeCatalog,
+      getAdapter: async () => {
+        const err: any = new Error('readonly details');
+        err.category = 'AUTH_ERROR';
+        Object.defineProperty(err, 'details', {
+          value: { reason: 'revoked' },
+          writable: false,
+          configurable: false,
+          enumerable: true,
+        });
+        throw err;
+      },
+    });
+
+    const readonlyRes = await nonWritableDetailsRunner.executeStep(
+      {
+        id: 's_legacy_write',
+        tool: 'trello.create_card',
+        description: 'Readonly details pre-dispatch error on legacy write tool',
+        args: { listId: 'list_1', title: 'Card' },
+        dependsOn: [],
+      },
+      new Map(),
+    );
+    expect(readonlyRes.status).toBe('failed');
+    expect(readonlyRes.error?.category).toBe('AUTH_ERROR');
+    expect(readonlyRes.error?.details).toEqual({ reason: 'revoked', requestSent: false });
+  });
 });

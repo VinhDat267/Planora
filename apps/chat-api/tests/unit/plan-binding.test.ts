@@ -667,4 +667,155 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
       'native:legacy-boards',
     ]);
   });
+
+  it('Finding 1: isolates unrelated failing non-legacy plugins from pure-legacy plans in ChatService without invoking legacy_bridge resolvers, while failing closed on failing/unowned tools', async () => {
+    const legacyBridgeResolver = vi.fn(async () => ({
+      pluginId: 'slack',
+      tools: [makeTool('slack.send_message', 'slack', 'write')],
+      bindings: {
+        'native:slack': {
+          pluginId: 'slack',
+          bindingKey: 'native:slack',
+          credentialId: 'cred-slack',
+          identityVersion: 1,
+        },
+      },
+      toolBindings: { 'slack.send_message': 'native:slack' },
+      createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+    }));
+
+    const registry = new PluginRegistry();
+    registry.register({
+      id: 'slack',
+      kind: 'legacy_bridge',
+      displayName: 'Slack',
+      description: 'Legacy Slack bridge',
+      ui: { category: 'messaging', iconKey: 'slack', connectMode: 'shared_credentials' },
+      resolveRuntime: legacyBridgeResolver,
+    });
+    registry.register({
+      id: 'broken_crm',
+      kind: 'native',
+      displayName: 'Broken CRM',
+      description: 'Throwing native plugin',
+      ui: { category: 'crm', iconKey: 'broken_crm', connectMode: 'shared_credentials' },
+      resolveRuntime: async () => {
+        throw new Error('broken_crm connection backend down');
+      },
+    });
+    registry.register({
+      id: 'notes',
+      kind: 'native',
+      displayName: 'Notes',
+      description: 'Healthy native plugin',
+      ui: { category: 'notes', iconKey: 'notes', connectMode: 'shared_credentials' },
+      resolveRuntime: async () => ({
+        pluginId: 'notes',
+        tools: [makeTool('notes.create', 'notes', 'write')],
+        bindings: {
+          'native:notes': {
+            pluginId: 'notes',
+            bindingKey: 'native:notes',
+            credentialId: 'cred-notes',
+            identityVersion: 1,
+          },
+        },
+        toolBindings: { 'notes.create': 'native:notes' },
+        createAdapter: async () => ({ execute: async () => ({ id: 'n1' }) }),
+      }),
+    });
+
+    const createdPlans: any[] = [];
+    const savedMessages: any[] = [];
+    const runPlannerPlan = async (plannedResponse: PlanResponse) => {
+      const startPlans = createdPlans.length;
+      const startMsgs = savedMessages.length;
+      const chat = new ChatService({
+        pluginRegistry: registry,
+        msgRepo: {
+          createMessage: async (_convId: string, role: string, content: string, metadata?: any) => {
+            const msg = { id: `msg-${savedMessages.length}`, role, content, metadata };
+            savedMessages.push(msg);
+            return msg;
+          },
+          listMessages: async () => [],
+        } as any,
+        convRepo: {
+          getConversation: async (id: string) => ({
+            id,
+            user_id: 'user-1',
+            workspace_mode: 'organization',
+            workspace_id: 'ws-1',
+            jira_context: false,
+          }),
+        } as any,
+        planRepo: {
+          createPlan: async (data: any) => {
+            createdPlans.push(data);
+            return { id: `plan-${createdPlans.length}`, ...data };
+          },
+        } as any,
+        planner: { processMessage: async () => plannedResponse } as any,
+        eventEmitter: { emit: () => {} },
+        enforceJiraG2AContainment: false,
+      });
+
+      await chat.handleUserMessage({ conversationId: 'conv-f1', userId: 'user-1', content: 'go' });
+      await vi.waitFor(() =>
+        expect(savedMessages.slice(startMsgs).some((m) => m.role === 'assistant')).toBe(true),
+      );
+      return {
+        planSaved: createdPlans.length > startPlans ? createdPlans[createdPlans.length - 1] : null,
+        assistantMsg: savedMessages.slice(startMsgs).find((m) => m.role === 'assistant'),
+      };
+    };
+
+    // 1. Pure-legacy plan succeeds without calling legacy_bridge resolver even though broken_crm throws
+    const legacyOut = await runPlannerPlan({
+      kind: 'plan',
+      thinking: 'Send Slack',
+      summary: 'Send Slack message',
+      warnings: [],
+      steps: [
+        { id: 's1', tool: 'slack.send_message', description: 'Send', args: { channel: 'C1', text: 'Hi' }, dependsOn: [] },
+      ],
+    });
+    expect(legacyOut.planSaved).not.toBeNull();
+    expect(legacyOut.planSaved.planJson.connections).toBeUndefined();
+    expect(legacyBridgeResolver).not.toHaveBeenCalled();
+
+    // 2. Plan targeting healthy native plugin succeeds despite unrelated broken_crm throwing
+    const notesOut = await runPlannerPlan({
+      kind: 'plan',
+      thinking: 'Create note',
+      summary: 'Create note',
+      warnings: [],
+      steps: [{ id: 's1', tool: 'notes.create', description: 'Note', args: {}, dependsOn: [] }],
+    });
+    expect(notesOut.planSaved).not.toBeNull();
+    expect(notesOut.planSaved.planJson.connections?.stepPolicies?.s1?.pluginId).toBe('notes');
+    expect(legacyBridgeResolver).not.toHaveBeenCalled();
+
+    // 3. Plan targeting the throwing broken_crm plugin fails closed with refusal
+    const brokenOut = await runPlannerPlan({
+      kind: 'plan',
+      thinking: 'Use broken CRM',
+      summary: 'Use broken CRM',
+      warnings: [],
+      steps: [{ id: 's1', tool: 'broken_crm.list', description: 'List', args: {}, dependsOn: [] }],
+    });
+    expect(brokenOut.planSaved).toBeNull();
+    expect(brokenOut.assistantMsg?.metadata?.type).toBe('refusal');
+
+    // 4. Plan targeting unowned ext.* fails closed with refusal
+    const extOut = await runPlannerPlan({
+      kind: 'plan',
+      thinking: 'Use external',
+      summary: 'Use external',
+      warnings: [],
+      steps: [{ id: 's1', tool: 'ext.billing.refund', description: 'Refund', args: {}, dependsOn: [] }],
+    });
+    expect(extOut.planSaved).toBeNull();
+    expect(extOut.assistantMsg?.metadata?.type).toBe('refusal');
+  });
 });

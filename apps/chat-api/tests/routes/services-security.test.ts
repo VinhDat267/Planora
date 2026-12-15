@@ -1,10 +1,13 @@
 import { describe, it, expect, vi } from 'vitest';
+import express from 'express';
 import request from 'supertest';
 import { createApp } from '../../src/app.js';
 import { generateAccessToken, generateTokens } from '../../src/auth/jwt.js';
 import { CredentialRepo } from '../../src/db/repositories/credential-repo.js';
 import { decryptCredentials, encryptCredentials, StepError } from '@wap/tool-adapters';
 import { getConfiguredToolCatalog, getToolCatalogFor } from '../../src/services/registered-services.js';
+import { createServicesRoutes } from '../../src/routes/services-routes.js';
+import { PluginRegistry } from '../../src/services/plugins/registry.js';
 
 const secret = 'service-route-secret-at-least-32-chars';
 const key = 'test-only-encryption-key-with-32bytes';
@@ -563,5 +566,125 @@ describe('service credential and health boundary', () => {
       personalStatus: 'not_connected',
     });
     expect(getActive).toHaveBeenCalledWith('user-a');
+  });
+
+  it('Finding 2: fails closed in plugin credential routes when personal mode lacks userId or organization mode lacks workspaceId', async () => {
+    const legacySharedEnc = encryptCredentials(
+      { apiKey: 'legacy-null-secret', allowedScope: { projects: ['proj-null'] } },
+      key,
+    );
+    const getCredentials = vi.fn(async (_service: string, scopeId?: string | null) =>
+      scopeId === null ? { id: 'cred-null', service: 'demo_plugin', config: legacySharedEnc } : null,
+    );
+    const getPersonalCredentials = vi.fn(async () => null);
+    const upsertPersonalCredentials = vi.fn(async () => ({}));
+    const upsertCredentials = vi.fn(async () => ({}));
+    const saveCredentials = vi.fn(async () => ({}));
+    const deletePersonalCredentials = vi.fn(async () => {});
+    const deleteCredentials = vi.fn(async () => {});
+
+    const pluginRegistry = new PluginRegistry();
+    pluginRegistry.register({
+      id: 'demo_plugin',
+      kind: 'native',
+      displayName: 'Demo Plugin',
+      description: 'Plugin for credential guard tests',
+      ui: { category: 'dev', iconKey: 'demo_plugin', connectMode: 'shared_credentials' },
+      auth: {
+        mode: 'api_key',
+        credentialFields: [{ key: 'apiKey', label: 'API Key', type: 'password' }],
+        scopeKey: 'projects',
+        scopeLabel: 'Project',
+      },
+      resolveRuntime: async () => null,
+    });
+
+    let ctxState: { mode: 'personal' | 'organization' | 'legacy'; workspaceId?: string | null; role?: string; userId?: string } = {
+      mode: 'personal',
+      workspaceId: null,
+      userId: undefined,
+    };
+
+    const testApp = express();
+    testApp.use(express.json());
+    testApp.use((req: any, _res, next) => {
+      req.workspace = {
+        mode: ctxState.mode,
+        workspaceId: ctxState.workspaceId,
+        ...(ctxState.role ? { role: ctxState.role } : {}),
+      };
+      if (ctxState.userId !== undefined) {
+        req.user = { id: ctxState.userId, email: 'u@example.test' };
+      }
+      next();
+    });
+    testApp.use(
+      '/api/services',
+      createServicesRoutes({
+        credentialRepo: {
+          getCredentials,
+          getPersonalCredentials,
+          upsertPersonalCredentials,
+          upsertCredentials,
+          saveCredentials,
+          deletePersonalCredentials,
+          deleteCredentials,
+        } as any,
+        encryptionKey: key,
+        pluginRegistry,
+      }),
+    );
+
+    // 1. Personal mode without userId must NEVER leak null-scoped credentials and must return 401 on mutations/tests
+    for (const missingUserId of [undefined, '', '   ']) {
+      ctxState = { mode: 'personal', workspaceId: null, userId: missingUserId };
+
+      const listRes = await request(testApp).get('/api/services');
+      expect(listRes.status).toBe(200);
+      const demo = listRes.body.services.find((s: any) => s.id === 'demo_plugin');
+      expect(demo).toMatchObject({ configured: false, connected: false, allowedScope: [] });
+      expect(JSON.stringify(listRes.body)).not.toContain('proj-null');
+
+      const testRes = await request(testApp).post('/api/services/demo_plugin/test').send({});
+      expect(testRes.status).toBe(401);
+
+      const saveRes = await request(testApp)
+        .post('/api/services/demo_plugin/credentials')
+        .send({ credentials: { apiKey: 'secret-1' }, allowedScope: ['proj-1'] });
+      expect(saveRes.status).toBe(401);
+
+      const delRes = await request(testApp).delete('/api/services/demo_plugin');
+      expect(delRes.status).toBe(401);
+    }
+    expect(getCredentials).not.toHaveBeenCalled();
+    expect(getPersonalCredentials).not.toHaveBeenCalled();
+    expect(upsertPersonalCredentials).not.toHaveBeenCalled();
+    expect(saveCredentials).not.toHaveBeenCalled();
+    expect(deletePersonalCredentials).not.toHaveBeenCalled();
+    expect(deleteCredentials).not.toHaveBeenCalled();
+
+    // 2. Organization mode without workspaceId must NEVER forward undefined workspaceId and must return 400 on mutations/tests
+    for (const missingWsId of [undefined, null, '', '   ']) {
+      ctxState = { mode: 'organization', workspaceId: missingWsId, role: 'admin', userId: 'admin-1' };
+
+      const listRes = await request(testApp).get('/api/services');
+      expect(listRes.status).toBe(200);
+      const demo = listRes.body.services.find((s: any) => s.id === 'demo_plugin');
+      expect(demo).toMatchObject({ configured: false, connected: false, allowedScope: [] });
+
+      const testRes = await request(testApp).post('/api/services/demo_plugin/test').send({});
+      expect(testRes.status).toBe(400);
+
+      const saveRes = await request(testApp)
+        .post('/api/services/demo_plugin/credentials')
+        .send({ credentials: { apiKey: 'secret-1' }, allowedScope: ['proj-1'] });
+      expect(saveRes.status).toBe(400);
+
+      const delRes = await request(testApp).delete('/api/services/demo_plugin');
+      expect(delRes.status).toBe(400);
+    }
+    expect(getCredentials).not.toHaveBeenCalled();
+    expect(upsertCredentials).not.toHaveBeenCalled();
+    expect(deleteCredentials).not.toHaveBeenCalled();
   });
 });

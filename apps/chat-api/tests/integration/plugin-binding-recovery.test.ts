@@ -779,4 +779,276 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       { bindingKey: KEY_B, tool: 'ext.billing.refund', args: { invoiceId: 'inv_rec_legacy', amount: 55 } },
     ]);
   });
+
+  it('Finding 1 (PG16): isolates unrelated throwing native plugins and skips legacy_bridge resolvers for pure-legacy plans while failing closed on throwing plugin or ext.* plans', async () => {
+    const legacyBridgeResolver = vi.fn(async () => ({
+      pluginId: 'slack',
+      tools: [
+        {
+          name: 'slack.send_message',
+          service: 'slack',
+          description: 'Send Slack message',
+          sideEffect: 'write' as const,
+          riskLevel: 'high' as const,
+          inputSchema: { type: 'object', properties: { channel: { type: 'string' }, text: { type: 'string' } }, required: ['channel', 'text'], additionalProperties: true },
+          outputSchema: { type: 'object', properties: { ts: { type: 'string' } }, additionalProperties: true },
+        },
+      ],
+      bindings: {
+        'native:slack': {
+          pluginId: 'slack',
+          bindingKey: 'native:slack',
+          credentialId: 'cred-slack',
+          identityVersion: 1,
+        },
+      },
+      toolBindings: { 'slack.send_message': 'native:slack' },
+      createAdapter: async () => ({ execute: async () => ({ ts: '1' }) }),
+    }));
+    const brokenResolver = vi.fn(async () => {
+      throw new Error('unrelated native plugin exploded');
+    });
+
+    const registry = new PluginRegistry();
+    registry.register({
+      id: 'slack',
+      kind: 'legacy_bridge',
+      displayName: 'Slack',
+      description: 'Legacy Slack bridge',
+      ui: { category: 'messaging', iconKey: 'slack', connectMode: 'shared_credentials' },
+      resolveRuntime: legacyBridgeResolver,
+    });
+    registry.register({
+      id: 'broken_native',
+      kind: 'native',
+      displayName: 'Broken Native',
+      description: 'Unrelated throwing plugin',
+      ui: { category: 'dev', iconKey: 'broken_native', connectMode: 'shared_credentials' },
+      resolveRuntime: brokenResolver,
+    });
+    registry.register({
+      id: 'external',
+      kind: 'external',
+      displayName: 'External Connectors',
+      description: 'Healthy external connector plugin',
+      ui: { category: 'external', iconKey: 'external', connectMode: 'external_connector' },
+      resolveRuntime: async () => ({
+        pluginId: 'external',
+        tools: [billingRefundTool],
+        bindings: {
+          [KEY_B]: {
+            pluginId: 'external',
+            bindingKey: KEY_B,
+            connectorId: UUID_B,
+            credentialId: 'cred-billing-1',
+            identityVersion: 1,
+            endpointOrigin: 'https://billing.example.test',
+            authConfigHash: 'd'.repeat(64),
+            scopeHash: 'e'.repeat(64),
+          },
+        },
+        toolBindings: { 'ext.billing.refund': KEY_B },
+        approvedDefinitionHashes: { 'ext.billing.refund': 'f'.repeat(64) },
+        createAdapter: async () => ({ execute: async () => ({ refundId: 'ref_ok' }) }),
+      }),
+    });
+
+    const convId = randomUUID();
+    await pool.query(
+      `INSERT INTO conversations (id, user_id, status, workspace_id, workspace_mode)
+       VALUES ($1, $2, 'chatting', $3, 'organization')`,
+      [convId, ownerId, workspaceId],
+    );
+
+    // 1. Pure-legacy plan creation, approval, and execution succeed without running legacy_bridge or failing on broken_native
+    let legacyPlanId = '';
+    let legacyPlanHash = '';
+    const chat = new ChatService({
+      pluginRegistry: registry,
+      msgRepo: {
+        createMessage: async (_c: string, role: string, content: string, metadata?: any) => {
+          if (metadata?.planId) legacyPlanId = metadata.planId;
+          if (metadata?.planHash) legacyPlanHash = metadata.planHash;
+          return { id: randomUUID(), role, content, metadata };
+        },
+        listMessages: async () => [],
+      } as any,
+      convRepo,
+      planRepo,
+      workspaceRepo,
+      planner: {
+        processMessage: async (): Promise<PlanResponse> => ({
+          kind: 'plan',
+          thinking: 'Pure legacy Slack',
+          summary: 'Send Slack message',
+          warnings: [],
+          steps: [
+            {
+              id: 's_slack',
+              tool: 'slack.send_message',
+              description: 'Send Slack',
+              args: { channel: 'C123', text: 'Hello' },
+              dependsOn: [],
+            },
+          ],
+        }),
+      } as any,
+      eventEmitter: { emit: () => {} },
+      enforceJiraG2AContainment: false,
+    });
+
+    await chat.handleUserMessage({ conversationId: convId, userId: ownerId, content: 'send slack' });
+    await vi.waitFor(() => expect(legacyPlanId).not.toBe(''));
+    expect(legacyBridgeResolver).not.toHaveBeenCalled();
+
+    const brokenCallsBeforeExec = brokenResolver.mock.calls.length;
+    let shouldFailFirstLegacyDispatch = true;
+    const legacyDispatch = vi.fn(async () => {
+      if (shouldFailFirstLegacyDispatch) {
+        shouldFailFirstLegacyDispatch = false;
+        throw Object.assign(new Error('Transient 400'), { status: 400, category: 'VALIDATION' });
+      }
+      return { ok: true, ts: '123.456' };
+    });
+    const execService = new ExecutionService({
+      planRepo,
+      stepRepo,
+      convRepo,
+      workspaceRepo,
+      pool,
+      pluginRegistry: registry,
+      enforceReportGrounding: false,
+      adapterFactory: {
+        getAdapterForService: async () => ({ execute: legacyDispatch }),
+      },
+    });
+
+    const approved = await execService.approveAndStart(legacyPlanId, ownerId, { planHash: legacyPlanHash });
+    expect(approved).toMatchObject({ success: true, status: 200 });
+    await vi.waitFor(async () => {
+      expect((await planRepo.getPlan(legacyPlanId))?.status).toBe('partial');
+    });
+
+    // Recovery (restoreController / retryStep) on pure-legacy plan ALSO succeeds despite broken_native throwing
+    const freshExecService = new ExecutionService({
+      planRepo,
+      stepRepo,
+      convRepo,
+      workspaceRepo,
+      pool,
+      pluginRegistry: registry,
+      enforceReportGrounding: false,
+      adapterFactory: {
+        getAdapterForService: async () => ({ execute: legacyDispatch }),
+      },
+    });
+    const retried = await freshExecService.retryStep(legacyPlanId, 's_slack', ownerId);
+    expect(retried.status).toBe('completed');
+    expect(legacyDispatch).toHaveBeenCalledTimes(2);
+    expect(legacyBridgeResolver).not.toHaveBeenCalled();
+    expect(brokenResolver.mock.calls.length).toBe(brokenCallsBeforeExec);
+
+    // 2. Bound external plan ALSO approves & executes without invoking broken_native or legacy_bridge
+    const seededHealthyExt = await seedBoundPlan(defaultState(), [
+      {
+        id: 's_ext',
+        tool: 'ext.billing.refund',
+        description: 'Refund',
+        args: { invoiceId: 'inv_1', amount: 10 },
+        dependsOn: [],
+      },
+    ]);
+    const extPlanRes = await execService.approveAndStart(seededHealthyExt.plan.id, ownerId, {
+      planHash: seededHealthyExt.plan.plan_hash,
+    });
+    expect(extPlanRes.success).toBe(true);
+    await vi.waitFor(async () => {
+      expect((await planRepo.getPlan(seededHealthyExt.plan.id))?.status).toBe('completed');
+    });
+    expect(legacyBridgeResolver).not.toHaveBeenCalled();
+    expect(brokenResolver.mock.calls.length).toBe(brokenCallsBeforeExec);
+
+    // 3. Plan referencing the throwing broken_native plugin fails closed with 409 on approval & AUTH_ERROR pre-dispatch
+    const brokenPlanJson: PlanResponse = {
+      kind: 'plan',
+      thinking: 'Broken tool',
+      summary: 'Run broken_native tool',
+      warnings: [],
+      steps: [
+        { id: 's_broken', tool: 'broken_native.explode', description: 'Broken', args: {}, dependsOn: [] },
+      ],
+    };
+    const brokenPlanText = JSON.stringify(brokenPlanJson);
+    const brokenPlanHash = createHash('sha256').update(brokenPlanText).digest('hex');
+    const brokenPlan = await planRepo.createPlan({
+      convId,
+      planJson: brokenPlanJson,
+      planText: brokenPlanText,
+      planHash: brokenPlanHash,
+      expiresAt: new Date(Date.now() + 120_000),
+    });
+
+    const brokenApproval = await execService.approveAndStart(brokenPlan.id, ownerId, {
+      planHash: brokenPlanHash,
+    });
+    expect(brokenApproval.success).toBe(false);
+    expect(brokenApproval.status).toBe(409);
+
+    // Even if forced via executeStep/restoreController (e.g. approved before plugin broke), buildController fails pre-dispatch
+    expect(await planRepo.approvePlan(brokenPlan.id, brokenPlanHash, ownerId)).toBe(true);
+    await planRepo.updatePlanStatus(brokenPlan.id, 'partial');
+    await stepRepo.createStep({
+      planId: brokenPlan.id,
+      stepId: 's_broken',
+      tool: 'broken_native.explode',
+      argsJson: {},
+      requestedBy: ownerId,
+    });
+    await expect(execService.retryStep(brokenPlan.id, 's_broken', ownerId)).rejects.toMatchObject({ status: 409 });
+
+    const ctrl = (execService as any).buildController(
+      convId,
+      brokenPlan.id,
+      brokenPlanJson.steps,
+      new Map(),
+      { userId: ownerId, workspaceMode: 'organization', workspaceId },
+    );
+    const preDispatchStepRes = await ctrl.runUntilPause();
+    expect(preDispatchStepRes.status).toBe('partial');
+    expect(ctrl.getStepState('s_broken')).toMatchObject({
+      status: 'failed',
+      error: {
+        category: 'AUTH_ERROR',
+        details: { requestSent: false },
+      },
+    });
+
+    // 4. Plan referencing an ext.* tool when external plugin throws fails closed with 409
+    const throwingExtRegistry = new PluginRegistry();
+    throwingExtRegistry.register({
+      id: 'external',
+      kind: 'external',
+      displayName: 'Throwing External',
+      description: 'Failing external plugin',
+      ui: { category: 'external', iconKey: 'external', connectMode: 'external_connector' },
+      resolveRuntime: async () => {
+        throw new Error('external connector store unavailable');
+      },
+    });
+    const seededExt = await seedBoundPlan(defaultState(), [
+      {
+        id: 's_ext_fail',
+        tool: 'ext.billing.refund',
+        description: 'Refund',
+        args: { invoiceId: 'inv_1', amount: 10 },
+        dependsOn: [],
+      },
+    ]);
+    const throwingExtExec = makeExecService(throwingExtRegistry);
+    const extFailApproval = await throwingExtExec.approveAndStart(seededExt.plan.id, ownerId, {
+      planHash: seededExt.plan.plan_hash,
+    });
+    expect(extFailApproval.success).toBe(false);
+    expect(extFailApproval.status).toBe(409);
+  });
 });

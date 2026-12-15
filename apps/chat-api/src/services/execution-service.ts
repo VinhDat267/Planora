@@ -31,10 +31,8 @@ import type { SlackReadRuntime } from './slack/slack-read-runtime.js';
 import type { SlackExecutionSnapshot } from '@wap/executor';
 import type { MergedPluginRuntime, PluginRegistry } from './plugins/registry.js';
 import {
-  hasNonLegacyPlugins,
   planHasPluginBindingsOrExternalSteps,
-  revalidatePlanBindings,
-  revalidateStepBinding,
+  resolveAndValidateExecutionPlugins,
 } from './plugins/plan-binding.js';
 
 export interface ApproveResult {
@@ -222,32 +220,14 @@ export class ExecutionService {
     conversation?: any,
     planId?: string,
   ): Promise<{ ok: true } | { ok: false; reason: string }> {
-    const requiresCheck = planHasPluginBindingsOrExternalSteps(planJson);
-    const hasNonLegacy = hasNonLegacyPlugins(this.pluginRegistry);
-    if (!requiresCheck && !hasNonLegacy) {
-      return { ok: true };
-    }
-    if (!this.pluginRegistry) {
-      return {
-        ok: false,
-        reason: 'Plugin registry is unavailable to verify plan bindings',
-      };
-    }
     const connections = (planJson as any)?.connections;
-    let runtime: MergedPluginRuntime;
-    try {
-      runtime = await this.pluginRegistry.resolve(
-        this.pluginRuntimeContext(userId, 'execution', connections, conversation, planId),
-      );
-    } catch (err: any) {
-      return {
-        ok: false,
-        reason: err?.message || 'Failed to resolve plugin runtime',
-      };
-    }
-    const check = revalidatePlanBindings(planJson, runtime);
-    if (!check.valid) {
-      return { ok: false, reason: `${check.code}: ${check.reason}` };
+    const result = await resolveAndValidateExecutionPlugins(
+      this.pluginRegistry,
+      planJson,
+      () => this.pluginRuntimeContext(userId, 'execution', connections, conversation, planId),
+    );
+    if (!result.ok) {
+      return { ok: false, reason: `${result.code}: ${result.reason}` };
     }
     return { ok: true };
   }
@@ -603,82 +583,46 @@ export class ExecutionService {
         executeStep: async (step: PlanStep, outputs: StepOutputs, runOptions?: ExecuteStepOptions) => {
           const stepStartTime = Date.now();
           const stepPolicies = context.connections?.stepPolicies;
-          const hasPinnedPolicy = Boolean(stepPolicies && Object.hasOwn(stepPolicies, step.id));
-          const isExternalStep = step.tool.startsWith('ext.');
-          const hasBindings = Boolean(context.connections?.bindings);
-          const shouldResolvePlugins =
-            hasPinnedPolicy ||
-            isExternalStep ||
-            hasBindings ||
-            hasNonLegacyPlugins(this.pluginRegistry);
 
           let resolvedRuntime: MergedPluginRuntime | undefined;
           let resolvedRuntimeCtx: PluginRuntimeContext | undefined;
           let stepCatalog: ReadonlyMap<string, ToolDefinition> | undefined = this.toolCatalog;
 
-          if (shouldResolvePlugins) {
-            if (!this.pluginRegistry) {
-              if (hasPinnedPolicy || isExternalStep || hasBindings) {
-                return {
-                  stepId: step.id,
-                  status: 'failed',
-                  output: null,
-                  error: {
-                    category: 'AUTH_ERROR',
-                    message: 'Plugin registry unavailable for bound step execution',
-                    details: { requestSent: false, code: 'PLUGIN_REGISTRY_UNAVAILABLE' },
-                  },
-                  durationMs: Date.now() - stepStartTime,
-                };
-              }
-            } else {
-              resolvedRuntimeCtx = this.pluginRuntimeContext(
+          const stepPluginCheck = await resolveAndValidateExecutionPlugins(
+            this.pluginRegistry,
+            { kind: 'plan', steps, connections: context.connections },
+            () =>
+              this.pluginRuntimeContext(
                 context.userId ?? dispatch?.userId ?? '',
                 'execution',
                 context.connections,
                 conversation,
                 planId,
                 runOptions?.signal,
-              );
-              try {
-                resolvedRuntime = await this.pluginRegistry.resolve(resolvedRuntimeCtx);
-              } catch (err: any) {
-                return {
-                  stepId: step.id,
-                  status: 'failed',
-                  output: null,
-                  error: {
-                    category: err?.name === 'AbortError' ? 'NETWORK' : 'AUTH_ERROR',
-                    message: err?.message || 'Plugin runtime resolution failed',
-                    details: { requestSent: false },
-                  },
-                  durationMs: Date.now() - stepStartTime,
-                };
-              }
-              const stepCheck = revalidateStepBinding(
-                step,
-                { kind: 'plan', steps, connections: context.connections },
-                resolvedRuntime,
-              );
-              if (!stepCheck.valid) {
-                return {
-                  stepId: step.id,
-                  status: 'failed',
-                  output: null,
-                  error: {
-                    category: 'AUTH_ERROR',
-                    message: `${stepCheck.code}: ${stepCheck.reason}`,
-                    details: { requestSent: false, code: stepCheck.code },
-                  },
-                  durationMs: Date.now() - stepStartTime,
-                };
-              }
-              const merged = new Map<string, ToolDefinition>(this.toolCatalog ?? []);
-              for (const [name, def] of resolvedRuntime.toolMap) {
-                merged.set(name, def);
-              }
-              stepCatalog = merged;
+              ),
+            step,
+          );
+          if (!stepPluginCheck.ok) {
+            return {
+              stepId: step.id,
+              status: 'failed',
+              output: null,
+              error: {
+                category: stepPluginCheck.isAbort ? 'NETWORK' : 'AUTH_ERROR',
+                message: `${stepPluginCheck.code}: ${stepPluginCheck.reason}`,
+                details: { requestSent: false, code: stepPluginCheck.code },
+              },
+              durationMs: Date.now() - stepStartTime,
+            };
+          }
+          if (!stepPluginCheck.skipped && stepPluginCheck.runtime) {
+            resolvedRuntime = stepPluginCheck.runtime;
+            resolvedRuntimeCtx = stepPluginCheck.runtimeCtx;
+            const merged = new Map<string, ToolDefinition>(this.toolCatalog ?? []);
+            for (const [name, def] of resolvedRuntime.toolMap) {
+              merged.set(name, def);
             }
+            stepCatalog = merged;
           }
 
           return new StepRunner({
