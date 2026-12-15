@@ -271,6 +271,7 @@ export class StepRunner {
       const output = await adapter.execute(step.tool, resolvedArgs, {
         signal: combinedSignal,
         stepId: step.id,
+        catalog: this.catalog,
         boardId: (step as any).boardId,
         ...((step as any).chatId ? { chatId: (step as any).chatId } : {}),
         ...((step as any).repo ? { repo: (step as any).repo } : {}),

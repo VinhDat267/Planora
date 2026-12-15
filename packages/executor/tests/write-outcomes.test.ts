@@ -61,12 +61,14 @@ describe('0C write classification & unknown outcomes (@wap/executor)', () => {
   it('0C Phân loại write và kết quả chưa rõ', async () => {
     let calls = 0;
     let observedSignalAborted = false;
+    let receivedCatalog: ReadonlyMap<string, ToolDefinition> | undefined;
 
     const runner = new StepRunner({
       catalog: runtimeCatalog,
       getAdapter: () => ({
         execute: async (_tool, _args, options) => {
           calls++;
+          receivedCatalog = options?.catalog;
           return new Promise((_resolve, reject) => {
             options?.signal?.addEventListener(
               'abort',
@@ -114,6 +116,7 @@ describe('0C write classification & unknown outcomes (@wap/executor)', () => {
       .catch(() => false);
 
     expect(observedSignalAborted).toBe(true);
+    expect(receivedCatalog?.get('ext.billing.refund')).toEqual(billingRefundTool);
     expect(controller.isStopped()).toBe(false);
     expect([step.status, plan.status, calls]).toEqual(['unknown', 'reconciliation_required', 1]);
     expect(retryAllowed).toBe(false);

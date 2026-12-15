@@ -2,6 +2,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import type { PlanResponse, PlanStep, ToolDefinition } from '@wap/tool-schemas';
+import { MYJIRA_TOOLS } from '@wap/tool-schemas';
+import { StepRunner } from '@wap/executor';
 import {
   createIsolatedTestSchema,
   createSyntheticUser,
@@ -112,6 +114,7 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
 
     const dispatched: string[] = [];
     let refundCalls = 0;
+    let wrapperForwardedCatalog: ReadonlyMap<string, ToolDefinition> | undefined;
     const service1 = new ExecutionService({
       planRepo,
       stepRepo,
@@ -121,13 +124,14 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
       enforceReportGrounding: false,
       adapterFactory: {
         getAdapterForService: async () => ({
-          execute: async (tool: string) => {
+          execute: async (tool: string, _args: unknown, opts?: { catalog?: ReadonlyMap<string, ToolDefinition> }) => {
             dispatched.push(tool);
             if (tool === 'trello.search_boards') {
               return [{ id: 'inv_42', name: 'Billing' }];
             }
             if (tool === 'ext.billing.refund') {
               refundCalls++;
+              wrapperForwardedCatalog = opts?.catalog;
               throw Object.assign(new Error('Upstream HTTP 500'), { status: 500 });
             }
             return { ts: '1.1', channel: 'C123' };
@@ -159,6 +163,7 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
       1,
     ]);
     expect(retryAllowedBeforeRestart).toBe(false);
+    expect(wrapperForwardedCatalog?.get('ext.billing.refund')).toEqual(refundTool);
     expect(dispatched).toEqual(['trello.search_boards', 'ext.billing.refund']);
 
     // Simulate server restart: run startup reconciliation (twice for idempotency) and boot fresh ExecutionService
@@ -460,9 +465,39 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
     });
     await myjira.execute('myjira.create_issue', { siteId: 'site-1', projectKey: 'ATI', summary: 'S', description: 'D' });
     await myjira.execute('myjira.search_issues', { siteId: 'site-1', projectKey: 'ATI', query: 'q' });
+
+    // Exercise StepRunner -> AdapterFactory callOpts.catalog forwarding end-to-end
+    const searchAsWriteCatalog = new Map<string, ToolDefinition>([
+      [
+        'myjira.search_issues',
+        { ...MYJIRA_TOOLS.find((t) => t.name === 'myjira.search_issues')!, sideEffect: 'write' },
+      ],
+    ]);
+    const stepRunnerThroughFactory = new StepRunner({
+      catalog: searchAsWriteCatalog,
+      getAdapter: async (serviceName) =>
+        factory.getAdapterForService(serviceName, {
+          userId,
+          workspaceId: 'ws-1',
+          workspaceMode: 'organization',
+          phase: 'planning',
+        }),
+    });
+    const resFromForwardedCatalog = await stepRunnerThroughFactory.executeStep(
+      {
+        id: 'jira_search_override',
+        tool: 'myjira.search_issues',
+        description: 'Search overridden via StepRunner catalog',
+        args: { siteId: 'site-1', projectKey: 'ATI', query: 'q' },
+        dependsOn: [],
+      },
+      new Map(),
+    );
+    expect(resFromForwardedCatalog.status).toBe('success');
     expect(observedTimeouts).toEqual([
       { tool: 'myjira.create_issue', isWrite: true, timeoutMs: 30000 },
       { tool: 'myjira.search_issues', isWrite: false, timeoutMs: 15000 },
+      { tool: 'myjira.search_issues', isWrite: true, timeoutMs: 30000 },
     ]);
   });
 });

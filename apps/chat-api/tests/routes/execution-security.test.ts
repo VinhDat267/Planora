@@ -211,6 +211,7 @@ describe('execution ownership', () => {
   it('does not conceal a previously unknown write outcome when stopping a paused plan', async () => {
     const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: { listId: 'list_1', title: 'Write' }, dependsOn: [] }] };
     let status = 'pending';
+    const stepUpdates: Array<{ id: string; status: string }> = [];
     const service = new ExecutionService({
       planRepo: {
         getPlan: async () => ({ id: 'p', conv_id: 'c', status, plan_json: plan, plan_hash: createHash('sha256').update(JSON.stringify(plan)).digest('hex') }),
@@ -218,13 +219,21 @@ describe('execution ownership', () => {
         updatePlanStatus: async (_id: string, next: string) => { status = next; },
       } as any,
       convRepo: { getConversation: async () => ({ id: 'c', user_id: 'user-a' }) },
-      stepRepo: { createStep: async () => ({ id: 'db-s1' }), updateStepStatus: async () => ({}) } as any,
+      stepRepo: {
+        createStep: async () => ({ id: 'db-s1' }),
+        updateStepStatus: async (id: string, stepStatus: string) => { stepUpdates.push({ id, status: stepStatus }); return {}; },
+      } as any,
       adapterFactory: { getAdapterForService: async () => ({ execute: async () => { throw new Error('network lost after possible write'); } }) },
     });
     expect((await service.approveAndStart('p', 'user-a')).status).toBe(200);
     await vi.waitFor(() => expect(service.getExecutionStatus('p')?.status).toBe('reconciliation_required'));
-    expect((await service.stop('p', 'user-a')).status).toBe('reconciliation_required');
     expect(status).toBe('reconciliation_required');
+    expect(stepUpdates.at(-1)).toEqual({ id: 'db-s1', status: 'unknown' });
+    const updatesBeforeStop = stepUpdates.length;
+    expect((await service.stop('p', 'user-a')).status).toBe('stopped');
+    expect(status).toBe('stopped');
+    expect(stepUpdates).toHaveLength(updatesBeforeStop);
+    await expect(service.retryStep('p', 's1', 'user-a')).rejects.toMatchObject({ status: 409 });
   });
   it('prevents a different user from rejecting or inspecting a plan', async () => {
     const rejectPlan = vi.fn().mockResolvedValue(true);

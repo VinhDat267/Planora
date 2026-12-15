@@ -2,7 +2,7 @@ import type { PlanRepo, PlanRow } from '../db/repositories/plan-repo.js';
 import type { StepRepo } from '../db/repositories/step-repo.js';
 import type { CredentialRepo } from '../db/repositories/credential-repo.js';
 import type { WorkspaceRepo } from '../db/repositories/workspace-repo.js';
-import { StepRunner, ExecutionController, type StepState, type StepOutputs, type ExecuteStepOptions } from '@wap/executor';
+import { StepRunner, ExecutionController, type AdapterExecutor, type StepState, type StepOutputs, type ExecuteStepOptions } from '@wap/executor';
 import {
   isMyJiraTool,
   JIRA_CAPABILITY_DISABLED_IN_G2A,
@@ -416,7 +416,7 @@ export class ExecutionService {
         const stepContext = typeof (step as any).repo === 'string' ? { ...context, repo: (step as any).repo } : context;
         const adapter=await this.adapterFactory.getAdapterForService(serviceName,stepContext),source=this.sourceSnapshots.get(planId);
         if(!source && !(dispatch && typeof this.planRepo.assertSourceDispatchAllowed === 'function'))return adapter;
-        return {execute:async(tool:string,args:any,options?:{signal?:AbortSignal})=>{
+        return {execute:async(tool:string,args:any,options?:Parameters<AdapterExecutor['execute']>[2])=>{
           const detached=structuredClone(args);
           const freeze=(value:any):any=>{if(value&&typeof value==='object'){Object.values(value).forEach(freeze);Object.freeze(value);}return value;};freeze(detached);
           if(source && (/^(myslack|slack)\./.test(tool)||step.tool!==tool))throw Object.assign(new Error('SLACK_DISPATCH_BINDING_REQUIRED'),{category:'AUTH_ERROR',details:{requestSent:false}});
@@ -747,11 +747,25 @@ export class ExecutionService {
       this.activeControllers.delete(planId);
       controller = undefined;
     }
-    // No provider operation is active after restart. Stop only closes the plan;
-    // UNKNOWN rows remain intact, including for missing/corrupt step snapshots.
-    if ((!controller || (!controller.isExecuting() && status === 'reconciliation_required'))
-      && ['partial', 'reconciliation_required'].includes(planRow.status) && this.planRepo.claimRecovery) {
-      if (!await this.planRepo.claimRecovery(planRow, userId, 'stopped')) throw recoveryConflict('Execution changed or recovery is already running');
+    // No provider operation is active after restart or once paused at reconciliation_required.
+    // Stop only closes the plan; UNKNOWN step rows remain intact, including for missing/corrupt snapshots.
+    const isIdleReconciliation = Boolean(
+      controller && !controller.isExecuting() && status === 'reconciliation_required' && planRow.status === 'reconciliation_required',
+    );
+    if (
+      (isIdleReconciliation || (!controller && ['partial', 'reconciliation_required'].includes(planRow.status)))
+      && (this.planRepo.claimRecovery || controller)
+    ) {
+      if (this.planRepo.claimRecovery) {
+        if (!await this.planRepo.claimRecovery(planRow, userId, 'stopped')) throw recoveryConflict('Execution changed or recovery is already running');
+      } else {
+        try {
+          await this.planRepo.updatePlanStatus(planId, 'stopped');
+        } catch (err) {
+          await this.markExecutionFailed(planId, planRow.conv_id, err);
+          throw err;
+        }
+      }
       await controller?.stop();
       this.executionOutcomes.set(planId, { status: 'stopped' });
       this.emitExecution(planRow.conv_id, 'exec_done', { planId, status: 'stopped' });
