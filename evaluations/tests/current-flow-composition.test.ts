@@ -93,7 +93,7 @@ describe('FLOW-05: Six Core Workflow Compositions & 36 Audit Regression Suite', 
             tool: 'mycalendar.schedule_meet',
             description: 'Tạo cuộc họp Google Meet lúc 9h ngày mai',
             args: {
-              calendarId: 'primary',
+              calendarId: 'team@example.com',
               summary: 'Khởi động dự án',
               start: '2026-11-05T09:00:00+07:00',
               end: '2026-11-05T10:00:00+07:00',

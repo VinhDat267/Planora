@@ -70,7 +70,7 @@ describe('execution ownership', () => {
   });
 
   it('persists reconciliation_required when stop aborts an uncertain external write', async () => {
-    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: {}, dependsOn: [] }] };
+    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: { listId: 'list_1', title: 'Write' }, dependsOn: [] }] };
     let status = 'pending';
     let started!: () => void;
     const entered = new Promise<void>((resolve) => { started = resolve; });
@@ -106,7 +106,7 @@ describe('execution ownership', () => {
   });
 
   it('cancels a queued execution before its controller exists and prevents the write', async () => {
-    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: {}, dependsOn: [] }] };
+    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: { listId: 'list_1', title: 'Write' }, dependsOn: [] }] };
     let status = 'pending';
     let entered!: () => void;
     let release!: () => void;
@@ -135,7 +135,7 @@ describe('execution ownership', () => {
   });
 
   it('waits for an in-flight retry before settling a stop request', async () => {
-    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: {}, dependsOn: [] }] };
+    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: { listId: 'list_1', title: 'Write' }, dependsOn: [] }] };
     let status = 'pending';
     let calls = 0;
     let entered!: () => void;
@@ -169,7 +169,7 @@ describe('execution ownership', () => {
   });
 
   it('waits for the prior plan status write before retrying a failed step', async () => {
-    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: {}, dependsOn: [] }] };
+    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: { listId: 'list_1', title: 'Write' }, dependsOn: [] }] };
     let status = 'pending';
     let entered!: () => void;
     let release!: () => void;
@@ -209,7 +209,7 @@ describe('execution ownership', () => {
   });
 
   it('does not conceal a previously unknown write outcome when stopping a paused plan', async () => {
-    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: {}, dependsOn: [] }] };
+    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: { listId: 'list_1', title: 'Write' }, dependsOn: [] }] };
     let status = 'pending';
     const service = new ExecutionService({
       planRepo: {
@@ -265,8 +265,8 @@ describe('execution ownership', () => {
 
   it('stops later writes and reports failed status when step persistence fails', async () => {
     const plan = { steps: [
-      { id: 's1', tool: 'trello.create_card', description: 'First', args: {}, dependsOn: [] },
-      { id: 's2', tool: 'slack.send_message', description: 'Second', args: {}, dependsOn: ['s1'] },
+      { id: 's1', tool: 'trello.create_card', description: 'First', args: { listId: 'list_1', title: 'First' }, dependsOn: [] },
+      { id: 's2', tool: 'slack.send_message', description: 'Second', args: { channel: 'C123', text: 'Second' }, dependsOn: ['s1'] },
     ] };
     const adapterCalls = vi.fn().mockResolvedValue({ id: 'created' });
     let resolveFinal!: (value: any) => void;
@@ -295,7 +295,7 @@ describe('execution ownership', () => {
   });
 
   it('marks a retry failed if its durable step update fails', async () => {
-    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: {}, dependsOn: [] }] };
+    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: { listId: 'list_1', title: 'Write' }, dependsOn: [] }] };
     const events: any[] = [];
     let calls = 0;
     const updatePlanStatus = vi.fn().mockResolvedValue(undefined);
