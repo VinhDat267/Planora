@@ -1,0 +1,626 @@
+import { createHash } from 'node:crypto';
+import { describe, expect, it, vi } from 'vitest';
+import type {
+  GenericConnectionBinding,
+  PlanResponse,
+  PluginRuntimeContext,
+  ServicePlugin,
+  ToolDefinition,
+} from '@wap/tool-schemas';
+import { PluginRegistry } from '../../src/services/plugins/registry.js';
+import {
+  bindPlanToRuntime,
+  revalidatePlanBindings,
+  revalidateStepBinding,
+  stripForgedPluginBindings,
+} from '../../src/services/plugins/plan-binding.js';
+import { ChatService } from '../../src/services/chat-service.js';
+
+const UUID_A = '11111111-1111-4111-8111-111111111111';
+const UUID_B = '22222222-2222-4222-8222-222222222222';
+const UUID_UNUSED = '33333333-3333-4333-8333-333333333333';
+const KEY_A = `ext:${UUID_A}`;
+const KEY_B = `ext:${UUID_B}`;
+const KEY_UNUSED = `ext:${UUID_UNUSED}`;
+
+function makeTool(
+  name: string,
+  service: string,
+  sideEffect: 'read' | 'write',
+  riskLevel: 'low' | 'medium' | 'high' = sideEffect === 'write' ? 'high' : 'low',
+): ToolDefinition {
+  return {
+    name,
+    service,
+    description: `Tool ${name}`,
+    sideEffect,
+    riskLevel,
+    inputSchema: { type: 'object', properties: {}, additionalProperties: true },
+    outputSchema: { type: 'object', properties: {}, additionalProperties: true },
+  };
+}
+
+function makeExtBinding(
+  connectorId: string,
+  overrides: Partial<GenericConnectionBinding> = {},
+): GenericConnectionBinding {
+  const bindingKey = `ext:${connectorId}`;
+  return {
+    pluginId: 'external',
+    bindingKey,
+    connectorId,
+    credentialId: `cred-${connectorId}`,
+    identityVersion: 1,
+    endpointOrigin: `https://${connectorId}.example.test`,
+    authConfigHash: 'a'.repeat(64),
+    scopeHash: 'b'.repeat(64),
+    ...overrides,
+  };
+}
+
+function buildTestRegistry(options: {
+  includeConnectorA?: boolean;
+  includeConnectorB?: boolean;
+  includeUnusedConnector?: boolean;
+  includeLegacyBridge?: boolean;
+  includeNativeNotes?: boolean;
+  crmSlug?: string;
+  crmOwnerKey?: string;
+  bindingAOverrides?: Partial<GenericConnectionBinding>;
+  bindingBOverrides?: Partial<GenericConnectionBinding>;
+  refundSideEffect?: 'read' | 'write';
+  hashA?: string;
+  hashB?: string;
+} = {}): PluginRegistry {
+  const registry = new PluginRegistry();
+  const {
+    includeConnectorA = true,
+    includeConnectorB = true,
+    includeUnusedConnector = true,
+    includeLegacyBridge = true,
+    includeNativeNotes = false,
+    crmSlug = 'crm',
+    crmOwnerKey = KEY_A,
+    bindingAOverrides,
+    bindingBOverrides,
+    refundSideEffect = 'write',
+    hashA = 'c'.repeat(64),
+    hashB = 'd'.repeat(64),
+  } = options;
+
+  if (includeLegacyBridge) {
+    const legacyPlugin: ServicePlugin = {
+      id: 'legacy-boards',
+      kind: 'legacy_bridge',
+      displayName: 'Legacy Boards',
+      description: 'Legacy boards plugin',
+      ui: { category: 'pm', iconKey: 'legacy-boards', connectMode: 'oauth2' },
+      resolveRuntime: async () => ({
+        pluginId: 'legacy-boards',
+        tools: [makeTool('legacy.list_boards', 'legacy-boards', 'read')],
+        bindings: {
+          'native:legacy-boards': {
+            pluginId: 'legacy-boards',
+            bindingKey: 'native:legacy-boards',
+            credentialId: 'cred-legacy-1',
+            identityVersion: 1,
+          },
+        },
+        toolBindings: { 'legacy.list_boards': 'native:legacy-boards' },
+        createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+      }),
+    };
+    registry.register(legacyPlugin);
+  }
+
+  if (includeNativeNotes) {
+    registry.register({
+      id: 'notes',
+      kind: 'native',
+      displayName: 'Notes',
+      description: 'Native notes plugin',
+      ui: { category: 'notes', iconKey: 'notes', connectMode: 'shared_credentials' },
+      resolveRuntime: async () => ({
+        pluginId: 'notes',
+        tools: [makeTool('notes.create', 'notes', 'write')],
+        bindings: {
+          'native:notes': {
+            pluginId: 'notes',
+            bindingKey: 'native:notes',
+            credentialId: 'cred-notes-1',
+            identityVersion: 1,
+          },
+        },
+        toolBindings: { 'notes.create': 'native:notes' },
+        createAdapter: async () => ({ execute: async () => ({ id: 'n1' }) }),
+      }),
+    });
+  }
+
+  const tools: ToolDefinition[] = [];
+  const bindings: Record<string, GenericConnectionBinding> = {};
+  const toolBindings: Record<string, string> = {};
+  const approvedDefinitionHashes: Record<string, string> = {};
+
+  if (includeConnectorA) {
+    const crmTool = `ext.${crmSlug}.search`;
+    tools.push(makeTool(crmTool, 'external', 'read', 'low'));
+    bindings[KEY_A] = makeExtBinding(UUID_A, bindingAOverrides);
+    toolBindings[crmTool] = crmOwnerKey;
+    approvedDefinitionHashes[crmTool] = hashA;
+  }
+  if (includeConnectorB) {
+    tools.push(makeTool('ext.billing.refund', 'external', refundSideEffect, 'high'));
+    bindings[KEY_B] = makeExtBinding(UUID_B, bindingBOverrides);
+    toolBindings['ext.billing.refund'] = KEY_B;
+    approvedDefinitionHashes['ext.billing.refund'] = hashB;
+  }
+  if (includeUnusedConnector) {
+    tools.push(makeTool('ext.unused.ping', 'external', 'read', 'low'));
+    bindings[KEY_UNUSED] = makeExtBinding(UUID_UNUSED);
+    toolBindings['ext.unused.ping'] = KEY_UNUSED;
+    approvedDefinitionHashes['ext.unused.ping'] = 'e'.repeat(64);
+  }
+  if (crmOwnerKey === KEY_B && !bindings[KEY_B]) {
+    bindings[KEY_B] = makeExtBinding(UUID_B, bindingBOverrides);
+  }
+
+  if (tools.length > 0) {
+    registry.register({
+      id: 'external',
+      kind: 'external',
+      displayName: 'External Connectors',
+      description: 'External connectors',
+      ui: { category: 'external', iconKey: 'external', connectMode: 'external_connector' },
+      resolveRuntime: async () => ({
+        pluginId: 'external',
+        tools,
+        bindings,
+        toolBindings,
+        approvedDefinitionHashes,
+        createAdapter: async (bindingKey) => ({
+          execute: async (tool) => ({ bindingKey, tool }),
+        }),
+      }),
+    });
+  }
+
+  return registry;
+}
+
+const runtimeCtx: PluginRuntimeContext = {
+  userId: 'user-1',
+  workspaceMode: 'organization',
+  workspaceId: 'ws-1',
+  phase: 'planning',
+};
+
+describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
+  it('strips model/client-forged connections.bindings & stepPolicies while preserving server-built legacy connections', async () => {
+    const runtime = await buildTestRegistry().resolve(runtimeCtx);
+
+    const forgedPlan: PlanResponse = {
+      kind: 'plan',
+      thinking: 'Do external workflow',
+      summary: 'Search CRM and issue refund',
+      warnings: [],
+      connections: {
+        gmail: { credentialId: 'gmail-cred-1', email: 'alice@example.test' },
+        bindings: {
+          'ext:spoofed-slug': {
+            pluginId: 'external',
+            bindingKey: 'ext:spoofed-slug',
+            credentialId: 'forged-cred',
+            identityVersion: 99,
+          },
+        },
+        stepPolicies: {
+          step_1: {
+            toolName: 'ext.crm.search',
+            sideEffect: 'read',
+            requiresApproval: false,
+            riskLevel: 'low',
+            pluginId: 'external',
+            bindingKey: 'ext:spoofed-slug',
+          },
+        },
+      },
+      steps: [
+        {
+          id: 'step_1',
+          tool: 'ext.crm.search',
+          description: 'Search CRM',
+          args: { q: 'acme' },
+          dependsOn: [],
+        },
+        {
+          id: 'step_2',
+          tool: 'ext.billing.refund',
+          description: 'Issue refund',
+          args: { invoiceId: 'inv_1', amount: 50 },
+          dependsOn: ['step_1'],
+        },
+      ],
+    };
+
+    const bound = bindPlanToRuntime(forgedPlan, runtime);
+    expect(bound.connections?.gmail).toEqual({
+      credentialId: 'gmail-cred-1',
+      email: 'alice@example.test',
+    });
+    expect(Object.keys(bound.connections?.bindings ?? {}).sort()).toEqual([KEY_A, KEY_B].sort());
+    expect(bound.connections?.bindings?.['ext:spoofed-slug']).toBeUndefined();
+    expect(bound.connections?.bindings?.[KEY_UNUSED]).toBeUndefined();
+    expect(bound.connections?.stepPolicies).toEqual({
+      step_1: {
+        toolName: 'ext.crm.search',
+        sideEffect: 'read',
+        requiresApproval: true,
+        riskLevel: 'low',
+        pluginId: 'external',
+        bindingKey: KEY_A,
+        approvedDefinitionHash: 'c'.repeat(64),
+      },
+      step_2: {
+        toolName: 'ext.billing.refund',
+        sideEffect: 'write',
+        requiresApproval: true,
+        riskLevel: 'high',
+        pluginId: 'external',
+        bindingKey: KEY_B,
+        approvedDefinitionHash: 'd'.repeat(64),
+      },
+    });
+  });
+
+  it('keeps pure legacy plans byte-for-byte compatible (no empty bindings/stepPolicies added)', async () => {
+    const runtime = await buildTestRegistry().resolve(runtimeCtx);
+
+    const pureLegacyWithNoConnections: PlanResponse = {
+      kind: 'plan',
+      thinking: 'Legacy only',
+      summary: 'List legacy boards',
+      warnings: [],
+      steps: [
+        {
+          id: 'step_1',
+          tool: 'legacy.list_boards',
+          description: 'List boards',
+          args: {},
+          dependsOn: [],
+        },
+      ],
+    };
+    const boundNoConn = bindPlanToRuntime(pureLegacyWithNoConnections, runtime);
+    expect(boundNoConn).toEqual(pureLegacyWithNoConnections);
+    expect('connections' in boundNoConn).toBe(false);
+
+    const legacyWithForgedPluginFields: PlanResponse = {
+      kind: 'plan',
+      thinking: 'Legacy with forged bindings',
+      summary: 'List boards',
+      warnings: [],
+      connections: {
+        gmail: { credentialId: 'g1', email: 'a@b.test' },
+        bindings: { 'ext:fake': makeExtBinding(UUID_A) },
+        stepPolicies: {
+          step_1: {
+            toolName: 'legacy.list_boards',
+            sideEffect: 'read',
+            requiresApproval: false,
+            pluginId: 'external',
+            bindingKey: 'ext:fake',
+          },
+        },
+      },
+      steps: [
+        {
+          id: 'step_1',
+          tool: 'legacy.list_boards',
+          description: 'List boards',
+          args: {},
+          dependsOn: [],
+        },
+      ],
+    };
+    const cleaned = bindPlanToRuntime(legacyWithForgedPluginFields, runtime);
+    expect(cleaned.connections).toEqual({ gmail: { credentialId: 'g1', email: 'a@b.test' } });
+    expect(Object.keys(cleaned.connections!)).toEqual(['gmail']);
+
+    const strippedOnly = stripForgedPluginBindings({
+      ...pureLegacyWithNoConnections,
+      connections: { bindings: { 'ext:fake': makeExtBinding(UUID_A) } },
+    });
+    expect(strippedOnly.connections).toBeUndefined();
+  });
+
+  it('rejects duplicate/unsafe step IDs, missing runtime bindings, mutable ext slugs, and keeps sideEffect decoupled from requiresApproval', async () => {
+    const runtime = await buildTestRegistry().resolve(runtimeCtx);
+
+    expect(() =>
+      bindPlanToRuntime(
+        {
+          kind: 'plan',
+          thinking: '',
+          summary: 'Dup IDs',
+          warnings: [],
+          steps: [
+            { id: 's1', tool: 'ext.crm.search', description: 'a', args: {}, dependsOn: [] },
+            { id: 's1', tool: 'ext.billing.refund', description: 'b', args: {}, dependsOn: [] },
+          ],
+        },
+        runtime,
+      ),
+    ).toThrow(/duplicate/i);
+
+    expect(() =>
+      bindPlanToRuntime(
+        {
+          kind: 'plan',
+          thinking: '',
+          summary: 'Unknown ext tool',
+          warnings: [],
+          steps: [
+            { id: 's1', tool: 'ext.missing.op', description: 'missing', args: {}, dependsOn: [] },
+          ],
+        },
+        runtime,
+      ),
+    ).toThrow();
+
+    // Decoupled requiresApproval vs sideEffect (R2-03)
+    const bound = bindPlanToRuntime(
+      {
+        kind: 'plan',
+        thinking: '',
+        summary: 'Decoupled approval',
+        warnings: [],
+        steps: [
+          { id: 's_read', tool: 'ext.crm.search', description: 'Read', args: {}, dependsOn: [] },
+          { id: 's_write', tool: 'ext.billing.refund', description: 'Write', args: {}, dependsOn: ['s_read'] },
+        ],
+      },
+      runtime,
+      {
+        approvalRequiredStepIds: new Set(['s_read']),
+      },
+    );
+    expect(bound.connections?.stepPolicies?.s_read).toMatchObject({
+      sideEffect: 'read',
+      requiresApproval: true,
+    });
+    expect(bound.connections?.stepPolicies?.s_write).toMatchObject({
+      sideEffect: 'write',
+      requiresApproval: false,
+    });
+  });
+
+  it('revalidatePlanBindings & revalidateStepBinding fail closed on every credential, policy, hash, slug-reuse, and connector removal drift', async () => {
+    const runtime1 = await buildTestRegistry().resolve(runtimeCtx);
+    const bound = bindPlanToRuntime(
+      {
+        kind: 'plan',
+        thinking: '',
+        summary: 'External workflow',
+        warnings: [],
+        steps: [
+          { id: 's1', tool: 'ext.crm.search', description: 'Search CRM', args: {}, dependsOn: [] },
+          { id: 's2', tool: 'ext.billing.refund', description: 'Refund', args: {}, dependsOn: ['s1'] },
+        ],
+      },
+      runtime1,
+    );
+
+    expect(revalidatePlanBindings(bound, runtime1)).toEqual({ valid: true });
+    expect(revalidateStepBinding(bound.steps[0]!, bound, runtime1)).toEqual({ valid: true });
+    expect(revalidateStepBinding(bound.steps[1]!, bound, runtime1)).toEqual({ valid: true });
+
+    // 1. Slug renamed and reused by another connector UUID
+    const slugReusedRuntime = await buildTestRegistry({
+      crmSlug: 'crm',
+      crmOwnerKey: KEY_B,
+    }).resolve(runtimeCtx);
+    expect(revalidatePlanBindings(bound, slugReusedRuntime).valid).toBe(false);
+    expect(revalidateStepBinding(bound.steps[0]!, bound, slugReusedRuntime).valid).toBe(false);
+
+    // 2. Credential rotated (credentialId or identityVersion changed)
+    const credChangedRuntime = await buildTestRegistry({
+      bindingAOverrides: { credentialId: 'cred-rotated' },
+    }).resolve(runtimeCtx);
+    expect(revalidatePlanBindings(bound, credChangedRuntime)).toMatchObject({
+      valid: false,
+      code: 'CREDENTIAL_CHANGED',
+    });
+
+    const identityBumpedRuntime = await buildTestRegistry({
+      bindingBOverrides: { identityVersion: 2 },
+    }).resolve(runtimeCtx);
+    expect(revalidatePlanBindings(bound, identityBumpedRuntime)).toMatchObject({
+      valid: false,
+      code: 'IDENTITY_VERSION_CHANGED',
+    });
+
+    // 3. Endpoint origin / authConfigHash / scopeHash drift
+    const endpointDriftedRuntime = await buildTestRegistry({
+      bindingAOverrides: { endpointOrigin: 'https://evil.example.test' },
+    }).resolve(runtimeCtx);
+    expect(revalidatePlanBindings(bound, endpointDriftedRuntime)).toMatchObject({
+      valid: false,
+      code: 'ENDPOINT_ORIGIN_CHANGED',
+    });
+
+    const authDriftedRuntime = await buildTestRegistry({
+      bindingAOverrides: { authConfigHash: 'f'.repeat(64) },
+    }).resolve(runtimeCtx);
+    expect(revalidatePlanBindings(bound, authDriftedRuntime)).toMatchObject({
+      valid: false,
+      code: 'AUTH_CONFIG_CHANGED',
+    });
+
+    const scopeDriftedRuntime = await buildTestRegistry({
+      bindingAOverrides: { scopeHash: 'f'.repeat(64) },
+    }).resolve(runtimeCtx);
+    expect(revalidatePlanBindings(bound, scopeDriftedRuntime)).toMatchObject({
+      valid: false,
+      code: 'SCOPE_CHANGED',
+    });
+
+    // 4. approvedDefinitionHash drift (anti-rug-pull)
+    const hashDriftedRuntime = await buildTestRegistry({
+      hashB: '9'.repeat(64),
+    }).resolve(runtimeCtx);
+    expect(revalidatePlanBindings(bound, hashDriftedRuntime)).toMatchObject({
+      valid: false,
+      code: 'DEFINITION_HASH_MISMATCH',
+    });
+
+    // 5. sideEffect changed in tool catalog
+    const sideEffectChangedRuntime = await buildTestRegistry({
+      refundSideEffect: 'read',
+    }).resolve(runtimeCtx);
+    expect(revalidatePlanBindings(bound, sideEffectChangedRuntime)).toMatchObject({
+      valid: false,
+      code: 'SIDE_EFFECT_MISMATCH',
+    });
+
+    // 6. Connector disabled / removed
+    const removedRuntime = await buildTestRegistry({
+      includeConnectorB: false,
+    }).resolve(runtimeCtx);
+    expect(revalidatePlanBindings(bound, removedRuntime).valid).toBe(false);
+    expect(revalidateStepBinding(bound.steps[1]!, bound, removedRuntime).valid).toBe(false);
+    // Step 1 on connector A still validates individually
+    expect(revalidateStepBinding(bound.steps[0]!, bound, removedRuntime)).toEqual({ valid: true });
+
+    // 7. Tampered stepPolicies (mutable slug bindingKey / missing policy / mismatched toolName)
+    const mutableSlugPlan = structuredClone(bound);
+    mutableSlugPlan.connections!.stepPolicies!.s1!.bindingKey = 'ext:crm';
+    mutableSlugPlan.connections!.bindings!['ext:crm'] = {
+      ...bound.connections!.bindings![KEY_A]!,
+      bindingKey: 'ext:crm',
+    };
+    expect(revalidatePlanBindings(mutableSlugPlan, runtime1).valid).toBe(false);
+
+    const missingPolicyPlan = structuredClone(bound);
+    delete missingPolicyPlan.connections!.stepPolicies!.s2;
+    expect(revalidatePlanBindings(missingPolicyPlan, runtime1)).toMatchObject({
+      valid: false,
+      code: 'MISSING_STEP_POLICY',
+    });
+
+    // 8. Unbound native non-legacy plugin step must fail closed
+    const nativeRuntime = await buildTestRegistry({ includeNativeNotes: true }).resolve(runtimeCtx);
+    expect(
+      revalidatePlanBindings(
+        {
+          kind: 'plan',
+          thinking: '',
+          summary: 'Unbound native step',
+          warnings: [],
+          steps: [{ id: 's1', tool: 'notes.create', description: 'Create note', args: {}, dependsOn: [] }],
+        },
+        nativeRuntime,
+      ),
+    ).toMatchObject({ valid: false, code: 'MISSING_STEP_POLICY' });
+  });
+
+  it('ChatService binds plugin plans before computing plan_hash and strips forged bindings on legacy plans', async () => {
+    const registry = buildTestRegistry({ includeLegacyBridge: false, includeUnusedConnector: false });
+    const createdPlans: any[] = [];
+    const emitted: Array<{ event: string; payload: any }> = [];
+
+    const makeChatService = (plannedResponse: PlanResponse) =>
+      new ChatService({
+        pluginRegistry: registry,
+        msgRepo: {
+          createMessage: async (_convId: string, role: string, content: string, metadata?: any) => ({
+            id: `msg-${Date.now()}`,
+            role,
+            content,
+            metadata,
+          }),
+          listMessages: async () => [],
+        } as any,
+        convRepo: {
+          getConversation: async (id: string) => ({
+            id,
+            user_id: 'user-1',
+            workspace_mode: 'organization',
+            workspace_id: 'ws-1',
+            jira_context: false,
+          }),
+        } as any,
+        planRepo: {
+          createPlan: async (data: any) => {
+            createdPlans.push(data);
+            return { id: `plan-${createdPlans.length}`, ...data };
+          },
+        } as any,
+        planner: {
+          processMessage: async () => plannedResponse,
+        } as any,
+        eventEmitter: {
+          emit: (event, payload) => emitted.push({ event, payload }),
+        },
+        enforceJiraG2AContainment: false,
+      });
+
+    // 1. External plan with forged bindings gets stripped & re-bound before plan_hash
+    const chatExt = makeChatService({
+      kind: 'plan',
+      thinking: 'External plan',
+      summary: 'Search CRM and refund',
+      warnings: [],
+      connections: {
+        bindings: { 'ext:forged': makeExtBinding(UUID_A, { bindingKey: 'ext:forged' }) },
+        stepPolicies: {
+          s1: {
+            toolName: 'ext.crm.search',
+            sideEffect: 'read',
+            requiresApproval: false,
+            pluginId: 'external',
+            bindingKey: 'ext:forged',
+          },
+        },
+      },
+      steps: [
+        { id: 's1', tool: 'ext.crm.search', description: 'Search CRM', args: {}, dependsOn: [] },
+        { id: 's2', tool: 'ext.billing.refund', description: 'Refund', args: {}, dependsOn: ['s1'] },
+      ],
+    });
+
+    await chatExt.handleUserMessage({ conversationId: 'conv-1', userId: 'user-1', content: 'run' });
+    await vi.waitFor(() => expect(createdPlans).toHaveLength(1));
+
+    const savedExt = createdPlans[0];
+    expect(savedExt.planJson.connections.bindings['ext:forged']).toBeUndefined();
+    expect(Object.keys(savedExt.planJson.connections.bindings).sort()).toEqual([KEY_A, KEY_B].sort());
+    expect(savedExt.planJson.connections.stepPolicies.s2.sideEffect).toBe('write');
+    expect(savedExt.planText).toBe(JSON.stringify(savedExt.planJson));
+    expect(savedExt.planHash).toBe(createHash('sha256').update(savedExt.planText).digest('hex'));
+    expect(emitted.find((e) => e.event === 'plan_preview')?.payload.plan).toEqual(savedExt.planJson);
+
+    // 2. Pure legacy plan gets forged bindings stripped without adding empty bindings/stepPolicies
+    const chatLegacy = makeChatService({
+      kind: 'plan',
+      thinking: 'Legacy plan',
+      summary: 'Send Slack message',
+      warnings: [],
+      connections: {
+        bindings: { 'ext:forged': makeExtBinding(UUID_A, { bindingKey: 'ext:forged' }) },
+      },
+      steps: [
+        { id: 's1', tool: 'slack.send_message', description: 'Send', args: { channel: 'C1', text: 'Hi' }, dependsOn: [] },
+      ],
+    });
+
+    await chatLegacy.handleUserMessage({ conversationId: 'conv-2', userId: 'user-1', content: 'send' });
+    await vi.waitFor(() => expect(createdPlans).toHaveLength(2));
+
+    const savedLegacy = createdPlans[1];
+    expect(savedLegacy.planJson.connections).toBeUndefined();
+    expect(savedLegacy.planHash).toBe(
+      createHash('sha256').update(JSON.stringify(savedLegacy.planJson)).digest('hex'),
+    );
+  });
+});

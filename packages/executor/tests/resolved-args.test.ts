@@ -515,7 +515,13 @@ describe('0A resolved-args (@wap/executor)', () => {
     const dispatched: Array<Record<string, any>> = [];
     const runner = new StepRunner({
       catalog: runtimeCatalog,
-      getAdapter: () => ({
+      stepPolicies: {
+        u_null: { toolName: 'ext.fixture.update', sideEffect: 'write', requiresApproval: true, pluginId: 'external', bindingKey: 'ext:11111111-1111-4111-8111-111111111111' },
+        u_bad_pattern: { toolName: 'ext.fixture.update', sideEffect: 'write', requiresApproval: true, pluginId: 'external', bindingKey: 'ext:11111111-1111-4111-8111-111111111111' },
+        u_bad_type: { toolName: 'ext.fixture.update', sideEffect: 'write', requiresApproval: true, pluginId: 'external', bindingKey: 'ext:11111111-1111-4111-8111-111111111111' },
+        u_missing: { toolName: 'ext.fixture.update', sideEffect: 'write', requiresApproval: true, pluginId: 'external', bindingKey: 'ext:11111111-1111-4111-8111-111111111111' },
+      },
+      getBoundAdapter: () => ({
         execute: async (_tool, args) => {
           dispatched.push(args);
           return { ok: true };
@@ -609,7 +615,11 @@ describe('0A resolved-args (@wap/executor)', () => {
     const dispatched: Array<Record<string, any>> = [];
     const runner = new StepRunner({
       catalog: new Map([[extPatch.name, extPatch]]),
-      getAdapter: () => ({
+      stepPolicies: {
+        p_ok: { toolName: 'ext.fixture.patch', sideEffect: 'write', requiresApproval: true, pluginId: 'external', bindingKey: 'ext:11111111-1111-4111-8111-111111111111' },
+        p_forbidden: { toolName: 'ext.fixture.patch', sideEffect: 'write', requiresApproval: true, pluginId: 'external', bindingKey: 'ext:11111111-1111-4111-8111-111111111111' },
+      },
+      getBoundAdapter: () => ({
         execute: async (_tool, args) => {
           dispatched.push(args);
           return { ok: true };

@@ -1,11 +1,18 @@
 import type {
   AdapterExecuteOptions,
   AdapterExecutor,
+  PinnedStepPolicy,
   PlanStep,
   ToolDefinition,
 } from '@wap/tool-schemas';
 
-export type { AdapterExecuteOptions, AdapterExecutor };
+export type { AdapterExecuteOptions, AdapterExecutor, PinnedStepPolicy };
+
+export interface BoundAdapterTarget {
+  toolName: string;
+  bindingKey: string;
+  stepId: string;
+}
 
 export type StepOutputs = Map<string, any>;
 
@@ -43,7 +50,9 @@ export interface StepRunnerOptions {
   slackSnapshot?: import('./slack/read-guard.js').SlackExecutionSnapshot;
   slackDispatchGuard?: import('./slack/read-guard.js').SlackDispatchGuard;
   catalog?: ReadonlyMap<string, ToolDefinition>;
-  getAdapter: (serviceName: string) => AdapterExecutor | Promise<AdapterExecutor>;
+  stepPolicies?: Readonly<Record<string, PinnedStepPolicy>>;
+  getBoundAdapter?: (target: BoundAdapterTarget) => AdapterExecutor | Promise<AdapterExecutor>;
+  getAdapter?: (serviceName: string) => AdapterExecutor | Promise<AdapterExecutor>;
 }
 
 export interface ExecuteStepOptions {

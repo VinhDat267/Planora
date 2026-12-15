@@ -50,7 +50,7 @@ import {
 } from './schedules/sheets-digest-candidate.js';
 import { isSheetsDigestEmitV2Enabled } from '../config/schedules-runtime.js';
 import { sandboxKeepsSharedJira } from '../config/gmail-tools-runtime.js';
-import { isWriteTool, resolveRef } from '@wap/executor';
+import { resolveRef } from '@wap/executor';
 import type { SlackWriteRuntime } from './slack/slack-write-runtime.js';
 import type { SlackReadProposalService } from './slack/slack-read-proposals.js';
 import {
@@ -68,6 +68,11 @@ import type { JiraHistorySanitizer } from './jira/jira-history-sanitizer.js';
 import type { JiraPolicyService } from './jira/jira-policy-service.js';
 import { validateJiraApprovalBinding } from './jira/jira-approval-guard.js';
 import type { PluginRegistry } from './plugins/registry.js';
+import {
+  bindPlanToRuntime,
+  hasNonLegacyPlugins,
+  stripForgedPluginBindings,
+} from './plugins/plan-binding.js';
 
 /** Drop server-owned fields from model plans and history sent back to the model. */
 const PERSONAL_NOTION_TOOL_NAMES = new Set(NOTION_OAUTH_TOOLS.map((tool) => tool.name));
@@ -2354,6 +2359,41 @@ export class ChatService {
           kind: 'refusal',
           reason: `Báo cáo chưa được xác minh từ nguồn dữ liệu đọc thực tế: ${evidenceCheck.error}`,
         };
+      }
+    }
+    if (response.kind === 'plan') {
+      response = stripForgedPluginBindings(response);
+      const hasExtStep = response.steps.some(
+        (step) => typeof step?.tool === 'string' && step.tool.startsWith('ext.'),
+      );
+      if (hasExtStep && !this.pluginRegistry) {
+        response = {
+          kind: 'refusal',
+          reason: 'Plugin registry không khả dụng để xác minh kết nối mở rộng của kế hoạch.',
+        };
+      } else if (this.pluginRegistry && (hasExtStep || hasNonLegacyPlugins(this.pluginRegistry))) {
+        try {
+          const runtime = await this.pluginRegistry.resolve({
+            userId: target.userId,
+            workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
+            workspaceId: actor.workspaceId ?? null,
+            phase: 'planning',
+            actorId: target.userId,
+            conversationId,
+            signal,
+            isFeatureEnabled: (flag: string) =>
+              flag === 'jiraContext' || flag === 'jiraPlanningAllowed'
+                ? Boolean(conv?.jira_context)
+                : false,
+          });
+          response = bindPlanToRuntime(response, runtime);
+        } catch (err: any) {
+          if (signal?.aborted) throw err;
+          response = {
+            kind: 'refusal',
+            reason: `Không thể ràng buộc kết nối plugin cho kế hoạch: ${err?.message || 'Lỗi xác thực kết nối'}`,
+          };
+        }
       }
     }
     let proposal: ScheduleProposalMetadata | null = null;
