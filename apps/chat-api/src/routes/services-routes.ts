@@ -18,7 +18,9 @@ import {
   TELEGRAM_OAUTH_TOOLS,
   type PersonalCalendarItem,
   type PersonalSpreadsheetItem,
+  type PluginRuntimeContext,
 } from '@wap/tool-schemas';
+import type { PluginRegistry } from '../services/plugins/registry.js';
 import { createHash } from 'node:crypto';
 import {
   getRegisteredServices,
@@ -92,6 +94,7 @@ export interface ServicesRoutesOptions {
   };
   notionConnectionRepo?: Pick<NotionConnectionRepo, 'getActive'>;
   notionConnection?: (userId: string) => Promise<any>;
+  pluginRegistry?: PluginRegistry;
 }
 
 const PERSONAL_ONLY = 'Gmail do mỗi người tự kết nối ở mục "Của riêng bạn"; không có khoá chung để quản trị viên cấu hình.';
@@ -866,6 +869,60 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
           allowedScope,
           ...(personalStatus ? { personalStatus } : {}),
         });
+      }
+
+      if (options.pluginRegistry) {
+        const seenIds = new Set(services.map((s) => String(s.id)));
+        const runtimeCtx: PluginRuntimeContext = {
+          userId,
+          workspaceMode: mode,
+          workspaceId,
+          phase: 'catalog',
+        };
+        for (const plugin of options.pluginRegistry.list()) {
+          const kind = plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
+          if (kind === 'legacy_bridge' || kind === 'external' || seenIds.has(plugin.id)) {
+            continue;
+          }
+          seenIds.add(plugin.id);
+          let resolved = null;
+          try {
+            resolved = await plugin.resolveRuntime(runtimeCtx);
+          } catch {
+            resolved = null;
+          }
+          const auth = plugin.auth;
+          const scopes = auth && 'scopes' in auth && Array.isArray(auth.scopes) ? auth.scopes : [];
+          const scopeKey =
+            auth && 'scopeKey' in auth && typeof auth.scopeKey === 'string' && auth.scopeKey
+              ? auth.scopeKey
+              : 'resources';
+          const scopeLabel =
+            auth && 'scopeLabel' in auth && typeof auth.scopeLabel === 'string' && auth.scopeLabel
+              ? auth.scopeLabel
+              : 'Resource ID';
+          const credentialFields =
+            auth && 'credentialFields' in auth && Array.isArray(auth.credentialFields)
+              ? auth.credentialFields
+              : [];
+          const isConnected = Boolean(resolved && resolved.tools.length > 0);
+          services.push({
+            id: plugin.id,
+            name: plugin.displayName,
+            description: plugin.description,
+            scopes,
+            scopeKey,
+            scopeLabel,
+            credentialFields,
+            connection: plugin.ui.connectMode === 'oauth2' ? ('personal' as const) : ('shared' as const),
+            tools: resolved ? resolved.tools.map((tool) => tool.name) : [],
+            configured: isConnected,
+            connected: isConnected,
+            connectionStatus: isConnected ? 'healthy' : 'unconfigured',
+            lastCheckedAt: null,
+            allowedScope: [],
+          });
+        }
       }
 
       res.status(200).json({

@@ -62,6 +62,7 @@ import type { NotionTokenManager } from './services/notion/token-manager.js';
 import type { JiraTokenManager } from './services/jira/jira-token-manager.js';
 import { JiraOAuthClient } from './services/jira/jira-oauth-client.js';
 import type { JiraOAuthRepo } from './db/repositories/jira-oauth-repo.js';
+import type { PluginRegistry } from './services/plugins/registry.js';
 
 /** Gmail as each member's own connection (GMAIL_ENABLED). Absent or disabled: the routes do not exist. */
 export interface GmailAppOptions {
@@ -224,6 +225,8 @@ export interface AppOptions extends AdminUsersOptions {
   slackInvalidationRunner?: SlackInvalidationRunner;
   /** Signed Slack Events API ingress. Undefined: the endpoint is not mounted. */
   slackIngress?: SlackEventsRouterOptions;
+  /** Optional PluginRegistry forwarded to GET /api/services (optional for tests). */
+  pluginRegistry?: PluginRegistry;
 }
 
 export function createApp(options: AppOptions): Express {
@@ -491,7 +494,8 @@ export function createApp(options: AppOptions): Express {
       githubTokens,
       notionConnectionRepo:
         options.notionConnectionRepo ?? (notionCfg?.oauth ? notionCfg.repo : undefined),
-      notionConnection: options.notionConnection })
+      notionConnection: options.notionConnection,
+      pluginRegistry: options.pluginRegistry })
   );
 
   if(options.slackAssistant&&sessionRepo)app.use(createSlackAssistantRoutes({...options.slackAssistant,jwtSecret:options.jwtSecret,sessionRepo}));

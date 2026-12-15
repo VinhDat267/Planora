@@ -26,6 +26,7 @@ import type {SlackWriteRuntime} from './slack/slack-write-runtime.js';
 import {isBoundSlackWritePlan,isBoundSlackExecutableWritePlan} from './slack/slack-write-plan.js';
 import type { SlackReadRuntime } from './slack/slack-read-runtime.js';
 import type { SlackExecutionSnapshot } from '@wap/executor';
+import type { PluginRegistry } from './plugins/registry.js';
 
 export interface ApproveResult {
   success: boolean;
@@ -58,6 +59,8 @@ export interface ExecutionServiceOptions {
   enforceReportGrounding?: boolean;
   enforceJiraG2AContainment?: boolean;
   toolCatalog?: ReadonlyMap<string, ToolDefinition> | readonly ToolDefinition[];
+  /** Optional PluginRegistry wired from composition root (preserved optional for existing tests). */
+  pluginRegistry?: PluginRegistry;
 }
 
 export class ExecutionService {
@@ -82,6 +85,7 @@ export class ExecutionService {
   private slackRead?: SlackReadRuntime;
   private slackWrite?: SlackWriteRuntime;
   private toolCatalog?: ReadonlyMap<string, ToolDefinition>;
+  private pluginRegistry?: PluginRegistry;
 
   constructor(options: ExecutionServiceOptions) {
     this.slackRead=options.slackRead;this.slackWrite=options.slackWrite;
@@ -103,6 +107,7 @@ export class ExecutionService {
         ? (options.toolCatalog as ReadonlyMap<string, ToolDefinition>)
         : new Map((options.toolCatalog as readonly ToolDefinition[]).map((tool) => [tool.name, tool]))
       : undefined;
+    this.pluginRegistry = options.pluginRegistry;
   }
 
   private checkJiraG2APlanContainment(

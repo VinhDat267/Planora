@@ -67,6 +67,7 @@ import { JiraPlanBinder, JiraBindingError, createSourceRefsFromConnection } from
 import type { JiraHistorySanitizer } from './jira/jira-history-sanitizer.js';
 import type { JiraPolicyService } from './jira/jira-policy-service.js';
 import { validateJiraApprovalBinding } from './jira/jira-approval-guard.js';
+import type { PluginRegistry } from './plugins/registry.js';
 
 /** Drop server-owned fields from model plans and history sent back to the model. */
 const PERSONAL_NOTION_TOOL_NAMES = new Set(NOTION_OAUTH_TOOLS.map((tool) => tool.name));
@@ -257,6 +258,8 @@ export interface ChatServiceOptions {
   /** Bounds each MySheets discovery used to validate an append target, including ordinary chat. Default: 10 seconds. */
   mysheetsLookupTimeoutMs?: number;
   reportEvidenceStore?: ReportArtifactStore;
+  /** Optional PluginRegistry wired from composition root (preserved optional for existing tests). */
+  pluginRegistry?: PluginRegistry;
 }
 
 type Correlation = { replyToMessageId?: string; requestId?: string };
@@ -297,6 +300,7 @@ export class ChatService {
   private reportEvidenceStore?: ReportArtifactStore;
   private slackReads?: SlackReadProposalService;
   private slackWrites?: SlackWriteRuntime;
+  private pluginRegistry?: PluginRegistry;
 
   constructor(options: ChatServiceOptions) {
     this.slackReads=options.slackReads;this.slackWrites=options.slackWrites;
@@ -326,6 +330,7 @@ export class ChatService {
     this.planner = options.planner;
     this.eventEmitter = options.eventEmitter;
     this.schedules = options.schedules;
+    this.pluginRegistry = options.pluginRegistry;
   }
 
   async handleUserMessage(input: HandleUserMessageInput): Promise<IngestionResult> {

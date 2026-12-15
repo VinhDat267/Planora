@@ -19,6 +19,7 @@ import {
   normalizeTelegramChatId,
   TELEGRAM_CHAT_ID_PATTERN,
   type AllowedScope,
+  type GenericConnectionBinding,
   type JiraDigestSourceBinding,
   type PlanConnections,
   type SheetsAppendLeaseStore,
@@ -67,6 +68,10 @@ export interface AdapterContext {
   repo?: string;
   /** The run's abort signal: personal OAuth lookups during adapter construction stop with the run. */
   signal?: AbortSignal;
+  /** Optional plugin binding key supplied when dispatched via generic plugin binding. */
+  bindingKey?: string;
+  /** Optional pinned plugin connection binding for traceability and guards. */
+  binding?: GenericConnectionBinding;
 }
 
 export interface AdapterFactoryOptions {

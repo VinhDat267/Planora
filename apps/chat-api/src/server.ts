@@ -93,7 +93,8 @@ import { JiraHistorySanitizer } from './services/jira/jira-history-sanitizer.js'
 import { JiraPlanBinder } from './services/jira/jira-plan-binding.js';
 import { JiraLeaseManager } from './services/jira/jira-lease-manager.js';
 import { JiraDispatchGuard } from './services/jira/jira-dispatch-guard.js';
-import { createJiraGuardedProvider } from './services/jira/jira-provider-guard.js';
+import { createPluginRegistry } from './services/plugins/register.js';
+import { wrapLlmProviderForLegacyBridge } from './services/plugins/legacy-service-bridge.js';
 import { scanAndPauseLegacyJiraSchedules } from './services/jira-legacy-migration.js';
 import {
   AIPlanner,
@@ -787,6 +788,62 @@ async function bootstrap() {
     reportEvidenceStore,
   });
 
+  const personalSlackReads = createPersonalSlackReadRuntime({
+    pool: pool ?? undefined,
+    oauth: env.MYSLACK_OAUTH,
+    encryptionKey: env.ENCRYPTION_KEY,
+    plans: planRepo,
+    steps: stepRepo,
+    provider,
+    env: process.env,
+  });
+  const personalSlackWrites = createPersonalSlackWriteRuntime({
+    pool: pool ?? undefined,
+    oauth: env.MYSLACK_OAUTH,
+    encryptionKey: env.ENCRYPTION_KEY,
+    plans: planRepo,
+    env: process.env,
+  });
+  const pluginRegistry = createPluginRegistry({
+    legacyBridgeDeps: {
+      credentialRepo: credRepo,
+      encryptionKey: env.ENCRYPTION_KEY,
+      runtimeMode: env.RUNTIME_MODE,
+      adapterFactory: {
+        getAdapterForService: (serviceName, context) =>
+          (gatherAdapterFactory ?? realAdapterFactory).getAdapterForService(serviceName, context),
+      },
+      gmailEnabled: gmailAvailable || isNineServiceSandbox,
+      gmailOAuthClientId: gmailAvailable ? env.GMAIL_OAUTH?.clientId : undefined,
+      mycalendarEnabled: mycalendarAvailable,
+      mycalendarOAuthClientId,
+      mysheetsEnabled: mysheetsAvailable,
+      mysheetsOAuthClientId,
+      enableMySheetsDriveWriteTools: env.ENABLE_MYSHEETS_DRIVE_WRITE_TOOLS,
+      trelloEnabled: trelloAvailable,
+      trelloTeamRepo,
+      trelloOAuthClient,
+      trelloTokens,
+      trelloConnection,
+      githubEnabled: githubAvailable,
+      githubTeamRepo,
+      githubOAuthClient,
+      githubTokens,
+      githubConnection,
+      telegramEnabled: telegramAvailable,
+      telegramConnection,
+      notionEnabled: notionAvailable,
+      notionConnectionRepo: notionRepo,
+      notionConnection,
+      myjiraEnabled: jiraAvailable,
+      jiraLlmEgressEnabled: env.JIRA_LLM_EGRESS_ENABLED,
+      jiraWorkspaceRepo: jiraWorkspaceRepo ?? undefined,
+      myjiraConnection: myjiraDigestConnection,
+      myslackEnabled: Boolean(personalSlackReads),
+      myslackWritesEnabled: Boolean(personalSlackWrites),
+    },
+  });
+
   // One planner per call: the member's own catalog decides which services are configured.
   const plannerFor = async (actor?: {
     userId: string;
@@ -798,15 +855,16 @@ async function bootstrap() {
       actor?.jiraContext === true && actor.workspaceMode === 'organization' && actor.workspaceId);
     const rawProvider = env.RUNTIME_MODE === 'sandbox' && (process.env.SANDBOX_SCENARIO === 'gmail' || process.env.SANDBOX_SCENARIO === 'mycalendar' || process.env.SANDBOX_SCENARIO === 'mysheets') ? createSandboxProvider(process.env.SANDBOX_SCENARIO) : provider;
     const enforceJiraContainment = !(env.RUNTIME_MODE === 'sandbox' && sandboxKeepsSharedJira());
-    const guardedProvider = enforceJiraContainment
-      ? createJiraGuardedProvider(rawProvider, {
-          pool: pool ?? undefined,
-          jiraPolicyService,
-          jiraLeaseManager,
-          jiraLlmEgressEnabled: env.JIRA_LLM_EGRESS_ENABLED,
-          actor,
-        })
-      : rawProvider;
+    const guardedProvider = wrapLlmProviderForLegacyBridge(rawProvider, {
+      enforceJiraContainment,
+      jiraGuardOptions: {
+        pool: pool ?? undefined,
+        jiraPolicyService,
+        jiraLeaseManager,
+        jiraLlmEgressEnabled: env.JIRA_LLM_EGRESS_ENABLED,
+        actor,
+      },
+    });
 
     return new AIPlanner({
       provider: guardedProvider,
@@ -820,6 +878,7 @@ async function bootstrap() {
       mycalendarOAuthClientId: env.RUNTIME_MODE === 'live' && mycalendarAvailable ? env.MYCALENDAR_OAUTH?.clientId : undefined,
       mysheetsEnabled: mysheetsAvailable,
       mysheetsOAuthClientId,
+      enableMySheetsDriveWriteTools: env.ENABLE_MYSHEETS_DRIVE_WRITE_TOOLS,
       trelloEnabled: trelloAvailable,
       trelloTeamRepo,
       trelloOAuthClient,
@@ -837,8 +896,9 @@ async function bootstrap() {
       myjiraEnabled: jiraPlanningAllowed,
       myjiraConnection: myjiraDigestConnection,
       jiraWorkspaceRepo: jiraWorkspaceRepo ?? undefined,
+      pluginRegistry,
     }),
-    serviceRegistry: serviceRegistryForRuntime(gmailAvailable || isNineServiceSandbox, mycalendarAvailable, mysheetsAvailable, jiraPlanningAllowed),
+    serviceRegistry: serviceRegistryForRuntime(gmailAvailable || isNineServiceSandbox, mycalendarAvailable, mysheetsAvailable, jiraPlanningAllowed, pluginRegistry),
     gatherSearch,
     requireGroundedResources: env.RUNTIME_MODE === 'live',
     timeZone: env.APP_TIME_ZONE,
@@ -872,9 +932,8 @@ async function bootstrap() {
     },
   };
 
-  const personalSlackReads=createPersonalSlackReadRuntime({pool:pool??undefined,oauth:env.MYSLACK_OAUTH,encryptionKey:env.ENCRYPTION_KEY,plans:planRepo,steps:stepRepo,provider,env:process.env});
-  const personalSlackWrites=createPersonalSlackWriteRuntime({pool:pool??undefined,oauth:env.MYSLACK_OAUTH,encryptionKey:env.ENCRYPTION_KEY,plans:planRepo,env:process.env});
   const chatService = new ChatService({
+    pluginRegistry,
     slackWrites:personalSlackWrites,
     slackReads:personalSlackReads?.proposals,
     msgRepo,
@@ -1225,6 +1284,7 @@ async function bootstrap() {
 
   // 6. ExecutionService
   const executionService = new ExecutionService({
+    pluginRegistry,
     slackRead:personalSlackReads?.execution,
     slackWrite:personalSlackWrites,
     planRepo,
@@ -1306,6 +1366,7 @@ async function bootstrap() {
     : undefined;
   // 8. Express App
   const app = createApp({
+    pluginRegistry,
     slackAssistant,
     myslack: env.MYSLACK_OAUTH && pool && userRepo ? { oauth: env.MYSLACK_OAUTH, repo: new SlackConnectionRepo(pool, slackInvalidationService) } : undefined,
     jwtSecret: env.JWT_SECRET,
