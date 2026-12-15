@@ -1,6 +1,7 @@
 import type { LLMProvider, LLMGeneratePlanInput, ModelCallMetrics } from '../types.js';
 import { callWithRetry, validateModelOutputLimit } from './transport.js';
 import { OpenAICompatibleError } from './openai-compatible-provider.js';
+import { composeCompletionMessages, type CompletionMessage } from './memory-message.js';
 
 export interface DeepSeekProviderConfig {
   /** DeepSeek API key (`DEEPSEEK_API_KEY`). */
@@ -38,8 +39,6 @@ function stripMarkdownFenceIfPresent(raw: string): string {
   return fenced ? fenced[1]!.trim() : raw;
 }
 
-type CompletionMessage = { role: 'system' | 'user' | 'assistant'; content: string };
-
 /**
  * First-class DeepSeek API provider (`https://api.deepseek.com/chat/completions`).
  * Supports both `deepseek-chat` (JSON mode + max_tokens <= 8192) and
@@ -75,16 +74,7 @@ export class DeepSeekProvider implements LLMProvider {
   }
 
   async generatePlan(input: LLMGeneratePlanInput): Promise<string> {
-    const rawContent = await this.complete([
-      {
-        role: 'system',
-        content: `${input.systemPrompt}\n\nWorking Memory Context:\n${JSON.stringify(input.workingMemory, null, 2)}`,
-      },
-      ...input.conversationHistory.map((message): CompletionMessage => ({
-        role: message.role === 'assistant' ? 'assistant' : 'user',
-        content: message.content,
-      })),
-    ], input, 'plan');
+    const rawContent = await this.complete(composeCompletionMessages(input), input, 'plan');
     return stripMarkdownFenceIfPresent(rawContent);
   }
 

@@ -1,5 +1,6 @@
 import type { LLMProvider, LLMGeneratePlanInput, ModelCallMetrics } from '../types.js';
 import { callWithRetry, validateModelOutputLimit } from './transport.js';
+import { composeCompletionMessages } from './memory-message.js';
 
 export interface OpenAICompatibleProviderConfig {
   /** Endpoint root including the version segment, e.g. http://localhost:8080/v1 */
@@ -74,16 +75,12 @@ export class OpenAICompatibleProvider implements LLMProvider {
     const metrics: ModelCallMetrics = { durationMs: 0, attempts: [], usage: { promptTokens: null, completionTokens: null, reasoningTokens: null } };
     this.lastCallMetrics = metrics;
     this.lastServedModel = undefined;
-    const system = `${input.systemPrompt}\n\nWorking Memory Context:\n${JSON.stringify(input.workingMemory, null, 2)}`;
     const body = JSON.stringify({
       model: this.model,
       stream: false,
       ...(input.maxOutputTokens !== undefined ? { max_completion_tokens: input.maxOutputTokens } : {}),
       response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: system },
-        ...input.conversationHistory.map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content })),
-      ],
+      messages: composeCompletionMessages(input),
     });
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (this.apiKey) headers.authorization = `Bearer ${this.apiKey}`;

@@ -1,6 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 import type { LLMProvider, LLMGeneratePlanInput, ModelCallMetrics } from '../types.js';
 import { callWithRetry, validateModelOutputLimit } from './transport.js';
+import { composeGeminiContents } from './memory-message.js';
 
 /** The slice of the Gemini SDK the provider uses; injectable for tests. */
 export interface GeminiClient {
@@ -59,11 +60,8 @@ export class GeminiProvider implements LLMProvider {
 
   async generatePlan(input: LLMGeneratePlanInput): Promise<string> {
     validateModelOutputLimit(input.maxOutputTokens);
-    const systemPrompt = `${input.systemPrompt}\n\nWorking Memory Context:\n${JSON.stringify(input.workingMemory, null, 2)}`;
-    const contents = input.conversationHistory.map((m) => ({
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: m.content }],
-    }));
+    const systemPrompt = input.systemPrompt;
+    const contents = composeGeminiContents(input);
 
     const started=performance.now(),metrics:ModelCallMetrics={durationMs:0,attempts:[],usage:{promptTokens:null,completionTokens:null,reasoningTokens:null,totalTokens:null}};
     this.lastCallMetrics=metrics;
