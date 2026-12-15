@@ -164,4 +164,85 @@ describe('0A schema-value two-phase validator (@wap/tool-schemas)', () => {
     const withInherited = Object.create({ secret: 'inherited' });
     expect(validateSchemaValue(withInherited, objSchema, 'args', 'resolved')).not.toBeNull();
   });
+
+  it('allows Unicode and spaces in $ref and $template property segments while still blocking unsafe keys, control chars, and invalid brackets', () => {
+    const strSchema = { type: 'string', minLength: 1 };
+
+    for (const validExpr of [
+      'read.output.records[0].name',
+      'read.output.records[0].Full Name',
+      'read.output.records[0].Họ tên',
+      'read.output.records[0].Tên',
+      'read.output.records[0].Ngày tạo (UTC)',
+      'read.output.records[0].Chi phí ($)',
+    ]) {
+      expect(validateSchemaValue({ $ref: validExpr }, strSchema, 'title', 'plan'), validExpr).toBeNull();
+      expect(
+        validateSchemaValue({ $template: `Thẻ: \${${validExpr}}` }, strSchema, 'title', 'plan'),
+        `template:${validExpr}`,
+      ).toBeNull();
+    }
+
+    for (const invalidExpr of [
+      'read.output.records[0].__proto__',
+      'read.output.records[0]. __proto__ ',
+      'read.output.records[0].constructor',
+      'read.output.records[0].prototype',
+      "read.output.records[0]['Full Name']",
+      'read.output.records[abc].Họ tên',
+      'read.output.records[-1].Họ tên',
+      'read.output.records[0]..Họ tên',
+      'read.output.records[0].   .Họ tên',
+      'read.output.records[0].Họ\ntên',
+      'read.output.records[0].Họ\u0000tên',
+      'read.output.records[0].Họ{tên}',
+    ]) {
+      expect(validateSchemaValue({ $ref: invalidExpr }, strSchema, 'title', 'plan'), invalidExpr).not.toBeNull();
+    }
+  });
+
+  it('allows null for required properties whose schema permits null while rejecting missing, undefined, and non-nullable null', () => {
+    const nullableRequiredSchema = {
+      type: 'object',
+      additionalProperties: false,
+      required: ['dueDate'],
+      properties: {
+        dueDate: { type: ['string', 'null'], pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
+      },
+    };
+
+    expect(validateSchemaValue({ dueDate: null }, nullableRequiredSchema, 'args', 'plan')).toBeNull();
+    expect(validateSchemaValue({ dueDate: null }, nullableRequiredSchema, 'args', 'resolved')).toBeNull();
+    expect(validateSchemaValue({ dueDate: '2026-12-15' }, nullableRequiredSchema, 'args', 'resolved')).toBeNull();
+    expect(validateSchemaValue({ dueDate: 'bad-date' }, nullableRequiredSchema, 'args', 'resolved')).toContain('pattern');
+    expect(validateSchemaValue({}, nullableRequiredSchema, 'args', 'resolved')).toContain(
+      "missing required argument 'dueDate'",
+    );
+    expect(validateSchemaValue({ dueDate: undefined }, nullableRequiredSchema, 'args', 'resolved')).toContain(
+      "missing required argument 'dueDate'",
+    );
+
+    const anyOfNullableSchema = {
+      type: 'object',
+      additionalProperties: false,
+      required: ['note'],
+      properties: {
+        note: { anyOf: [{ type: 'string', minLength: 2 }, { type: 'null' }] },
+      },
+    };
+    expect(validateSchemaValue({ note: null }, anyOfNullableSchema, 'args', 'resolved')).toBeNull();
+    expect(validateSchemaValue({ note: 'x' }, anyOfNullableSchema, 'args', 'resolved')).not.toBeNull();
+
+    const nonNullableRequiredSchema = {
+      type: 'object',
+      additionalProperties: false,
+      required: ['title'],
+      properties: {
+        title: { type: 'string', minLength: 1 },
+      },
+    };
+    expect(validateSchemaValue({ title: null }, nonNullableRequiredSchema, 'args', 'resolved')).toContain(
+      "missing required argument 'title'",
+    );
+  });
 });

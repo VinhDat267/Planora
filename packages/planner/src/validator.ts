@@ -719,7 +719,7 @@ export function validatePlan(rawOutput: string, catalog: ToolDefinition[], optio
           error: `Step '${step.id}' invalid reference: ${refError}`,
         };
       }
-      const normalizedRef = ref.replace(/\[(\d+)\]/g, '.$1');
+      const normalizedRef = ref.trim().replace(/\[(\d+)\]/g, '.$1');
       const parts = normalizedRef.split('.');
       const targetStepId = parts[0];
       if (!targetStepId || !processedStepIds.has(targetStepId)) {

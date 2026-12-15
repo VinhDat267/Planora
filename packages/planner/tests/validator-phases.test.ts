@@ -3,13 +3,15 @@ import {
   GMAIL_TOOLS,
   MYJIRA_TOOLS,
   NOTION_TOOLS,
+  SHEETS_TOOLS,
   SLACK_TOOLS,
   TRELLO_TOOLS,
+  type ToolDefinition,
 } from '@wap/tool-schemas';
 import { normalizedRecipient, validatePlan, validateSchemaValue } from '../src/index.js';
 
 describe('0A validator-phases (@wap/planner)', () => {
-  const catalog = [...TRELLO_TOOLS, ...SLACK_TOOLS, ...GMAIL_TOOLS, ...NOTION_TOOLS, ...MYJIRA_TOOLS];
+  const catalog = [...TRELLO_TOOLS, ...SLACK_TOOLS, ...GMAIL_TOOLS, ...NOTION_TOOLS, ...MYJIRA_TOOLS, ...SHEETS_TOOLS];
 
   const makePlan = (steps: any[]) =>
     JSON.stringify({
@@ -209,5 +211,145 @@ describe('0A validator-phases (@wap/planner)', () => {
         ),
       ).toMatchObject({ valid: false });
     }
+  });
+
+  it('accepts sheets.read_range -> trello.create_card $ref and $template paths with Vietnamese and spaced column headers', () => {
+    const spreadsheetId = 'spreadsheet_12345678901234';
+    for (const columnRef of [
+      'read.output.records[0].name',
+      'read.output.records[0].Full Name',
+      'read.output.records[0].Họ tên',
+      'read.output.records[0].Tên',
+    ]) {
+      const refPlan = validatePlan(
+        makePlan([
+          {
+            id: 'read',
+            tool: 'sheets.read_range',
+            description: 'Read sheet records',
+            args: { spreadsheetId, range: 'Khách hàng!A1:D10' },
+            dependsOn: [],
+          },
+          {
+            id: 'card',
+            tool: 'trello.create_card',
+            description: 'Create card from sheet column',
+            args: {
+              listId: 'list_1',
+              title: { $ref: columnRef },
+              desc: { $template: `Khách hàng: \${${columnRef}}` },
+            },
+            dependsOn: ['read'],
+          },
+        ]),
+        catalog,
+      );
+      expect(refPlan, columnRef).toMatchObject({ valid: true });
+    }
+
+    for (const unsafeRef of [
+      'read.output.records[0].__proto__',
+      'read.output.records[0]. __proto__ ',
+      'read.output.records[0].constructor',
+      'read.output.records[0].prototype',
+    ]) {
+      expect(
+        validatePlan(
+          makePlan([
+            {
+              id: 'read',
+              tool: 'sheets.read_range',
+              description: 'Read sheet records',
+              args: { spreadsheetId, range: 'Khách hàng!A1:D10' },
+              dependsOn: [],
+            },
+            {
+              id: 'card',
+              tool: 'trello.create_card',
+              description: 'Create card with unsafe ref',
+              args: { listId: 'list_1', title: { $ref: unsafeRef } },
+              dependsOn: ['read'],
+            },
+          ]),
+          catalog,
+        ),
+        unsafeRef,
+      ).toMatchObject({ valid: false, layer: 'schema' });
+    }
+  });
+
+  it('accepts literal null and $ref for required nullable properties on external fixture tools', () => {
+    const extFixtureUpdate: ToolDefinition = {
+      name: 'ext.fixture.update',
+      service: 'ext',
+      description: 'Update fixture record with nullable dueDate',
+      sideEffect: 'write',
+      riskLevel: 'medium',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['dueDate'],
+        properties: {
+          dueDate: { type: ['string', 'null'] },
+        },
+      },
+      outputSchema: {
+        type: 'object',
+        properties: { ok: { type: 'boolean' }, dueDate: { type: ['string', 'null'] } },
+      },
+    };
+    const extendedCatalog = [...catalog, extFixtureUpdate];
+
+    expect(
+      validatePlan(
+        makePlan([
+          {
+            id: 'u1',
+            tool: 'ext.fixture.update',
+            description: 'Clear due date',
+            args: { dueDate: null },
+            dependsOn: [],
+          },
+        ]),
+        extendedCatalog,
+      ),
+    ).toMatchObject({ valid: true });
+
+    expect(
+      validatePlan(
+        makePlan([
+          {
+            id: 'u1',
+            tool: 'ext.fixture.update',
+            description: 'First update',
+            args: { dueDate: null },
+            dependsOn: [],
+          },
+          {
+            id: 'u2',
+            tool: 'ext.fixture.update',
+            description: 'Propagate nullable dueDate via $ref',
+            args: { dueDate: { $ref: 'u1.output.dueDate' } },
+            dependsOn: ['u1'],
+          },
+        ]),
+        extendedCatalog,
+      ),
+    ).toMatchObject({ valid: true });
+
+    expect(
+      validatePlan(
+        makePlan([
+          {
+            id: 'u_missing',
+            tool: 'ext.fixture.update',
+            description: 'Missing required dueDate',
+            args: {},
+            dependsOn: [],
+          },
+        ]),
+        extendedCatalog,
+      ),
+    ).toMatchObject({ valid: false, layer: 'schema' });
   });
 });

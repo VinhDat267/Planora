@@ -47,9 +47,13 @@ export function normalizedRecipient(value: unknown): string | undefined {
   return value.trim().toLowerCase();
 }
 
+const UNSAFE_REF_SEGMENT_CHARS = /[\u0000-\u001F\u007F{}[\]]/;
+
 /**
  * Validates a `$ref` path or `${...}` interpolation expression, rejecting empty
- * segments, non-numeric bracket indexing, and unsafe prototype keys.
+ * or whitespace-only segments, non-numeric bracket indexing, control characters,
+ * and unsafe prototype keys while permitting Unicode and spaces in property keys
+ * (such as Google Sheets column headers).
  */
 export function validateReferenceExpression(expr: string): string | null {
   const trimmed = expr.trim();
@@ -73,13 +77,13 @@ export function validateReferenceExpression(expr: string): string | null {
     return `Reference '${trimmed}' contains invalid bracket indexing`;
   }
   for (const segment of normalized.split('.')) {
-    if (!segment) {
+    if (!segment || !segment.trim()) {
       return `Reference '${trimmed}' contains an empty path segment`;
     }
-    if (isUnsafeObjectKey(segment)) {
-      return `Reference '${trimmed}' contains unsafe key '${segment}'`;
+    if (isUnsafeObjectKey(segment) || isUnsafeObjectKey(segment.trim())) {
+      return `Reference '${trimmed}' contains unsafe key '${segment.trim()}'`;
     }
-    if (!/^[A-Za-z0-9_-]+$/.test(segment)) {
+    if (UNSAFE_REF_SEGMENT_CHARS.test(segment)) {
       return `Reference '${trimmed}' contains invalid path segment '${segment}'`;
     }
   }
@@ -153,6 +157,16 @@ export function validateRecipientArray(value: unknown, schema: JSONSchema, path:
     return `${path} recipient count is out of range`;
   }
   return null;
+}
+
+function schemaAllowsNull(propSchema: unknown): boolean {
+  if (!isPlainObject(propSchema)) return false;
+  if (propSchema.type === 'null') return true;
+  if (Array.isArray(propSchema.type) && propSchema.type.includes('null')) return true;
+  if (Object.hasOwn(propSchema, 'const') && propSchema.const === null) return true;
+  if (Array.isArray(propSchema.enum) && propSchema.enum.includes(null)) return true;
+  if (Array.isArray(propSchema.anyOf) && propSchema.anyOf.some((branch) => schemaAllowsNull(branch))) return true;
+  return false;
 }
 
 /**
@@ -295,10 +309,11 @@ export function validateSchemaValue(
     }
     const properties = isPlainObject(schema.properties) ? schema.properties : {};
     for (const required of schema.required || []) {
+      const propSchema = Object.hasOwn(properties, required) ? properties[required] : undefined;
       if (
         !Object.hasOwn(value, required) ||
         value[required] === undefined ||
-        value[required] === null
+        (value[required] === null && !schemaAllowsNull(propSchema))
       ) {
         return `${path} is missing required argument '${required}'`;
       }

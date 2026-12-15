@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { PlanStep } from '@wap/tool-schemas';
+import type { PlanStep, ToolDefinition } from '@wap/tool-schemas';
 import { StepRunner, resolveArgs, resolveRef, resolveValue } from '../src/index.js';
 
 describe('0A resolved-args (@wap/executor)', () => {
@@ -401,5 +401,186 @@ describe('0A resolved-args (@wap/executor)', () => {
     expect(sendWithSourceRejected.error?.category).toBe('VALIDATION');
     expect(sendWithSourceRejected.error?.details?.requestSent).toBe(false);
     expect(adapterCalls).toBe(1);
+  });
+
+  it('resolves $ref and $template with Vietnamese and spaced column keys in sheets.read_range -> trello.create_card while preserving prototype protection', async () => {
+    const dispatched: Array<{ tool: string; args: Record<string, any> }> = [];
+    const runner = new StepRunner({
+      getAdapter: () => ({
+        execute: async (tool, args) => {
+          dispatched.push({ tool, args });
+          return { id: 'card_1', name: args.title };
+        },
+      }),
+    });
+
+    const outputs = new Map<string, any>([
+      [
+        'read',
+        {
+          range: 'Khách hàng!A1:D2',
+          values: [
+            ['name', 'Full Name', 'Họ tên', 'Tên'],
+            ['alice', 'Nguyễn Minh', 'Trần Lan', 'Lan'],
+          ],
+          records: [
+            {
+              name: 'alice',
+              'Full Name': 'Nguyễn Minh',
+              'Họ tên': 'Trần Lan',
+              'Tên': 'Lan',
+            },
+          ],
+        },
+      ],
+    ]);
+
+    for (const [key, expected] of [
+      ['name', 'alice'],
+      ['Full Name', 'Nguyễn Minh'],
+      ['Họ tên', 'Trần Lan'],
+      ['Tên', 'Lan'],
+    ] as const) {
+      const res = await runner.executeStep(
+        {
+          id: `card_${key}`,
+          tool: 'trello.create_card',
+          description: `Create card for ${key}`,
+          args: {
+            listId: 'list_1',
+            title: { $ref: `read.output.records[0].${key}` },
+            desc: { $template: `Cột ${key}: \${read.output.records[0].${key}}` },
+          },
+          dependsOn: ['read'],
+        },
+        outputs,
+      );
+      expect(res.status, key).toBe('success');
+      expect(dispatched[dispatched.length - 1]?.args).toEqual({
+        listId: 'list_1',
+        title: expected,
+        desc: `Cột ${key}: ${expected}`,
+      });
+    }
+
+    // Prototype keys, inherited keys, and bracket injection must stay blocked pre-dispatch
+    const callsBeforeUnsafe = dispatched.length;
+    for (const badRef of [
+      'read.output.records[0].__proto__',
+      'read.output.records[0]. __proto__ ',
+      'read.output.records[0].constructor',
+      'read.output.records[0].prototype',
+      'read.output.records[0].toString',
+      "read.output.records[0]['Họ tên']",
+      'read.output.records[abc].Họ tên',
+    ]) {
+      const blocked = await runner.executeStep(
+        {
+          id: 'card_bad',
+          tool: 'trello.create_card',
+          description: 'Unsafe ref',
+          args: { listId: 'list_1', title: { $ref: badRef } },
+          dependsOn: ['read'],
+        },
+        outputs,
+      );
+      expect(blocked.status, badRef).toBe('failed');
+      expect(blocked.error?.category, badRef).toBe('VALIDATION');
+      expect(blocked.error?.details?.requestSent, badRef).toBe(false);
+    }
+    expect(dispatched.length).toBe(callsBeforeUnsafe);
+  });
+
+  it('allows $ref resolving to null for required nullable property on ext.fixture.update', async () => {
+    const extFixtureUpdate: ToolDefinition = {
+      name: 'ext.fixture.update',
+      service: 'ext',
+      description: 'Update fixture with nullable required dueDate',
+      sideEffect: 'write',
+      riskLevel: 'medium',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['dueDate'],
+        properties: {
+          dueDate: { type: ['string', 'null'], pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
+        },
+      },
+      outputSchema: {
+        type: 'object',
+        properties: { ok: { type: 'boolean' } },
+      },
+    };
+    const runtimeCatalog = new Map<string, ToolDefinition>([[extFixtureUpdate.name, extFixtureUpdate]]);
+    const dispatched: Array<Record<string, any>> = [];
+    const runner = new StepRunner({
+      catalog: runtimeCatalog,
+      getAdapter: () => ({
+        execute: async (_tool, args) => {
+          dispatched.push(args);
+          return { ok: true };
+        },
+      }),
+    });
+
+    const outputs = new Map<string, any>([['s1', { dueDate: null, badDueDate: 'not-a-date' }]]);
+
+    const okNull = await runner.executeStep(
+      {
+        id: 'u_null',
+        tool: 'ext.fixture.update',
+        description: 'Clear dueDate',
+        args: { dueDate: { $ref: 's1.output.dueDate' } },
+        dependsOn: ['s1'],
+      },
+      outputs,
+    );
+    expect(okNull.status).toBe('success');
+    expect(dispatched).toEqual([{ dueDate: null }]);
+
+    const badRefPattern = await runner.executeStep(
+      {
+        id: 'u_bad_pattern',
+        tool: 'ext.fixture.update',
+        description: 'Invalid date string from ref',
+        args: { dueDate: { $ref: 's1.output.badDueDate' } },
+        dependsOn: ['s1'],
+      },
+      outputs,
+    );
+    expect(badRefPattern.status).toBe('failed');
+    expect(badRefPattern.error?.category).toBe('VALIDATION');
+    expect(badRefPattern.error?.details?.requestSent).toBe(false);
+    expect(dispatched).toHaveLength(1);
+
+    const badLiteralType = await runner.executeStep(
+      {
+        id: 'u_bad_type',
+        tool: 'ext.fixture.update',
+        description: 'Wrong literal type',
+        args: { dueDate: 42 },
+        dependsOn: [],
+      },
+      outputs,
+    );
+    expect(badLiteralType.status).toBe('failed');
+    expect(badLiteralType.error?.category).toBe('VALIDATION');
+    expect(badLiteralType.error?.details?.requestSent).toBe(false);
+    expect(dispatched).toHaveLength(1);
+
+    const missingField = await runner.executeStep(
+      {
+        id: 'u_missing',
+        tool: 'ext.fixture.update',
+        description: 'Missing dueDate',
+        args: {},
+        dependsOn: [],
+      },
+      outputs,
+    );
+    expect(missingField.status).toBe('failed');
+    expect(missingField.error?.category).toBe('VALIDATION');
+    expect(missingField.error?.details?.requestSent).toBe(false);
+    expect(dispatched).toHaveLength(1);
   });
 });
