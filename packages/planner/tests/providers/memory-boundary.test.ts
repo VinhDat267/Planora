@@ -399,9 +399,63 @@ describe('0B Working Memory Boundary Isolation', () => {
       expect(calls).toHaveLength(2);
       expect(calls[0]!.body.messages.map((m: any) => m.role)).toEqual(['system', 'user']);
       expect(calls[0]!.body.messages[1].content).toContain('First user line\n\nSecond user line');
+
+      let vetoGateCalls = 0;
+      const vetoFetch = scriptedFetch([
+        async () => new Response('{"error":{"message":"busy"}}', { status: 503 }),
+        okOpenAiResponse('{}', 'm'),
+      ]);
+      const vetoProvider = new OpenAICompatibleProvider({
+        baseUrl: 'http://localhost:8080/v1',
+        model: 'm',
+        fetch: vetoFetch.fetchFn,
+        maxRetries: 2,
+        retryDelayMs: 1,
+      });
+      await expect(
+        vetoProvider.generatePlan({
+          systemPrompt,
+          conversationHistory: consecutiveHistory,
+          toolCatalog: [],
+          workingMemory: { board: { id: 'b1' } },
+          beforeModelAttempt: async () => {
+            if (++vetoGateCalls === 2) throw new Error('MODEL_ATTEMPT_DENIED');
+          },
+        }),
+      ).rejects.toThrow('MODEL_ATTEMPT_DENIED');
+      expect(vetoGateCalls).toBe(2);
+      expect(vetoFetch.calls).toHaveLength(1);
+
+      const abortController = new AbortController();
+      const abortFetch = scriptedFetch([
+        (call) =>
+          new Promise<Response>((_resolve, reject) => {
+            const sig = call.init.signal;
+            sig?.addEventListener('abort', () => reject(sig.reason), { once: true });
+          }),
+        okOpenAiResponse('{}', 'm'),
+      ]);
+      const abortProvider = new OpenAICompatibleProvider({
+        baseUrl: 'http://localhost:8080/v1',
+        model: 'm',
+        fetch: abortFetch.fetchFn,
+        timeoutMs: 10_000,
+        retryDelayMs: 1,
+      });
+      const pendingAbort = abortProvider.generatePlan({
+        systemPrompt,
+        conversationHistory: consecutiveHistory,
+        toolCatalog: [],
+        workingMemory: { board: { id: 'b1' } },
+        signal: abortController.signal,
+      });
+      setTimeout(() => abortController.abort(new Error('openai-caller-abort')), 15);
+      await expect(pendingAbort).rejects.toThrow(/openai-caller-abort/);
+      expect(abortFetch.calls).toHaveLength(1);
+      expect(abortFetch.calls[0]!.init.signal?.aborted).toBe(true);
     }
 
-    // DeepSeek: caller AbortSignal aborts before/during request and beforeModelAttempt is called per attempt
+    // DeepSeek: retry on 503 calls beforeAttempt twice, and caller AbortSignal aborts before and during request
     {
       let gateCalls = 0;
       const { fetchFn, calls } = scriptedFetch([
@@ -435,11 +489,40 @@ describe('0B Working Memory Boundary Isolation', () => {
         }),
       ).rejects.toThrow(/cancelled-by-caller/);
       expect(abortedFetch.calls).toHaveLength(0);
+
+      const inflightController = new AbortController();
+      const inflightFetch = scriptedFetch([
+        (call) =>
+          new Promise<Response>((_resolve, reject) => {
+            const sig = call.init.signal;
+            sig?.addEventListener('abort', () => reject(sig.reason), { once: true });
+          }),
+        okOpenAiResponse('{}', 'deepseek-chat'),
+      ]);
+      const pInflight = new DeepSeekProvider({
+        apiKey: 'ds',
+        model: 'deepseek-chat',
+        fetch: inflightFetch.fetchFn,
+        timeoutMs: 10_000,
+        retryDelayMs: 1,
+      });
+      const pendingInflight = pInflight.generatePlan({
+        systemPrompt,
+        conversationHistory: consecutiveHistory,
+        toolCatalog: [],
+        workingMemory: { board: { id: 'b1' } },
+        signal: inflightController.signal,
+      });
+      setTimeout(() => inflightController.abort(new Error('deepseek-inflight-abort')), 15);
+      await expect(pendingInflight).rejects.toThrow(/deepseek-inflight-abort/);
+      expect(inflightFetch.calls).toHaveLength(1);
+      expect(inflightFetch.calls[0]!.init.signal?.aborted).toBe(true);
     }
 
     // Gemini: coalesces consecutive user turns into parts and enforces beforeModelAttempt + abortSignal on retries
     {
       let gateCalls = 0;
+      const callerController = new AbortController();
       const geminiRequests: Array<Parameters<GeminiClient['models']['generateContent']>[0]> = [];
       const provider = new GeminiProvider({
         apiKey: 'k',
@@ -462,6 +545,7 @@ describe('0B Working Memory Boundary Isolation', () => {
         conversationHistory: consecutiveHistory,
         toolCatalog: [],
         workingMemory: { board: { id: 'b1' } },
+        signal: callerController.signal,
         beforeModelAttempt: async (sig) => {
           expect(sig.aborted).toBe(false);
           gateCalls++;
@@ -469,10 +553,75 @@ describe('0B Working Memory Boundary Isolation', () => {
       });
       expect(gateCalls).toBe(2);
       expect(geminiRequests).toHaveLength(2);
+      for (const req of geminiRequests) {
+        expect(req.config?.abortSignal).toBeInstanceOf(AbortSignal);
+        expect(req.config?.abortSignal?.aborted).toBe(false);
+        expect(req.config?.httpOptions).toEqual({ retryOptions: { attempts: 1 } });
+      }
       expect(geminiRequests[0]!.contents.map((c) => c.role)).toEqual(['user']);
       expect(geminiRequests[0]!.contents[0]!.parts).toHaveLength(3);
       expect(geminiRequests[0]!.contents[0]!.parts[1]!.text).toBe('First user line');
       expect(geminiRequests[0]!.contents[0]!.parts[2]!.text).toBe('Second user line');
+
+      let geminiVetoCalls = 0;
+      const geminiVetoRequests: Array<Parameters<GeminiClient['models']['generateContent']>[0]> = [];
+      const geminiVetoProvider = new GeminiProvider({
+        apiKey: 'k',
+        retryDelayMs: 1,
+        maxRetries: 2,
+        client: {
+          models: {
+            generateContent: async (req) => {
+              geminiVetoRequests.push(req);
+              throw Object.assign(new Error('unavailable'), { status: 503 });
+            },
+          },
+        },
+      });
+      await expect(
+        geminiVetoProvider.generatePlan({
+          systemPrompt,
+          conversationHistory: consecutiveHistory,
+          toolCatalog: [],
+          workingMemory: { board: { id: 'b1' } },
+          signal: callerController.signal,
+          beforeModelAttempt: async () => {
+            if (++geminiVetoCalls === 2) throw new Error('GEMINI_ATTEMPT_DENIED');
+          },
+        }),
+      ).rejects.toThrow('GEMINI_ATTEMPT_DENIED');
+      expect(geminiVetoCalls).toBe(2);
+      expect(geminiVetoRequests).toHaveLength(1);
+
+      const geminiAbortController = new AbortController();
+      const geminiAbortRequests: Array<Parameters<GeminiClient['models']['generateContent']>[0]> = [];
+      const geminiAbortProvider = new GeminiProvider({
+        apiKey: 'k',
+        timeoutMs: 10_000,
+        retryDelayMs: 1,
+        client: {
+          models: {
+            generateContent: (req) => {
+              geminiAbortRequests.push(req);
+              return new Promise((_resolve, reject) => {
+                const sig = req.config?.abortSignal;
+                sig?.addEventListener('abort', () => reject(sig.reason), { once: true });
+              });
+            },
+          },
+        },
+      });
+      const pendingGeminiAbort = geminiAbortProvider.generatePlan({
+        systemPrompt,
+        conversationHistory: consecutiveHistory,
+        toolCatalog: [],
+        workingMemory: { board: { id: 'b1' } },
+        signal: geminiAbortController.signal,
+      });
+      setTimeout(() => geminiAbortController.abort(new Error('gemini-inflight-abort')), 15);
+      await expect(pendingGeminiAbort).rejects.toThrow(/gemini-inflight-abort/);
+      expect(geminiAbortRequests).toHaveLength(1);
+      expect(geminiAbortRequests[0]!.config?.abortSignal?.aborted).toBe(true);
     }
   });
 
