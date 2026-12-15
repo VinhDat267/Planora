@@ -5,3 +5,4 @@ export * from './transport.js';
 export * from './openai-compatible-provider.js';
 export * from './deepseek-provider.js';
 export * from './factory.js';
+export * from './memory-message.js';

@@ -27,7 +27,7 @@ async function fixture(){
   const policy=await env.policyService.resolveSlackModelPolicy({binding:owner.binding,purpose:'storage',requestedRetentionDays:7,env:TEST_ENV});if(!policy.allowed)throw new Error('fixture policy denied');
   const conv=(await env.db.pool.query('INSERT INTO conversations(user_id) VALUES($1) RETURNING id',[owner.person.id])).rows[0].id;
   const context={segments:[{sourceRef:{binding:owner.binding,resourceType:'message' as const,resourceId:JSON.stringify(['C_PLAN','1730000000.000001']),revision:'1730000000.000001'},storagePolicyRef:policy.policyReference,acquisitionPolicyRef:{...policy.policyReference,purpose:'planning' as const,requestedRetentionDays:0},captureHash:'a'.repeat(64),capturedAt:new Date().toISOString()}]};
-  const planJson={kind:'plan',summary:'private plan',thinking:'private thought',warnings:[],steps:[{id:'s1',tool:'trello.create_card',description:'private description',args:{name:'private card'},dependsOn:[] as string[]}]};
+  const planJson={kind:'plan',summary:'private plan',thinking:'private thought',warnings:[],steps:[{id:'s1',tool:'trello.create_card',description:'private description',args:{listId:'L1',title:'private card'},dependsOn:[] as string[]}]};
   const text=JSON.stringify(planJson),data={convId:conv,planJson,planText:text,planHash:createHash('sha256').update(text).digest('hex'),expiresAt:new Date(Date.now()+600000),resourceLabels:{slack:'private label',trello:'keep'}};
   return {owner,conv,context,data};
 }
@@ -35,7 +35,7 @@ async function invalidate(f:Awaited<ReturnType<typeof fixture>>){const key=`plan
 it('actual plan/step/audit writers register atomically and ordinary readers mask before physical erasure',async()=>{
   const f=await fixture();
   const plan=await plans.createSlackPlan(f.data,{...f.context,selectors:['plan_json','plan_text','plan_hash','resource_labels/slack']});
-  const step=await steps.createStep({planId:plan.id,stepId:'s1',tool:'trello.create_card',argsJson:{name:'private card'},requestedBy:f.owner.person.id});
+  const step=await steps.createStep({planId:plan.id,stepId:'s1',tool:'trello.create_card',argsJson:{listId:'L1',title:'private card'},requestedBy:f.owner.person.id});
   await steps.updateStepStatus(step.id,'succeeded',{title:'private output'},{message:'private error'});
   expect((await env.db.pool.query('SELECT count(*)::int AS n FROM slack_derived_copies WHERE target_id=ANY($1::text[])',[[plan.id,step.id]])).rows[0].n).toBe(7);
   expect((await plans.getPlan(plan.id))?.plan_json.summary).toBe('private plan');
@@ -61,7 +61,7 @@ it('real chat creates a source-bound plan, approved execution records provenance
   await chat.handleUserMessage({conversationId:f.conv,userId:f.owner.person.id,content:'make a card'});
   await vi.waitFor(async()=>expect((await env.db.pool.query('SELECT count(*)::int AS n FROM plans WHERE conv_id=$1',[f.conv])).rows[0].n).toBe(1),{timeout:5000});
   const plan=(await env.db.pool.query('SELECT * FROM plans WHERE conv_id=$1',[f.conv])).rows[0];
-  const path=`/plan-write-${randomUUID()}`;env.fixture.setHandler(path,req=>({body:{id:'fixture-card',name:JSON.parse(req.body).name,excerpt:'private provider output'}}));
+  const path=`/plan-write-${randomUUID()}`;env.fixture.setHandler(path,req=>({body:{id:'fixture-card',title:JSON.parse(req.body).title,excerpt:'private provider output'}}));
   const service=new ExecutionService({planRepo:plans,stepRepo:steps,convRepo:new ConversationRepo(env.db.pool),sseManager:sse,adapterFactory:{getAdapterForService:()=>({execute:async(_tool:string,args:any,options:any)=>{
     const response=await fetch(env.fixture.url+path,{method:'POST',body:JSON.stringify(args),signal:options.signal});return response.json();
   }})}});
@@ -86,7 +86,7 @@ it('rechecks source after an asynchronous adapter factory and never dispatches a
 },20_000);
 it('records a provider result racing revoke without its payload, keeps UNKNOWN non-retriable and makes no next write',async()=>{
   const f=await fixture();
-  f.data.planJson.steps.push({id:'s2',tool:'trello.create_card',description:'private second',args:{name:'private next'},dependsOn:['s1']});
+  f.data.planJson.steps.push({id:'s2',tool:'trello.create_card',description:'private second',args:{listId:'L1',title:'private next'},dependsOn:['s1']});
   f.data.planText=JSON.stringify(f.data.planJson);f.data.planHash=createHash('sha256').update(f.data.planText).digest('hex');
   const plan=await plans.createSlackPlan(f.data,f.context),path=`/race-write-${randomUUID()}`,sse=new SSEManager();
   env.fixture.setHandler(path,async()=>{await invalidate(f);return {body:{id:'written-before-revoke',excerpt:'private late provider result'}};});
@@ -128,7 +128,7 @@ it('rejects wrong owner, stale approved step args and an actual aborted writer s
   await expect(plans.createSlackPlan({...f.data,convId:other.conv},f.context)).rejects.toThrow();
   expect((await env.db.pool.query('SELECT count(*)::int AS n FROM plans WHERE conv_id=ANY($1::uuid[])',[[f.conv,other.conv]])).rows[0].n).toBe(0);
   const plan=await plans.createSlackPlan(f.data,f.context);
-  await expect(steps.createStep({planId:plan.id,stepId:'s1',tool:'trello.create_card',argsJson:{name:'tampered'},requestedBy:f.owner.person.id})).rejects.toThrow('SLACK_STEP_SNAPSHOT_MISMATCH');
+  await expect(steps.createStep({planId:plan.id,stepId:'s1',tool:'trello.create_card',argsJson:{listId:'L1',title:'tampered'},requestedBy:f.owner.person.id})).rejects.toThrow('SLACK_STEP_SNAPSHOT_MISMATCH');
   expect((await env.db.pool.query('SELECT count(*)::int AS n FROM execution_steps WHERE plan_id=$1',[plan.id])).rows[0].n).toBe(0);
 },20_000);
 it('physically invalidates a linked run without retaining its source error',async()=>{
@@ -165,7 +165,7 @@ it('exclusive source-edit cutoff erases the old plan while a newly authorized eq
 },20_000);
 it('masks a populated output lacking an audit registration through both actual execution readers',async()=>{
   const f=await fixture(),plan=await plans.createSlackPlan(f.data,f.context);
-  const step=await steps.createStep({planId:plan.id,stepId:'s1',tool:'trello.create_card',argsJson:{name:'private card'},requestedBy:f.owner.person.id});
+  const step=await steps.createStep({planId:plan.id,stepId:'s1',tool:'trello.create_card',argsJson:{listId:'L1',title:'private card'},requestedBy:f.owner.person.id});
   await env.db.pool.query("UPDATE plans SET status='executing' WHERE id=$1",[plan.id]);
   await env.db.pool.query('UPDATE execution_steps SET output_json=$2 WHERE id=$1',[step.id,JSON.stringify({excerpt:'UNREGISTERED_PRIVATE_OUTPUT'})]);
   expect(JSON.stringify(await steps.listSteps(plan.id))).not.toContain('UNREGISTERED_PRIVATE_OUTPUT');
@@ -173,7 +173,7 @@ it('masks a populated output lacking an audit registration through both actual e
   expect(JSON.stringify(await service.getLatestExecutionSnapshot(f.conv,f.owner.person.id))).not.toContain('UNREGISTERED_PRIVATE_OUTPUT');
 },20_000);
 it('cannot recover using a masked successful output as dependency evidence',async()=>{
-  const f=await fixture();f.data.planJson.steps.push({id:'s2',tool:'trello.create_card',description:'next',args:{name:{$template:'value=${s1.output}'}} as any,dependsOn:['s1']});
+  const f=await fixture();f.data.planJson.steps.push({id:'s2',tool:'trello.create_card',description:'next',args:{listId:'L1',title:{$template:'value=${s1.output}'}} as any,dependsOn:['s1']});
   f.data.planText=JSON.stringify(f.data.planJson);f.data.planHash=createHash('sha256').update(f.data.planText).digest('hex');
   const plan=await plans.createSlackPlan(f.data,f.context),first=await steps.createStep({planId:plan.id,stepId:'s1',tool:'trello.create_card',argsJson:f.data.planJson.steps[0]!.args,requestedBy:f.owner.person.id});
   await steps.updateStepStatus(first.id,'succeeded','ORIGINAL_OUTPUT');
@@ -186,7 +186,7 @@ it('cannot recover using a masked successful output as dependency evidence',asyn
   expect(env.fixture.requests.filter(r=>r.path===path)).toHaveLength(0);
 },20_000);
 it('rechecks persisted dependency fingerprints after recovery hydration and asynchronous adapter acquisition',async()=>{
-  const f=await fixture();f.data.planJson.steps.push({id:'s2',tool:'trello.create_card',description:'next',args:{name:{$template:'value=${s1.output}'}} as any,dependsOn:['s1']});
+  const f=await fixture();f.data.planJson.steps.push({id:'s2',tool:'trello.create_card',description:'next',args:{listId:'L1',title:{$template:'value=${s1.output}'}} as any,dependsOn:['s1']});
   f.data.planText=JSON.stringify(f.data.planJson);f.data.planHash=createHash('sha256').update(f.data.planText).digest('hex');
   const plan=await plans.createSlackPlan(f.data,f.context),first=await steps.createStep({planId:plan.id,stepId:'s1',tool:'trello.create_card',argsJson:f.data.planJson.steps[0]!.args,requestedBy:f.owner.person.id});
   await steps.updateStepStatus(first.id,'succeeded','ORIGINAL_OUTPUT');

@@ -117,7 +117,7 @@ describe('executeApproved', () => {
           id: 'append',
           tool: 'mysheets.append_rows',
           description: 'Append row',
-          args: { spreadsheetId: 'ss-1', sheet: 'Trang tính1', rows: [['AT-1', 'Demo']] },
+          args: { spreadsheetId: '1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms', sheet: 'Trang tính1', rows: [['AT-1', 'Demo']] },
           dependsOn: [],
         },
       ],

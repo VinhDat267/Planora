@@ -58,11 +58,11 @@ describe('apps/chat-api (Task 18: Execution Service Approval & Adapter Injection
         status: 'approved',
         plan_json: {
           steps: [
-            { id: 's1', tool: 'trello.create_card', description: 'Create card', args: {}, dependsOn: [] },
+            { id: 's1', tool: 'trello.create_card', description: 'Create card', args: { listId: 'list_1', title: 'Test card' }, dependsOn: [] },
           ],
         },
         plan_hash: hash({ steps: [
-          { id: 's1', tool: 'trello.create_card', description: 'Create card', args: {}, dependsOn: [] },
+          { id: 's1', tool: 'trello.create_card', description: 'Create card', args: { listId: 'list_1', title: 'Test card' }, dependsOn: [] },
         ] }),
       }),
     };

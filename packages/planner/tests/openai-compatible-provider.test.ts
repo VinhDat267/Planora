@@ -45,8 +45,11 @@ describe('OpenAICompatibleProvider', () => {
     expect(new Headers(calls[0]!.init.headers).get('authorization')).toBe('Bearer sk-test-secret');
     expect(calls[0]!.body).toMatchObject({ model: 'provider/example-model', stream: false, response_format: { type: 'json_object' } });
     expect(calls[0]!.body.messages.map((m: any) => m.role)).toEqual(['system', 'user', 'assistant', 'user']);
-    expect(calls[0]!.body.messages[0].content).toContain('You are the planner.');
-    expect(calls[0]!.body.messages[0].content).toContain('"id": "l1"');
+    expect(calls[0]!.body.messages[0].content).toBe('You are the planner.');
+    expect(calls[0]!.body.messages[0].content).not.toContain('"id": "l1"');
+    expect(calls[0]!.body.messages[1].content).toContain('<working_memory>');
+    expect(calls[0]!.body.messages[1].content).toContain('"id": "l1"');
+    expect(calls[0]!.body.messages[1].content).toContain('Tạo task');
   });
 
   it('joins text parts when the gateway returns structured content', async () => {

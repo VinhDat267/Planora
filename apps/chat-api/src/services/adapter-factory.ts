@@ -15,19 +15,25 @@ import {
 import {
   isMyJiraTool,
   JIRA_LEGACY_SHARED_DISABLED,
+  MYJIRA_TOOLS,
   normalizeTelegramChatId,
   TELEGRAM_CHAT_ID_PATTERN,
   type AllowedScope,
   type JiraDigestSourceBinding,
   type PlanConnections,
   type SheetsAppendLeaseStore,
+  type ToolDefinition,
   type WorkspaceJiraCapabilitiesResponse,
   validateJiraSourceRef,
   type JiraSourceRef,
 } from '@wap/tool-schemas';
-import { isWriteTool, type AdapterExecutor } from '@wap/executor';
+import { classifyEffect, type AdapterExecutor } from '@wap/executor';
 import { getRegisteredService, isServiceAccountService } from './registered-services.js';
 import { PostgresSheetsAppendLeaseStore } from './sheets/sheets-append-lease-store.js';
+
+const MYJIRA_TOOL_CATALOG: ReadonlyMap<string, ToolDefinition> = new Map(
+  MYJIRA_TOOLS.map((tool) => [tool.name, tool]),
+);
 
 export { PostgresSheetsAppendLeaseStore };
 import type { GmailTokenManager } from './gmail/token-manager.js';
@@ -1166,7 +1172,8 @@ export class AdapterFactory {
           expectedWorkspaceVersion: bound?.workspaceVersion,
         };
 
-        const isWrite = isWriteTool(tool);
+        const effectCatalog: ReadonlyMap<string, ToolDefinition> = callOpts?.catalog ?? MYJIRA_TOOL_CATALOG;
+        const isWrite = classifyEffect(tool, effectCatalog) === 'write';
         const timeoutMs = callOpts?.timeoutMs ?? (isWrite ? 30000 : 15000);
 
         const dispatchGuard = this.options.jiraDispatchGuard;

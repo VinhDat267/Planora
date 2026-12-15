@@ -13,6 +13,7 @@ import { MYJIRA_TOOLS } from './myjira.js';
 import { MYSHEETS_TOOLS } from './mysheets.js';
 
 export * from './types.js';
+export * from './schema-value.js';
 export * from './trello.js';
 export * from './slack.js';
 export * from './github.js';

@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { AIPlanner, MockLLMProvider, WorkingMemory, createProviderFromEnv, type ChatMessage, type LLMGeneratePlanInput, type LLMProvider, type ModelCallMetrics, type PlanningPhaseMetrics } from '@wap/planner';
+import { AIPlanner, MockLLMProvider, WorkingMemory, composeCompletionMessages, createProviderFromEnv, type ChatMessage, type LLMGeneratePlanInput, type LLMProvider, type ModelCallMetrics, type PlanningPhaseMetrics } from '@wap/planner';
 import { ALL_TOOLS, GMAIL_SERVICE, GMAIL_TOOLS, MYCALENDAR_SERVICE, MYCALENDAR_TOOLS, MYJIRA_CORE_TOOLS, MYJIRA_SERVICE, SERVICE_REGISTRY, type PlannerResponse, type ServiceDefinition, type ToolDefinition } from '@wap/tool-schemas';
 import { aggregateRuns, percentile, scoreCase, type CaseRun, type GoldenCase, type SearchTrace } from './scorer.js';
 import { buildMemory, fixtureSearch } from './fixtures.js';
@@ -34,8 +34,7 @@ export function evalCatalog(set: EvalSet): EvalCatalog {
 }
 /** Characters of the request messages, composed as OpenAICompatibleProvider sends them. */
 export function promptCharacters(input: LLMGeneratePlanInput): number {
-  const system = `${input.systemPrompt}\n\nWorking Memory Context:\n${JSON.stringify(input.workingMemory, null, 2)}`;
-  return system.length + input.conversationHistory.reduce((sum, message) => sum + message.content.length, 0);
+  return composeCompletionMessages(input).reduce((sum, message) => sum + message.content.length, 0);
 }
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const git = (...args: string[]) => execFileSync('git', args, { encoding: 'utf8' }).trim();

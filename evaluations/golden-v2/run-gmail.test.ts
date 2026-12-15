@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { MockLLMProvider } from '@wap/planner';
+import { MockLLMProvider, OpenAICompatibleProvider, memoryMessage } from '@wap/planner';
 import { ALL_TOOLS, GMAIL_SERVICE, GMAIL_TOOLS, SERVICE_REGISTRY } from '@wap/tool-schemas';
 import { evalCatalog, parseEvalOptions, promptCharacters, runCase, summarizeResponses, type GoldenFile, type ObservedRun } from './run.js';
 import type { GoldenCase } from './scorer.js';
@@ -45,11 +45,22 @@ describe('Gmail and answer evaluation sets', () => {
     expect(row.modelCalls.map(call => call.promptChars)).toEqual(inputs);
     expect(inputs[1]!).toBeGreaterThan(inputs[0]!);
   });
-  it('counts characters exactly as the OpenAI-compatible provider composes its messages', () => {
+  it('counts characters exactly as the OpenAI-compatible provider composes its messages', async () => {
     const input = { systemPrompt: 'Hệ thống', conversationHistory: [{ role: 'user' as const, content: 'Xin chào' }, { role: 'assistant' as const, content: '{}' }],
       toolCatalog: [], workingMemory: { thread: { id: 'gmail-thread-1' } } };
-    const system = `Hệ thống\n\nWorking Memory Context:\n${JSON.stringify(input.workingMemory, null, 2)}`;
-    expect(promptCharacters(input)).toBe(system.length + 'Xin chào'.length + 2);
+    const mem = memoryMessage(input.workingMemory);
+    expect(promptCharacters(input)).toBe('Hệ thống'.length + mem.content.length + 2 + 'Xin chào'.length + 2);
+    let sentMessages: Array<{ role: string; content: string }> = [];
+    const provider = new OpenAICompatibleProvider({
+      baseUrl: 'http://unused.test/v1',
+      model: 'test-model',
+      fetch: (async (_url, init) => {
+        sentMessages = JSON.parse(String(init?.body)).messages;
+        return new Response(JSON.stringify({ model: 'test-model', choices: [{ message: { content: '{}' } }] }));
+      }) as typeof fetch,
+    });
+    await provider.generatePlan(input);
+    expect(promptCharacters(input)).toBe(sentMessages.reduce((sum, m) => sum + m.content.length, 0));
   });
   it('accepts an answer only when the planner is built with read answers on', async () => {
     const question: GoldenCase = { id: 'an_demo', category: 'answer', language: 'vi', services: ['gmail'],

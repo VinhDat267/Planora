@@ -721,7 +721,7 @@ describe('G2 C3 (07): generic literal-array minItems/maxItems validation', () =>
         { grounding },
       );
       expect(nullThreadIds).toMatchObject({ valid: false, layer: 'schema' });
-      if (!nullThreadIds.valid) expect(nullThreadIds.error).toMatch(/missing required argument 'threadIds'/);
+      if (!nullThreadIds.valid) expect(nullThreadIds.error).toMatch(/args\.threadIds must be an array/);
 
       const missingUpdates = validatePlan(
         singleStepPlan('sheets.update_rows', { spreadsheetId: SPREADSHEET_ID, sheet: 'Tasks' }),

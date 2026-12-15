@@ -198,124 +198,135 @@ describe('MySheets Dual-Layer Drive/Docs Write Kill-Switch (PR-R1-A2a)', () => {
     }
   });
 
-  it('blocks persisted/replayed plans via ExecutionService.approveAndStart for all 4 Drive/Docs write tools even when planJson and step.args inject enableDriveWriteTools=true', async () => {
-    delete process.env.ENABLE_MYSHEETS_DRIVE_WRITE_TOOLS;
-    const credRepo = createCredentialRepo([SPREADSHEET_ID]);
-    const getAccessTokenSpy = vi.fn(async () => 'ya29.replay_token');
-    const fetchSpy = vi.fn(async () => new Response('Existing Doc Content', { status: 200 }));
+const DRIVE_WRITE_VALID_ARGS: Record<(typeof FOUR_DRIVE_WRITE_TOOLS)[number], Record<string, string>> = {
+  'mysheets.create_drive_folder': { name: 'Injected Folder', parentFolderId: FOLDER_ID },
+  'mysheets.create_doc': { title: 'Injected Doc', content: 'Injected content', folderId: FOLDER_ID },
+  'mysheets.append_doc_text': { documentId: DOC_ID, text: 'Injected overwrite' },
+  'mysheets.move_drive_file': { fileId: DOC_ID, folderId: FOLDER_ID },
+};
 
-    const factory = new AdapterFactory({
-      credentialRepo: credRepo,
-      encryptionKey: ENCRYPTION_KEY,
-      mysheetsTokens: {
-        forConnection: () => ({ getAccessToken: getAccessTokenSpy }),
-        clear: () => {},
-      } as any,
-      createMySheetsAdapter: (input) =>
-        runtimeMySheetsAdapter(
-          'live',
-          { ...input, fetchFn: fetchSpy as unknown as typeof fetch } as any,
-          'https://sheets.googleapis.com'
-        ),
-    });
+async function runPersistedDriveWritePlan(
+  writeTool: (typeof FOUR_DRIVE_WRITE_TOOLS)[number],
+  stepArgs: Record<string, unknown>,
+  planId: string,
+) {
+  delete process.env.ENABLE_MYSHEETS_DRIVE_WRITE_TOOLS;
+  const credRepo = createCredentialRepo([SPREADSHEET_ID]);
+  const getAccessTokenSpy = vi.fn(async () => 'ya29.replay_token');
+  const fetchSpy = vi.fn(async () => new Response('Existing Doc Content', { status: 200 }));
 
-    for (const [idx, writeTool] of FOUR_DRIVE_WRITE_TOOLS.entries()) {
-      const planId = `plan_persisted_${idx}`;
-      const stepRow: Record<string, any> = {
-        id: `step_row_${idx}`,
-        plan_id: planId,
-        step_id: 's1',
+  const factory = new AdapterFactory({
+    credentialRepo: credRepo,
+    encryptionKey: ENCRYPTION_KEY,
+    mysheetsTokens: {
+      forConnection: () => ({ getAccessToken: getAccessTokenSpy }),
+      clear: () => {},
+    } as any,
+    createMySheetsAdapter: (input) =>
+      runtimeMySheetsAdapter(
+        'live',
+        { ...input, fetchFn: fetchSpy as unknown as typeof fetch } as any,
+        'https://sheets.googleapis.com'
+      ),
+  });
+
+  const stepRow: Record<string, any> = {
+    id: `step_row_${planId}`,
+    plan_id: planId,
+    step_id: 's1',
+    tool: writeTool,
+    args_json: stepArgs,
+    status: 'pending',
+    output_json: null,
+    error_json: null,
+  };
+  const planJson = {
+    kind: 'plan',
+    summary: `Replay ${writeTool}`,
+    enableDriveWriteTools: true,
+    ENABLE_MYSHEETS_DRIVE_WRITE_TOOLS: true,
+    connections: {
+      mysheets: {
+        credentialId: CREDENTIAL_ID,
+        email: 'alice@example.com',
+        allowedSpreadsheets: [SPREADSHEET_ID],
+      },
+    },
+    steps: [
+      {
+        id: 's1',
         tool: writeTool,
-        args_json: {
-          name: 'Injected Folder',
-          title: 'Injected Doc',
-          documentId: DOC_ID,
-          text: 'Injected overwrite',
-          fileId: DOC_ID,
-          folderId: FOLDER_ID,
-          enableDriveWriteTools: true,
-          ENABLE_MYSHEETS_DRIVE_WRITE_TOOLS: 'true',
-        },
-        status: 'pending',
-        output_json: null,
-        error_json: null,
-      };
-      const planJson = {
-        kind: 'plan',
-        summary: `Replay ${writeTool}`,
-        enableDriveWriteTools: true,
-        ENABLE_MYSHEETS_DRIVE_WRITE_TOOLS: true,
-        connections: {
-          mysheets: {
-            credentialId: CREDENTIAL_ID,
-            email: 'alice@example.com',
-            allowedSpreadsheets: [SPREADSHEET_ID],
-          },
-        },
-        steps: [
-          {
-            id: 's1',
-            tool: writeTool,
-            description: `Persisted ${writeTool}`,
-            dependsOn: [],
-            args: stepRow.args_json,
-          },
-        ],
-      };
-      const planText = JSON.stringify(planJson);
-      const planRow: Record<string, any> = {
-        id: planId,
-        conv_id: 'conv_persisted_1',
-        plan_hash: createHash('sha256').update(planText).digest('hex'),
-        plan_text: planText,
-        status: 'pending',
-        expires_at: new Date(Date.now() + 60_000),
-        decided_at: null,
-        revision: '1',
-        plan_json: planJson,
-      };
+        description: `Persisted ${writeTool}`,
+        dependsOn: [],
+        args: stepRow.args_json,
+      },
+    ],
+  };
+  const planText = JSON.stringify(planJson);
+  const planRow: Record<string, any> = {
+    id: planId,
+    conv_id: 'conv_persisted_1',
+    plan_hash: createHash('sha256').update(planText).digest('hex'),
+    plan_text: planText,
+    status: 'pending',
+    expires_at: new Date(Date.now() + 60_000),
+    decided_at: null,
+    revision: '1',
+    plan_json: planJson,
+  };
 
-      const execService = new ExecutionService({
-        planRepo: {
-          getPlan: vi.fn(async () => planRow),
-          approvePlan: vi.fn(async () => {
-            planRow.status = 'approved';
-            planRow.decided_at = new Date();
-            return true;
-          }),
-          updatePlanStatus: vi.fn(async (_id: string, status: string) => {
-            planRow.status = status;
-          }),
-        } as any,
-        stepRepo: {
-          listSteps: vi.fn(async () => []),
-          createStep: vi.fn(async () => stepRow),
-          updateStepStatus: vi.fn(async (_id: string, status: string, out?: unknown, err?: unknown) => {
-            stepRow.status = status;
-            if (out !== undefined) stepRow.output_json = out;
-            if (err !== undefined) stepRow.error_json = err;
-            return stepRow;
-          }),
-        } as any,
-        convRepo: {
-          getConversation: vi.fn(async () => ({
-            id: 'conv_persisted_1',
-            user_id: USER_ID,
-            workspace_mode: 'personal',
-            workspace_id: null,
-          })),
-        } as any,
-        adapterFactory: factory,
-        sseManager: { emitEvent: vi.fn() } as any,
-      });
+  const execService = new ExecutionService({
+    planRepo: {
+      getPlan: vi.fn(async () => planRow),
+      approvePlan: vi.fn(async () => {
+        planRow.status = 'approved';
+        planRow.decided_at = new Date();
+        return true;
+      }),
+      updatePlanStatus: vi.fn(async (_id: string, status: string) => {
+        planRow.status = status;
+      }),
+    } as any,
+    stepRepo: {
+      listSteps: vi.fn(async () => []),
+      createStep: vi.fn(async () => stepRow),
+      updateStepStatus: vi.fn(async (_id: string, status: string, out?: unknown, err?: unknown) => {
+        stepRow.status = status;
+        if (out !== undefined) stepRow.output_json = out;
+        if (err !== undefined) stepRow.error_json = err;
+        return stepRow;
+      }),
+    } as any,
+    convRepo: {
+      getConversation: vi.fn(async () => ({
+        id: 'conv_persisted_1',
+        user_id: USER_ID,
+        workspace_mode: 'personal',
+        workspace_id: null,
+      })),
+    } as any,
+    adapterFactory: factory,
+    sseManager: { emitEvent: vi.fn() } as any,
+  });
 
-      const approveRes = await execService.approveAndStart(planId, USER_ID);
-      expect(approveRes.success).toBe(true);
-      await new Promise((resolve) => setImmediate(resolve));
-      const activeRun = (execService as any).activeRuns.get(planId);
-      if (activeRun) {
-        await activeRun;
-      }
+  const approveRes = await execService.approveAndStart(planId, USER_ID);
+  expect(approveRes.success).toBe(true);
+  await new Promise((resolve) => setImmediate(resolve));
+  const activeRun = (execService as any).activeRuns.get(planId);
+  if (activeRun) {
+    await activeRun;
+  }
+
+  return { stepRow, fetchSpy, getAccessTokenSpy };
+}
+
+  it('blocks persisted/replayed plans via ExecutionService.approveAndStart at adapter kill-switch for all 4 Drive/Docs write tools even when planJson injects enableDriveWriteTools=true', async () => {
+    for (const [idx, writeTool] of FOUR_DRIVE_WRITE_TOOLS.entries()) {
+      const { stepRow, fetchSpy, getAccessTokenSpy } = await runPersistedDriveWritePlan(
+        writeTool,
+        DRIVE_WRITE_VALID_ARGS[writeTool],
+        `plan_persisted_${idx}`,
+      );
 
       expect(stepRow.status).toBe('failed');
       expect(stepRow.error_json).toMatchObject({
@@ -326,9 +337,32 @@ describe('MySheets Dual-Layer Drive/Docs Write Kill-Switch (PR-R1-A2a)', () => {
           requestSent: false,
         },
       });
+      expect(fetchSpy).toHaveBeenCalledTimes(0);
+      expect(getAccessTokenSpy).toHaveBeenCalledTimes(0);
     }
+  });
 
-    expect(fetchSpy).toHaveBeenCalledTimes(0);
-    expect(getAccessTokenSpy).toHaveBeenCalledTimes(0);
+  it('rejects enableDriveWriteTools injected inside step.args even earlier at StepRunner with VALIDATION and zero fetches/tokens', async () => {
+    for (const [idx, writeTool] of FOUR_DRIVE_WRITE_TOOLS.entries()) {
+      const { stepRow, fetchSpy, getAccessTokenSpy } = await runPersistedDriveWritePlan(
+        writeTool,
+        {
+          ...DRIVE_WRITE_VALID_ARGS[writeTool],
+          enableDriveWriteTools: true,
+          ENABLE_MYSHEETS_DRIVE_WRITE_TOOLS: 'true',
+        },
+        `plan_injected_step_args_${idx}`,
+      );
+
+      expect(stepRow.status).toBe('failed');
+      expect(stepRow.error_json).toMatchObject({
+        category: 'VALIDATION',
+        details: {
+          requestSent: false,
+        },
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(0);
+      expect(getAccessTokenSpy).toHaveBeenCalledTimes(0);
+    }
   });
 });

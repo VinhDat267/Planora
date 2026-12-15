@@ -1,8 +1,7 @@
-import type { PlanStep, ToolDefinition } from '@wap/tool-schemas';
-import { ALL_TOOLS, GITHUB_OAUTH_TOOLS, TRELLO_OAUTH_TOOLS, TELEGRAM_OAUTH_TOOLS, NOTION_OAUTH_TOOLS, SLACK_EXTENDED_TOOLS, SHEETS_EXTENDED_TOOLS, GMAIL_TOOLS, MYCALENDAR_TOOLS, MYSHEETS_TOOLS, MYJIRA_TOOLS, SLACK_PROPOSAL_WORKFLOW_TOOLS } from '@wap/tool-schemas';
+import type { JSONSchema, PlanStep, ToolDefinition } from '@wap/tool-schemas';
+import { ALL_TOOLS, GITHUB_OAUTH_TOOLS, TRELLO_OAUTH_TOOLS, TELEGRAM_OAUTH_TOOLS, NOTION_OAUTH_TOOLS, SLACK_EXTENDED_TOOLS, SHEETS_EXTENDED_TOOLS, GMAIL_TOOLS, MYCALENDAR_TOOLS, MYSHEETS_TOOLS, MYJIRA_TOOLS, MYSLACK_DECLARED_TOOLS, SLACK_PROPOSAL_WORKFLOW_TOOLS, isPlainObject, isSlackReadTool, validateSchemaValue } from '@wap/tool-schemas';
 import { coerceStringParams, resolveArgs } from './resolver.js';
 import { executeSlackRead } from './slack/read-guard.js';
-import { isSlackReadTool } from '@wap/tool-schemas';
 import type {
   StepOutputs,
   StepRunnerOptions,
@@ -13,17 +12,29 @@ import type {
 
 // Personal tools (Gmail, MyCalendar, MySheets, MyJira) are opt-in and outside ALL_TOOLS, but their writes must never fall to the name heuristic
 // (e.g. reply/forward/trash would read as reads: shorter timeout and no UNKNOWN, so a mail could be resent).
-const catalog = new Map<string, ToolDefinition>(
+const staticCatalog = new Map<string, ToolDefinition>(
   [...ALL_TOOLS, ...GITHUB_OAUTH_TOOLS, ...TRELLO_OAUTH_TOOLS, ...TELEGRAM_OAUTH_TOOLS, ...NOTION_OAUTH_TOOLS, ...SLACK_EXTENDED_TOOLS, ...SHEETS_EXTENDED_TOOLS, ...GMAIL_TOOLS, ...MYCALENDAR_TOOLS, ...MYSHEETS_TOOLS, ...MYJIRA_TOOLS].map((t) => [t.name, t])
 );
 
-export function isWriteTool(toolName: string): boolean {
-  if (toolName.startsWith('myslack.')) return !isSlackReadTool(toolName);
-  const def = catalog.get(toolName);
-  if (def) {
-    return def.sideEffect === 'write';
+export function classifyEffect(
+  tool: string,
+  catalog: ReadonlyMap<string, ToolDefinition>,
+): ToolDefinition['sideEffect'] {
+  if (tool.startsWith('myslack.')) {
+    return isSlackReadTool(tool) ? 'read' : 'write';
   }
-  return /(create|update|add|send|delete|post|put|patch|schedule|append|move)/i.test(toolName);
+  const def = catalog.get(tool);
+  if (def && (def.sideEffect === 'read' || def.sideEffect === 'write')) {
+    return def.sideEffect;
+  }
+  throw preDispatchValidationError(`Tool '${tool}' is missing a registered sideEffect policy`);
+}
+
+export function isWriteTool(
+  toolName: string,
+  catalog: ReadonlyMap<string, ToolDefinition> = staticCatalog,
+): boolean {
+  return classifyEffect(toolName, catalog) === 'write';
 }
 
 function combineSignals(s1: AbortSignal, s2?: AbortSignal): AbortSignal {
@@ -50,26 +61,98 @@ function classifyErrorCategory(err: any, timeoutAborted: boolean): ErrorCategory
   if (timeoutAborted || err?.name === 'TimeoutError' || /timeout/i.test(err?.message || '')) {
     return 'NETWORK';
   }
-  if (err?.status >= 500) {
+  const statusCode = err?.status ?? err?.statusCode;
+  if (statusCode >= 500) {
     return 'SERVER_ERROR';
   }
-  if (err?.status === 401 || err?.status === 403) {
+  if (statusCode === 401 || statusCode === 403) {
     return 'AUTH_ERROR';
   }
-  if (err?.status === 404) {
+  if (statusCode === 404) {
     return 'NOT_FOUND';
   }
-  if (err?.status === 429) {
+  if (statusCode === 429) {
     return 'RATE_LIMIT';
   }
   return 'NETWORK';
 }
 
+function preDispatchValidationError(message: string): Error {
+  return Object.assign(new Error(message), {
+    category: 'VALIDATION' as ErrorCategory,
+    details: { requestSent: false },
+  });
+}
+
+function throwIfAbortedPreDispatch(signal: AbortSignal): void {
+  if (!signal.aborted) return;
+  throw Object.assign(new Error('Execution aborted before dispatch'), {
+    category: 'NETWORK' as ErrorCategory,
+    details: { requestSent: false },
+  });
+}
+
+// Server-attached snapshot field sealed into plan_hash after planning; not part of model-facing inputSchema.
+const GMAIL_SOURCE_BOUND_TOOLS = new Set([
+  'gmail.forward',
+  'gmail.update_draft',
+  'gmail.send_draft',
+]);
+
+function stripBindingFromSchema(schema: JSONSchema): JSONSchema {
+  const properties = isPlainObject(schema.properties)
+    ? Object.fromEntries(Object.entries(schema.properties).filter(([k]) => k !== 'binding'))
+    : undefined;
+  const required = Array.isArray(schema.required)
+    ? schema.required.filter((r: string) => r !== 'binding')
+    : undefined;
+  return {
+    ...schema,
+    ...(properties !== undefined ? { properties } : {}),
+    ...(required !== undefined ? { required } : {}),
+  };
+}
+
+function validateResolvedArgs(
+  toolName: string,
+  resolvedArgs: Record<string, any>,
+  schema: JSONSchema | undefined,
+): void {
+  if (!schema) {
+    const fallbackErr = validateSchemaValue(resolvedArgs, {}, 'args', 'resolved');
+    if (fallbackErr) throw preDispatchValidationError(fallbackErr);
+    return;
+  }
+
+  let argsToValidate = resolvedArgs;
+  if (GMAIL_SOURCE_BOUND_TOOLS.has(toolName) && Object.hasOwn(resolvedArgs, 'approvedSource')) {
+    const { approvedSource, ...rest } = resolvedArgs;
+    const sourceErr = validateSchemaValue(approvedSource, {}, 'args.approvedSource', 'resolved');
+    if (sourceErr) throw preDispatchValidationError(sourceErr);
+    argsToValidate = rest;
+  }
+
+  const schemaErr = validateSchemaValue(argsToValidate, schema, 'args', 'resolved');
+  if (schemaErr) {
+    throw preDispatchValidationError(schemaErr);
+  }
+}
+
 export class StepRunner {
   private options: StepRunnerOptions;
+  private readonly catalog: ReadonlyMap<string, ToolDefinition>;
 
   constructor(options: StepRunnerOptions) {
     this.options = options;
+    if (options.catalog) {
+      const merged = new Map<string, ToolDefinition>(staticCatalog);
+      for (const [name, def] of options.catalog) {
+        merged.set(name, def);
+      }
+      this.catalog = merged;
+    } else {
+      this.catalog = staticCatalog;
+    }
   }
 
   async executeStep(
@@ -78,16 +161,29 @@ export class StepRunner {
     options?: ExecuteStepOptions
   ): Promise<StepExecutionResult> {
     const startTime = Date.now();
-    const isWrite = isWriteTool(step.tool);
-    const defaultTimeoutMs = isWrite ? 30000 : 15000;
-    const timeoutMs = options?.timeoutMs ?? defaultTimeoutMs;
-
-    const timeoutSignal = AbortSignal.timeout(timeoutMs);
-    const combinedSignal = combineSignals(timeoutSignal, options?.signal);
+    let isWrite = false;
+    let timeoutSignal: AbortSignal | undefined;
 
     try {
+      isWrite = classifyEffect(step.tool, this.catalog) === 'write';
+      const defaultTimeoutMs = isWrite ? 30000 : 15000;
+      const timeoutMs = options?.timeoutMs ?? defaultTimeoutMs;
+
+      timeoutSignal = AbortSignal.timeout(timeoutMs);
+      const combinedSignal = combineSignals(timeoutSignal, options?.signal);
+
       if(step.tool==='myslack.chat_postMessage'&&this.options.slackWrite){
-        const resolvedStep={...structuredClone(step),args:resolveArgs(step.args||{},stepOutputs)};
+        const rawArgs = step.args || {};
+        const postTool = MYSLACK_DECLARED_TOOLS.find((t) => t.name === 'myslack.chat_postMessage');
+        const paramsSchema = postTool ? stripBindingFromSchema(postTool.inputSchema) : undefined;
+        const resolvedArgs = coerceStringParams(
+          rawArgs,
+          resolveArgs(rawArgs, stepOutputs),
+          paramsSchema as { properties?: Record<string, any> } | undefined,
+        );
+        validateResolvedArgs(step.tool, resolvedArgs, paramsSchema);
+        throwIfAbortedPreDispatch(combinedSignal);
+        const resolvedStep={...structuredClone(step),args:resolvedArgs};
         const output=await this.options.slackWrite(resolvedStep,combinedSignal);
         return {stepId:step.id,status:'success',output,error:null,durationMs:Date.now()-startTime};
       }
@@ -95,12 +191,14 @@ export class StepRunner {
         const output = await executeSlackRead({step,outputs:stepOutputs,snapshot:this.options.slackSnapshot,guard:this.options.slackDispatchGuard,getAdapter:this.options.getAdapter,signal:combinedSignal});
         return {stepId:step.id,status:'success',output,error:null,durationMs:Date.now()-startTime};
       }
-      // 1. Resolve arguments ($ref, $template)
+      // 1. Resolve arguments ($ref, $template) and coerce string/number types, then validate against inputSchema
+      const toolSchema = this.catalog.get(step.tool)?.inputSchema;
       const resolvedArgs = coerceStringParams(
         step.args || {},
         resolveArgs(step.args || {}, stepOutputs),
-        catalog.get(step.tool)?.inputSchema as { properties?: Record<string, any> } | undefined,
+        toolSchema as { properties?: Record<string, any> } | undefined,
       );
+      validateResolvedArgs(step.tool, resolvedArgs, toolSchema);
 
       const isMyJiraCreate = step.tool === 'myjira.create_issue';
       const reuseSource = step.reuseExistingIssueFrom;
@@ -143,6 +241,7 @@ export class StepRunner {
       }
 
       // 2. Extract service name (e.g. 'trello' from 'trello.create_card')
+      throwIfAbortedPreDispatch(combinedSignal);
       const dotIndex = step.tool.indexOf('.');
       const serviceName = dotIndex === -1 ? step.tool : step.tool.slice(0, dotIndex);
       const adapter = await Promise.resolve()
@@ -168,9 +267,11 @@ export class StepRunner {
         });
 
       // 3. Execute adapter tool with combined signal
+      throwIfAbortedPreDispatch(combinedSignal);
       const output = await adapter.execute(step.tool, resolvedArgs, {
         signal: combinedSignal,
         stepId: step.id,
+        catalog: this.catalog,
         boardId: (step as any).boardId,
         ...((step as any).chatId ? { chatId: (step as any).chatId } : {}),
         ...((step as any).repo ? { repo: (step as any).repo } : {}),
@@ -186,7 +287,7 @@ export class StepRunner {
       };
     } catch (err: any) {
       const durationMs = Date.now() - startTime;
-      const category = classifyErrorCategory(err, timeoutSignal.aborted);
+      const category = classifyErrorCategory(err, Boolean(timeoutSignal?.aborted));
 
       // Write safety: Network/Server failures or partial compound writes on write tools result in 'unknown' status
       const status =

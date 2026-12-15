@@ -1,18 +1,45 @@
+import { isPlainObject, isUnsafeObjectKey, validateReferenceExpression } from '@wap/tool-schemas';
 import type { StepOutputs } from './types.js';
 
 function preDispatchRefError(message: string): Error {
   const err: any = new Error(message);
+  err.category = 'VALIDATION';
   err.details = { requestSent: false };
   return err;
+}
+
+function assertSafeObjectKeys(value: unknown, path: string): void {
+  if (value === null || typeof value !== 'object') return;
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => assertSafeObjectKeys(item, `${path}[${index}]`));
+    return;
+  }
+  if (!isPlainObject(value)) {
+    throw preDispatchRefError(`${path} must be a plain object`);
+  }
+  for (const ownKey of Object.getOwnPropertyNames(value)) {
+    if (isUnsafeObjectKey(ownKey)) {
+      throw preDispatchRefError(`${path} contains unsafe key '${ownKey}'`);
+    }
+  }
+  for (const [key, child] of Object.entries(value)) {
+    assertSafeObjectKeys(child, `${path}.${key}`);
+  }
 }
 
 /**
  * Resolve a reference expression like 'step_1.output.id' against stepOutputs map.
  */
 export function resolveRef(ref: string, stepOutputs: StepOutputs): any {
-  const dotIndex = ref.indexOf('.');
-  const stepId = dotIndex === -1 ? ref : ref.slice(0, dotIndex);
-  const path = dotIndex === -1 ? '' : ref.slice(dotIndex + 1);
+  const refError = validateReferenceExpression(ref);
+  if (refError) {
+    throw preDispatchRefError(refError);
+  }
+
+  const trimmed = ref.trim();
+  const dotIndex = trimmed.indexOf('.');
+  const stepId = dotIndex === -1 ? trimmed : trimmed.slice(0, dotIndex);
+  const path = dotIndex === -1 ? '' : trimmed.slice(dotIndex + 1);
 
   if (!stepOutputs.has(stepId)) {
     throw preDispatchRefError(`Referenced step '${stepId}' output not found`);
@@ -21,23 +48,28 @@ export function resolveRef(ref: string, stepOutputs: StepOutputs): any {
   const stepData = stepOutputs.get(stepId);
 
   if (!path) {
+    assertSafeObjectKeys(stepData, stepId);
     return stepData;
   }
 
-  // Handle both wrapped { output: ... } and direct step output objects
+  // Handle both wrapped { output: ... } and direct step output objects using own properties only.
   let current: any =
-    stepData !== null && typeof stepData === 'object' && 'output' in stepData
+    stepData !== null && typeof stepData === 'object' && Object.hasOwn(stepData, 'output')
       ? stepData
       : { output: stepData };
 
   const normalizedPath = path.replace(/\[(\d+)\]/g, '.$1');
   const parts = normalizedPath.split('.');
   for (const part of parts) {
+    if (isUnsafeObjectKey(part)) {
+      throw preDispatchRefError(`Reference '${trimmed}' uses forbidden key '${part}'`);
+    }
     if (
       current === null ||
       current === undefined ||
       typeof current !== 'object' ||
-      !(part in current) ||
+      (Array.isArray(current) && !/^\d+$/.test(part)) ||
+      !Object.hasOwn(current, part) ||
       current[part] === undefined
     ) {
       throw preDispatchRefError(`Property '${path}' not found on step '${stepId}'`);
@@ -45,19 +77,20 @@ export function resolveRef(ref: string, stepOutputs: StepOutputs): any {
     current = current[part];
   }
 
+  assertSafeObjectKeys(current, `${stepId}.${path}`);
   return current;
 }
 
 const LABEL_FIELDS = ['title', 'name', 'summary', 'subject', 'text'] as const;
 
 function readableLine(item: Record<string, any>): string | null {
-  const label = LABEL_FIELDS.map((field) => item[field]).find(
+  const label = LABEL_FIELDS.map((field) => (Object.hasOwn(item, field) ? item[field] : undefined)).find(
     (value) => typeof value === 'string' && value.trim(),
   ) as string | undefined;
-  const key = typeof item.key === 'string' && item.key.trim() ? item.key.trim() : undefined;
+  const key = Object.hasOwn(item, 'key') && typeof item.key === 'string' && item.key.trim() ? item.key.trim() : undefined;
   if (!label && !key) return null;
-  const status = typeof item.status === 'string' && item.status.trim() ? ` (${item.status.trim()})` : '';
-  const url = typeof item.url === 'string' && item.url.trim() ? ` – ${item.url.trim()}` : '';
+  const status = Object.hasOwn(item, 'status') && typeof item.status === 'string' && item.status.trim() ? ` (${item.status.trim()})` : '';
+  const url = Object.hasOwn(item, 'url') && typeof item.url === 'string' && item.url.trim() ? ` – ${item.url.trim()}` : '';
   const head = key && label ? `[${key}] ${label.trim()}` : (label ?? key)!.trim();
   return `${head}${status}${url}`;
 }
@@ -95,8 +128,13 @@ export function coerceStringParams(
   if (!properties) return resolvedArgs;
   let result = resolvedArgs;
   for (const [key, raw] of Object.entries(rawArgs ?? {})) {
-    const value = resolvedArgs[key];
-    const isRef = raw !== null && typeof raw === 'object' && !Array.isArray(raw) && typeof raw.$ref === 'string';
+    if (isUnsafeObjectKey(key) || !Object.hasOwn(properties, key)) continue;
+    const value = Object.hasOwn(resolvedArgs, key) ? resolvedArgs[key] : undefined;
+    const isRef =
+      isPlainObject(raw) &&
+      Object.hasOwn(raw, '$ref') &&
+      typeof raw.$ref === 'string' &&
+      Object.keys(raw).length === 1;
     const propSchema = properties[key];
     if (!isRef || !propSchema) continue;
     const types: string[] = Array.isArray(propSchema.type)
@@ -134,7 +172,10 @@ export function coerceStringParams(
  * Resolve string interpolation expressions like 'Task: ${step_1.output.id}'
  */
 export function resolveTemplate(template: string, stepOutputs: StepOutputs): string {
-  return template.replace(/\$\{([^}]+)\}/g, (_match, expr: string) => {
+  if (template.replace(/\$\{[^}]*\}/g, '').includes('${')) {
+    throw preDispatchRefError('Template contains unclosed interpolation');
+  }
+  return template.replace(/\$\{([^}]*)\}/g, (_match, expr: string) => {
     const trimmed = expr.trim();
     return formatTemplateValue(resolveRef(trimmed, stepOutputs));
   });
@@ -152,20 +193,41 @@ export function resolveValue(value: any, stepOutputs: StepOutputs): any {
     return value.map((item) => resolveValue(item, stepOutputs));
   }
 
-  // Check for $ref
-  if ('$ref' in value && typeof value.$ref === 'string') {
-    return resolveRef(value.$ref, stepOutputs);
+  if (!isPlainObject(value)) {
+    throw preDispatchRefError('Step argument object must be a plain object');
   }
 
-  // Check for $template
-  if ('$template' in value && typeof value.$template === 'string') {
-    return resolveTemplate(value.$template, stepOutputs);
+  for (const ownKey of Object.getOwnPropertyNames(value)) {
+    if (isUnsafeObjectKey(ownKey)) {
+      throw preDispatchRefError(`Step arguments contain unsafe key '${ownKey}'`);
+    }
   }
 
-  // Normal object: resolve all properties recursively
+  if (Object.hasOwn(value, '$ref') || Object.hasOwn(value, '$template')) {
+    const key = Object.hasOwn(value, '$ref') ? '$ref' : '$template';
+    const rawExpr = value[key];
+    if (
+      Object.keys(value).length !== 1 ||
+      Object.getOwnPropertyNames(value).length !== 1 ||
+      typeof rawExpr !== 'string' ||
+      !rawExpr.trim()
+    ) {
+      throw preDispatchRefError(`Malformed ${key} placeholder object`);
+    }
+    return key === '$ref'
+      ? resolveRef(rawExpr, stepOutputs)
+      : resolveTemplate(rawExpr, stepOutputs);
+  }
+
+  // Normal object: resolve all properties safely without prototype mutation
   const result: Record<string, any> = {};
   for (const [key, val] of Object.entries(value)) {
-    result[key] = resolveValue(val, stepOutputs);
+    Object.defineProperty(result, key, {
+      value: resolveValue(val, stepOutputs),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return result;
 }
@@ -177,5 +239,8 @@ export function resolveArgs(
   rawArgs: Record<string, any>,
   stepOutputs: StepOutputs
 ): Record<string, any> {
+  if (!isPlainObject(rawArgs)) {
+    throw preDispatchRefError('Step arguments must be a plain object');
+  }
   return resolveValue(rawArgs, stepOutputs) as Record<string, any>;
 }

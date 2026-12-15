@@ -700,13 +700,14 @@ describe('Jira Execution & Receipt Integration (JIRA-08 Task 4)', () => {
       status = executionService.getExecutionStatus(plan.id);
     }
 
-    expect(['partial', 'reconciliation_required']).toContain(status?.status);
+    expect(status?.status).toBe('reconciliation_required');
     const stepRows = await stepRepo.listSteps(plan.id);
     expect(stepRows[0]?.status).toBe('unknown');
 
     await expect(
       executionService.stop(plan.id, f.userId)
-    ).resolves.toMatchObject({ status: 'reconciliation_required', pausedStepId: 'write_fail' });
+    ).resolves.toMatchObject({ status: 'stopped' });
+    expect((await stepRepo.listSteps(plan.id))[0]?.status).toBe('unknown');
   });
 
   it('rejects legacy jira adapter fallback unconditionally across personal, legacy, and bound contexts', async () => {

@@ -70,7 +70,7 @@ describe('execution ownership', () => {
   });
 
   it('persists reconciliation_required when stop aborts an uncertain external write', async () => {
-    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: {}, dependsOn: [] }] };
+    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: { listId: 'list_1', title: 'Write' }, dependsOn: [] }] };
     let status = 'pending';
     let started!: () => void;
     const entered = new Promise<void>((resolve) => { started = resolve; });
@@ -106,7 +106,7 @@ describe('execution ownership', () => {
   });
 
   it('cancels a queued execution before its controller exists and prevents the write', async () => {
-    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: {}, dependsOn: [] }] };
+    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: { listId: 'list_1', title: 'Write' }, dependsOn: [] }] };
     let status = 'pending';
     let entered!: () => void;
     let release!: () => void;
@@ -135,7 +135,7 @@ describe('execution ownership', () => {
   });
 
   it('waits for an in-flight retry before settling a stop request', async () => {
-    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: {}, dependsOn: [] }] };
+    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: { listId: 'list_1', title: 'Write' }, dependsOn: [] }] };
     let status = 'pending';
     let calls = 0;
     let entered!: () => void;
@@ -169,7 +169,7 @@ describe('execution ownership', () => {
   });
 
   it('waits for the prior plan status write before retrying a failed step', async () => {
-    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: {}, dependsOn: [] }] };
+    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: { listId: 'list_1', title: 'Write' }, dependsOn: [] }] };
     let status = 'pending';
     let entered!: () => void;
     let release!: () => void;
@@ -209,8 +209,9 @@ describe('execution ownership', () => {
   });
 
   it('does not conceal a previously unknown write outcome when stopping a paused plan', async () => {
-    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: {}, dependsOn: [] }] };
+    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: { listId: 'list_1', title: 'Write' }, dependsOn: [] }] };
     let status = 'pending';
+    const stepUpdates: Array<{ id: string; status: string }> = [];
     const service = new ExecutionService({
       planRepo: {
         getPlan: async () => ({ id: 'p', conv_id: 'c', status, plan_json: plan, plan_hash: createHash('sha256').update(JSON.stringify(plan)).digest('hex') }),
@@ -218,13 +219,21 @@ describe('execution ownership', () => {
         updatePlanStatus: async (_id: string, next: string) => { status = next; },
       } as any,
       convRepo: { getConversation: async () => ({ id: 'c', user_id: 'user-a' }) },
-      stepRepo: { createStep: async () => ({ id: 'db-s1' }), updateStepStatus: async () => ({}) } as any,
+      stepRepo: {
+        createStep: async () => ({ id: 'db-s1' }),
+        updateStepStatus: async (id: string, stepStatus: string) => { stepUpdates.push({ id, status: stepStatus }); return {}; },
+      } as any,
       adapterFactory: { getAdapterForService: async () => ({ execute: async () => { throw new Error('network lost after possible write'); } }) },
     });
     expect((await service.approveAndStart('p', 'user-a')).status).toBe(200);
-    await vi.waitFor(() => expect(service.getExecutionStatus('p')?.status).toBe('partial'));
-    expect((await service.stop('p', 'user-a')).status).toBe('reconciliation_required');
+    await vi.waitFor(() => expect(service.getExecutionStatus('p')?.status).toBe('reconciliation_required'));
     expect(status).toBe('reconciliation_required');
+    expect(stepUpdates.at(-1)).toEqual({ id: 'db-s1', status: 'unknown' });
+    const updatesBeforeStop = stepUpdates.length;
+    expect((await service.stop('p', 'user-a')).status).toBe('stopped');
+    expect(status).toBe('stopped');
+    expect(stepUpdates).toHaveLength(updatesBeforeStop);
+    await expect(service.retryStep('p', 's1', 'user-a')).rejects.toMatchObject({ status: 409 });
   });
   it('prevents a different user from rejecting or inspecting a plan', async () => {
     const rejectPlan = vi.fn().mockResolvedValue(true);
@@ -265,8 +274,8 @@ describe('execution ownership', () => {
 
   it('stops later writes and reports failed status when step persistence fails', async () => {
     const plan = { steps: [
-      { id: 's1', tool: 'trello.create_card', description: 'First', args: {}, dependsOn: [] },
-      { id: 's2', tool: 'slack.send_message', description: 'Second', args: {}, dependsOn: ['s1'] },
+      { id: 's1', tool: 'trello.create_card', description: 'First', args: { listId: 'list_1', title: 'First' }, dependsOn: [] },
+      { id: 's2', tool: 'slack.send_message', description: 'Second', args: { channel: 'C123', text: 'Second' }, dependsOn: ['s1'] },
     ] };
     const adapterCalls = vi.fn().mockResolvedValue({ id: 'created' });
     let resolveFinal!: (value: any) => void;
@@ -295,7 +304,7 @@ describe('execution ownership', () => {
   });
 
   it('marks a retry failed if its durable step update fails', async () => {
-    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: {}, dependsOn: [] }] };
+    const plan = { steps: [{ id: 's1', tool: 'trello.create_card', description: 'Write', args: { listId: 'list_1', title: 'Write' }, dependsOn: [] }] };
     const events: any[] = [];
     let calls = 0;
     const updatePlanStatus = vi.fn().mockResolvedValue(undefined);
