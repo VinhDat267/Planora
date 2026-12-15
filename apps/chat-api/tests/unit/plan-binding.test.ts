@@ -623,4 +623,48 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
       createHash('sha256').update(JSON.stringify(savedLegacy.planJson)).digest('hex'),
     );
   });
+
+  it('leaves legacy_bridge steps unbound in mixed plans by default while still binding non-legacy/external steps', async () => {
+    const runtime = await buildTestRegistry({
+      includeLegacyBridge: true,
+      includeConnectorB: true,
+      includeConnectorA: false,
+      includeUnusedConnector: false,
+    }).resolve(runtimeCtx);
+
+    const mixedPlan: PlanResponse = {
+      kind: 'plan',
+      thinking: 'Mixed legacy_bridge + external',
+      summary: 'Read legacy boards then refund',
+      warnings: [],
+      steps: [
+        {
+          id: 's_leg',
+          tool: 'legacy.list_boards',
+          description: 'Legacy bridge read',
+          args: {},
+          dependsOn: [],
+        },
+        {
+          id: 's_ext',
+          tool: 'ext.billing.refund',
+          description: 'External refund',
+          args: { invoiceId: 'inv_1', amount: 10 },
+          dependsOn: ['s_leg'],
+        },
+      ],
+    };
+
+    const boundDefault = bindPlanToRuntime(mixedPlan, runtime);
+    expect(Object.keys(boundDefault.connections?.stepPolicies ?? {})).toEqual(['s_ext']);
+    expect(Object.keys(boundDefault.connections?.bindings ?? {})).toEqual([KEY_B]);
+    expect(revalidatePlanBindings(boundDefault, runtime)).toEqual({ valid: true });
+
+    const boundAll = bindPlanToRuntime(mixedPlan, runtime, { bindAllPluginSteps: true });
+    expect(Object.keys(boundAll.connections?.stepPolicies ?? {}).sort()).toEqual(['s_ext', 's_leg']);
+    expect(Object.keys(boundAll.connections?.bindings ?? {}).sort()).toEqual([
+      KEY_B,
+      'native:legacy-boards',
+    ]);
+  });
 });

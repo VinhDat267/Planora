@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { PinnedStepPolicy, PlanStep, ToolDefinition } from '@wap/tool-schemas';
+import { MYSLACK_CORE_READ_TOOLS, type PinnedStepPolicy, type PlanStep, type ToolDefinition } from '@wap/tool-schemas';
 import { ExecutionController, StepRunner } from '../src/index.js';
 
 const UUID_A = '11111111-1111-4111-8111-111111111111';
@@ -479,5 +479,46 @@ describe('Task 1C: StepRunner bound dispatch & pinned stepPolicies', () => {
       'legacy:trello:trello.search_boards',
       `bound:${KEY_B}:ext.billing.refund`,
     ]);
+  });
+
+  it('never bypasses executeSlackRead for myslack.* read steps even when stepPolicies and getBoundAdapter are present without slackSnapshot', async () => {
+    const myslackHistoryTool = MYSLACK_CORE_READ_TOOLS.find(
+      (t) => t.name === 'myslack.conversations_history',
+    )!;
+    const boundExecuteSpy = vi.fn(async () => ({ messages: [] }));
+    const legacyExecuteSpy = vi.fn(async () => ({ messages: [] }));
+
+    const runner = new StepRunner({
+      catalog: new Map([[myslackHistoryTool.name, myslackHistoryTool as unknown as ToolDefinition]]),
+      stepPolicies: {
+        s_slack_read: {
+          toolName: 'myslack.conversations_history',
+          sideEffect: 'read',
+          requiresApproval: false,
+          riskLevel: 'low',
+          pluginId: 'myslack',
+          bindingKey: 'native:myslack',
+        },
+      },
+      getBoundAdapter: async () => ({ execute: boundExecuteSpy }),
+      getAdapter: async () => ({ execute: legacyExecuteSpy }),
+    });
+
+    const res = await runner.executeStep(
+      {
+        id: 's_slack_read',
+        tool: 'myslack.conversations_history',
+        description: 'Read Slack history without slackSnapshot',
+        args: { binding: { atiUserId: 'u1' }, channel: 'C123' },
+        dependsOn: [],
+      },
+      new Map(),
+    );
+
+    expect(res.status).toBe('failed');
+    expect(res.error?.category).toBe('AUTH_ERROR');
+    expect(res.error?.details?.requestSent).toBe(false);
+    expect(boundExecuteSpy).not.toHaveBeenCalled();
+    expect(legacyExecuteSpy).not.toHaveBeenCalled();
   });
 });

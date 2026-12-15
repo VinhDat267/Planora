@@ -184,14 +184,18 @@ export class ExecutionService {
     planId?: string,
     signal?: AbortSignal,
   ): PluginRuntimeContext {
-    const workspaceMode: WorkspaceMode =
-      conversation?.workspace_mode ??
-      (connections?.myjira
-        ? 'organization'
-        : this.workspaceRepo
-          ? 'personal'
-          : 'legacy');
-    const workspaceId = conversation?.workspace_id ?? connections?.myjira?.workspaceId ?? null;
+    let workspaceMode: WorkspaceMode;
+    if (conversation?.workspace_mode && conversation.workspace_mode !== 'legacy') {
+      workspaceMode = conversation.workspace_mode;
+    } else if (connections?.myjira) {
+      workspaceMode = 'organization';
+    } else {
+      workspaceMode = this.workspaceRepo ? 'personal' : 'legacy';
+    }
+    const workspaceId =
+      workspaceMode === 'organization'
+        ? (conversation?.workspace_id ?? connections?.myjira?.workspaceId ?? null)
+        : null;
     return {
       userId: ownerId,
       workspaceMode,
@@ -674,8 +678,8 @@ export class ExecutionService {
                   };
                   const adapter = await resolvedRuntime!.createAdapter(bindingKey, execCtx);
                   return this.wrapWithSourceDispatchGuard(adapter, planId, step, dispatch, {
-                    workspaceMode: execCtx.workspaceMode,
-                    workspaceId: execCtx.workspaceId ?? null,
+                    workspaceMode: context.workspaceMode,
+                    workspaceId: context.workspaceId ?? null,
                   });
                 }
               : undefined,

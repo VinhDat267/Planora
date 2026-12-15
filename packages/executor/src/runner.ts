@@ -252,7 +252,7 @@ export class StepRunner {
         const output=await this.options.slackWrite(resolvedStep,combinedSignal);
         return {stepId:step.id,status:'success',output,error:null,durationMs:Date.now()-startTime};
       }
-      if (step.tool.startsWith('myslack.') && (this.options.slackSnapshot || !pinnedPolicy)) {
+      if (step.tool.startsWith('myslack.')) {
         if (typeof this.options.getAdapter !== 'function') {
           throw preDispatchValidationError('MySlack adapter provider is unavailable');
         }

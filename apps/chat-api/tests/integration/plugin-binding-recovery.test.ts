@@ -504,4 +504,275 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     expect(rows.find((r) => r.step_id === 'step_2')?.status).toBe('unknown');
     await expect(service.retryStep(plan.id, 'step_2', ownerId)).rejects.toMatchObject({ status: 409 });
   });
+
+  it('normalizes default legacy conversation with workspaceRepo across ChatService, approveAndStart, assertSourceDispatchAllowed, and mixed legacy_bridge + external recovery', async () => {
+    const bridgeTool: ToolDefinition = {
+      name: 'bridge.list_repos',
+      service: 'bridge',
+      description: 'Read repos via legacy bridge',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      inputSchema: {
+        type: 'object',
+        properties: { repo: { type: 'string' } },
+        additionalProperties: false,
+      },
+      outputSchema: {
+        type: 'object',
+        properties: { invoiceId: { type: 'string' } },
+      },
+    };
+
+    const resolvedModes: string[] = [];
+    const execModes: string[] = [];
+    const legacyDispatchContexts: Array<{ service: string; repo?: string; workspaceMode?: string }> = [];
+    const extDispatches: Array<{ bindingKey: string; tool: string; args: any }> = [];
+
+    const registry = new PluginRegistry();
+    registry.register({
+      id: 'bridge',
+      kind: 'legacy_bridge',
+      displayName: 'Bridge',
+      description: 'Legacy bridge test plugin',
+      ui: { category: 'dev', iconKey: 'bridge', connectMode: 'oauth2' },
+      resolveRuntime: async (ctx) => {
+        if (ctx.workspaceMode !== 'personal') return null;
+        return {
+          pluginId: 'bridge',
+          tools: [bridgeTool],
+          bindings: {
+            'native:bridge': {
+              pluginId: 'bridge',
+              bindingKey: 'native:bridge',
+              credentialId: 'cred-bridge-1',
+              identityVersion: 1,
+            },
+          },
+          toolBindings: { 'bridge.list_repos': 'native:bridge' },
+          createAdapter: async () => {
+            throw new Error('legacy_bridge step in mixed plan must dispatch via legacy getAdapter, not getBoundAdapter');
+          },
+        };
+      },
+    });
+    registry.register({
+      id: 'external',
+      kind: 'external',
+      displayName: 'External Connectors',
+      description: 'External connectors scoped to personal mode',
+      ui: { category: 'external', iconKey: 'external', connectMode: 'external_connector' },
+      resolveRuntime: async (ctx) => {
+        resolvedModes.push(`${ctx.phase}:${ctx.workspaceMode}`);
+        // Simulates personal-workspace-scoped connector that is unavailable under 'legacy'
+        if (ctx.workspaceMode !== 'personal') {
+          return null;
+        }
+        return {
+          pluginId: 'external',
+          tools: [billingRefundTool],
+          bindings: {
+            [KEY_B]: {
+              pluginId: 'external',
+              bindingKey: KEY_B,
+              connectorId: UUID_B,
+              credentialId: 'cred-billing-personal',
+              identityVersion: 1,
+              endpointOrigin: 'https://billing.example.test',
+              authConfigHash: 'd'.repeat(64),
+              scopeHash: 'e'.repeat(64),
+            },
+          },
+          toolBindings: { 'ext.billing.refund': KEY_B },
+          approvedDefinitionHashes: { 'ext.billing.refund': 'f'.repeat(64) },
+          createAdapter: async (bindingKey, execCtx) => {
+            execModes.push(execCtx.workspaceMode);
+            if (execCtx.workspaceMode !== 'personal') {
+              throw new Error(`Expected execCtx.workspaceMode === 'personal', got '${execCtx.workspaceMode}'`);
+            }
+            return {
+              execute: async (tool, args) => {
+                extDispatches.push({ bindingKey, tool, args });
+                return { refundId: 'ref_mixed_1' };
+              },
+            };
+          },
+        };
+      },
+    });
+
+    // Default conversation created without X-Workspace-Id -> DB workspace_mode = 'legacy', workspace_id = null
+    const legacyConv = await convRepo.createConversation(ownerId);
+    expect(legacyConv.workspace_mode).toBe('legacy');
+
+    let savedPlanId = '';
+    const chat = new ChatService({
+      pluginRegistry: registry,
+      workspaceRepo,
+      msgRepo: {
+        createMessage: async (_c: string, role: string, content: string, metadata?: any) => {
+          if (metadata?.planId) savedPlanId = metadata.planId;
+          return { id: randomUUID(), role, content, metadata };
+        },
+        listMessages: async () => [],
+      } as any,
+      convRepo,
+      planRepo,
+      planner: {
+        processMessage: async (): Promise<PlanResponse> => ({
+          kind: 'plan',
+          thinking: 'Mixed legacy_bridge + external on legacy conversation',
+          summary: 'List repo then issue refund',
+          warnings: [],
+          steps: [
+            {
+              id: 's_bridge',
+              tool: 'bridge.list_repos',
+              description: 'Legacy bridge lookup',
+              args: { repo: 'acme/platform' },
+              repo: 'acme/platform',
+              dependsOn: [],
+            },
+            {
+              id: 's_ext',
+              tool: 'ext.billing.refund',
+              description: 'External billing refund',
+              args: { invoiceId: { $ref: 's_bridge.output.invoiceId' }, amount: 40 },
+              dependsOn: ['s_bridge'],
+            },
+          ],
+        }),
+      } as any,
+      eventEmitter: { emit: () => {} },
+      enforceJiraG2AContainment: false,
+    });
+
+    await chat.handleUserMessage({ conversationId: legacyConv.id, userId: ownerId, content: 'run mixed' });
+    await vi.waitFor(() => expect(savedPlanId).not.toBe(''));
+
+    const persistedPlan = (await planRepo.getPlan(savedPlanId))!;
+    expect(Object.keys(persistedPlan.plan_json.connections?.stepPolicies ?? {})).toEqual(['s_ext']);
+    expect(Object.keys(persistedPlan.plan_json.connections?.bindings ?? {})).toEqual([KEY_B]);
+
+    const execService = new ExecutionService({
+      planRepo,
+      stepRepo,
+      convRepo,
+      workspaceRepo,
+      pool,
+      pluginRegistry: registry,
+      toolCatalog: [bridgeTool],
+      enforceReportGrounding: false,
+      adapterFactory: {
+        getAdapterForService: async (serviceName, adapterCtx) => {
+          legacyDispatchContexts.push({
+            service: serviceName,
+            repo: adapterCtx?.repo,
+            workspaceMode: adapterCtx?.workspaceMode,
+          });
+          return {
+            execute: async () => ({ invoiceId: 'inv_mixed_1' }),
+          };
+        },
+      },
+    });
+
+    const approved = await execService.approveAndStart(savedPlanId, ownerId);
+    expect(approved).toMatchObject({ success: true, status: 200 });
+
+    await vi.waitFor(async () => {
+      expect((await planRepo.getPlan(savedPlanId))?.status).toBe('completed');
+    });
+
+    expect(legacyDispatchContexts).toEqual([
+      { service: 'bridge', repo: 'acme/platform', workspaceMode: 'legacy' },
+    ]);
+    expect(extDispatches).toEqual([
+      { bindingKey: KEY_B, tool: 'ext.billing.refund', args: { invoiceId: 'inv_mixed_1', amount: 40 } },
+    ]);
+    expect(resolvedModes.every((m) => m.endsWith(':personal'))).toBe(true);
+    expect(execModes).toEqual(['personal']);
+
+    // Also verify post-restart restoreController + continueExecution on the same 'legacy' conversation with workspaceRepo
+    const conv2 = await convRepo.createConversation(ownerId);
+    const runtimePersonal = await registry.resolve({
+      userId: ownerId,
+      workspaceMode: 'personal',
+      workspaceId: null,
+      phase: 'planning',
+    });
+    const boundForRecovery = bindPlanToRuntime(
+      {
+        kind: 'plan',
+        thinking: 'Recovery on legacy conv',
+        summary: 'Resume external refund',
+        warnings: [],
+        steps: [
+          {
+            id: 's_bridge',
+            tool: 'bridge.list_repos',
+            description: 'Legacy bridge lookup',
+            args: { repo: 'acme/platform' },
+            repo: 'acme/platform',
+            dependsOn: [],
+          },
+          {
+            id: 's_ext',
+            tool: 'ext.billing.refund',
+            description: 'External refund',
+            args: { invoiceId: { $ref: 's_bridge.output.invoiceId' }, amount: 55 },
+            dependsOn: ['s_bridge'],
+          },
+        ],
+      },
+      runtimePersonal,
+    );
+    const planText2 = JSON.stringify(boundForRecovery);
+    const plan2 = await planRepo.createPlan({
+      convId: conv2.id,
+      planJson: boundForRecovery,
+      planText: planText2,
+      planHash: createHash('sha256').update(planText2).digest('hex'),
+      expiresAt: new Date(Date.now() + 120_000),
+    });
+    expect(await planRepo.approvePlan(plan2.id, plan2.plan_hash, ownerId)).toBe(true);
+    await planRepo.updatePlanStatus(plan2.id, 'executing');
+    const r1 = await stepRepo.createStep({
+      planId: plan2.id,
+      stepId: 's_bridge',
+      tool: 'bridge.list_repos',
+      argsJson: boundForRecovery.steps[0]!.args,
+      requestedBy: ownerId,
+    });
+    await stepRepo.updateStepStatus(r1.id, 'succeeded', { invoiceId: 'inv_rec_legacy' });
+    await stepRepo.createStep({
+      planId: plan2.id,
+      stepId: 's_ext',
+      tool: 'ext.billing.refund',
+      argsJson: boundForRecovery.steps[1]!.args,
+      requestedBy: ownerId,
+    });
+
+    await reconcileInterruptedExecutions(pool);
+    const recoveredService = new ExecutionService({
+      planRepo,
+      stepRepo,
+      convRepo,
+      workspaceRepo,
+      pool,
+      pluginRegistry: registry,
+      toolCatalog: [bridgeTool],
+      enforceReportGrounding: false,
+      adapterFactory: {
+        getAdapterForService: async () => {
+          throw new Error('Must not be called when s_bridge already succeeded');
+        },
+      },
+    });
+    const resumed = await recoveredService.continueExecution(plan2.id, ownerId);
+    expect(resumed.status).toBe('completed');
+    expect(extDispatches).toEqual([
+      { bindingKey: KEY_B, tool: 'ext.billing.refund', args: { invoiceId: 'inv_mixed_1', amount: 40 } },
+      { bindingKey: KEY_B, tool: 'ext.billing.refund', args: { invoiceId: 'inv_rec_legacy', amount: 55 } },
+    ]);
+  });
 });

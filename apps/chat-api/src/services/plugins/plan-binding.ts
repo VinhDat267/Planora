@@ -205,8 +205,9 @@ export function bindPlanToRuntime(
     const pluginKind = runtime.pluginKindByTool.get(step.tool);
     const isExternal = step.tool.startsWith('ext.') || pluginKind === 'external';
     const isPluginOwned = runtime.pluginByTool.has(step.tool) || pluginKind !== undefined;
+    const isNonLegacy = pluginKind !== undefined && pluginKind !== 'legacy_bridge';
 
-    if (!isExternal && !isPluginOwned) {
+    if (!isExternal && !isNonLegacy && !(options?.bindAllPluginSteps === true && isPluginOwned)) {
       continue;
     }
 
