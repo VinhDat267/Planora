@@ -187,6 +187,11 @@ function createFixtureCredsAndRepos() {
         : null,
     ),
   };
+  const myslackConnection = vi.fn(async (userId: string) =>
+    userId === 'user-a'
+      ? { connected: true, credentialId: 'slack-conn-a', identityVersion: 3 }
+      : { connected: false },
+  );
 
   return {
     credentialRepo,
@@ -195,6 +200,7 @@ function createFixtureCredsAndRepos() {
     telegramConnection,
     notionConnection,
     jiraWorkspaceRepo,
+    myslackConnection,
   };
 }
 
@@ -235,6 +241,7 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
         jiraWorkspaceRepo: fixtures.jiraWorkspaceRepo,
         myslackEnabled: true,
         myslackWritesEnabled: true,
+        myslackConnection: fixtures.myslackConnection,
       },
     });
 
@@ -532,6 +539,7 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
         encryptionKey: ENCRYPTION_KEY,
         myslackEnabled: true,
         myslackWritesEnabled: false,
+        myslackConnection: fixtures.myslackConnection,
       },
     });
     const readOnlyRuntime = await readOnlyRegistry.resolve({ userId: 'user-a', workspaceMode: 'personal' });
@@ -539,6 +547,8 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
       sortedToolNames(MYSLACK_CORE_READ_TOOLS as unknown as ToolDefinition[]),
     );
     expect(readOnlyRuntime.toolMap.has(MYSLACK_CHAT_POST_MESSAGE_TOOL.name)).toBe(false);
+    expect(readOnlyRuntime.bindings['native:myslack']?.credentialId).toBe('slack-conn-a');
+    expect(readOnlyRuntime.bindings['native:myslack']?.identityVersion).toBe(3);
 
     // 3. Reads + writes -> full 9 MYSLACK_DECLARED_TOOLS, still omitted from getToolCatalogFor & GET /api/services
     const fullRegistry = createPluginRegistry({
@@ -547,6 +557,7 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
         encryptionKey: ENCRYPTION_KEY,
         myslackEnabled: true,
         myslackWritesEnabled: true,
+        myslackConnection: fixtures.myslackConnection,
       },
     });
     const fullRuntime = await fullRegistry.resolve({ userId: 'user-a', workspaceMode: 'personal' });
@@ -853,6 +864,236 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
     expect(sortedToolNames(oauthRuntime.tools.filter((t) => t.service === 'telegram'))).toEqual(
       sortedToolNames([...TELEGRAM_TOOLS, ...TELEGRAM_OAUTH_TOOLS]),
     );
+  });
+
+  it('Finding 1: suppresses personal Notion OAuth tools when notionEnabled is false even if notionConnectionRepo/notionConnection are provided', async () => {
+    const emptyCredRepo: any = {
+      getCredentials: vi.fn(async () => null),
+      getPersonalCredentials: vi.fn(async () => null),
+    };
+    const notionConnectionRepo = {
+      getActive: vi.fn(async () => ({
+        id: 'n-conn-1',
+        userId: 'user-a',
+        status: 'active',
+        encryptedToken: 'v1:encrypted',
+        workspaceId: 'ws-notion-1',
+        workspaceName: 'Personal Notion',
+        botId: 'bot-1',
+        identityVersion: 2,
+        selectedDatabases: [{ id: '00000000-0000-0000-0000-000000000001', title: 'Tasks' }],
+      })),
+    };
+    const notionConnection = vi.fn(async () => ({
+      status: 'connected',
+      connection: {
+        credentialId: 'c-notion',
+        identityVersion: 2,
+        databaseIds: ['00000000-0000-0000-0000-000000000001'],
+      },
+    }));
+
+    const registry = createPluginRegistry({
+      legacyBridgeDeps: {
+        credentialRepo: emptyCredRepo,
+        encryptionKey: ENCRYPTION_KEY,
+        notionEnabled: false,
+        notionConnectionRepo: notionConnectionRepo as any,
+        notionConnection,
+      },
+    });
+
+    const personalRuntime = await registry.resolve({ userId: 'user-a', workspaceMode: 'personal' });
+    expect(personalRuntime.tools.some((t) => t.service === 'notion')).toBe(false);
+    expect(notionConnectionRepo.getActive).not.toHaveBeenCalled();
+    expect(notionConnection).not.toHaveBeenCalled();
+
+    const catalogDisabled = await getToolCatalogFor(emptyCredRepo, ENCRYPTION_KEY, {
+      userId: 'user-a',
+      workspaceMode: 'personal',
+      gmailEnabled: false,
+      notionEnabled: false,
+      notionConnectionRepo: notionConnectionRepo as any,
+      notionConnection,
+    });
+    expect(catalogDisabled.some((t) => t.service === 'notion')).toBe(false);
+
+    const serverSrc = readFileSync(join(REPO_ROOT, 'apps/chat-api/src/server.ts'), 'utf8');
+    expect(serverSrc).toMatch(/notionConnectionRepo:\s*notionAvailable\s*\?\s*notionRepo\s*:\s*undefined/);
+  });
+
+  it('Finding 2: restricts myjira to organization mode with workspaceId and honors jiraPlanningAllowed flag/callback', async () => {
+    const emptyCredRepo: any = {
+      getCredentials: vi.fn(async () => null),
+      getPersonalCredentials: vi.fn(async () => null),
+    };
+    const myjiraConnection = vi.fn(async () => ({
+      status: 'connected',
+      grantId: 'grant-1',
+      sites: [{ siteId: 'site-1', siteName: 'Acme' }],
+    }));
+
+    const registry = createPluginRegistry({
+      legacyBridgeDeps: {
+        credentialRepo: emptyCredRepo,
+        encryptionKey: ENCRYPTION_KEY,
+        myjiraEnabled: true,
+        jiraLlmEgressEnabled: true,
+        jiraPlanningAllowed: (ctx) =>
+          ctx.phase !== 'planning' || Boolean(ctx.isFeatureEnabled?.('jiraPlanningAllowed')),
+        myjiraConnection,
+      },
+    });
+
+    // Non-organization modes must NEVER expose myjira even when myjiraConnection returns connected
+    const personalRuntime = await registry.resolve({ userId: 'user-a', workspaceMode: 'personal' });
+    expect(personalRuntime.tools.some((t) => t.service === 'myjira')).toBe(false);
+
+    const legacyRuntime = await registry.resolve({ userId: 'user-a', workspaceMode: 'legacy' });
+    expect(legacyRuntime.tools.some((t) => t.service === 'myjira')).toBe(false);
+
+    // Organization mode without workspaceId must also fail closed
+    const missingWsRuntime = await registry.resolve({ userId: 'user-a', workspaceMode: 'organization', workspaceId: null });
+    expect(missingWsRuntime.tools.some((t) => t.service === 'myjira')).toBe(false);
+
+    // Organization mode planning without jiraPlanningAllowed feature flag -> blocked
+    const planningDenied = await registry.resolve({
+      userId: 'user-a',
+      workspaceMode: 'organization',
+      workspaceId: 'ws-org-1',
+      phase: 'planning',
+      isFeatureEnabled: () => false,
+    });
+    expect(planningDenied.tools.some((t) => t.service === 'myjira')).toBe(false);
+
+    // Organization mode planning WITH jiraPlanningAllowed feature flag -> allowed
+    const planningAllowed = await registry.resolve({
+      userId: 'user-a',
+      workspaceMode: 'organization',
+      workspaceId: 'ws-org-1',
+      phase: 'planning',
+      isFeatureEnabled: (flag) => flag === 'jiraPlanningAllowed',
+    });
+    expect(sortedToolNames(planningAllowed.tools.filter((t) => t.service === 'myjira'))).toEqual(
+      sortedToolNames(MYJIRA_TOOLS),
+    );
+
+    // getToolCatalogFor also restricts myjira outside organization mode
+    const personalCatalog = await getToolCatalogFor(emptyCredRepo, ENCRYPTION_KEY, {
+      userId: 'user-a',
+      workspaceMode: 'personal',
+      gmailEnabled: false,
+      myjiraEnabled: true,
+      myjiraConnection,
+    });
+    expect(personalCatalog.some((t) => t.service === 'myjira')).toBe(false);
+
+    const serverSrc = readFileSync(join(REPO_ROOT, 'apps/chat-api/src/server.ts'), 'utf8');
+    expect(serverSrc).toMatch(/legacyBridgeDeps:\s*\{[\s\S]*jiraPlanningAllowed:/);
+  });
+
+  it('Finding 3: requires real myslackConnection without synthetic placeholder binding and delegates createAdapter(native:myslack) to dedicated createMySlackAdapter instead of AdapterFactory', async () => {
+    const adapterFactory = {
+      getAdapterForService: vi.fn(async (serviceName: string) => {
+        if (serviceName === 'myslack') {
+          throw new Error("Unsupported service 'myslack'");
+        }
+        return { execute: vi.fn(async () => ({ ok: true })) };
+      }),
+    };
+    const slackAdapterExec = vi.fn(async () => ({ channels: [{ id: 'C1' }] }));
+    const createMySlackAdapter = vi.fn(async () => ({ execute: slackAdapterExec }));
+
+    // 1. Omitted myslackConnection must return null (no fabricated 'myslack' placeholder binding)
+    const noLookupRegistry = createPluginRegistry({
+      legacyBridgeDeps: {
+        adapterFactory,
+        myslackEnabled: true,
+        myslackWritesEnabled: true,
+        createMySlackAdapter,
+      },
+    });
+    const noLookupRuntime = await noLookupRegistry.resolve({ userId: 'user-a', workspaceMode: 'personal' });
+    expect(noLookupRuntime.tools.some((t) => t.service === 'myslack')).toBe(false);
+    expect(noLookupRuntime.bindings['native:myslack']).toBeUndefined();
+
+    // 2. Disconnected user gets null, connected user gets real credentialId and dedicated MySlack adapter
+    const myslackConnection = vi.fn(async (userId: string) =>
+      userId === 'user-connected'
+        ? { connected: true, credentialId: 'real-slack-uuid-1', identityVersion: 4 }
+        : { connected: false },
+    );
+    const registry = createPluginRegistry({
+      legacyBridgeDeps: {
+        adapterFactory,
+        myslackEnabled: true,
+        myslackWritesEnabled: false,
+        myslackConnection,
+        createMySlackAdapter,
+      },
+    });
+
+    const disconnectedRuntime = await registry.resolve({
+      userId: 'user-disconnected',
+      workspaceMode: 'personal',
+    });
+    expect(disconnectedRuntime.tools.some((t) => t.service === 'myslack')).toBe(false);
+    expect(disconnectedRuntime.bindings['native:myslack']).toBeUndefined();
+
+    const connectedRuntime = await registry.resolve({
+      userId: 'user-connected',
+      workspaceMode: 'personal',
+    });
+    expect(connectedRuntime.bindings['native:myslack']).toMatchObject({
+      pluginId: 'myslack',
+      bindingKey: 'native:myslack',
+      credentialId: 'real-slack-uuid-1',
+      identityVersion: 4,
+    });
+
+    const beforeDispatch = vi.fn(async () => {});
+    const adapter = await connectedRuntime.createAdapter('native:myslack', {
+      userId: 'user-connected',
+      workspaceMode: 'personal',
+      phase: 'execution',
+      stepId: 'step-slack-1',
+      beforeDispatch,
+    });
+    const out = await adapter.execute('myslack.conversations_list', { binding: {}, params: {} });
+    expect(out).toEqual({ channels: [{ id: 'C1' }] });
+    expect(createMySlackAdapter).toHaveBeenCalledTimes(1);
+    expect(beforeDispatch).toHaveBeenCalledWith({
+      toolName: 'myslack.conversations_list',
+      bindingKey: 'native:myslack',
+      stepId: 'step-slack-1',
+    });
+    expect(slackAdapterExec).toHaveBeenCalledTimes(1);
+    expect(adapterFactory.getAdapterForService).not.toHaveBeenCalled();
+
+    // 3. When createMySlackAdapter is omitted, fails with MySlack config error and NEVER calls AdapterFactory
+    const noAdapterRegistry = createPluginRegistry({
+      legacyBridgeDeps: {
+        adapterFactory,
+        myslackEnabled: true,
+        myslackConnection,
+      },
+    });
+    const noAdapterRuntime = await noAdapterRegistry.resolve({
+      userId: 'user-connected',
+      workspaceMode: 'personal',
+    });
+    await expect(
+      noAdapterRuntime.createAdapter('native:myslack', {
+        userId: 'user-connected',
+        workspaceMode: 'personal',
+        phase: 'execution',
+      }),
+    ).rejects.toThrow(/myslack adapter is not configured/i);
+    expect(adapterFactory.getAdapterForService).not.toHaveBeenCalled();
+
+    const serverSrc = readFileSync(join(REPO_ROOT, 'apps/chat-api/src/server.ts'), 'utf8');
+    expect(serverSrc).toMatch(/legacyBridgeDeps:\s*\{[\s\S]*myslackConnection:/);
+    expect(serverSrc).toMatch(/legacyBridgeDeps:\s*\{[\s\S]*createMySlackAdapter:/);
   });
 });
 

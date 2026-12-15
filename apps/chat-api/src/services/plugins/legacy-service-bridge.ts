@@ -82,7 +82,10 @@ export interface LegacyServiceBridgeDeps {
   myjiraConnection?: (userId: string, workspaceId?: string | null) => Promise<any>;
   myslackEnabled?: boolean;
   myslackWritesEnabled?: boolean;
-  myslackConnection?: (userId: string) => Promise<{ connected?: boolean; credentialId?: string } | null>;
+  myslackConnection?: (
+    userId: string,
+  ) => Promise<{ connected?: boolean; credentialId?: string; identityVersion?: number } | null>;
+  createMySlackAdapter?: (execCtx: PluginExecutionContext) => Promise<AdapterExecutor> | AdapterExecutor;
 }
 
 const MYSLACK_PLUGIN_ID = 'myslack';
@@ -107,7 +110,14 @@ function authSpecForMetadata(meta: ServiceRegistryMetadata): PluginAuthSpec {
 function buildResolvedPluginRuntime(
   pluginId: string,
   resolution: CatalogEntryResolution | null,
-  adapterFactory: LegacyAdapterFactoryLike | undefined,
+  adapterResolver: {
+    adapterFactory?: LegacyAdapterFactoryLike;
+    createCustomAdapter?: (
+      execCtx: PluginExecutionContext,
+      bindingKey: string,
+      binding: GenericConnectionBinding,
+    ) => Promise<AdapterExecutor> | AdapterExecutor;
+  },
 ): ResolvedPluginRuntime | null {
   if (!resolution || resolution.tools.length === 0) {
     return null;
@@ -135,22 +145,27 @@ function buildResolvedPluginRuntime(
       if (requestedKey !== bindingKey) {
         throw new Error(`Unknown bindingKey '${requestedKey}' for plugin '${pluginId}'`);
       }
-      if (!adapterFactory) {
-        throw new Error(`AdapterFactory is not configured for plugin '${pluginId}'`);
-      }
 
-      // Strictly one-way delegation to AdapterFactory (no circular callback back into plugins).
-      const adapterCtx: AdapterContext = {
-        userId: execCtx.userId,
-        workspaceMode: execCtx.workspaceMode,
-        workspaceId: execCtx.workspaceId ?? null,
-        phase: execCtx.phase ?? 'execution',
-        connections: execCtx.connections,
-        signal: execCtx.signal,
-        bindingKey,
-        binding: execCtx.binding ?? binding,
-      };
-      const inner = await adapterFactory.getAdapterForService(pluginId, adapterCtx);
+      let inner: AdapterExecutor;
+      if (adapterResolver.createCustomAdapter) {
+        inner = await adapterResolver.createCustomAdapter(execCtx, bindingKey, binding);
+      } else {
+        if (!adapterResolver.adapterFactory) {
+          throw new Error(`AdapterFactory is not configured for plugin '${pluginId}'`);
+        }
+        // Strictly one-way delegation to AdapterFactory (no circular callback back into plugins).
+        const adapterCtx: AdapterContext = {
+          userId: execCtx.userId,
+          workspaceMode: execCtx.workspaceMode,
+          workspaceId: execCtx.workspaceId ?? null,
+          phase: execCtx.phase ?? 'execution',
+          connections: execCtx.connections,
+          signal: execCtx.signal,
+          bindingKey,
+          binding: execCtx.binding ?? binding,
+        };
+        inner = await adapterResolver.adapterFactory.getAdapterForService(pluginId, adapterCtx);
+      }
       if (!execCtx.beforeDispatch) {
         return inner;
       }
@@ -211,10 +226,11 @@ async function resolveRegistryServiceEntry(
   }
 
   if (meta.authKind === 'hybrid_shared_and_personal_oauth') {
-    if (ctx.workspaceMode !== 'organization' && ctx.userId) {
+    if (deps.notionEnabled !== false && ctx.workspaceMode !== 'organization' && ctx.userId) {
       const personal = await resolveNotionPersonalCatalogEntry({
         userId: ctx.userId,
         workspaceMode: ctx.workspaceMode,
+        notionEnabled: deps.notionEnabled,
         notionConnectionRepo: deps.notionConnectionRepo,
         notionConnection: deps.notionConnection,
       });
@@ -290,15 +306,27 @@ async function resolveOptInServiceEntry(
     if (deps.jiraLlmEgressEnabled === false) {
       return null;
     }
+    if (ctx.workspaceMode !== 'organization' || !ctx.workspaceId) {
+      return null;
+    }
     if (deps.jiraPlanningAllowed === false) {
       return null;
     }
     if (typeof deps.jiraPlanningAllowed === 'function' && !deps.jiraPlanningAllowed(ctx)) {
       return null;
     }
+    if (
+      ctx.phase === 'planning' &&
+      deps.jiraPlanningAllowed === undefined &&
+      ctx.isFeatureEnabled &&
+      !ctx.isFeatureEnabled('jiraPlanningAllowed')
+    ) {
+      return null;
+    }
     return resolveMyJiraCatalogEntry({
       userId: ctx.userId,
       workspaceId: ctx.workspaceId,
+      workspaceMode: ctx.workspaceMode,
       myjiraEnabled: isOptInFlagEnabled(deps.myjiraEnabled, MYJIRA_SERVICE.id, ctx),
       jiraWorkspaceRepo: deps.jiraWorkspaceRepo,
       myjiraConnection: deps.myjiraConnection,
@@ -330,19 +358,21 @@ function createMySlackBridgePlugin(deps: LegacyServiceBridgeDeps): ServicePlugin
     resolveRuntime: async (ctx) => {
       if (!ctx.userId) return null;
       const readsEnabled = isOptInFlagEnabled(deps.myslackEnabled, MYSLACK_PLUGIN_ID, ctx);
-      if (!readsEnabled) return null;
+      if (!readsEnabled || !deps.myslackConnection) return null;
 
-      let credentialId = MYSLACK_PLUGIN_ID;
-      if (deps.myslackConnection) {
-        try {
-          const conn = await deps.myslackConnection(ctx.userId);
-          if (!conn?.connected) return null;
-          if (typeof conn.credentialId === 'string' && conn.credentialId) {
-            credentialId = conn.credentialId;
-          }
-        } catch {
+      let credentialId = '';
+      let identityVersion = 1;
+      try {
+        const conn = await deps.myslackConnection(ctx.userId);
+        if (!conn?.connected || typeof conn.credentialId !== 'string' || !conn.credentialId) {
           return null;
         }
+        credentialId = conn.credentialId;
+        if (typeof conn.identityVersion === 'number') {
+          identityVersion = conn.identityVersion;
+        }
+      } catch {
+        return null;
       }
 
       const writesEnabled = isOptInFlagEnabled(deps.myslackWritesEnabled, 'myslack_writes', ctx);
@@ -355,9 +385,16 @@ function createMySlackBridgePlugin(deps: LegacyServiceBridgeDeps): ServicePlugin
         {
           tools: [...selectedTools],
           credentialId,
-          identityVersion: 1,
+          identityVersion,
         },
-        deps.adapterFactory,
+        {
+          createCustomAdapter: (execCtx) => {
+            if (!deps.createMySlackAdapter) {
+              throw new Error(`MySlack adapter is not configured for plugin '${MYSLACK_PLUGIN_ID}'`);
+            }
+            return deps.createMySlackAdapter(execCtx);
+          },
+        },
       );
     },
   };
@@ -388,7 +425,7 @@ export function createLegacyServiceBridgePlugins(
       buildResolvedPluginRuntime(
         meta.id,
         await resolveRegistryServiceEntry(meta, deps, ctx),
-        deps.adapterFactory,
+        { adapterFactory: deps.adapterFactory },
       ),
   }));
 
@@ -410,7 +447,7 @@ export function createLegacyServiceBridgePlugins(
       buildResolvedPluginRuntime(
         meta.id,
         await resolveOptInServiceEntry(meta, deps, ctx),
-        deps.adapterFactory,
+        { adapterFactory: deps.adapterFactory },
       ),
   }));
 

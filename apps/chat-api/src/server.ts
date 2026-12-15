@@ -101,7 +101,7 @@ import {
   ReportArtifactStore,
   createProviderFromEnv,
 } from '@wap/planner';
-import { ALL_TOOLS } from '@wap/tool-schemas';
+import { ALL_TOOLS, MYSLACK_CHAT_POST_MESSAGE_TOOL } from '@wap/tool-schemas';
 import { createSandboxAdapter } from './sandbox/index.js';
 import { createSandboxProvider, createBackupSandboxProvider } from './sandbox/scenarios.js';
 import { selectDigestTextProvider } from './config/digest-ai.js';
@@ -788,6 +788,7 @@ async function bootstrap() {
     reportEvidenceStore,
   });
 
+  const slackConnectionRepo = pool ? new SlackConnectionRepo(pool) : undefined;
   const personalSlackReads = createPersonalSlackReadRuntime({
     pool: pool ?? undefined,
     oauth: env.MYSLACK_OAUTH,
@@ -833,14 +834,83 @@ async function bootstrap() {
       telegramEnabled: telegramAvailable,
       telegramConnection,
       notionEnabled: notionAvailable,
-      notionConnectionRepo: notionRepo,
+      notionConnectionRepo: notionAvailable ? notionRepo : undefined,
       notionConnection,
       myjiraEnabled: jiraAvailable,
       jiraLlmEgressEnabled: env.JIRA_LLM_EGRESS_ENABLED,
+      jiraPlanningAllowed: (ctx) =>
+        Boolean(
+          jiraAvailable &&
+            env.JIRA_LLM_EGRESS_ENABLED &&
+            ctx.workspaceMode === 'organization' &&
+            ctx.workspaceId &&
+            (ctx.phase !== 'planning' ||
+              Boolean(
+                ctx.isFeatureEnabled?.('jiraPlanningAllowed') ||
+                  ctx.isFeatureEnabled?.('jiraContext'),
+              )),
+        ),
       jiraWorkspaceRepo: jiraWorkspaceRepo ?? undefined,
       myjiraConnection: myjiraDigestConnection,
       myslackEnabled: Boolean(personalSlackReads),
       myslackWritesEnabled: Boolean(personalSlackWrites),
+      myslackConnection: slackConnectionRepo
+        ? async (userId: string) => {
+            const rows = await slackConnectionRepo.list(userId);
+            const active = rows.find((row) => row.status === 'active');
+            if (!active) return { connected: false };
+            return {
+              connected: true,
+              credentialId: active.id,
+              identityVersion: active.identity_version,
+            };
+          }
+        : undefined,
+      createMySlackAdapter: personalSlackReads
+        ? (execCtx) => {
+            if (!execCtx.userId) {
+              throw new Error('SLACK_READ_UNAVAILABLE');
+            }
+            const readAdapter = personalSlackReads.execution.adapter(execCtx.userId);
+            return {
+              execute: async (tool, args, options) => {
+                if (tool === MYSLACK_CHAT_POST_MESSAGE_TOOL.name) {
+                  if (!personalSlackWrites) {
+                    throw new Error('MYSLACK_WRITE_UNAVAILABLE');
+                  }
+                  const planId = execCtx.planId ?? '';
+                  const stepId = options?.stepId ?? execCtx.stepId ?? '';
+                  const bindings = execCtx.connections?.myslack;
+                  if (!planId || !stepId || !bindings) {
+                    throw new Error('MYSLACK_WRITE_BINDING_REQUIRED');
+                  }
+                  const planRow = await planRepo.getPlan(planId);
+                  if (!planRow?.plan_hash) {
+                    throw new Error('MYSLACK_PLAN_REQUIRED');
+                  }
+                  return personalSlackWrites.execute(
+                    {
+                      planId,
+                      planHash: planRow.plan_hash,
+                      userId: execCtx.userId!,
+                      steps: Array.isArray(planRow.plan_json?.steps) ? planRow.plan_json.steps : [],
+                      bindings,
+                    },
+                    {
+                      id: stepId,
+                      tool,
+                      description: '',
+                      args: args ?? {},
+                      dependsOn: [],
+                    },
+                    options?.signal,
+                  );
+                }
+                return readAdapter.execute(tool, args, options);
+              },
+            };
+          }
+        : undefined,
     },
   });
 

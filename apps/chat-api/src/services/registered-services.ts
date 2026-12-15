@@ -569,10 +569,13 @@ export async function resolveTelegramCatalogEntry(
 export async function resolveNotionPersonalCatalogEntry(options: {
   userId?: string;
   workspaceMode?: 'legacy' | 'personal' | 'organization';
+  notionEnabled?: boolean;
   notionConnectionRepo?: Pick<NotionConnectionRepo, 'getActive'>;
   notionConnection?: (userId: string) => Promise<any>;
 }): Promise<CatalogEntryResolution | null> {
-  if (!options.userId || options.workspaceMode === 'organization') return null;
+  if (!options.userId || options.notionEnabled === false || options.workspaceMode === 'organization') {
+    return null;
+  }
   const notionLookup =
     options.notionConnection ??
     (options.notionConnectionRepo
@@ -603,6 +606,7 @@ export async function resolveNotionPersonalCatalogEntry(options: {
 export async function resolveMyJiraCatalogEntry(options: {
   userId?: string;
   workspaceId?: string | null;
+  workspaceMode?: 'legacy' | 'personal' | 'organization';
   myjiraEnabled?: boolean;
   jiraWorkspaceRepo?: {
     getCapabilities: (workspaceId: string, userId: string) => Promise<{ sites?: unknown[] } | null>;
@@ -610,6 +614,7 @@ export async function resolveMyJiraCatalogEntry(options: {
   myjiraConnection?: (userId: string, workspaceId?: string | null) => Promise<any>;
 }): Promise<CatalogEntryResolution | null> {
   if (!options.userId || !options.myjiraEnabled) return null;
+  if (options.workspaceMode !== 'organization' || !options.workspaceId) return null;
   if (options.myjiraConnection) {
     try {
       const myjira = await options.myjiraConnection(options.userId, options.workspaceId);
