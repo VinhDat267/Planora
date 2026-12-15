@@ -1,0 +1,650 @@
+import { describe, expect, it } from 'vitest';
+import type {
+  AdapterExecutor,
+  DeliveryReceipt,
+  GenericConnectionBinding,
+  GenericDigestConfigV1,
+  PinnedStepPolicy,
+  PlanConnections,
+  PluginExecutionContext,
+  PluginRuntimeContext,
+  ResolvedPluginRuntime,
+  ServicePlugin,
+  ToolDefinition,
+} from '@wap/tool-schemas';
+import type { AdapterExecutor as ExecutorAdapterExecutor } from '@wap/executor';
+import { PluginRegistry } from '../../src/services/plugins/registry.js';
+
+function makeTool(
+  name: string,
+  service: string,
+  sideEffect: 'read' | 'write' = 'read',
+): ToolDefinition {
+  return {
+    name,
+    service,
+    description: `Tool ${name}`,
+    sideEffect,
+    riskLevel: sideEffect === 'write' ? 'medium' : 'low',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    outputSchema: { type: 'object', properties: {}, additionalProperties: true },
+  };
+}
+
+function makeBinding(
+  pluginId: string,
+  bindingKey: string,
+  credentialId = 'cred-1',
+  identityVersion = 1,
+): GenericConnectionBinding {
+  return {
+    pluginId,
+    bindingKey,
+    credentialId,
+    identityVersion,
+  };
+}
+
+function makePlugin(
+  overrides: Partial<ServicePlugin> & Pick<ServicePlugin, 'id'>,
+  resolver?: (ctx: PluginRuntimeContext) => Promise<ResolvedPluginRuntime | null>,
+): ServicePlugin {
+  return {
+    displayName: overrides.displayName ?? `Plugin ${overrides.id}`,
+    description: overrides.description ?? `Description for ${overrides.id}`,
+    ui: overrides.ui ?? {
+      category: 'productivity',
+      iconKey: overrides.id,
+      connectMode: 'shared_credentials',
+    },
+    resolveRuntime: resolver ?? (async () => null),
+    ...overrides,
+  };
+}
+
+function makeExecCtx(userId: string): PluginExecutionContext {
+  return {
+    userId,
+    workspaceMode: 'personal',
+    workspaceId: null,
+    phase: 'execution',
+  };
+}
+
+describe('ServicePlugin contracts & PluginRegistry', () => {
+  describe('register()', () => {
+    it('accepts valid plugin IDs and preserves registration order in list()/get()', () => {
+      const registry = new PluginRegistry();
+      const p1 = makePlugin({ id: 'a' });
+      const p2 = makePlugin({ id: 'crm_connector-2', kind: 'native' });
+      const p3 = makePlugin({ id: 'legacy-notes', kind: 'legacy_bridge' });
+      const maxLenId = 'a'.repeat(64);
+      const p4 = makePlugin({ id: maxLenId, kind: 'external' });
+
+      registry.register(p1);
+      registry.register(p2);
+      registry.register(p3);
+      registry.register(p4);
+
+      expect(registry.list().map((p) => p.id)).toEqual(['a', 'crm_connector-2', 'legacy-notes', maxLenId]);
+      expect(registry.get('crm_connector-2')).toBe(p2);
+      expect(registry.get('missing')).toBeUndefined();
+    });
+
+    it.each([
+      '',
+      'Acme',
+      'acme.crm',
+      '1crm',
+      '-crm',
+      '_crm',
+      'my crm',
+      'a'.repeat(65),
+    ])('rejects invalid plugin.id %j', (badId) => {
+      const registry = new PluginRegistry();
+      expect(() => registry.register(makePlugin({ id: badId }))).toThrow();
+    });
+
+    it('rejects duplicate plugin.id registration', () => {
+      const registry = new PluginRegistry();
+      registry.register(makePlugin({ id: 'acme-crm' }));
+      expect(() => registry.register(makePlugin({ id: 'acme-crm' }))).toThrow(/duplicate/i);
+    });
+
+    it('rejects invalid plugin.kind values', () => {
+      const registry = new PluginRegistry();
+      const badPlugin = makePlugin({ id: 'acme-crm', kind: 'unknown_kind' as any });
+      expect(() => registry.register(badPlugin)).toThrow();
+    });
+  });
+
+  describe('resolve() merging & routing', () => {
+    it('skips plugins returning null and merges tools, bindings, toolMap, pluginByTool, pluginKindByTool, and approvedDefinitionHashes', async () => {
+      const registry = new PluginRegistry();
+      const uuidA = '11111111-1111-4111-8111-111111111111';
+      const uuidB = '22222222-2222-4222-8222-222222222222';
+      const keyNative = 'native:notes';
+      const keyBridge = 'native:legacy-mail:ws-1';
+      const keyExtA = `ext:${uuidA}`;
+      const keyExtB = `ext:${uuidB}`;
+
+      const notesTool = makeTool('notes.list', 'notes', 'read');
+      const mailTool = makeTool('mail.send', 'legacy-mail', 'write');
+      const extToolA = makeTool('ext.crm.search', 'external', 'read');
+      const extToolB = makeTool('ext.billing.refund', 'external', 'write');
+
+      const adapterCalls: Array<{ bindingKey: string; userId?: string; tool: string }> = [];
+
+      const nativePlugin = makePlugin(
+        { id: 'notes' }, // kind omitted -> defaults to 'native'
+        async () => ({
+          pluginId: 'notes',
+          tools: [notesTool],
+          bindings: { [keyNative]: makeBinding('notes', keyNative, 'cred-notes', 1) },
+          toolBindings: { 'notes.list': keyNative },
+          createAdapter: async (bindingKey, execCtx) => ({
+            execute: async (tool) => {
+              adapterCalls.push({ bindingKey, userId: execCtx.userId, tool });
+              return { source: 'native', bindingKey };
+            },
+          }),
+        }),
+      );
+
+      const bridgePlugin = makePlugin(
+        { id: 'legacy-mail', kind: 'legacy_bridge' },
+        async () => ({
+          pluginId: 'legacy-mail',
+          tools: [mailTool],
+          bindings: { [keyBridge]: makeBinding('legacy-mail', keyBridge, 'cred-mail', 2) },
+          toolBindings: { 'mail.send': keyBridge },
+          createAdapter: async (bindingKey, execCtx) => ({
+            execute: async (tool) => {
+              adapterCalls.push({ bindingKey, userId: execCtx.userId, tool });
+              return { source: 'legacy_bridge', bindingKey };
+            },
+          }),
+        }),
+      );
+
+      const externalPlugin = makePlugin(
+        { id: 'external', kind: 'external' },
+        async () => ({
+          pluginId: 'external',
+          tools: [extToolA, extToolB],
+          bindings: {
+            [keyExtA]: {
+              ...makeBinding('external', keyExtA, 'cred-ext-a', 3),
+              endpointOrigin: 'https://crm.example.com',
+              authConfigHash: 'a'.repeat(64),
+            },
+            [keyExtB]: {
+              ...makeBinding('external', keyExtB, 'cred-ext-b', 4),
+              endpointOrigin: 'https://billing.example.com',
+              authConfigHash: 'b'.repeat(64),
+            },
+          },
+          toolBindings: {
+            'ext.crm.search': keyExtA,
+            'ext.billing.refund': keyExtB,
+          },
+          approvedDefinitionHashes: {
+            'ext.crm.search': 'c'.repeat(64),
+            'ext.billing.refund': 'd'.repeat(64),
+          },
+          createAdapter: async (bindingKey, execCtx) => ({
+            execute: async (tool) => {
+              adapterCalls.push({ bindingKey, userId: execCtx.userId, tool });
+              return { source: 'external', bindingKey };
+            },
+          }),
+        }),
+      );
+
+      const disabledPlugin = makePlugin({ id: 'disabled-svc' }, async () => null);
+
+      registry.register(nativePlugin);
+      registry.register(bridgePlugin);
+      registry.register(externalPlugin);
+      registry.register(disabledPlugin);
+
+      const runtime = await registry.resolve({
+        userId: 'user-1',
+        workspaceMode: 'organization',
+        workspaceId: 'ws-1',
+      });
+
+      expect(runtime.tools.map((t) => t.name)).toEqual([
+        'notes.list',
+        'mail.send',
+        'ext.crm.search',
+        'ext.billing.refund',
+      ]);
+      expect(runtime.toolMap.get('notes.list')).toEqual(notesTool);
+      expect(runtime.toolMap.get('ext.billing.refund')).toEqual(extToolB);
+      expect(Object.keys(runtime.bindings).sort()).toEqual(
+        [keyExtA, keyExtB, keyBridge, keyNative].sort(),
+      );
+      expect(runtime.toolBindings).toEqual({
+        'notes.list': keyNative,
+        'mail.send': keyBridge,
+        'ext.crm.search': keyExtA,
+        'ext.billing.refund': keyExtB,
+      });
+      expect(runtime.pluginByTool.get('notes.list')).toBe(nativePlugin);
+      expect(runtime.pluginByTool.get('mail.send')).toBe(bridgePlugin);
+      expect(runtime.pluginByTool.get('ext.crm.search')).toBe(externalPlugin);
+      expect(runtime.pluginKindByTool.get('notes.list')).toBe('native');
+      expect(runtime.pluginKindByTool.get('mail.send')).toBe('legacy_bridge');
+      expect(runtime.pluginKindByTool.get('ext.crm.search')).toBe('external');
+      expect(runtime.approvedDefinitionHashes.get('ext.crm.search')).toBe('c'.repeat(64));
+      expect(runtime.approvedDefinitionHashes.get('ext.billing.refund')).toBe('d'.repeat(64));
+      expect(runtime.approvedDefinitionHashes.has('notes.list')).toBe(false);
+
+      const adapterA = await runtime.createAdapter(keyExtA, makeExecCtx('user-1'));
+      const adapterB = await runtime.createAdapter(keyExtB, makeExecCtx('user-1'));
+      const adapterNative = await runtime.createAdapter(keyNative, makeExecCtx('user-1'));
+
+      expect(await adapterA.execute('ext.crm.search', {})).toEqual({ source: 'external', bindingKey: keyExtA });
+      expect(await adapterB.execute('ext.billing.refund', {})).toEqual({ source: 'external', bindingKey: keyExtB });
+      expect(await adapterNative.execute('notes.list', {})).toEqual({ source: 'native', bindingKey: keyNative });
+      expect(adapterCalls).toEqual([
+        { bindingKey: keyExtA, userId: 'user-1', tool: 'ext.crm.search' },
+        { bindingKey: keyExtB, userId: 'user-1', tool: 'ext.billing.refund' },
+        { bindingKey: keyNative, userId: 'user-1', tool: 'notes.list' },
+      ]);
+    });
+
+    it('rejects unknown or prototype bindingKeys in MergedPluginRuntime.createAdapter()', async () => {
+      const registry = new PluginRegistry();
+      registry.register(
+        makePlugin({ id: 'notes' }, async () => ({
+          pluginId: 'notes',
+          tools: [makeTool('notes.list', 'notes', 'read')],
+          bindings: { 'native:notes': makeBinding('notes', 'native:notes') },
+          toolBindings: { 'notes.list': 'native:notes' },
+          createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+        })),
+      );
+
+      const runtime = await registry.resolve({ userId: 'u1', workspaceMode: 'personal' });
+
+      await expect(runtime.createAdapter('native:unknown', makeExecCtx('u1'))).rejects.toThrow();
+      await expect(runtime.createAdapter('toString', makeExecCtx('u1'))).rejects.toThrow();
+      await expect(runtime.createAdapter('__proto__', makeExecCtx('u1'))).rejects.toThrow();
+    });
+  });
+
+  describe('resolve() fail-closed validation invariants', () => {
+    it('rejects when runtime.pluginId does not match plugin.id', async () => {
+      const registry = new PluginRegistry();
+      registry.register(
+        makePlugin({ id: 'alpha' }, async () => ({
+          pluginId: 'beta',
+          tools: [],
+          bindings: {},
+          toolBindings: {},
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+
+      await expect(registry.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toThrow(/pluginId/i);
+    });
+
+    it('rejects external plugin (by kind or id) using mutable slug or native bindingKey instead of ext:<uuid>', async () => {
+      const registryKind = new PluginRegistry();
+      registryKind.register(
+        makePlugin({ id: 'mcp-host', kind: 'external' }, async () => ({
+          pluginId: 'mcp-host',
+          tools: [makeTool('ext.linear.search', 'external', 'read')],
+          bindings: { 'ext:linear-slug': makeBinding('mcp-host', 'ext:linear-slug') },
+          toolBindings: { 'ext.linear.search': 'ext:linear-slug' },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      await expect(registryKind.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toThrow(/bindingKey/i);
+
+      const registryId = new PluginRegistry();
+      registryId.register(
+        makePlugin({ id: 'external' }, async () => ({
+          pluginId: 'external',
+          tools: [makeTool('ext.linear.search', 'external', 'read')],
+          bindings: { 'native:external': makeBinding('external', 'native:external') },
+          toolBindings: { 'ext.linear.search': 'native:external' },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      await expect(registryId.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toThrow(/bindingKey/i);
+    });
+
+    it('rejects native/legacy_bridge plugin using wrong namespace bindingKey (e.g. ext:<uuid>, other plugin id, trailing colon)', async () => {
+      const uuid = '11111111-1111-4111-8111-111111111111';
+      for (const badKey of [`ext:${uuid}`, 'native:other', 'native:alpha-extra', 'native:alpha:']) {
+        const registry = new PluginRegistry();
+        registry.register(
+          makePlugin({ id: 'alpha', kind: 'native' }, async () => ({
+            pluginId: 'alpha',
+            tools: [makeTool('alpha.read', 'alpha', 'read')],
+            bindings: { [badKey]: makeBinding('alpha', badKey) },
+            toolBindings: { 'alpha.read': badKey },
+            createAdapter: async () => ({ execute: async () => null }),
+          })),
+        );
+        await expect(registry.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toThrow(/bindingKey/i);
+      }
+    });
+
+    it('rejects when binding.bindingKey !== map key or binding.pluginId !== plugin.id', async () => {
+      const regMismatchKey = new PluginRegistry();
+      regMismatchKey.register(
+        makePlugin({ id: 'alpha' }, async () => ({
+          pluginId: 'alpha',
+          tools: [makeTool('alpha.read', 'alpha', 'read')],
+          bindings: { 'native:alpha': makeBinding('alpha', 'native:alpha:other') },
+          toolBindings: { 'alpha.read': 'native:alpha' },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      await expect(regMismatchKey.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toThrow();
+
+      const regMismatchPlugin = new PluginRegistry();
+      regMismatchPlugin.register(
+        makePlugin({ id: 'alpha' }, async () => ({
+          pluginId: 'alpha',
+          tools: [makeTool('alpha.read', 'alpha', 'read')],
+          bindings: { 'native:alpha': makeBinding('spoofed', 'native:alpha') },
+          toolBindings: { 'alpha.read': 'native:alpha' },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      await expect(regMismatchPlugin.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toThrow();
+    });
+
+    it('rejects duplicate tool.name across plugins and within the same plugin', async () => {
+      const crossPlugin = new PluginRegistry();
+      crossPlugin.register(
+        makePlugin({ id: 'alpha' }, async () => ({
+          pluginId: 'alpha',
+          tools: [makeTool('shared.list', 'alpha', 'read')],
+          bindings: { 'native:alpha': makeBinding('alpha', 'native:alpha') },
+          toolBindings: { 'shared.list': 'native:alpha' },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      crossPlugin.register(
+        makePlugin({ id: 'beta' }, async () => ({
+          pluginId: 'beta',
+          tools: [makeTool('shared.list', 'beta', 'read')],
+          bindings: { 'native:beta': makeBinding('beta', 'native:beta') },
+          toolBindings: { 'shared.list': 'native:beta' },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      await expect(crossPlugin.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toThrow(/duplicate.*tool/i);
+
+      const samePlugin = new PluginRegistry();
+      samePlugin.register(
+        makePlugin({ id: 'alpha' }, async () => ({
+          pluginId: 'alpha',
+          tools: [makeTool('alpha.dup', 'alpha', 'read'), makeTool('alpha.dup', 'alpha', 'read')],
+          bindings: { 'native:alpha': makeBinding('alpha', 'native:alpha') },
+          toolBindings: { 'alpha.dup': 'native:alpha' },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      await expect(samePlugin.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toThrow(/duplicate.*tool/i);
+    });
+
+    it('rejects tools missing explicit sideEffect === "read" | "write"', async () => {
+      const registry = new PluginRegistry();
+      registry.register(
+        makePlugin({ id: 'alpha' }, async () => ({
+          pluginId: 'alpha',
+          tools: [{ ...makeTool('alpha.bad', 'alpha', 'read'), sideEffect: undefined as any }],
+          bindings: { 'native:alpha': makeBinding('alpha', 'native:alpha') },
+          toolBindings: { 'alpha.bad': 'native:alpha' },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      await expect(registry.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toThrow(/sideEffect/i);
+    });
+
+    it('rejects tools missing toolBindings[tool.name] or pointing to a nonexistent/foreign bindingKey', async () => {
+      const missingEntry = new PluginRegistry();
+      missingEntry.register(
+        makePlugin({ id: 'alpha' }, async () => ({
+          pluginId: 'alpha',
+          tools: [makeTool('alpha.read', 'alpha', 'read')],
+          bindings: { 'native:alpha': makeBinding('alpha', 'native:alpha') },
+          toolBindings: {},
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      await expect(missingEntry.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toThrow();
+
+      const foreignBinding = new PluginRegistry();
+      foreignBinding.register(
+        makePlugin({ id: 'alpha' }, async () => ({
+          pluginId: 'alpha',
+          tools: [makeTool('alpha.read', 'alpha', 'read')],
+          bindings: { 'native:alpha': makeBinding('alpha', 'native:alpha') },
+          toolBindings: { 'alpha.read': 'native:alpha' },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      foreignBinding.register(
+        makePlugin({ id: 'beta' }, async () => ({
+          pluginId: 'beta',
+          tools: [makeTool('beta.read', 'beta', 'read')],
+          bindings: { 'native:beta': makeBinding('beta', 'native:beta') },
+          // Attempts to hijack alpha's bindingKey
+          toolBindings: { 'beta.read': 'native:alpha' },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      await expect(foreignBinding.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toThrow();
+    });
+
+    it('rejects duplicate bindingKey across two external plugins', async () => {
+      const registry = new PluginRegistry();
+      const sharedUuidKey = 'ext:11111111-1111-4111-8111-111111111111';
+
+      registry.register(
+        makePlugin({ id: 'ext-host-a', kind: 'external' }, async () => ({
+          pluginId: 'ext-host-a',
+          tools: [makeTool('ext.a.read', 'external', 'read')],
+          bindings: { [sharedUuidKey]: makeBinding('ext-host-a', sharedUuidKey) },
+          toolBindings: { 'ext.a.read': sharedUuidKey },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      registry.register(
+        makePlugin({ id: 'ext-host-b', kind: 'external' }, async () => ({
+          pluginId: 'ext-host-b',
+          tools: [makeTool('ext.b.read', 'external', 'read')],
+          bindings: { [sharedUuidKey]: makeBinding('ext-host-b', sharedUuidKey) },
+          toolBindings: { 'ext.b.read': sharedUuidKey },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+
+      await expect(registry.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toThrow(/duplicate bindingKey/i);
+    });
+
+    it('rejects orphan keys in toolBindings or approvedDefinitionHashes not in runtime.tools', async () => {
+      const orphanToolBinding = new PluginRegistry();
+      orphanToolBinding.register(
+        makePlugin({ id: 'alpha' }, async () => ({
+          pluginId: 'alpha',
+          tools: [makeTool('alpha.read', 'alpha', 'read')],
+          bindings: { 'native:alpha': makeBinding('alpha', 'native:alpha') },
+          toolBindings: {
+            'alpha.read': 'native:alpha',
+            'alpha.ghost': 'native:alpha',
+          },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      await expect(orphanToolBinding.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toThrow();
+
+      const orphanHash = new PluginRegistry();
+      orphanHash.register(
+        makePlugin({ id: 'alpha' }, async () => ({
+          pluginId: 'alpha',
+          tools: [makeTool('alpha.read', 'alpha', 'read')],
+          bindings: { 'native:alpha': makeBinding('alpha', 'native:alpha') },
+          toolBindings: { 'alpha.read': 'native:alpha' },
+          approvedDefinitionHashes: { 'beta.write': 'f'.repeat(64) },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      await expect(orphanHash.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toThrow();
+    });
+
+    it('fails closed if ctx.signal is already aborted', async () => {
+      const registry = new PluginRegistry();
+      let called = false;
+      registry.register(
+        makePlugin({ id: 'alpha' }, async () => {
+          called = true;
+          return null;
+        }),
+      );
+      const controller = new AbortController();
+      controller.abort();
+      await expect(
+        registry.resolve({ userId: 'u1', workspaceMode: 'personal', signal: controller.signal }),
+      ).rejects.toThrow();
+      expect(called).toBe(false);
+    });
+  });
+
+  describe('per-request concurrency & zero credential/runtime caching (User A vs User B)', () => {
+    it('isolates concurrent resolve() calls between User A and User B and never caches credentials across calls', async () => {
+      const registry = new PluginRegistry();
+      const credsByUser = new Map<string, { credId: string; version: number; token: string }>([
+        ['user-a', { credId: 'cred-a-1', version: 1, token: 'secret-a-1' }],
+        ['user-b', { credId: 'cred-b-1', version: 7, token: 'secret-b-7' }],
+      ]);
+      let resolveInvocations = 0;
+
+      registry.register(
+        makePlugin({ id: 'crm-sync', kind: 'native' }, async (ctx) => {
+          resolveInvocations += 1;
+          // Stagger async timings so User B resolves while User A is still awaiting
+          await new Promise((r) => setTimeout(r, ctx.userId === 'user-a' ? 20 : 5));
+          const cred = ctx.userId ? credsByUser.get(ctx.userId) : undefined;
+          if (!cred) return null;
+          const bindingKey = `native:crm-sync:${ctx.userId}`;
+          const capturedToken = cred.token;
+          return {
+            pluginId: 'crm-sync',
+            tools: [makeTool('crm.search', 'crm-sync', 'read')],
+            bindings: {
+              [bindingKey]: makeBinding('crm-sync', bindingKey, cred.credId, cred.version),
+            },
+            toolBindings: { 'crm.search': bindingKey },
+            createAdapter: async (requestedKey) => {
+              if (requestedKey !== bindingKey) {
+                throw new Error(`Mismatched bindingKey ${requestedKey}`);
+              }
+              return {
+                execute: async () => ({ userId: ctx.userId, tokenUsed: capturedToken }),
+              };
+            },
+          };
+        }),
+      );
+
+      const [runtimeA, runtimeB] = await Promise.all([
+        registry.resolve({ userId: 'user-a', workspaceMode: 'personal' }),
+        registry.resolve({ userId: 'user-b', workspaceMode: 'personal' }),
+      ]);
+
+      expect(resolveInvocations).toBe(2);
+      expect(Object.keys(runtimeA.bindings)).toEqual(['native:crm-sync:user-a']);
+      expect(Object.keys(runtimeB.bindings)).toEqual(['native:crm-sync:user-b']);
+      expect(runtimeA.bindings['native:crm-sync:user-a']?.credentialId).toBe('cred-a-1');
+      expect(runtimeB.bindings['native:crm-sync:user-b']?.credentialId).toBe('cred-b-1');
+
+      const adapterA = await runtimeA.createAdapter('native:crm-sync:user-a', makeExecCtx('user-a'));
+      const adapterB = await runtimeB.createAdapter('native:crm-sync:user-b', makeExecCtx('user-b'));
+      expect(await adapterA.execute('crm.search', {})).toEqual({ userId: 'user-a', tokenUsed: 'secret-a-1' });
+      expect(await adapterB.execute('crm.search', {})).toEqual({ userId: 'user-b', tokenUsed: 'secret-b-7' });
+
+      // Update User A credential and ensure next resolve() reflects updated version without stale cache
+      credsByUser.set('user-a', { credId: 'cred-a-2', version: 2, token: 'secret-a-2' });
+      const runtimeA2 = await registry.resolve({ userId: 'user-a', workspaceMode: 'personal' });
+      expect(resolveInvocations).toBe(3);
+      expect(runtimeA2.bindings['native:crm-sync:user-a']?.credentialId).toBe('cred-a-2');
+      expect(runtimeA2.bindings['native:crm-sync:user-a']?.identityVersion).toBe(2);
+      const adapterA2 = await runtimeA2.createAdapter('native:crm-sync:user-a', makeExecCtx('user-a'));
+      expect(await adapterA2.execute('crm.search', {})).toEqual({ userId: 'user-a', tokenUsed: 'secret-a-2' });
+    });
+  });
+
+  describe('schema contract compatibility checks', () => {
+    it('supports PlanConnections native fields alongside bindings and stepPolicies, GenericDigestConfigV1, DeliveryReceipt, and AdapterExecutor options', () => {
+      const binding: GenericConnectionBinding = {
+        pluginId: 'external',
+        bindingKey: 'ext:11111111-1111-4111-8111-111111111111',
+        credentialId: 'cred-ext-1',
+        identityVersion: 1,
+        endpointOrigin: 'https://api.example.com',
+        authConfigHash: 'a'.repeat(64),
+        scopeHash: 'b'.repeat(64),
+        metadata: { label: 'CRM' },
+      };
+
+      const stepPolicy: PinnedStepPolicy = {
+        toolName: 'ext.crm.create_lead',
+        sideEffect: 'write',
+        requiresApproval: true,
+        riskLevel: 'high',
+        pluginId: 'external',
+        bindingKey: binding.bindingKey,
+        approvedDefinitionHash: 'c'.repeat(64),
+      };
+
+      const connections: PlanConnections = {
+        gmail: { credentialId: 'g-1', email: 'a@example.com' },
+        bindings: { [binding.bindingKey]: binding },
+        stepPolicies: { step_1: stepPolicy },
+      };
+
+      const digestConfig: GenericDigestConfigV1 = {
+        version: 1,
+        workspaceMode: 'organization',
+        workspaceId: 'ws-1',
+        sources: [{ pluginId: 'notes', binding, params: { query: 'open' } }],
+        destination: { pluginId: 'chat', binding, target: { channelId: 'C1' } },
+        includeAiSummary: true,
+        focus: 'blockers',
+        configHash: 'd'.repeat(64),
+      };
+
+      const receipt: DeliveryReceipt = {
+        externalId: 'msg-123',
+        permalink: 'https://example.com/msg-123',
+      };
+
+      const schemaAdapter: AdapterExecutor = {
+        execute: async (_tool, _args, options) => ({
+          stepId: options?.stepId,
+          boardId: options?.boardId,
+          chatId: options?.chatId,
+          repo: options?.repo,
+          hasCatalog: Boolean(options?.catalog),
+          aborted: Boolean(options?.signal?.aborted),
+        }),
+      };
+      const execAdapter: ExecutorAdapterExecutor = schemaAdapter;
+
+      expect(connections.bindings?.[binding.bindingKey]).toEqual(binding);
+      expect(connections.stepPolicies?.step_1).toEqual(stepPolicy);
+      expect(digestConfig.sources).toHaveLength(1);
+      expect(receipt.externalId).toBe('msg-123');
+      expect(execAdapter).toBe(schemaAdapter);
+    });
+  });
+});

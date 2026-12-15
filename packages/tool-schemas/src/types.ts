@@ -1,4 +1,5 @@
 import type { JiraPlanConnection } from './myjira-context.js';
+import type { GenericConnectionBinding, PinnedStepPolicy } from './plugin.js';
 import type { ReportEvidence } from './report-evidence.js';
 
 /**
@@ -111,6 +112,8 @@ export interface PlanConnections {
     databases?: Array<{ id: string; title: string; url?: string }>;
   };
   myjira?: JiraPlanConnection;
+  bindings?: Record<string, GenericConnectionBinding>;
+  stepPolicies?: Record<string, PinnedStepPolicy>;
 }
 
 export interface PersonalCalendarItem {

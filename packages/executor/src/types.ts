@@ -1,4 +1,11 @@
-import type { PlanStep, ToolDefinition } from '@wap/tool-schemas';
+import type {
+  AdapterExecuteOptions,
+  AdapterExecutor,
+  PlanStep,
+  ToolDefinition,
+} from '@wap/tool-schemas';
+
+export type { AdapterExecuteOptions, AdapterExecutor };
 
 export type StepOutputs = Map<string, any>;
 
@@ -29,19 +36,6 @@ export interface StepExecutionResult {
   output: any | null;
   error: StepErrorDetail | null;
   durationMs: number;
-}
-
-export interface AdapterExecutor {
-  execute(
-    tool: string,
-    args: any,
-    options?: {
-      signal?: AbortSignal;
-      boardId?: string;
-      catalog?: ReadonlyMap<string, ToolDefinition>;
-      [key: string]: any;
-    },
-  ): Promise<any>;
 }
 
 export interface StepRunnerOptions {
