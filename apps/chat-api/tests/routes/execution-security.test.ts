@@ -222,7 +222,7 @@ describe('execution ownership', () => {
       adapterFactory: { getAdapterForService: async () => ({ execute: async () => { throw new Error('network lost after possible write'); } }) },
     });
     expect((await service.approveAndStart('p', 'user-a')).status).toBe(200);
-    await vi.waitFor(() => expect(service.getExecutionStatus('p')?.status).toBe('partial'));
+    await vi.waitFor(() => expect(service.getExecutionStatus('p')?.status).toBe('reconciliation_required'));
     expect((await service.stop('p', 'user-a')).status).toBe('reconciliation_required');
     expect(status).toBe('reconciliation_required');
   });

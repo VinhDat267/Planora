@@ -319,7 +319,7 @@ describe('Trello & Slack Audit Remediation Suite (Worker A: TRELLO-AUDIT-01..05,
       expect(checklistPosts).toBe(1);
       expect(itemPosts).toBe(2);
       expect(controller.getStepState('s1')?.status).toBe('unknown');
-      expect(firstRun.status).toBe('partial');
+      expect(firstRun.status).toBe('reconciliation_required');
       expect(controller.getStepState('s1')?.error?.details).toMatchObject({
         partialWrite: true,
         requestSent: true,

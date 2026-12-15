@@ -2,12 +2,13 @@ import type { PlanRepo, PlanRow } from '../db/repositories/plan-repo.js';
 import type { StepRepo } from '../db/repositories/step-repo.js';
 import type { CredentialRepo } from '../db/repositories/credential-repo.js';
 import type { WorkspaceRepo } from '../db/repositories/workspace-repo.js';
-import { StepRunner, ExecutionController, isWriteTool, type StepState, type StepOutputs, type ExecuteStepOptions } from '@wap/executor';
+import { StepRunner, ExecutionController, type StepState, type StepOutputs, type ExecuteStepOptions } from '@wap/executor';
 import {
   isMyJiraTool,
   JIRA_CAPABILITY_DISABLED_IN_G2A,
   JIRA_LEGACY_SHARED_DISABLED,
   type PlanStep,
+  type ToolDefinition,
 } from '@wap/tool-schemas';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -56,6 +57,7 @@ export interface ExecutionServiceOptions {
   reportEvidenceStore?: ReportArtifactStore;
   enforceReportGrounding?: boolean;
   enforceJiraG2AContainment?: boolean;
+  toolCatalog?: ReadonlyMap<string, ToolDefinition> | readonly ToolDefinition[];
 }
 
 export class ExecutionService {
@@ -79,6 +81,7 @@ export class ExecutionService {
   private sourceSnapshots = new Map<string,{hash:string;userId:string}>();
   private slackRead?: SlackReadRuntime;
   private slackWrite?: SlackWriteRuntime;
+  private toolCatalog?: ReadonlyMap<string, ToolDefinition>;
 
   constructor(options: ExecutionServiceOptions) {
     this.slackRead=options.slackRead;this.slackWrite=options.slackWrite;
@@ -95,6 +98,11 @@ export class ExecutionService {
     this.enforceReportGrounding = options.enforceReportGrounding ?? true;
     this.enforceJiraG2AContainment =
       options.enforceJiraG2AContainment ?? (options.adapterFactory instanceof AdapterFactory);
+    this.toolCatalog = options.toolCatalog
+      ? typeof (options.toolCatalog as ReadonlyMap<string, ToolDefinition>).get === 'function'
+        ? (options.toolCatalog as ReadonlyMap<string, ToolDefinition>)
+        : new Map((options.toolCatalog as readonly ToolDefinition[]).map((tool) => [tool.name, tool]))
+      : undefined;
   }
 
   private checkJiraG2APlanContainment(
@@ -400,7 +408,7 @@ export class ExecutionService {
       outputOrigins:Object.fromEntries(Object.entries(initialStates??{}).filter(([,s])=>s.status==='succeeded').map(([id])=>[id,'persisted' as const]))}:undefined;
     return new ExecutionController({
       // The executor keeps its interface; who runs and which connection was previewed travel in this closure.
-      runner: {executeStep:async(step:PlanStep,outputs:StepOutputs,runOptions?:ExecuteStepOptions)=>new StepRunner({ slackWrite:writeSnapshot&&this.slackWrite?(step,signal)=>this.slackWrite!.execute(writeSnapshot,step,signal):undefined,slackSnapshot,slackDispatchGuard:slackSnapshot&&this.slackRead?this.slackRead.guard(slackSnapshot):undefined,getAdapter: async serviceName => {
+      runner: {executeStep:async(step:PlanStep,outputs:StepOutputs,runOptions?:ExecuteStepOptions)=>new StepRunner({ slackWrite:writeSnapshot&&this.slackWrite?(step,signal)=>this.slackWrite!.execute(writeSnapshot,step,signal):undefined,slackSnapshot,slackDispatchGuard:slackSnapshot&&this.slackRead?this.slackRead.guard(slackSnapshot):undefined,catalog:this.toolCatalog,getAdapter: async serviceName => {
         if(serviceName==='myslack'){
           if(!this.slackRead||!slackSnapshot)throw new Error('SLACK_READ_UNAVAILABLE');
           return this.slackRead.adapter(slackSnapshot.userId);

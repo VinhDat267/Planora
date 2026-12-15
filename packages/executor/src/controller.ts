@@ -141,7 +141,7 @@ export class ExecutionController {
             error: result.error,
           });
           return {
-            status: failureStatus === 'unknown' && this.stopped ? 'reconciliation_required' : this.stopped ? 'stopped' : 'partial',
+            status: failureStatus === 'unknown' ? 'reconciliation_required' : this.stopped ? 'stopped' : 'partial',
             pausedAtStepId: step.id,
             error: result.error,
           };

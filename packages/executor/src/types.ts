@@ -1,4 +1,4 @@
-import type { PlanStep } from '@wap/tool-schemas';
+import type { PlanStep, ToolDefinition } from '@wap/tool-schemas';
 
 export type StepOutputs = Map<string, any>;
 
@@ -39,6 +39,7 @@ export interface StepRunnerOptions {
   slackWrite?: (step:PlanStep,signal:AbortSignal)=>Promise<unknown>;
   slackSnapshot?: import('./slack/read-guard.js').SlackExecutionSnapshot;
   slackDispatchGuard?: import('./slack/read-guard.js').SlackDispatchGuard;
+  catalog?: ReadonlyMap<string, ToolDefinition>;
   getAdapter: (serviceName: string) => AdapterExecutor | Promise<AdapterExecutor>;
 }
 
