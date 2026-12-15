@@ -4,12 +4,15 @@ import {
   MYCALENDAR_SERVICE,
   MYJIRA_SERVICE,
   MYSHEETS_SERVICE,
+  MYSLACK_CHAT_POST_MESSAGE_TOOL,
   MYSLACK_CORE_READ_TOOLS,
   MYSLACK_DECLARED_TOOLS,
   listPersonalOptInMetadata,
   listServiceRegistryMetadata,
   type AdapterExecutor,
   type GenericConnectionBinding,
+  type PlanConnections,
+  type PlanStep,
   type PluginAuthSpec,
   type PluginExecutionContext,
   type PluginRuntimeContext,
@@ -20,6 +23,7 @@ import {
 } from '@wap/tool-schemas';
 import type { CredentialRepo } from '../../db/repositories/credential-repo.js';
 import type { NotionConnectionRepo } from '../../db/repositories/notion-connection-repo.js';
+import { slackWriteDenied } from '../../db/repositories/slack-write-outbox-repo.js';
 import type { AdapterContext } from '../adapter-factory.js';
 import {
   createJiraGuardedProvider,
@@ -469,4 +473,89 @@ export function wrapLlmProviderForLegacyBridge(
     return baseProvider;
   }
   return createJiraGuardedProvider(baseProvider, options.jiraGuardOptions ?? {});
+}
+
+export interface BoundMySlackWritePlanRow {
+  plan_hash?: string | null;
+  plan_json?: { steps?: PlanStep[] } | null;
+}
+
+/**
+ * Resolves the persisted plan step by stepId so canonical fields (description, dependsOn, etc.)
+ * stay intact for SlackWriteRuntime verification; fails closed with SLACK_WRITE_DENIED otherwise.
+ */
+export function resolveBoundMySlackWriteStep(
+  planSteps: readonly PlanStep[] | undefined,
+  stepId: string,
+  tool: string,
+  args: Record<string, any> | undefined,
+): PlanStep {
+  if (!Array.isArray(planSteps) || !stepId) {
+    throw slackWriteDenied();
+  }
+  const persistedStep = planSteps.find((s) => s.id === stepId);
+  if (!persistedStep || persistedStep.tool !== tool) {
+    throw slackWriteDenied();
+  }
+  return {
+    ...structuredClone(persistedStep),
+    args: args ?? {},
+  };
+}
+
+/**
+ * Wraps the personal Slack read/write runtimes into a single AdapterExecutor whose write path
+ * preserves the persisted plan step metadata instead of synthesizing a stripped step object.
+ */
+export function createBoundMySlackAdapter(deps: {
+  execCtx: PluginExecutionContext;
+  readAdapter: AdapterExecutor;
+  writeRuntime?: {
+    execute(
+      snapshot: {
+        planId: string;
+        planHash: string;
+        userId: string;
+        steps: PlanStep[];
+        bindings: NonNullable<PlanConnections['myslack']>;
+      },
+      step: PlanStep,
+      signal?: AbortSignal,
+    ): Promise<any>;
+  };
+  getPlan: (planId: string) => Promise<BoundMySlackWritePlanRow | null>;
+}): AdapterExecutor {
+  return {
+    execute: async (tool, args, options) => {
+      if (tool === MYSLACK_CHAT_POST_MESSAGE_TOOL.name) {
+        if (!deps.writeRuntime) {
+          throw new Error('MYSLACK_WRITE_UNAVAILABLE');
+        }
+        const planId = deps.execCtx.planId ?? '';
+        const stepId = options?.stepId ?? deps.execCtx.stepId ?? '';
+        const bindings = deps.execCtx.connections?.myslack;
+        if (!planId || !stepId || !bindings || !deps.execCtx.userId) {
+          throw new Error('MYSLACK_WRITE_BINDING_REQUIRED');
+        }
+        const planRow = await deps.getPlan(planId);
+        if (!planRow?.plan_hash) {
+          throw new Error('MYSLACK_PLAN_REQUIRED');
+        }
+        const planSteps = Array.isArray(planRow.plan_json?.steps) ? planRow.plan_json.steps : [];
+        const boundStep = resolveBoundMySlackWriteStep(planSteps, stepId, tool, args);
+        return deps.writeRuntime.execute(
+          {
+            planId,
+            planHash: planRow.plan_hash,
+            userId: deps.execCtx.userId,
+            steps: planSteps,
+            bindings,
+          },
+          boundStep,
+          options?.signal,
+        );
+      }
+      return deps.readAdapter.execute(tool, args, options);
+    },
+  };
 }

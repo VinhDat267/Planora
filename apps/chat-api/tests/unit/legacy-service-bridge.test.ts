@@ -27,8 +27,11 @@ import {
   serviceRegistryForRuntime,
 } from '../../src/config/gmail-tools-runtime.js';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
+import { canonicalSlackJson } from '@wap/executor';
 import {
+  createBoundMySlackAdapter,
   createLegacyServiceBridgePlugins,
+  resolveBoundMySlackWriteStep,
   wrapLlmProviderForLegacyBridge,
 } from '../../src/services/plugins/legacy-service-bridge.js';
 import {
@@ -1094,6 +1097,112 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
     const serverSrc = readFileSync(join(REPO_ROOT, 'apps/chat-api/src/server.ts'), 'utf8');
     expect(serverSrc).toMatch(/legacyBridgeDeps:\s*\{[\s\S]*myslackConnection:/);
     expect(serverSrc).toMatch(/legacyBridgeDeps:\s*\{[\s\S]*createMySlackAdapter:/);
+  });
+
+  it('Finding 3b (Round 2): createBoundMySlackAdapter preserves persisted step description/dependsOn for canonical SlackWriteRuntime check and fails closed on missing/mismatched stepId', async () => {
+    const persistedManualStep = {
+      id: 'post',
+      tool: MYSLACK_CHAT_POST_MESSAGE_TOOL.name,
+      description: 'Gửi tin nhắn bằng tài khoản Slack của bạn',
+      args: { channel: 'C01234567', text: 'Hello from Planora' },
+      dependsOn: [],
+    };
+    const readAdapter = { execute: vi.fn(async () => ({ ok: true })) };
+    const writeExecute = vi.fn(async (snapshot: any, step: any) => {
+      if (canonicalSlackJson(snapshot.steps[0]) !== canonicalSlackJson(step)) {
+        throw new Error('SLACK_WRITE_DENIED');
+      }
+      return { ok: true, channel: step.args.channel, ts: '1700000000.000100' };
+    });
+
+    const myslackBinding = {
+      bindings: {
+        'conn-1': {
+          atiUserId: 'user-a',
+          connectionId: 'conn-1',
+          workspaceId: 'T1',
+          slackUserId: 'U1',
+          identityVersion: 1,
+        },
+      },
+      steps: {},
+    };
+
+    const adapter = createBoundMySlackAdapter({
+      execCtx: {
+        userId: 'user-a',
+        workspaceMode: 'personal',
+        phase: 'execution',
+        planId: 'plan-1',
+        stepId: 'post',
+        connections: { myslack: myslackBinding as any },
+      },
+      readAdapter,
+      writeRuntime: { execute: writeExecute },
+      getPlan: async () => ({
+        plan_hash: 'a'.repeat(64),
+        plan_json: { steps: [persistedManualStep] },
+      }),
+    });
+
+    const res = await adapter.execute(
+      MYSLACK_CHAT_POST_MESSAGE_TOOL.name,
+      { channel: 'C01234567', text: 'Hello from Planora' },
+      { stepId: 'post' },
+    );
+    expect(res).toEqual({ ok: true, channel: 'C01234567', ts: '1700000000.000100' });
+    expect(writeExecute).toHaveBeenCalledTimes(1);
+    expect(writeExecute.mock.calls[0]![1]).toEqual(persistedManualStep);
+
+    // Source-reply step preserves non-empty dependsOn and original description
+    const replyStep = resolveBoundMySlackWriteStep(
+      [
+        {
+          id: 'read_msg',
+          tool: 'myslack.conversations_history',
+          description: 'Read thread',
+          args: { channel: 'C01234567' },
+          dependsOn: [],
+        },
+        {
+          id: 'reply',
+          tool: MYSLACK_CHAT_POST_MESSAGE_TOOL.name,
+          description: 'Trả lời theo nguồn đã đọc',
+          args: { channel: 'C01234567', text: { $template: 'Summary: {{read_msg.summary}}' }, thread_ts: '123.456' },
+          dependsOn: ['read_msg'],
+        },
+      ],
+      'reply',
+      MYSLACK_CHAT_POST_MESSAGE_TOOL.name,
+      { channel: 'C01234567', text: 'Summary: Done', thread_ts: '123.456' },
+    );
+    expect(replyStep.description).toBe('Trả lời theo nguồn đã đọc');
+    expect(replyStep.dependsOn).toEqual(['read_msg']);
+    expect(replyStep.args).toEqual({ channel: 'C01234567', text: 'Summary: Done', thread_ts: '123.456' });
+
+    // Missing stepId fails closed with SLACK_WRITE_DENIED and zero write calls
+    await expect(
+      adapter.execute(
+        MYSLACK_CHAT_POST_MESSAGE_TOOL.name,
+        { channel: 'C01234567', text: 'Forged step' },
+        { stepId: 'nonexistent_step' },
+      ),
+    ).rejects.toThrow('SLACK_WRITE_DENIED');
+    expect(writeExecute).toHaveBeenCalledTimes(1);
+
+    // Tool mismatch on persisted stepId fails closed with SLACK_WRITE_DENIED
+    expect(() =>
+      resolveBoundMySlackWriteStep(
+        [{ id: 'read_1', tool: 'myslack.conversations_list', description: 'Read', args: {}, dependsOn: [] }],
+        'read_1',
+        MYSLACK_CHAT_POST_MESSAGE_TOOL.name,
+        { channel: 'C01234567', text: 'Tampered' },
+      ),
+    ).toThrow('SLACK_WRITE_DENIED');
+
+    // server.ts delegates write step resolution cleanly instead of overwriting description/dependsOn
+    const latestServerSrc = readFileSync(join(REPO_ROOT, 'apps/chat-api/src/server.ts'), 'utf8');
+    expect(latestServerSrc).toContain('createBoundMySlackAdapter(');
   });
 });
 
