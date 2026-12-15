@@ -1,5 +1,20 @@
 import { createHash } from 'node:crypto';
-import { isSlackReadTool, MYCALENDAR_RECAP_READ_TOOLS, MYCALENDAR_RECAP_SEND_TOOLS, requiresReportEvidence, reportOutputTargets, type ToolDefinition, type PlannerResponse, type PlanStep, type ReportEvidence } from '@wap/tool-schemas';
+import {
+  isPlainObject,
+  isSlackReadTool,
+  isUnsafeObjectKey,
+  MYCALENDAR_RECAP_READ_TOOLS,
+  MYCALENDAR_RECAP_SEND_TOOLS,
+  requiresReportEvidence,
+  reportOutputTargets,
+  validateRecipientArray,
+  validateReferenceExpression,
+  validateSchemaValue as validateSchemaValueCore,
+  type ToolDefinition,
+  type PlannerResponse,
+  type PlanStep,
+  type ReportEvidence,
+} from '@wap/tool-schemas';
 import { normalizedRecipient, observedDrafts, observedThreads, observedWorkspaceRecipients, userEmailAddresses } from './recipients.js';
 import type { ReportArtifactStore } from './reports/artifacts.js';
 
@@ -57,8 +72,8 @@ function isObject(value: unknown): value is Record<string, unknown> {
 function collectReferenceTargets(value: unknown, targets: string[]): void {
   if (value === null || typeof value !== 'object') return;
   if (isObject(value)) {
-    if (typeof value.$ref === 'string') targets.push(value.$ref);
-    if (typeof value.$template === 'string') {
+    if (Object.hasOwn(value, '$ref') && typeof value.$ref === 'string') targets.push(value.$ref);
+    if (Object.hasOwn(value, '$template') && typeof value.$template === 'string') {
       for (const match of value.$template.matchAll(/\$\{([^}]+)\}/g)) targets.push(match[1]!.trim());
     }
   }
@@ -80,127 +95,23 @@ export function hasDeferredCalendarRecap(steps: readonly PlanStep[]): boolean {
   });
 }
 
-function sameConstValue(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (Array.isArray(a) && Array.isArray(b)) {
-    return a.length === b.length && a.every((item, idx) => sameConstValue(item, b[idx]));
-  }
-  if (isObject(a) && isObject(b)) {
-    const keysA = Object.keys(a);
-    const keysB = Object.keys(b);
-    return keysA.length === keysB.length && keysA.every((k) => k in b && sameConstValue(a[k], b[k]));
-  }
-  return false;
+function checkPlannerRecipientExtension(
+  value: unknown,
+  schema: Record<string, any>,
+  path: string,
+): string | null {
+  return schema['x-recipient'] ? validateRecipientArray(value, schema, path) : null;
 }
 
-export function validateSchemaValue(value: unknown, schema: Record<string, any>, path: string): string | null {
-  if (schema['x-recipient']) {
-    if (!Array.isArray(value) || value.some(address => !normalizedRecipient(address))) return `${path} must contain literal bare email addresses; references and templates are forbidden`;
-    if (value.length < (schema.minItems ?? 0) || value.length > (schema.maxItems ?? 20)) return `${path} recipient count is out of range`;
-  }
-  if ('const' in schema && !sameConstValue(value, schema.const)) {
-    return `${path} must equal ${JSON.stringify(schema.const)}`;
-  }
-  const allowedTypes = Array.isArray(schema.type) ? schema.type : schema.type ? [schema.type] : [];
-  if (isObject(value) && ('$ref' in value || '$template' in value)) {
-    const key = '$ref' in value ? '$ref' : '$template';
-    const refAllowedTypes = new Set(['string', 'number', 'integer', 'boolean']);
-    const supportsRefOrTemplate =
-      key === '$ref'
-        ? allowedTypes.length === 0 || allowedTypes.some((t: string) => refAllowedTypes.has(t))
-        : allowedTypes.includes('string');
-    if (!supportsRefOrTemplate || Object.keys(value).length !== 1 ||
-      typeof value[key] !== 'string' || !value[key].trim()) {
-      return `${path} must be a ${allowedTypes.join(' | ') || 'valid'} value or a single non-empty ${key} string`;
-    }
-    return null;
-  }
-
-  if (Array.isArray(schema.type)) {
-    if (allowedTypes.length === 0) return null;
-    if (typeof value === 'string' && allowedTypes.includes('string')) {
-      const length = Array.from(value).length;
-      if (typeof schema.minLength === 'number' && length < schema.minLength) return `${path} is shorter than minLength`;
-      if (typeof schema.maxLength === 'number' && length > schema.maxLength) return `${path} exceeds maxLength`;
-      if (typeof schema.pattern === 'string' && !new RegExp(schema.pattern).test(value)) return `${path} does not match pattern ${schema.pattern}`;
-    }
-    const branchErrors: string[] = [];
-    for (const singleType of allowedTypes) {
-      const err = validateSchemaValue(value, { ...schema, type: singleType }, path);
-      if (err === null) return null;
-      branchErrors.push(err);
-    }
-    return branchErrors.length === 1 ? branchErrors[0]! : `${path} must match type ${allowedTypes.join(' | ')}`;
-  }
-
-  const isObjectSchema =
-    schema.type === 'object' ||
-    (!schema.type &&
-      (Array.isArray(schema.required) ||
-        isObject(schema.properties) ||
-        Array.isArray(schema.anyOf) ||
-        schema.additionalProperties !== undefined));
-
-  if (isObjectSchema) {
-    if (!isObject(value)) return `${path} must be an object`;
-    const properties = schema.properties || {};
-    for (const required of schema.required || []) {
-      if (value[required] === undefined || value[required] === null) {
-        return `${path} is missing required argument '${required}'`;
-      }
-    }
-    if (Array.isArray(schema.anyOf) && schema.anyOf.length > 0) {
-      const anyMatched = schema.anyOf.some((branch: Record<string, any>) => {
-        const reqs = Array.isArray(branch?.required) ? branch.required : [];
-        return reqs.every((reqKey: string) => value[reqKey] !== undefined && value[reqKey] !== null);
-      });
-      if (!anyMatched) {
-        const options = schema.anyOf
-          .flatMap((b: Record<string, any>) => (Array.isArray(b?.required) ? b.required : []))
-          .join(' or ');
-        return `${path} requires at least one of: ${options}`;
-      }
-    }
-    for (const [key, child] of Object.entries(value)) {
-      if (!(key in properties)) {
-        if (schema.additionalProperties === false) return `${path}.${key} is an additional property`;
-        if (isObject(schema.additionalProperties)) {
-          const error = validateSchemaValue(child, schema.additionalProperties, `${path}.${key}`);
-          if (error) return error;
-        }
-      } else {
-        const error = validateSchemaValue(child, properties[key], `${path}.${key}`);
-        if (error) return error;
-      }
-    }
-  } else if (schema.type === 'array') {
-    if (!Array.isArray(value)) return `${path} must be an array`;
-    if (typeof schema.minItems === 'number' && value.length < schema.minItems) return `${path} must contain at least ${schema.minItems} items`;
-    if (typeof schema.maxItems === 'number' && value.length > schema.maxItems) return `${path} must contain at most ${schema.maxItems} items`;
-    if (schema.items) {
-      for (const [index, item] of value.entries()) {
-        const error = validateSchemaValue(item, schema.items, `${path}[${index}]`);
-        if (error) return error;
-      }
-    }
-  } else if (schema.type === 'integer') {
-    if (!Number.isInteger(value)) return `${path} must be an integer`;
-  } else if (schema.type === 'number') {
-    if (typeof value !== 'number' || !Number.isFinite(value)) return `${path} must be a number`;
-  } else if (schema.type === 'null') {
-    if (value !== null) return `${path} must be null`;
-  } else if (schema.type && typeof value !== schema.type) {
-    return `${path} must be a ${schema.type}`;
-  }
-  if (schema.enum && !schema.enum.includes(value)) return `${path} must match an allowed value`;
-  if (typeof value === 'number') {
-    if (schema.minimum !== undefined && value < schema.minimum) return `${path} is below minimum`;
-    if (schema.maximum !== undefined && value > schema.maximum) return `${path} is above maximum`;
-  }
-  if (isObject(schema.not) && validateSchemaValue(value, schema.not, path) === null) {
-    return `${path} violates forbidden schema combination`;
-  }
-  return null;
+export function validateSchemaValue(
+  value: unknown,
+  schema: Record<string, any>,
+  path: string,
+  mode: 'plan' | 'resolved' = 'plan',
+): string | null {
+  return validateSchemaValueCore(value, schema, path, mode, {
+    checkExtension: checkPlannerRecipientExtension,
+  });
 }
 
 function userTokens(texts: string[]): Set<string> {
@@ -772,7 +683,7 @@ export function validatePlan(rawOutput: string, catalog: ToolDefinition[], optio
       return { valid: false, layer: 'semantic', error: `Step '${step.id}' must reuse Jira issues from an earlier myjira.search_issues dependency` };
     }
 
-    const argsError = validateSchemaValue(step.args, toolDef.inputSchema, `Step '${step.id}' args`);
+    const argsError = validateSchemaValue(step.args, toolDef.inputSchema, `Step '${step.id}' args`, 'plan');
     if (argsError) {
       return { valid: false, layer: 'schema', error: `${argsError} for tool '${step.tool}'` };
     }
@@ -800,6 +711,14 @@ export function validatePlan(rawOutput: string, catalog: ToolDefinition[], optio
     collectReferenceTargets(args, refTargets);
 
     for (const ref of refTargets) {
+      const refError = validateReferenceExpression(ref);
+      if (refError) {
+        return {
+          valid: false,
+          layer: 'schema',
+          error: `Step '${step.id}' invalid reference: ${refError}`,
+        };
+      }
       const normalizedRef = ref.replace(/\[(\d+)\]/g, '.$1');
       const parts = normalizedRef.split('.');
       const targetStepId = parts[0];
@@ -847,6 +766,13 @@ export function validatePlan(rawOutput: string, catalog: ToolDefinition[], optio
           let cursorSchema: Record<string, any> | undefined = outSchema;
           for (let idx = 2; idx < parts.length && cursorSchema; idx++) {
             const segment = parts[idx]!;
+            if (isUnsafeObjectKey(segment)) {
+              return {
+                valid: false,
+                layer: 'schema',
+                error: `Referenced output property '${segment}' is forbidden in step '${step.id}'`,
+              };
+            }
             if (/^\d+$/.test(segment)) {
               if (cursorSchema.type === 'array' && isObject(cursorSchema.items)) {
                 cursorSchema = cursorSchema.items;
@@ -862,8 +788,8 @@ export function validatePlan(rawOutput: string, catalog: ToolDefinition[], optio
               cursorSchema = undefined;
               break;
             }
-            if ((cursorSchema.type === 'object' || (!cursorSchema.type && !cursorSchema.items)) && isObject(cursorSchema.properties)) {
-              if (!(segment in cursorSchema.properties)) {
+            if ((cursorSchema.type === 'object' || (!cursorSchema.type && !cursorSchema.items)) && isPlainObject(cursorSchema.properties)) {
+              if (!Object.hasOwn(cursorSchema.properties, segment)) {
                 return {
                   valid: false,
                   layer: 'semantic',

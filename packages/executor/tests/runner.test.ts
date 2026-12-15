@@ -18,7 +18,7 @@ describe('packages/executor (Task 13: StepRunner with AbortSignal Timeout & UNKN
       id: 'step_write',
       tool: 'trello.create_card',
       description: 'Create card',
-      args: { title: 'Test' },
+      args: { listId: 'list_1', title: 'Test' },
       dependsOn: [],
     };
 

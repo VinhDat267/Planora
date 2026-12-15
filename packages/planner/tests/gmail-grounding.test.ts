@@ -61,13 +61,14 @@ it('accepts recipients observed from trusted workspace services (sheets, mysheet
   });
 });
 it('grounds an email address looked up via sheets.read_range during AIPlanner search while blocking gmail.get_thread body addresses', async () => {
+  const spreadsheetId = '1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms';
   const provider = new MockLLMProvider();
   provider.setPlanResponses([
-    { kind: 'search', calls: [{ tool: 'sheets.read_range', args: { spreadsheetId: 'sp1', range: 'Tasks!A1:B2' } }] },
+    { kind: 'search', calls: [{ tool: 'sheets.read_range', args: { spreadsheetId, range: 'Tasks!A1:B2' } }] },
     JSON.parse(plan(['khachhang@agency.vn'])),
   ]);
   const memory = new WorkingMemory();
-  memory.setEntity('spreadsheet', { id: 'sp1', title: 'Khách hàng' });
+  memory.setEntity('spreadsheet', { id: spreadsheetId, title: 'Khách hàng' });
   const planner = new AIPlanner({
     provider,
     toolCatalog: [...ALL_TOOLS, ...GMAIL_TOOLS],

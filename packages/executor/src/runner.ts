@@ -1,8 +1,7 @@
-import type { PlanStep, ToolDefinition } from '@wap/tool-schemas';
-import { ALL_TOOLS, GITHUB_OAUTH_TOOLS, TRELLO_OAUTH_TOOLS, TELEGRAM_OAUTH_TOOLS, NOTION_OAUTH_TOOLS, SLACK_EXTENDED_TOOLS, SHEETS_EXTENDED_TOOLS, GMAIL_TOOLS, MYCALENDAR_TOOLS, MYSHEETS_TOOLS, MYJIRA_TOOLS, SLACK_PROPOSAL_WORKFLOW_TOOLS } from '@wap/tool-schemas';
+import type { JSONSchema, PlanStep, ToolDefinition } from '@wap/tool-schemas';
+import { ALL_TOOLS, GITHUB_OAUTH_TOOLS, TRELLO_OAUTH_TOOLS, TELEGRAM_OAUTH_TOOLS, NOTION_OAUTH_TOOLS, SLACK_EXTENDED_TOOLS, SHEETS_EXTENDED_TOOLS, GMAIL_TOOLS, MYCALENDAR_TOOLS, MYSHEETS_TOOLS, MYJIRA_TOOLS, MYSLACK_DECLARED_TOOLS, SLACK_PROPOSAL_WORKFLOW_TOOLS, isPlainObject, isSlackReadTool, validateSchemaValue } from '@wap/tool-schemas';
 import { coerceStringParams, resolveArgs } from './resolver.js';
 import { executeSlackRead } from './slack/read-guard.js';
-import { isSlackReadTool } from '@wap/tool-schemas';
 import type {
   StepOutputs,
   StepRunnerOptions,
@@ -65,6 +64,59 @@ function classifyErrorCategory(err: any, timeoutAborted: boolean): ErrorCategory
   return 'NETWORK';
 }
 
+function preDispatchValidationError(message: string): Error {
+  return Object.assign(new Error(message), {
+    category: 'VALIDATION' as ErrorCategory,
+    details: { requestSent: false },
+  });
+}
+
+// Server-attached snapshot field sealed into plan_hash after planning; not part of model-facing inputSchema.
+const GMAIL_SOURCE_BOUND_TOOLS = new Set([
+  'gmail.forward',
+  'gmail.update_draft',
+  'gmail.send_draft',
+]);
+
+function stripBindingFromSchema(schema: JSONSchema): JSONSchema {
+  const properties = isPlainObject(schema.properties)
+    ? Object.fromEntries(Object.entries(schema.properties).filter(([k]) => k !== 'binding'))
+    : undefined;
+  const required = Array.isArray(schema.required)
+    ? schema.required.filter((r: string) => r !== 'binding')
+    : undefined;
+  return {
+    ...schema,
+    ...(properties !== undefined ? { properties } : {}),
+    ...(required !== undefined ? { required } : {}),
+  };
+}
+
+function validateResolvedArgs(
+  toolName: string,
+  resolvedArgs: Record<string, any>,
+  schema: JSONSchema | undefined,
+): void {
+  if (!schema) {
+    const fallbackErr = validateSchemaValue(resolvedArgs, {}, 'args', 'resolved');
+    if (fallbackErr) throw preDispatchValidationError(fallbackErr);
+    return;
+  }
+
+  let argsToValidate = resolvedArgs;
+  if (GMAIL_SOURCE_BOUND_TOOLS.has(toolName) && Object.hasOwn(resolvedArgs, 'approvedSource')) {
+    const { approvedSource, ...rest } = resolvedArgs;
+    const sourceErr = validateSchemaValue(approvedSource, {}, 'args.approvedSource', 'resolved');
+    if (sourceErr) throw preDispatchValidationError(sourceErr);
+    argsToValidate = rest;
+  }
+
+  const schemaErr = validateSchemaValue(argsToValidate, schema, 'args', 'resolved');
+  if (schemaErr) {
+    throw preDispatchValidationError(schemaErr);
+  }
+}
+
 export class StepRunner {
   private options: StepRunnerOptions;
 
@@ -87,7 +139,16 @@ export class StepRunner {
 
     try {
       if(step.tool==='myslack.chat_postMessage'&&this.options.slackWrite){
-        const resolvedStep={...structuredClone(step),args:resolveArgs(step.args||{},stepOutputs)};
+        const rawArgs = step.args || {};
+        const postTool = MYSLACK_DECLARED_TOOLS.find((t) => t.name === 'myslack.chat_postMessage');
+        const paramsSchema = postTool ? stripBindingFromSchema(postTool.inputSchema) : undefined;
+        const resolvedArgs = coerceStringParams(
+          rawArgs,
+          resolveArgs(rawArgs, stepOutputs),
+          paramsSchema as { properties?: Record<string, any> } | undefined,
+        );
+        validateResolvedArgs(step.tool, resolvedArgs, paramsSchema);
+        const resolvedStep={...structuredClone(step),args:resolvedArgs};
         const output=await this.options.slackWrite(resolvedStep,combinedSignal);
         return {stepId:step.id,status:'success',output,error:null,durationMs:Date.now()-startTime};
       }
@@ -95,12 +156,14 @@ export class StepRunner {
         const output = await executeSlackRead({step,outputs:stepOutputs,snapshot:this.options.slackSnapshot,guard:this.options.slackDispatchGuard,getAdapter:this.options.getAdapter,signal:combinedSignal});
         return {stepId:step.id,status:'success',output,error:null,durationMs:Date.now()-startTime};
       }
-      // 1. Resolve arguments ($ref, $template)
+      // 1. Resolve arguments ($ref, $template) and coerce string/number types, then validate against inputSchema
+      const toolSchema = catalog.get(step.tool)?.inputSchema;
       const resolvedArgs = coerceStringParams(
         step.args || {},
         resolveArgs(step.args || {}, stepOutputs),
-        catalog.get(step.tool)?.inputSchema as { properties?: Record<string, any> } | undefined,
+        toolSchema as { properties?: Record<string, any> } | undefined,
       );
+      validateResolvedArgs(step.tool, resolvedArgs, toolSchema);
 
       const isMyJiraCreate = step.tool === 'myjira.create_issue';
       const reuseSource = step.reuseExistingIssueFrom;

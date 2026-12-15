@@ -1,9 +1,6 @@
-import { GMAIL_ADDRESS_PATTERN } from '@wap/tool-schemas';
+import { normalizedRecipient } from '@wap/tool-schemas';
 
-export function normalizedRecipient(value: unknown): string | undefined {
-  if (typeof value !== 'string' || /[\r\n]/.test(value) || value.includes('${') || !GMAIL_ADDRESS_PATTERN.test(value)) return undefined;
-  return value.trim().toLowerCase();
-}
+export { normalizedRecipient };
 /** Whole address tokens, never a substring of another mailbox or domain. */
 export function userEmailAddresses(texts: string[]): Set<string> {
   const result = new Set<string>();
