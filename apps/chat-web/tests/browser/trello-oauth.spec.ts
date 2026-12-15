@@ -371,7 +371,6 @@ test('TRELLO-E2E: extended Trello tools plan, guardrail warnings callout, Kanban
           description: 'Tạo thẻ Triển khai Trello OAuth và gán Nguyễn Văn A',
           boardId: 'b1',
           args: {
-            boardId: 'b1',
             listId: 'l1',
             title: 'Triển khai Trello OAuth',
             desc: 'Hoàn thiện luồng bảo mật OAuth 1.0a',
@@ -387,7 +386,6 @@ test('TRELLO-E2E: extended Trello tools plan, guardrail warnings callout, Kanban
           description: 'Thêm Checklist Nghiệm Thu vào thẻ',
           boardId: 'b1',
           args: {
-            boardId: 'b1',
             cardId: 'card_1',
             title: 'Checklist Nghiệm Thu',
             items: ['Kiểm tra unit test', 'Kiểm tra giao diện'],
@@ -400,7 +398,6 @@ test('TRELLO-E2E: extended Trello tools plan, guardrail warnings callout, Kanban
           description: 'Đánh dấu hoàn thành mục Kiểm tra unit test',
           boardId: 'b1',
           args: {
-            boardId: 'b1',
             cardId: 'card_1',
             itemName: 'Kiểm tra unit test',
             state: 'complete',
@@ -413,7 +410,6 @@ test('TRELLO-E2E: extended Trello tools plan, guardrail warnings callout, Kanban
           description: 'Bình luận cập nhật tiến độ vào thẻ',
           boardId: 'b1',
           args: {
-            boardId: 'b1',
             cardId: 'card_1',
             text: 'Đã hoàn tất kiểm thử unit test và UI/UX.',
           },
@@ -425,7 +421,6 @@ test('TRELLO-E2E: extended Trello tools plan, guardrail warnings callout, Kanban
           description: 'Đánh dấu hoàn thành hạn chót cho thẻ',
           boardId: 'b1',
           args: {
-            boardId: 'b1',
             cardId: 'card_1',
             dueComplete: true,
           },
