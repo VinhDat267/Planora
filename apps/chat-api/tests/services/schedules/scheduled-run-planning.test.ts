@@ -293,7 +293,7 @@ describe('scheduled runs planned through ChatService on PostgreSQL', () => {
           tool: 'mysheets.append_rows',
           description: 'Thêm dòng vào bảng Việc của tôi',
           args: {
-            spreadsheetId: 'sheet_123',
+            spreadsheetId: 'spreadsheet_12345678901234',
             sheet: 'Sheet1',
             rows: [['2026-10-25', 'Báo cáo', 'Hoàn thành']],
           },
@@ -306,8 +306,8 @@ describe('scheduled runs planned through ChatService on PostgreSQL', () => {
       mysheets: {
         credentialId: 'cred_mysheets_1',
         email: 'alice.sheets@example.test',
-        allowedSpreadsheets: ['sheet_123'],
-        selectedSpreadsheets: [{ id: 'sheet_123', title: 'Việc của tôi', canEdit: true }],
+        allowedSpreadsheets: ['spreadsheet_12345678901234'],
+        selectedSpreadsheets: [{ id: 'spreadsheet_12345678901234', title: 'Việc của tôi', canEdit: true }],
       },
     });
     await runner.tick();
@@ -320,7 +320,7 @@ describe('scheduled runs planned through ChatService on PostgreSQL', () => {
     expect(plans[0].plan_json.connections?.mysheets).toEqual({
       credentialId: 'cred_mysheets_1',
       email: 'alice.sheets@example.test',
-      allowedSpreadsheets: ['sheet_123'],
+      allowedSpreadsheets: ['spreadsheet_12345678901234'],
     });
   });
 });

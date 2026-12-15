@@ -677,9 +677,9 @@ describe('Task 4: Workspace Isolation (Services, Trello, Conversations, Schedule
       // Insert a plan for Bob in Gamma Org
       const planData = {
         convId: conv.id,
-        planJson: { steps: [{ id: 's1', tool: 'slack.send_message', args: {} }] },
-        planText: JSON.stringify({ steps: [{ id: 's1', tool: 'slack.send_message', args: {} }] }),
-        planHash: hash({ steps: [{ id: 's1', tool: 'slack.send_message', args: {} }] }),
+        planJson: { steps: [{ id: 's1', tool: 'slack.send_message', args: { channel: 'C1', text: 'hello' } }] },
+        planText: JSON.stringify({ steps: [{ id: 's1', tool: 'slack.send_message', args: { channel: 'C1', text: 'hello' } }] }),
+        planHash: hash({ steps: [{ id: 's1', tool: 'slack.send_message', args: { channel: 'C1', text: 'hello' } }] }),
         expiresAt: new Date(Date.now() + 10 * 60 * 1000),
       };
       const plan = await planRepo.createPlan(planData);
@@ -697,9 +697,9 @@ describe('Task 4: Workspace Isolation (Services, Trello, Conversations, Schedule
       // Create a second plan for Bob
       const plan2 = await planRepo.createPlan({
         ...planData,
-        planJson: { steps: [{ id: 's2', tool: 'slack.send_message', args: {} }] },
-        planText: JSON.stringify({ steps: [{ id: 's2', tool: 'slack.send_message', args: {} }] }),
-        planHash: hash({ steps: [{ id: 's2', tool: 'slack.send_message', args: {} }] }),
+        planJson: { steps: [{ id: 's2', tool: 'slack.send_message', args: { channel: 'C1', text: 'hello' } }] },
+        planText: JSON.stringify({ steps: [{ id: 's2', tool: 'slack.send_message', args: { channel: 'C1', text: 'hello' } }] }),
+        planHash: hash({ steps: [{ id: 's2', tool: 'slack.send_message', args: { channel: 'C1', text: 'hello' } }] }),
       });
 
       // Alice (org admin) disables Bob in Gamma Org
@@ -731,7 +731,7 @@ describe('Task 4: Workspace Isolation (Services, Trello, Conversations, Schedule
         workspaceId: org.id,
       });
 
-      const planPayload = { steps: [{ id: 's1', tool: 'slack.send_message', args: {} }] };
+      const planPayload = { steps: [{ id: 's1', tool: 'slack.send_message', args: { channel: 'C1', text: 'hello' } }] };
       const plan = await planRepo.createPlan({
         convId: conv.id,
         planJson: planPayload,
