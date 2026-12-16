@@ -696,5 +696,192 @@ describe.skipIf(!process.env.DATABASE_URL)(
       expect(step1Calls).toBe(0);
       expect(step2Calls).toBe(2);
     });
+
+    it('fails closed when persisted messages.metadata.provenance is absent even if isExternalReadAllowed returns true', async () => {
+      let extCalls = 0;
+      const ctrl = defaultCtrl(async () => {
+        extCalls++;
+        return { customerId: 'cust_1', tier: 'pro' };
+      });
+      const registry = makeExternalRegistry(ctrl);
+      const runtime = await registry.resolve({
+        userId: ownerId,
+        workspaceMode: 'personal',
+        phase: 'planning',
+      });
+
+      const unapprovedBoundPlan = bindPlanToRuntime(
+        {
+          kind: 'plan',
+          thinking: 'Unapproved ext read without persisted provenance row',
+          summary: 'Lookup CRM',
+          warnings: [],
+          steps: [
+            {
+              id: 'step_1',
+              tool: 'ext.crm.lookup',
+              description: 'Lookup CRM',
+              args: { email: 'alice@example.com' },
+              dependsOn: [],
+            },
+          ],
+        },
+        runtime,
+        { approvalRequiredStepIds: new Set() },
+      );
+
+      // Persist plan directly without creating any assistant plan message carrying metadata.provenance
+      const conv = await convRepo.createConversation(ownerId, { workspaceMode: 'personal' });
+      const planText = JSON.stringify(unapprovedBoundPlan);
+      const planHash = createHash('sha256').update(planText).digest('hex');
+      const plan = await planRepo.createPlan({
+        convId: conv.id,
+        planJson: unapprovedBoundPlan,
+        planText,
+        planHash,
+        expiresAt: new Date(Date.now() + 120_000),
+      });
+
+      // Even though isExternalReadAllowed returns true, missing provenance falls back to 'unknown' (fail closed)
+      const executionService = new ExecutionService({
+        runtimeMode: 'live',
+        planRepo,
+        stepRepo,
+        convRepo,
+        workspaceRepo,
+        pool,
+        pluginRegistry: registry,
+        enforceReportGrounding: false,
+        enforceJiraG2AContainment: false,
+        isExternalReadAllowed: () => true,
+        adapterFactory: {
+          getAdapterForService: async () => ({ execute: async () => ({}) }),
+        },
+      });
+
+      const res = await executionService.approveAndStart(plan.id, ownerId, { planHash });
+      expect(res.success).toBe(false);
+      expect(res.status).toBe(409);
+      expect(res.error).toMatch(/APPROVAL_POLICY_CHANGED/);
+      expect(extCalls).toBe(0);
+    });
+
+    it('rejects referencing a skipped upstream step in completedStepIds with UNRESOLVED_EXTERNAL_APPROVAL_ARGS and 0 calls', async () => {
+      let extCalls = 0;
+      const ctrl = defaultCtrl(async () => {
+        extCalls++;
+        return { customerId: 'cust_skipped', tier: 'pro' };
+      });
+      const registry = makeExternalRegistry(ctrl);
+      const runtime = await registry.resolve({
+        userId: ownerId,
+        workspaceMode: 'personal',
+        phase: 'planning',
+      });
+
+      const steps: PlanStep[] = [
+        {
+          id: 'step_1',
+          tool: 'gmail.search_threads',
+          description: 'Search Gmail',
+          args: { query: 'renewal' },
+          dependsOn: [],
+        },
+        {
+          id: 'step_2',
+          tool: 'ext.crm.lookup',
+          description: 'Lookup CRM using skipped step_1',
+          args: { email: { $ref: 'step_1.output.0.from' } },
+          dependsOn: ['step_1'],
+        },
+      ];
+      const boundPlan = bindPlanToRuntime(
+        {
+          kind: 'plan',
+          thinking: 'Ref skipped upstream step',
+          summary: 'Lookup CRM',
+          warnings: [],
+          steps,
+        },
+        runtime,
+        { approvalRequiredStepIds: new Set(['step_2']) },
+      );
+
+      const conv = await convRepo.createConversation(ownerId, { workspaceMode: 'personal' });
+      const planText = JSON.stringify(boundPlan);
+      const planHash = createHash('sha256').update(planText).digest('hex');
+
+      const executionService = new ExecutionService({
+        runtimeMode: 'live',
+        planRepo,
+        stepRepo,
+        convRepo,
+        workspaceRepo,
+        pool,
+        pluginRegistry: registry,
+        enforceReportGrounding: false,
+        enforceJiraG2AContainment: false,
+        adapterFactory: {
+          getAdapterForService: async () => ({ execute: async () => [] }),
+        },
+      });
+
+      // 1. approveAndStart when step_1 row is 'skipped' -> 409 UNRESOLVED_EXTERNAL_APPROVAL_ARGS
+      const planPreSkipped = await planRepo.createPlan({
+        convId: conv.id,
+        planJson: boundPlan,
+        planText,
+        planHash,
+        expiresAt: new Date(Date.now() + 120_000),
+      });
+      const r1Approve = await stepRepo.createStep({
+        planId: planPreSkipped.id,
+        stepId: 'step_1',
+        tool: 'gmail.search_threads',
+        argsJson: steps[0]!.args,
+        requestedBy: ownerId,
+      });
+      await stepRepo.updateStepStatus(r1Approve.id, 'skipped');
+
+      const approveRes = await executionService.approveAndStart(planPreSkipped.id, ownerId, {
+        planHash,
+      });
+      expect(approveRes.success).toBe(false);
+      expect(approveRes.status).toBe(409);
+      expect(approveRes.error).toMatch(/UNRESOLVED_EXTERNAL_APPROVAL_ARGS/);
+      expect(extCalls).toBe(0);
+
+      // 2. retryStep via restoreController when step_1 is 'skipped' and step_2 is 'failed' -> 409 UNRESOLVED_EXTERNAL_APPROVAL_ARGS
+      const planPartialSkipped = await planRepo.createPlan({
+        convId: conv.id,
+        planJson: boundPlan,
+        planText,
+        planHash,
+        expiresAt: new Date(Date.now() + 120_000),
+      });
+      expect(await planRepo.approvePlan(planPartialSkipped.id, planHash, ownerId)).toBe(true);
+      await planRepo.updatePlanStatus(planPartialSkipped.id, 'partial');
+      const r1Recovery = await stepRepo.createStep({
+        planId: planPartialSkipped.id,
+        stepId: 'step_1',
+        tool: 'gmail.search_threads',
+        argsJson: steps[0]!.args,
+        requestedBy: ownerId,
+      });
+      await stepRepo.updateStepStatus(r1Recovery.id, 'skipped');
+      const r2Recovery = await stepRepo.createStep({
+        planId: planPartialSkipped.id,
+        stepId: 'step_2',
+        tool: 'ext.crm.lookup',
+        argsJson: steps[1]!.args,
+        requestedBy: ownerId,
+      });
+      await stepRepo.updateStepStatus(r2Recovery.id, 'failed', null, { message: 'prev err' });
+
+      await expect(
+        executionService.retryStep(planPartialSkipped.id, 'step_2', ownerId),
+      ).rejects.toThrow(/UNRESOLVED_EXTERNAL_APPROVAL_ARGS/);
+      expect(extCalls).toBe(0);
+    });
   },
 );

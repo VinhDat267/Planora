@@ -453,6 +453,107 @@ describe('Task 2F: Approved Sensitive External Reads (R2-03, C-01)', () => {
       },
     );
     expect(completedValidation).toMatchObject({ valid: true });
+
+    // 4. Deeply nested (depth 50+) $ref and $template must still be inspected (no silent cutoff)
+    // and cyclic objects must terminate safely without hanging or throwing.
+    const wrapDeep = (leaf: unknown, levels: number): Record<string, unknown> => {
+      let current: Record<string, unknown> = { target: leaf };
+      for (let i = levels; i >= 1; i--) {
+        current = { [`lvl_${i}`]: current };
+      }
+      return current;
+    };
+    const deepArgsTool: ToolDefinition = {
+      name: 'ext.crm.deep_lookup',
+      service: 'external',
+      description: 'Lookup CRM with deep payload',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          email: { type: 'string' },
+          deepRef: { type: 'object' },
+          deepTemplate: { type: 'object' },
+        },
+        additionalProperties: true,
+      },
+      outputSchema: { type: 'object' },
+    };
+    const deepCatalogMap = makeCatalogMap([gmailSearchTool, deepArgsTool]);
+    const deepSteps: PlanStep[] = [
+      {
+        id: 'step_1',
+        tool: 'gmail.search_threads',
+        description: 'Search Gmail',
+        args: { query: 'Acme' },
+        dependsOn: [],
+      },
+      {
+        id: 'step_2',
+        tool: 'ext.crm.deep_lookup',
+        description: 'Lookup CRM with depth-50 $ref and $template',
+        args: {
+          email: 'alice@example.com',
+          deepRef: wrapDeep({ $ref: 'step_1.output.0.from' }, 50),
+          deepTemplate: wrapDeep({ $template: 'Hi ${step_1.output.0.subject}' }, 50),
+        },
+        dependsOn: [], // intentionally omit dependsOn so taint & unresolved checks rely solely on deep arg traversal
+      },
+    ];
+    const deepApprovals = requiredApprovals(
+      deepSteps,
+      deepCatalogMap,
+      new Set<SourceKind>(['user']),
+      { externalReadPolicyAllowed: true },
+    );
+    expect(deepApprovals.has('step_2')).toBe(true);
+
+    const deepUnresolved = findUnresolvedExternalApprovalRefs(deepSteps, deepApprovals, deepCatalogMap);
+    expect(deepUnresolved).toHaveLength(2);
+    expect(deepUnresolved.map((u) => u.kind).sort()).toEqual(['ref', 'template']);
+    expect(deepUnresolved.every((u) => u.stepId === 'step_2' && u.referencedStepId === 'step_1')).toBe(true);
+
+    const deepValidation = validatePlan(
+      JSON.stringify({
+        kind: 'plan',
+        thinking: 'Deep nested $ref/$template lookup',
+        summary: 'Deep lookup',
+        warnings: [],
+        steps: deepSteps,
+      }),
+      [gmailSearchTool, deepArgsTool],
+      { approvalRequiredStepIds: deepApprovals },
+    );
+    expect(deepValidation).toMatchObject({
+      valid: false,
+      layer: 'semantic',
+      code: 'UNRESOLVED_EXTERNAL_APPROVAL_ARGS',
+    });
+
+    // Cycle safety in JS arg objects (does not stack-overflow or hang)
+    const cyclicArg: Record<string, unknown> = { email: { $ref: 'step_1.output.0.from' } };
+    cyclicArg.self = cyclicArg;
+    const cyclicArgSteps: PlanStep[] = [
+      deepSteps[0]!,
+      {
+        id: 'step_2',
+        tool: 'ext.crm.deep_lookup',
+        description: 'Cyclic arg object',
+        args: cyclicArg,
+        dependsOn: [],
+      },
+    ];
+    expect(
+      findUnresolvedExternalApprovalRefs(cyclicArgSteps, new Set(['step_2']), deepCatalogMap),
+    ).toEqual([
+      {
+        stepId: 'step_2',
+        referencedStepId: 'step_1',
+        argPath: 'args.email',
+        kind: 'ref',
+      },
+    ]);
   });
 
   it('strips model-supplied requiresApproval: false and recomputes server approval policy across initial & retry passes in AIPlanner', async () => {

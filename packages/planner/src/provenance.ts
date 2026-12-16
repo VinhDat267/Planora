@@ -80,40 +80,52 @@ function parseReferencedStepId(expr: string): string {
 }
 
 function collectStepReferences(
-  value: unknown,
-  currentPath: string,
+  rootValue: unknown,
+  rootPath: string,
   out: ExtractedStepReference[],
-  depth = 0,
 ): void {
-  if (depth > 40 || value === null || typeof value !== 'object') {
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      collectStepReferences(value[i], `${currentPath}[${i}]`, out, depth + 1);
+  const stack: Array<{ value: unknown; path: string }> = [{ value: rootValue, path: rootPath }];
+  const visited = new WeakSet<object>();
+
+  while (stack.length > 0) {
+    const { value, path } = stack.pop()!;
+    if (value === null || typeof value !== 'object') {
+      continue;
     }
-    return;
-  }
-  if (!isPlainRecord(value)) {
-    return;
-  }
-  if (Object.hasOwn(value, '$ref') && typeof value.$ref === 'string') {
-    const referencedStepId = parseReferencedStepId(value.$ref);
-    if (referencedStepId) {
-      out.push({ referencedStepId, argPath: currentPath, kind: 'ref' });
+    if (visited.has(value)) {
+      continue;
     }
-  }
-  if (Object.hasOwn(value, '$template') && typeof value.$template === 'string') {
-    for (const match of value.$template.matchAll(/\$\{([^}]+)\}/g)) {
-      const referencedStepId = parseReferencedStepId(match[1] ?? '');
+    visited.add(value);
+
+    if (Array.isArray(value)) {
+      for (let i = value.length - 1; i >= 0; i--) {
+        stack.push({ value: value[i], path: `${path}[${i}]` });
+      }
+      continue;
+    }
+    if (!isPlainRecord(value)) {
+      continue;
+    }
+    if (Object.hasOwn(value, '$ref') && typeof value.$ref === 'string') {
+      const referencedStepId = parseReferencedStepId(value.$ref);
       if (referencedStepId) {
-        out.push({ referencedStepId, argPath: currentPath, kind: 'template' });
+        out.push({ referencedStepId, argPath: path, kind: 'ref' });
       }
     }
-  }
-  for (const [key, child] of Object.entries(value)) {
-    if (key === '$ref' || key === '$template') continue;
-    collectStepReferences(child, `${currentPath}.${key}`, out, depth + 1);
+    if (Object.hasOwn(value, '$template') && typeof value.$template === 'string') {
+      for (const match of value.$template.matchAll(/\$\{([^}]+)\}/g)) {
+        const referencedStepId = parseReferencedStepId(match[1] ?? '');
+        if (referencedStepId) {
+          out.push({ referencedStepId, argPath: path, kind: 'template' });
+        }
+      }
+    }
+    const entries = Object.entries(value);
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const [key, child] = entries[i]!;
+      if (key === '$ref' || key === '$template') continue;
+      stack.push({ value: child, path: `${path}.${key}` });
+    }
   }
 }
 

@@ -2464,12 +2464,13 @@ export class ChatService {
       response = stripForgedPluginBindings(response);
       const preBindTurnSources = this.resolveTurnSourcesForPlan(target, response, maskedMetadata);
       const nativeIds = resolveNativePluginIds(this.nativePluginIds, this.pluginRegistry);
+      let boundCatalog = mergeToolCatalogWithRuntime(this.toolCatalog);
       const computeApprovalsForCatalog = (
         planSteps: readonly PlanStep[],
         runtimeToolMap?: ReadonlyMap<string, ToolDefinition>,
       ): Set<string> => {
-        const mergedCatalog = mergeToolCatalogWithRuntime(this.toolCatalog, runtimeToolMap);
-        const serverRequired = requiredApprovals(planSteps, mergedCatalog, preBindTurnSources, {
+        boundCatalog = mergeToolCatalogWithRuntime(this.toolCatalog, runtimeToolMap);
+        const serverRequired = requiredApprovals(planSteps, boundCatalog, preBindTurnSources, {
           nativePluginIds: nativeIds,
           isExternalReadAllowed: (tool) =>
             this.isExternalReadAllowed ? this.isExternalReadAllowed(tool) === true : false,
@@ -2505,18 +2506,24 @@ export class ChatService {
           const stepPolicies = response.connections?.stepPolicies;
           const externalReadApprovalIds = new Set(
             response.steps
-              .filter(
-                (step) =>
-                  isExternalToolName(step.tool) &&
-                  stepPolicies?.[step.id]?.sideEffect === 'read' &&
-                  stepPolicies?.[step.id]?.requiresApproval === true,
-              )
+              .filter((step) => {
+                const policy = stepPolicies?.[step.id];
+                const isExternal =
+                  isExternalToolName(step.tool, boundCatalog.get(step.tool)?.service) ||
+                  policy?.pluginId === 'external';
+                return (
+                  isExternal &&
+                  policy?.sideEffect === 'read' &&
+                  policy?.requiresApproval === true
+                );
+              })
               .map((step) => step.id),
           );
           if (externalReadApprovalIds.size > 0) {
             const unresolvedExternalReads = findUnresolvedExternalApprovalRefs(
               response.steps,
               externalReadApprovalIds,
+              boundCatalog,
             );
             if (unresolvedExternalReads.length > 0) {
               response = {

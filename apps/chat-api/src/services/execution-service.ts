@@ -264,7 +264,8 @@ export class ExecutionService {
       }
     }
 
-    const fallbackSources = new Set<SourceKind>(['user']);
+    // Fail closed when persisted turn provenance is missing or unreadable ('unknown' triggers approval checks).
+    const fallbackSources = new Set<SourceKind>(['user', 'unknown']);
     const planSteps: PlanStep[] = Array.isArray(planJson?.steps) ? planJson.steps : [];
     for (const step of planSteps) {
       if (!step || typeof step.tool !== 'string') continue;
@@ -638,7 +639,7 @@ export class ExecutionService {
         : [];
     const preCompletedStepIds = new Set<string>(
       existingStepRows
-        .filter((r) => ['succeeded', 'completed', 'skipped'].includes(r.status))
+        .filter((r) => r.status === 'succeeded' || r.status === 'completed')
         .map((r) => r.step_id),
     );
     const pluginCheck = await this.revalidatePlanPluginsForExecution(
@@ -978,7 +979,7 @@ export class ExecutionService {
     const existingRecoveryRows = await this.stepRepo.listSteps(plan.id, 'planning');
     const recoveryCompletedStepIds = new Set<string>(
       existingRecoveryRows
-        .filter((row) => ['succeeded', 'completed', 'skipped'].includes(row.status))
+        .filter((row) => row.status === 'succeeded' || row.status === 'completed')
         .map((row) => row.step_id),
     );
     const pluginRecoveryCheck = await this.revalidatePlanPluginsForExecution(
@@ -1034,6 +1035,11 @@ export class ExecutionService {
         for (const step of steps) {
           const existing = existingByStepId.get(step.id);
           if (existing) {
+            if (existing.tool !== step.tool) {
+              throw new Error(
+                `Existing execution step '${step.id}' tool '${existing.tool}' mismatches plan tool '${step.tool}'`,
+              );
+            }
             stepDbIdMap.set(step.id, existing.id);
             if (
               existing.status === 'succeeded' ||
@@ -1043,6 +1049,17 @@ export class ExecutionService {
               initialStates[step.id] = {
                 stepId: step.id,
                 status: existing.status === 'completed' ? 'succeeded' : existing.status,
+                output: existing.output_json,
+                error: existing.error_json,
+              };
+            } else if (existing.status === 'unknown' || existing.status === 'running') {
+              throw new Error(
+                `Cannot execute plan with non-terminal step '${step.id}' in status '${existing.status}'`,
+              );
+            } else if (existing.status === 'failed') {
+              initialStates[step.id] = {
+                stepId: step.id,
+                status: 'failed',
                 output: existing.output_json,
                 error: existing.error_json,
               };
@@ -1162,7 +1179,7 @@ export class ExecutionService {
       const states = controller.getAllStepStates();
       const reuseCompletedStepIds = new Set<string>(
         Object.values(states)
-          .filter((s) => s.status === 'succeeded' || s.status === 'skipped')
+          .filter((s) => s.status === 'succeeded')
           .map((s) => s.stepId),
       );
       const pluginRecoveryCheck = await this.revalidatePlanPluginsForExecution(

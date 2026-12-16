@@ -284,25 +284,70 @@ export type PlanBindingValidationResult =
   | { valid: true }
   | { valid: false; code: string; reason: string };
 
+const FORGED_PLAN_APPROVAL_KEYS = ['requiresApproval', 'approvalRequiredStepIds', 'stepPolicies'] as const;
+const FORGED_STEP_POLICY_KEYS = [
+  'requiresApproval',
+  'approvalRequiredStepIds',
+  'stepPolicies',
+  'connections',
+] as const;
+
 /**
- * Strips any model- or client-supplied `connections.bindings` and `connections.stepPolicies`
- * while preserving server-built native legacy `connections.*` fields.
+ * Strips any model- or client-supplied `connections.bindings`, `connections.stepPolicies`,
+ * and forged top-level or step-level approval policy fields while preserving server-built
+ * native legacy `connections.*` fields.
  */
 export function stripForgedPluginBindings(plan: PlanResponse): PlanResponse {
-  if (!plan.connections || typeof plan.connections !== 'object') {
+  const planObj = plan as unknown as Record<string, unknown>;
+  const hasTopLevelApproval = FORGED_PLAN_APPROVAL_KEYS.some((k) => Object.hasOwn(planObj, k));
+  const hasForgedSteps =
+    Array.isArray(plan.steps) &&
+    plan.steps.some(
+      (step) =>
+        isPlainObject(step) && FORGED_STEP_POLICY_KEYS.some((k) => Object.hasOwn(step, k)),
+    );
+
+  const hasConnectionsObj = Boolean(plan.connections && typeof plan.connections === 'object');
+  const hasBindings = hasConnectionsObj && Object.hasOwn(plan.connections!, 'bindings');
+  const hasStepPolicies = hasConnectionsObj && Object.hasOwn(plan.connections!, 'stepPolicies');
+
+  if (!hasTopLevelApproval && !hasForgedSteps && !hasBindings && !hasStepPolicies) {
     return plan;
   }
-  const hasBindings = Object.hasOwn(plan.connections, 'bindings');
-  const hasStepPolicies = Object.hasOwn(plan.connections, 'stepPolicies');
-  if (!hasBindings && !hasStepPolicies) {
-    return plan;
+
+  let nextConnections = plan.connections;
+  let dropConnections = false;
+  if (hasConnectionsObj && (hasBindings || hasStepPolicies)) {
+    const { bindings: _b, stepPolicies: _sp, ...legacyConnections } = plan.connections!;
+    if (Object.keys(legacyConnections).length === 0) {
+      dropConnections = true;
+      nextConnections = undefined;
+    } else {
+      nextConnections = legacyConnections;
+    }
   }
-  const { bindings: _b, stepPolicies: _sp, ...legacyConnections } = plan.connections;
-  const { connections: _c, ...rest } = plan;
-  if (Object.keys(legacyConnections).length === 0) {
-    return rest;
+
+  const nextPlan: Record<string, unknown> = { ...planObj };
+  for (const key of FORGED_PLAN_APPROVAL_KEYS) {
+    delete nextPlan[key];
   }
-  return { ...rest, connections: legacyConnections };
+  if (dropConnections) {
+    delete nextPlan.connections;
+  } else if (nextConnections !== undefined) {
+    nextPlan.connections = nextConnections;
+  }
+  if (hasForgedSteps) {
+    nextPlan.steps = plan.steps.map((step) => {
+      if (!isPlainObject(step)) return step;
+      if (!FORGED_STEP_POLICY_KEYS.some((k) => Object.hasOwn(step, k))) return step;
+      const cleanStep: Record<string, unknown> = { ...step };
+      for (const key of FORGED_STEP_POLICY_KEYS) {
+        delete cleanStep[key];
+      }
+      return cleanStep as unknown as PlanStep;
+    });
+  }
+  return nextPlan as unknown as PlanResponse;
 }
 
 /**

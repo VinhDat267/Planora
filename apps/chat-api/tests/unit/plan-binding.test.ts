@@ -335,8 +335,21 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
     const strippedOnly = stripForgedPluginBindings({
       ...pureLegacyWithNoConnections,
       connections: { bindings: { 'ext:fake': makeExtBinding(UUID_A) } },
-    });
+      requiresApproval: false,
+      approvalRequiredStepIds: ['step_1'],
+      steps: [
+        {
+          ...pureLegacyWithNoConnections.steps[0]!,
+          requiresApproval: false,
+          approvalRequiredStepIds: [],
+        } as any,
+      ],
+    } as any);
     expect(strippedOnly.connections).toBeUndefined();
+    expect((strippedOnly as any).requiresApproval).toBeUndefined();
+    expect((strippedOnly as any).approvalRequiredStepIds).toBeUndefined();
+    expect((strippedOnly.steps[0] as any).requiresApproval).toBeUndefined();
+    expect((strippedOnly.steps[0] as any).approvalRequiredStepIds).toBeUndefined();
   });
 
   it('rejects duplicate/unsafe step IDs, missing runtime bindings, mutable ext slugs, and keeps sideEffect decoupled from requiresApproval', async () => {
