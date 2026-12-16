@@ -494,12 +494,13 @@ async function resolveScopedActor(
     throw new ExternalConnectorRepoError(403, 'WORKSPACE_ACCESS_DENIED', 'Invalid userId.');
   }
 
+  const normalizedUserId = actor.userId.toLowerCase();
   const shareLock = options?.lockMembership ? ' FOR SHARE' : '';
 
   if (actor.workspaceMode === 'personal') {
     const userRes = await queryable.query<{ status: string }>(
       `SELECT status FROM users WHERE id = $1${shareLock}`,
-      [actor.userId],
+      [normalizedUserId],
     );
     if (userRes.rows[0]?.status !== 'active') {
       throw new ExternalConnectorRepoError(403, 'ACCOUNT_INACTIVE', 'User account is not active.');
@@ -507,10 +508,11 @@ async function resolveScopedActor(
     const ownerScope: ScopedOwnerTarget = {
       ownerType: 'personal',
       workspaceId: null,
-      ownerUserId: actor.userId,
+      ownerUserId: normalizedUserId,
     };
     const verifiedActor: ConnectorActor = {
       ...actor,
+      userId: normalizedUserId,
       workspaceId: null,
       orgRole: null,
       membershipStatus: null,
@@ -526,6 +528,7 @@ async function resolveScopedActor(
       'Valid organization workspaceId is required.',
     );
   }
+  const normalizedWorkspaceId = actor.workspaceId.toLowerCase();
 
   // Lock workspace_members BEFORE users to match AdminUserRepo.mutateForWorkspace lock order.
   const memberRes = await queryable.query<{
@@ -535,11 +538,11 @@ async function resolveScopedActor(
     `SELECT role, status
      FROM workspace_members
      WHERE workspace_id = $1 AND user_id = $2${shareLock}`,
-    [actor.workspaceId, actor.userId],
+    [normalizedWorkspaceId, normalizedUserId],
   );
   const userRes = await queryable.query<{ status: string }>(
     `SELECT status FROM users WHERE id = $1${shareLock}`,
-    [actor.userId],
+    [normalizedUserId],
   );
   if (userRes.rows[0]?.status !== 'active') {
     throw new ExternalConnectorRepoError(403, 'ACCOUNT_INACTIVE', 'User account is not active.');
@@ -547,12 +550,14 @@ async function resolveScopedActor(
   const member = memberRes.rows[0];
   const verifiedActor: ConnectorActor = {
     ...actor,
+    userId: normalizedUserId,
+    workspaceId: normalizedWorkspaceId,
     orgRole: member?.role ?? null,
     membershipStatus: member?.status ?? null,
   };
   const ownerScope: ScopedOwnerTarget = {
     ownerType: 'organization',
-    workspaceId: actor.workspaceId,
+    workspaceId: normalizedWorkspaceId,
     ownerUserId: null,
   };
   assertConnectorPermission(verifiedActor, ownerScope, action);
@@ -1916,7 +1921,8 @@ export class ExternalConnectorRepo {
       if (!UUID_REGEX.test(connectorId)) {
         throw new ExternalConnectorRepoError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
       }
-      const conn = await queryScopedConnector(this.pool, connectorId, ownerScope, false);
+      const normalizedConnectorId = connectorId.toLowerCase();
+      const conn = await queryScopedConnector(this.pool, normalizedConnectorId, ownerScope, false);
       if (conn) {
         assertConnectorPermission(verifiedActor, rowToOwnership(conn), 'crud');
 
@@ -1932,7 +1938,7 @@ export class ExternalConnectorRepo {
            FROM external_connector_audit_log
            WHERE connector_id = $1
            ORDER BY created_at DESC, id DESC`,
-          [connectorId],
+          [normalizedConnectorId],
         );
         return logsRes.rows.map((r) => ({
           id: r.id,
@@ -1961,7 +1967,7 @@ export class ExternalConnectorRepo {
                  AND details->>'ownerUserId' = $1::text
                  AND (details->>'connectorId' = $2::text OR details->>'deletedConnectorId' = $2::text)
                ORDER BY created_at DESC, id DESC`,
-              [verifiedActor.userId, connectorId],
+              [verifiedActor.userId, normalizedConnectorId],
             )
           : await this.pool.query<{
               id: string;
@@ -1978,7 +1984,7 @@ export class ExternalConnectorRepo {
                  AND details->>'workspaceId' = $1::text
                  AND (details->>'connectorId' = $2::text OR details->>'deletedConnectorId' = $2::text)
                ORDER BY created_at DESC, id DESC`,
-              [ownerScope.workspaceId, connectorId],
+              [ownerScope.workspaceId, normalizedConnectorId],
             );
 
       if (deletedLogsRes.rows.length === 0) {

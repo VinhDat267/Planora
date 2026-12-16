@@ -638,6 +638,7 @@ describe('0C write classification & unknown outcomes (@wap/executor)', () => {
         'reconciliation_required',
         1,
       ]);
+      expect(ctrl.getStepState('w_ambiguous')?.error?.category).toBe('UNKNOWN');
       await expect(ctrl.retryStep('w_ambiguous')).rejects.toThrow(/outcome is known/i);
     }
 

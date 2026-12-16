@@ -435,12 +435,17 @@ export class StepRunner {
           ? 'unknown'
           : 'failed';
 
+      const effectiveCategory: ErrorCategory =
+        status === 'unknown' && postDispatchResponseAmbiguous && category === 'VALIDATION'
+          ? 'UNKNOWN'
+          : category;
+
       return {
         stepId: step.id,
         status,
         output: null,
         error: {
-          category,
+          category: effectiveCategory,
           message: err?.message || String(err),
           details: err?.details,
         },

@@ -988,8 +988,13 @@ describe.skipIf(!process.env.DATABASE_URL)(
 
       const afterDeleteAll = await connectorRepo.listAuditLogsForActor(actorOrgA);
       const afterDeleteById = await connectorRepo.listAuditLogsForActor(actorOrgA, orgConn.id);
+      const afterDeleteByUpperId = await connectorRepo.listAuditLogsForActor(
+        { ...actorOrgA, workspaceId: orgA.id.toUpperCase() },
+        orgConn.id.toUpperCase(),
+      );
       expect(afterDeleteAll).toHaveLength(6);
       expect(afterDeleteById).toHaveLength(6);
+      expect(afterDeleteByUpperId).toHaveLength(6);
       expect(afterDeleteAll.map((r) => r.action).sort()).toEqual([
         'created',
         'credential_connected',
