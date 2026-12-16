@@ -744,12 +744,23 @@ describe('Cross-Service Combined Runtime Gate (Sheets R2 + Trello #313 + Calenda
 
         const freshPass2 = runMigrate(freshUrl.href);
         expect(freshPass2.status, freshPass2.stderr).toBe(0);
-        expect(freshPass2.stdout.trim().split(/\r?\n/)).toEqual(expectedOutput);
+        expect(freshPass2.stdout.trim()).toBe('');
+
+        const freshPool = new pg.Pool({ connectionString: freshUrl.href, max: 1 });
+        freshPool.on('error', () => {});
+        try {
+          const tracked = (
+            await freshPool.query<{ filename: string }>(`SELECT filename FROM schema_migrations ORDER BY filename`)
+          ).rows.map((r) => r.filename);
+          expect(tracked).toEqual(files);
+        } finally {
+          await freshPool.end();
+        }
       } finally {
         await adminPool.query(`DROP DATABASE IF EXISTS "${freshDbName}" WITH (FORCE)`).catch(() => {});
         await adminPool.end();
       }
-    }, 15_000);
+    }, 30_000);
 
     it('0b: preserves seeded rows when upgrading a pre-remediation database via node db/v3/migrate.mjs twice', async () => {
       const rawUrl = process.env.DATABASE_URL!;
@@ -835,10 +846,35 @@ describe('Cross-Service Combined Runtime Gate (Sheets R2 + Trello #313 + Calenda
             [seededSched],
           );
 
+          const blockedPre0041 = runMigrate(upgradeUrl.href);
+          expect(blockedPre0041.status).not.toBe(0);
+          expect(blockedPre0041.stderr).toContain('MIGRATION_BASELINE_INCOMPLETE');
+
+          // Upgrade untracked seeded DB to 0041 before running migrate.mjs baseline bootstrap
+          const upgradeTo0041Files = files.filter((f) => {
+            const prefix = Number(f.slice(0, 4));
+            return prefix >= 33 && prefix <= 41;
+          });
+          expect(upgradeTo0041Files).toHaveLength(9);
+          for (const f of upgradeTo0041Files) {
+            await upgPool.query(await readFile(`${MIGRATIONS_DIR}/${f}`, 'utf8'));
+          }
+
           const upgPass1 = runMigrate(upgradeUrl.href);
           expect(upgPass1.status, upgPass1.stderr).toBe(0);
+          const postBaselineFiles = files.filter((f) => Number(f.slice(0, 4)) > 41);
+          expect(
+            upgPass1.stdout.trim() ? upgPass1.stdout.trim().split(/\r?\n/) : [],
+          ).toEqual(postBaselineFiles.map((file) => `Applied ${file}`));
+
           const upgPass2 = runMigrate(upgradeUrl.href);
           expect(upgPass2.status, upgPass2.stderr).toBe(0);
+          expect(upgPass2.stdout.trim()).toBe('');
+
+          const tracked = (
+            await upgPool.query<{ filename: string }>(`SELECT filename FROM schema_migrations ORDER BY filename`)
+          ).rows.map((r) => r.filename);
+          expect(tracked).toEqual(files);
 
           // Verify seeded rows preserved, legacy default GitHub scope archived (0034), and 0035 trigger active
           const counts = (
@@ -880,7 +916,7 @@ describe('Cross-Service Combined Runtime Gate (Sheets R2 + Trello #313 + Calenda
         await adminPool.query(`DROP DATABASE IF EXISTS "${upgradeDbName}" WITH (FORCE)`).catch(() => {});
         await adminPool.end();
       }
-    }, 15_000);
+    }, 30_000);
   });
 
   describe('S1–S6: Combined Scheduler, Multi-Process Concurrency, Pause/Cancel, Real OS Kill, Revocation & Fault Isolation', () => {

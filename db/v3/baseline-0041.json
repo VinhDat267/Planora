@@ -1,0 +1,280 @@
+{
+  "version": "0041",
+  "postgresServerVersion": "16.16",
+  "files": [
+    {
+      "filename": "0001_v3_core.sql",
+      "sha256": "dfd818e29a2456afed9e20c1fd38de0bdd546e0976071848fbfe5a6cc40a9f5d"
+    },
+    {
+      "filename": "0002_v3_invariants.sql",
+      "sha256": "00b2a57413a3d3476eaedcbb49a0dc5c56322d555ea92154161d00027a1cfe0a"
+    },
+    {
+      "filename": "0003_auth_sessions.sql",
+      "sha256": "2802fbe76e36867aab24d2dc7d9e1f5a37da4fda09ebd39bd0563cc67b1267c1"
+    },
+    {
+      "filename": "0004_conversation_titles.sql",
+      "sha256": "35e798c805286fbc5b8d25e8c9f7ba74c960eae07bce9c3ffb0885547524c79f"
+    },
+    {
+      "filename": "0005_auth_tokens_outbox.sql",
+      "sha256": "d2de7c75185e0c22c0ce7f98c8c9e5b50d6a245ad23793d4e8432bb81adbf10a"
+    },
+    {
+      "filename": "0006_fe03_resource_labels.sql",
+      "sha256": "dcf47a20207b48049eaf91f719e6b1f98ea5806a50e1de7f6c8a86addb40974c"
+    },
+    {
+      "filename": "0007_oauth_states.sql",
+      "sha256": "82420477c900b189c5db20ca17d783b041772606a7e965cd16c65cf48537d554"
+    },
+    {
+      "filename": "0008_account_google_email.sql",
+      "sha256": "b7ca23ef7ab13dde77cf76f9c9f09422cb90b7f80dd9b011a3efd90d5ff157ec"
+    },
+    {
+      "filename": "0009_gmail_personal_connections.sql",
+      "sha256": "4028e5e455c91ae8ac4e597b67c5e9c49a7dfb69dfbde2a534b9d126173b4964"
+    },
+    {
+      "filename": "0010_schedules.sql",
+      "sha256": "df99dca23d471daf127e5f748b52702fe4cefa9ad49db7ddb78f7e22bfaf06d6"
+    },
+    {
+      "filename": "0011_oauth_return_to.sql",
+      "sha256": "d41d3a7b5966ced8dfe9cc899a9881c0a918a3b8c5fc744c050b6ae2d0589b95"
+    },
+    {
+      "filename": "0012_mycalendar_personal_connections.sql",
+      "sha256": "46d2ee18ee1d97bf16b19818b121bcf7bce5e82e2c1a52493825aa79698b1d66"
+    },
+    {
+      "filename": "0013_mysheets_personal_connections.sql",
+      "sha256": "ca286890fc9b4d267370b783a6f3f3174ca61f1295784fc6a25f50822577a3b6"
+    },
+    {
+      "filename": "0014_slack_oauth_connections.sql",
+      "sha256": "7538cac474af476f638297a1445219af35aaf1f01f3bc25ee7dfb2fcedcdaa64"
+    },
+    {
+      "filename": "0014_trello_oauth.sql",
+      "sha256": "6a9c6704705cb8bbd9fcc8da5f4acfa9c6b60cf9bdf1744457f3c459c9590db2"
+    },
+    {
+      "filename": "0015_slack_callback_order.sql",
+      "sha256": "ef3463cd0d742781db81336c39ffe2255aa40072889414541e88b1620724fd20"
+    },
+    {
+      "filename": "0015_workspaces.sql",
+      "sha256": "b366658b1636a678269b9b757c159d4466e2d887e63846b14e0dcecf4b347170"
+    },
+    {
+      "filename": "0016_sheets_automation_and_digest.sql",
+      "sha256": "901ecf6b15475d680f876fd8af58f67be436cf7a612b834983ae583d525e4624"
+    },
+    {
+      "filename": "0016_slack_processing_consents.sql",
+      "sha256": "9e3fc7adbf5f5ca34bb46efc7fdc3bb8c6bf80edc283b4658e394889bc931e23"
+    },
+    {
+      "filename": "0017_calendar_automation_digest.sql",
+      "sha256": "58b010a29918a48e55d5446a4eea635e7d1faf3b3c9645f1319c4e2a64e01ef5"
+    },
+    {
+      "filename": "0017_slack_source_store.sql",
+      "sha256": "f12bf8684fbd2fde6f90d4811e3c70506651671a2cde29d717c72d38937990e7"
+    },
+    {
+      "filename": "0018_github_oauth_and_digest.sql",
+      "sha256": "92afe5ad67375962aa2384f3f0d87b49d2d06abd144f2849d210700a085519dc"
+    },
+    {
+      "filename": "0018_slack_derived_lineage_and_purge.sql",
+      "sha256": "2127f2253536073ff4df123e98c0034dfe94bad18d7a62b13ef7423a46ad9459"
+    },
+    {
+      "filename": "0019_jira_workspaces.sql",
+      "sha256": "c14ec37289ff67b179a5e8cddc729e975283ea83ce9677653c6637b5f9bedbcc"
+    },
+    {
+      "filename": "0019_slack_signed_event_ingress.sql",
+      "sha256": "1cee8ad1b435c4553010181f0637bdd22fea95c4bb37932718166038fad22d70"
+    },
+    {
+      "filename": "0019_telegram_oauth_and_digest.sql",
+      "sha256": "16440de274a21bbbc75253d82c5390c608cc60a81e3544f24570720750ad1247"
+    },
+    {
+      "filename": "0020_notion_oauth_and_digest.sql",
+      "sha256": "0ee77231c2bbe24a9c68ea73fcd97bb5382d2692f907ca3f20403c83a92bfee1"
+    },
+    {
+      "filename": "0020_slack_lifecycle_validation_leases.sql",
+      "sha256": "fa79734c55dfaa25aaf26b448225a87bf2da28c5264500525fd5b4b7e3e29ebe"
+    },
+    {
+      "filename": "0020_telegram_update_inbox.sql",
+      "sha256": "11f8c6c882295e7ec2cbad185130b02bc659897fcbc21b19735bd2e7872eefbb"
+    },
+    {
+      "filename": "0021_calendar_digest_delivery.sql",
+      "sha256": "f513bba1c0212cca935bd83e35e39772b18d41aa84bb1e68f52829a8e566f9e3"
+    },
+    {
+      "filename": "0021_jira_oauth_token.sql",
+      "sha256": "40f8bb3f60ca705b6465430b22c484c1e8bb37120c1d2dca9f37bab50711228c"
+    },
+    {
+      "filename": "0021_slack_message_lineage_manifest.sql",
+      "sha256": "0f8e0c8b9099702742f69ef678722867577f154568e6298f12a8d936016c1b4b"
+    },
+    {
+      "filename": "0022_jira_authorization_leases.sql",
+      "sha256": "08bb5e2516522a8ca4897a9b58cf1b2172520511353ed15bcceb883dcf10e2b9"
+    },
+    {
+      "filename": "0022_slack_plan_execution_lineage.sql",
+      "sha256": "3c34b1b36beea89f9b5007fe57070da0c451038d4b0721023e5a91e3faeade49"
+    },
+    {
+      "filename": "0023_slack_schedule_lineage.sql",
+      "sha256": "8325d3bd991859e84c38448289997ddaa37f09ea1a870cf9b8858305a6637973"
+    },
+    {
+      "filename": "0024_slack_derived_expiry_proofs.sql",
+      "sha256": "b8c00c44f03a04789ebdf866dae8cad289aa1ae49c779dc3faff64b5797e29b0"
+    },
+    {
+      "filename": "0025_slack_message_origin.sql",
+      "sha256": "5abf0bedc822825344c5515663872e0cb73ea3563cca1a3bb0dffe190c8e26df"
+    },
+    {
+      "filename": "0026_slack_plan_origin.sql",
+      "sha256": "8252f950ab877a0825ad958d6264b91e78c8ad61f1ddbbb2edb6dd248ac7a903"
+    },
+    {
+      "filename": "0027_slack_schedule_origin.sql",
+      "sha256": "772d1b19880a06773bb77dd957be5fb6a8881c11060d5022cbfeae358b917f4a"
+    },
+    {
+      "filename": "0028_slack_authorization_fanout.sql",
+      "sha256": "d0ae91e7612e52da93b91f6465dda9b469e722e1772a9e71bbbb2085a924fe51"
+    },
+    {
+      "filename": "0029_slack_write_outbox.sql",
+      "sha256": "25e1f4926fad63bfcb92acaacc8fe3f0b84473425956d5ecc21babf712ad9fe1"
+    },
+    {
+      "filename": "0030_slack_assistant_modes.sql",
+      "sha256": "4cc0602994e128ef7f4da3f10f406d5f7decc66701da9d4216c04c50ab0fd1db"
+    },
+    {
+      "filename": "0031_slack_inbox_and_digest.sql",
+      "sha256": "cf8d89fa45318a04c2459fcdf21774a2ef0b707aac77a871425de880bea95dbb"
+    },
+    {
+      "filename": "0032_jira_digest_schedule_kind.sql",
+      "sha256": "05babedc601b7e9fdaaa04485bd56ada1e8193baf6007fcf97210d768b310a64"
+    },
+    {
+      "filename": "0033_sheets_digest_v2_remediation.sql",
+      "sha256": "51492ab42c265b19ec9c3f8f60e5205f81640de16083417ba798ddaf8a8219ce"
+    },
+    {
+      "filename": "0034_github_workspace_scoped_team_scope.sql",
+      "sha256": "4b2a0664936ed86f3452098c0988b34ca4abb8048a6ba03a315069289da1e8f5"
+    },
+    {
+      "filename": "0035_sheets_gas_r2_remediation.sql",
+      "sha256": "170e410a4f190654dfa19fe32148b13cfa9f0a50e47cd343c3baf7dccf958dc4"
+    },
+    {
+      "filename": "0036_notion_oauth_durability.sql",
+      "sha256": "7511b9bfec96cb013ad2bce2cc36162e9c5a7f444b3adc3e5d430eb62b8b4a4b"
+    },
+    {
+      "filename": "0037_telegram_chat_messages.sql",
+      "sha256": "e439b4fd9e88c390164035e517119789d8b9f341ae8ef743727ddf64bb3e3c9e"
+    },
+    {
+      "filename": "0038_slack_digest_schedule_kind.sql",
+      "sha256": "faba9ae62929722d3c1bcb1fc79b909385bdc19e6ae4887f97c2af098c105ecd"
+    },
+    {
+      "filename": "0039_calendar_event_triggers.sql",
+      "sha256": "519f0d890a1db6a0b325bf477f354ba0b5ce8d8411d624daf5e544d30218c3db"
+    },
+    {
+      "filename": "0040_calendar_trigger_reliability.sql",
+      "sha256": "2005b9e4abe9dc253666f134c565907e0b37c9b73a8f6808e64fe88f2b20c403"
+    },
+    {
+      "filename": "0041_telegram_team_scope_per_workspace.sql",
+      "sha256": "9375d3a6cff55460faab4dacfd392713cf286d9ab9de3efaaa57235b509124e4"
+    }
+  ],
+  "landmarkTables": [
+    "users",
+    "auth_sessions",
+    "oauth_states",
+    "schedules",
+    "slack_connections",
+    "trello_team_scope",
+    "workspaces",
+    "github_team_scope",
+    "ati_workspaces",
+    "notion_connections",
+    "telegram_update_inbox",
+    "jira_authorization_leases",
+    "slack_write_outbox",
+    "slack_assistant_artifacts",
+    "sheets_digest_v2_migration_audit",
+    "github_team_scope_legacy_archive",
+    "sheets_append_leases",
+    "telegram_chat_messages",
+    "calendar_event_triggers",
+    "calendar_trigger_watch_channels",
+    "telegram_team_scope",
+    "telegram_team_chats"
+  ],
+  "landmarkColumns": [
+    {
+      "table": "notion_connections",
+      "column": "auth_failure_code"
+    },
+    {
+      "table": "schedule_runs",
+      "column": "dispatched_config"
+    },
+    {
+      "table": "calendar_event_triggers",
+      "column": "version"
+    }
+  ],
+  "schedulesKindCheck": {
+    "schema": "public",
+    "table": "schedules",
+    "constraint": "schedules_kind_check",
+    "requiredTokens": [
+      "'slack_digest'"
+    ]
+  },
+  "validatedConstraints": [
+    {
+      "schema": "public",
+      "table": "telegram_team_scope",
+      "constraint": "telegram_team_scope_id_check",
+      "column": "id",
+      "constraintDef": "CHECK (((id = 'default'::text) OR (id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) OR (id ~* '^personal:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text)))"
+    },
+    {
+      "schema": "public",
+      "table": "telegram_team_chats",
+      "constraint": "telegram_team_chats_scope_id_check",
+      "column": "scope_id",
+      "constraintDef": "CHECK (((scope_id = 'default'::text) OR (scope_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) OR (scope_id ~* '^personal:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text)))"
+    }
+  ]
+}

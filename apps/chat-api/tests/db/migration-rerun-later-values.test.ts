@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { cp, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -72,14 +72,23 @@ describe.skipIf(!process.env.DATABASE_URL)('db/v3/migrate.mjs re-run with rows t
           );
         }
 
+        const sqlFiles = (await readdir(MIGRATE_DIR)).filter((name) => /^\d{4}_.*\.sql$/.test(name)).sort();
+        expect(first.stdout.trim().split(/\r?\n/)).toEqual(sqlFiles.map((f) => `Applied ${f}`));
+
         const second = runMigrate(targetUrl.href);
         expect(second.status, second.stderr).toBe(0);
+        expect(second.stdout.trim()).toBe('');
 
         const counts = (await db.query(
           `SELECT (SELECT count(*)::int FROM schedules) AS schedules,
-                  (SELECT count(*)::int FROM oauth_states) AS oauth_states`,
+                  (SELECT count(*)::int FROM oauth_states) AS oauth_states,
+                  (SELECT count(*)::int FROM schema_migrations) AS ledger`,
         )).rows[0];
-        expect(counts).toEqual({ schedules: DIGEST_KINDS.length, oauth_states: CONNECT_MODES.length });
+        expect(counts).toEqual({
+          schedules: DIGEST_KINDS.length,
+          oauth_states: CONNECT_MODES.length,
+          ledger: sqlFiles.length,
+        });
       } finally {
         await db.end();
       }
@@ -117,11 +126,12 @@ describe.skipIf(!process.env.DATABASE_URL)('db/v3/migrate.mjs re-run with rows t
       const db = new pg.Pool({ connectionString: targetUrl.href, max: 1 });
       db.on('error', () => {});
       try {
-        const res = await db.query<{ users_tbl: string | null; later_tbl: string | null }>(
+        const res = await db.query<{ users_tbl: string | null; later_tbl: string | null; ledger_tbl: string | null }>(
           `SELECT to_regclass('public.users')::text AS users_tbl,
-                  to_regclass('public.should_roll_back_after_0034')::text AS later_tbl`,
+                  to_regclass('public.should_roll_back_after_0034')::text AS later_tbl,
+                  to_regclass('public.schema_migrations')::text AS ledger_tbl`,
         );
-        expect(res.rows[0]).toEqual({ users_tbl: null, later_tbl: null });
+        expect(res.rows[0]).toEqual({ users_tbl: null, later_tbl: null, ledger_tbl: null });
       } finally {
         await db.end();
       }

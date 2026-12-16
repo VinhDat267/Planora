@@ -1,0 +1,644 @@
+import { describe, expect, it } from 'vitest';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { copyFile, mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import pg from 'pg';
+
+const REPO_NODE_MODULES = fileURLToPath(new URL('../../../../node_modules', import.meta.url));
+const MIGRATE_DIR = fileURLToPath(new URL('../../../../db/v3', import.meta.url));
+const LIVE_MIGRATE_SCRIPT = fileURLToPath(new URL('../../../../db/v3/migrate.mjs', import.meta.url));
+const LEDGER_MODULE_URL = new URL('../../../../db/v3/migration-ledger.mjs', import.meta.url).href;
+
+type LedgerModule = typeof import('../../../../db/v3/migration-ledger.mjs');
+
+async function loadLedgerModule(): Promise<LedgerModule> {
+  return (await import(/* @vite-ignore */ LEDGER_MODULE_URL)) as LedgerModule;
+}
+
+const EXPECTED_LANDMARK_TABLES = [
+  'users',
+  'auth_sessions',
+  'oauth_states',
+  'schedules',
+  'slack_connections',
+  'trello_team_scope',
+  'workspaces',
+  'github_team_scope',
+  'ati_workspaces',
+  'notion_connections',
+  'telegram_update_inbox',
+  'jira_authorization_leases',
+  'slack_write_outbox',
+  'slack_assistant_artifacts',
+  'sheets_digest_v2_migration_audit',
+  'github_team_scope_legacy_archive',
+  'sheets_append_leases',
+  'telegram_chat_messages',
+  'calendar_event_triggers',
+  'calendar_trigger_watch_channels',
+  'telegram_team_scope',
+  'telegram_team_chats',
+] as const;
+
+const DUPLICATE_PREFIX_FILES = [
+  '0014_slack_oauth_connections.sql',
+  '0014_trello_oauth.sql',
+  '0015_slack_callback_order.sql',
+  '0015_workspaces.sql',
+  '0016_sheets_automation_and_digest.sql',
+  '0016_slack_processing_consents.sql',
+  '0017_calendar_automation_digest.sql',
+  '0017_slack_source_store.sql',
+  '0018_github_oauth_and_digest.sql',
+  '0018_slack_derived_lineage_and_purge.sql',
+  '0019_jira_workspaces.sql',
+  '0019_slack_signed_event_ingress.sql',
+  '0019_telegram_oauth_and_digest.sql',
+  '0020_notion_oauth_and_digest.sql',
+  '0020_slack_lifecycle_validation_leases.sql',
+  '0020_telegram_update_inbox.sql',
+  '0021_calendar_digest_delivery.sql',
+  '0021_jira_oauth_token.sql',
+  '0021_slack_message_lineage_manifest.sql',
+  '0022_jira_authorization_leases.sql',
+  '0022_slack_plan_execution_lineage.sql',
+] as const;
+
+async function getBaselineSqlFiles(): Promise<string[]> {
+  const allFiles = (await readdir(MIGRATE_DIR))
+    .filter((name) => /^\d{4}_.*\.sql$/.test(name))
+    .sort();
+  return allFiles.filter((name) => Number(name.slice(0, 4)) <= 41);
+}
+
+async function getAllLiveSqlFiles(): Promise<string[]> {
+  return (await readdir(MIGRATE_DIR))
+    .filter((name) => /^\d{4}_.*\.sql$/.test(name))
+    .sort();
+}
+
+async function createStagedBaselineDir(options?: { omitBaselineJson?: boolean }): Promise<{
+  stageDir: string;
+  baselineFiles: string[];
+}> {
+  const baselineFiles = await getBaselineSqlFiles();
+  expect(baselineFiles).toHaveLength(53);
+
+  const stageDir = await mkdtemp(join(tmpdir(), 'wap-mig-base-'));
+  for (const file of baselineFiles) {
+    await copyFile(join(MIGRATE_DIR, file), join(stageDir, file));
+  }
+  await copyFile(join(MIGRATE_DIR, 'migrate.mjs'), join(stageDir, 'migrate.mjs'));
+
+  const ledgerSrc = join(MIGRATE_DIR, 'migration-ledger.mjs');
+  if (existsSync(ledgerSrc)) {
+    await copyFile(ledgerSrc, join(stageDir, 'migration-ledger.mjs'));
+  }
+  const baselineJsonSrc = join(MIGRATE_DIR, 'baseline-0041.json');
+  if (!options?.omitBaselineJson && existsSync(baselineJsonSrc)) {
+    await copyFile(baselineJsonSrc, join(stageDir, 'baseline-0041.json'));
+  }
+
+  await symlink(REPO_NODE_MODULES, join(stageDir, 'node_modules'), 'junction');
+  return { stageDir, baselineFiles };
+}
+
+function runMigrateSync(scriptPath: string, databaseUrl: string) {
+  return spawnSync(process.execPath, [scriptPath], {
+    env: { ...process.env, DATABASE_URL: databaseUrl },
+    encoding: 'utf8',
+  });
+}
+
+function runMigrateAsync(scriptPath: string, databaseUrl: string): Promise<{
+  status: number | null;
+  stdout: string;
+  stderr: string;
+}> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [scriptPath], {
+      env: { ...process.env, DATABASE_URL: databaseUrl },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      resolve({ status: code, stdout, stderr });
+    });
+  });
+}
+
+async function applySqlRangeDirectly(pool: pg.Pool, files: string[]): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const file of files) {
+      const raw = await readFile(join(MIGRATE_DIR, file), 'utf8');
+      const sql = raw.replace(/^\s*(?:BEGIN|COMMIT)\s*;\s*$/gim, '');
+      await client.query(sql);
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function withEphemeralDb<T>(prefix: string, fn: (ctx: { dbUrl: string; db: pg.Pool }) => Promise<T>): Promise<T> {
+  const rawUrl = process.env.DATABASE_URL!;
+  const dbName = `${prefix}_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
+  const adminUrl = new URL(rawUrl);
+  adminUrl.pathname = '/postgres';
+  const targetUrl = new URL(rawUrl);
+  targetUrl.pathname = `/${dbName}`;
+
+  const admin = new pg.Pool({ connectionString: adminUrl.href, max: 1 });
+  admin.on('error', () => {});
+  try {
+    await admin.query(`CREATE DATABASE "${dbName}"`);
+    const db = new pg.Pool({ connectionString: targetUrl.href, max: 4 });
+    db.on('error', () => {});
+    try {
+      return await fn({ dbUrl: targetUrl.href, db });
+    } finally {
+      await db.end();
+    }
+  } finally {
+    await admin.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`).catch(() => {});
+    await admin.end();
+  }
+}
+
+describe('migration-ledger pure helpers & baseline manifest', () => {
+  it('normalizes CRLF/CR to LF when hashing SQL and changes hash on 1-byte edits', async () => {
+    const ledger = await loadLedgerModule();
+    const lfSql = 'CREATE TABLE example (\n  id INT PRIMARY KEY\n);\n';
+    const crlfSql = lfSql.replace(/\n/g, '\r\n');
+    const crSql = lfSql.replace(/\n/g, '\r');
+
+    expect(ledger.normalizeSqlForHash(crlfSql)).toBe(lfSql);
+    expect(ledger.normalizeSqlForHash(crSql)).toBe(lfSql);
+
+    const expectedSha = createHash('sha256').update(lfSql, 'utf8').digest('hex');
+    expect(ledger.computeMigrationSha256(lfSql)).toBe(expectedSha);
+    expect(ledger.computeMigrationSha256(crlfSql)).toBe(expectedSha);
+    expect(ledger.computeMigrationSha256(crSql)).toBe(expectedSha);
+
+    const editedSql = 'CREATE TABLE example (\n  id BIGINT PRIMARY KEY\n);\n';
+    expect(ledger.computeMigrationSha256(editedSql)).not.toBe(expectedSha);
+  });
+
+  it('normalizes PostgreSQL constraint definitions consistently', async () => {
+    const ledger = await loadLedgerModule();
+    expect(ledger.normalizeConstraintDef("  CHECK ( (id =   'default'::text) )\r\n")).toBe(
+      "CHECK ( (id = 'default'::text) )",
+    );
+  });
+
+  it('loads baseline-0041.json matching the 53 baseline files on disk and falls back when staged dir omits it', async () => {
+    const ledger = await loadLedgerModule();
+    const { stageDir, baselineFiles } = await createStagedBaselineDir({ omitBaselineJson: true });
+    try {
+      const manifest = await ledger.loadBaselineManifest(stageDir);
+      expect(manifest.files).toHaveLength(53);
+      expect(manifest.files.map((entry) => entry.filename)).toEqual(baselineFiles);
+
+      for (const entry of manifest.files) {
+        const diskRaw = await readFile(join(MIGRATE_DIR, entry.filename), 'utf8');
+        expect(entry.sha256).toBe(ledger.computeMigrationSha256(diskRaw));
+      }
+
+      for (const table of EXPECTED_LANDMARK_TABLES) {
+        expect(manifest.landmarkTables).toContain(table);
+      }
+
+      const checkKeys = manifest.validatedConstraints.map((c) => `${c.schema}.${c.table}.${c.constraint}`);
+      expect(checkKeys).toContain('public.telegram_team_scope.telegram_team_scope_id_check');
+      expect(checkKeys).toContain('public.telegram_team_chats.telegram_team_chats_scope_id_check');
+    } finally {
+      await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+});
+
+describe.skipIf(!process.env.DATABASE_URL)('R2-01: migration baseline verification & schema_migrations ledger (PG16)', () => {
+  it('rejects legacy DBs stopped at 0038, 0039, 0040, or with one 0041 CHECK wrong, and bootstraps 53 rows on valid 0041', async () => {
+    const { stageDir, baselineFiles } = await createStagedBaselineDir();
+    try {
+      const rejected: string[] = [];
+
+      for (const stopPrefix of [38, 39, 40] as const) {
+        await withEphemeralDb(`mig_stop_${stopPrefix}`, async ({ dbUrl, db }) => {
+          const subset = baselineFiles.filter((f) => Number(f.slice(0, 4)) <= stopPrefix);
+          await applySqlRangeDirectly(db, subset);
+
+          const res = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+          expect(res.status).not.toBe(0);
+          expect(res.stderr).toContain('MIGRATION_BASELINE_INCOMPLETE');
+
+          const ledgerCheck = await db.query<{ tbl: string | null }>(
+            `SELECT to_regclass('public.schema_migrations')::text AS tbl`,
+          );
+          expect(ledgerCheck.rows[0]?.tbl).toBeNull();
+          rejected.push(`00${stopPrefix}`);
+        });
+      }
+
+      // Tamper with ONLY ONE of the two 0041 CHECK constraints (telegram_team_chats_scope_id_check reverted to 0019)
+      await withEphemeralDb('mig_one_chk_chats', async ({ dbUrl, db }) => {
+        await applySqlRangeDirectly(db, baselineFiles);
+        await db.query(`
+          ALTER TABLE telegram_team_chats DROP CONSTRAINT telegram_team_chats_scope_id_check;
+          ALTER TABLE telegram_team_chats ADD CONSTRAINT telegram_team_chats_scope_id_check CHECK (scope_id = 'default');
+        `);
+
+        const res = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+        expect(res.status).not.toBe(0);
+        expect(res.stderr).toContain('MIGRATION_BASELINE_INCOMPLETE');
+        expect(res.stderr).toContain('telegram_team_chats_scope_id_check');
+
+        const ledgerCheck = await db.query<{ tbl: string | null }>(
+          `SELECT to_regclass('public.schema_migrations')::text AS tbl`,
+        );
+        expect(ledgerCheck.rows[0]?.tbl).toBeNull();
+        rejected.push('one-check-wrong');
+      });
+
+      expect(rejected).toEqual(['0038', '0039', '0040', 'one-check-wrong']);
+
+      // Also verify tampering ONLY telegram_team_scope_id_check or making it NOT VALID fails closed
+      await withEphemeralDb('mig_one_chk_scope', async ({ dbUrl, db }) => {
+        await applySqlRangeDirectly(db, baselineFiles);
+        await db.query(`
+          ALTER TABLE telegram_team_scope DROP CONSTRAINT telegram_team_scope_id_check;
+          ALTER TABLE telegram_team_scope ADD CONSTRAINT telegram_team_scope_id_check CHECK (id = 'default');
+        `);
+
+        const res = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+        expect(res.status).not.toBe(0);
+        expect(res.stderr).toContain('MIGRATION_BASELINE_INCOMPLETE');
+        expect(res.stderr).toContain('telegram_team_scope_id_check');
+      });
+
+      await withEphemeralDb('mig_not_valid_chk', async ({ dbUrl, db }) => {
+        await applySqlRangeDirectly(db, baselineFiles);
+        await db.query(`
+          ALTER TABLE telegram_team_scope DROP CONSTRAINT telegram_team_scope_id_check;
+          ALTER TABLE telegram_team_scope ADD CONSTRAINT telegram_team_scope_id_check CHECK (
+            id = 'default'
+            OR id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            OR id ~* '^personal:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          ) NOT VALID;
+        `);
+
+        const res = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+        expect(res.status).not.toBe(0);
+        expect(res.stderr).toContain('MIGRATION_BASELINE_INCOMPLETE');
+        expect(res.stderr).toContain('telegram_team_scope_id_check');
+      });
+
+      // Valid 0041 DB without schema_migrations bootstraps exactly 53 baseline rows and no-ops on rerun
+      await withEphemeralDb('mig_valid_0041', async ({ dbUrl, db }) => {
+        await applySqlRangeDirectly(db, baselineFiles);
+
+        const pass1 = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+        expect(pass1.status, pass1.stderr).toBe(0);
+        expect(pass1.stdout.trim()).toBe('');
+
+        const countRes = await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM schema_migrations`);
+        const ledgerRows = countRes.rows[0]!.n;
+        expect(ledgerRows).toBe(53);
+
+        const rows = (
+          await db.query<{ filename: string }>(`SELECT filename FROM schema_migrations ORDER BY filename`)
+        ).rows.map((r) => r.filename);
+        expect(rows).toEqual(baselineFiles);
+
+        const pass2 = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+        expect(pass2.status, pass2.stderr).toBe(0);
+        expect(pass2.stdout.trim()).toBe('');
+      });
+    } finally {
+      await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 60_000);
+
+  it('rejects a non-empty DB missing users, missing schedules_kind_check slack_digest, or missing landmark tables', async () => {
+    const ledger = await loadLedgerModule();
+    const { stageDir, baselineFiles } = await createStagedBaselineDir();
+    try {
+      // Non-empty DB with only a non-users table MUST NOT be treated as fresh
+      await withEphemeralDb('mig_nonempty_nousers', async ({ dbUrl, db }) => {
+        await db.query(`CREATE TABLE unrelated_app_state (id INT PRIMARY KEY)`);
+        const res = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+        expect(res.status).not.toBe(0);
+        expect(res.stderr).toContain('MIGRATION_BASELINE_INCOMPLETE');
+
+        const check = await db.query<{ users_tbl: string | null; ledger_tbl: string | null }>(
+          `SELECT to_regclass('public.users')::text AS users_tbl,
+                  to_regclass('public.schema_migrations')::text AS ledger_tbl`,
+        );
+        expect(check.rows[0]).toEqual({ users_tbl: null, ledger_tbl: null });
+      });
+
+      // Missing slack_digest in schedules_kind_check fails verifyBaseline directly
+      await withEphemeralDb('mig_bad_sched_chk', async ({ db }) => {
+        await applySqlRangeDirectly(db, baselineFiles);
+        await db.query(`
+          ALTER TABLE schedules DROP CONSTRAINT schedules_kind_check;
+          ALTER TABLE schedules ADD CONSTRAINT schedules_kind_check CHECK (kind IN ('plan', 'sheets_digest'));
+        `);
+        const client = await db.connect();
+        try {
+          await expect(ledger.verifyBaseline(client)).rejects.toMatchObject({
+            code: 'MIGRATION_BASELINE_INCOMPLETE',
+          });
+        } finally {
+          client.release();
+        }
+      });
+
+      // Missing landmark table sheets_append_leases fails verifyBaseline directly
+      await withEphemeralDb('mig_missing_tbl', async ({ db }) => {
+        await applySqlRangeDirectly(db, baselineFiles);
+        await db.query(`DROP TABLE sheets_append_leases`);
+        const client = await db.connect();
+        try {
+          await expect(ledger.verifyBaseline(client)).rejects.toMatchObject({
+            code: 'MIGRATION_BASELINE_INCOMPLETE',
+          });
+        } finally {
+          client.release();
+        }
+      });
+    } finally {
+      await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 45_000);
+
+  it('applies all 53 baseline files on a fresh staged DB (and all live files on live db/v3), tracking duplicate prefixes and no-oping on rerun', async () => {
+    const { stageDir, baselineFiles } = await createStagedBaselineDir();
+    try {
+      await withEphemeralDb('mig_fresh_53', async ({ dbUrl, db }) => {
+        const pass1 = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+        expect(pass1.status, pass1.stderr).toBe(0);
+        expect(pass1.stdout.trim().split(/\r?\n/)).toEqual(baselineFiles.map((f) => `Applied ${f}`));
+
+        const tracked = (
+          await db.query<{ filename: string; sha256: string }>(
+            `SELECT filename, sha256 FROM schema_migrations ORDER BY filename`,
+          )
+        ).rows;
+        expect(tracked).toHaveLength(53);
+        expect(tracked.map((r) => r.filename)).toEqual(baselineFiles);
+
+        for (const dupFile of DUPLICATE_PREFIX_FILES) {
+          expect(tracked.some((r) => r.filename === dupFile)).toBe(true);
+        }
+
+        const pass2 = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+        expect(pass2.status, pass2.stderr).toBe(0);
+        expect(pass2.stdout.trim()).toBe('');
+      });
+
+      // Live db/v3/ check per PF-1 (asserts against actualSqlFiles.length)
+      const liveFiles = await getAllLiveSqlFiles();
+      await withEphemeralDb('mig_fresh_live', async ({ dbUrl, db }) => {
+        const pass1 = runMigrateSync(LIVE_MIGRATE_SCRIPT, dbUrl);
+        expect(pass1.status, pass1.stderr).toBe(0);
+        expect(pass1.stdout.trim().split(/\r?\n/)).toEqual(liveFiles.map((f) => `Applied ${f}`));
+
+        const countRes = await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM schema_migrations`);
+        expect(countRes.rows[0]!.n).toBe(liveFiles.length);
+
+        const pass2 = runMigrateSync(LIVE_MIGRATE_SCRIPT, dbUrl);
+        expect(pass2.status, pass2.stderr).toBe(0);
+        expect(pass2.stdout.trim()).toBe('');
+      });
+    } finally {
+      await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 45_000);
+
+  it('rolls back both schema changes and schema_migrations entries when 9999_*.sql fails', async () => {
+    const { stageDir } = await createStagedBaselineDir();
+    try {
+      // Case A: fresh DB with 9999 failure rolls back everything including schema_migrations table
+      await withEphemeralDb('mig_rb_fresh', async ({ dbUrl, db }) => {
+        await writeFile(
+          join(stageDir, '9999_fail_fresh.sql'),
+          'CREATE TABLE canary_fresh_rb (id INT);\nSELECT 1 / 0;\n',
+          'utf8',
+        );
+        const res = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+        expect(res.status).not.toBe(0);
+        expect(res.stderr).toContain('division by zero');
+        expect(res.stdout).not.toContain('Applied ');
+
+        const check = await db.query<{ users_tbl: string | null; ledger_tbl: string | null; canary_tbl: string | null }>(
+          `SELECT to_regclass('public.users')::text AS users_tbl,
+                  to_regclass('public.schema_migrations')::text AS ledger_tbl,
+                  to_regclass('public.canary_fresh_rb')::text AS canary_tbl`,
+        );
+        expect(check.rows[0]).toEqual({ users_tbl: null, ledger_tbl: null, canary_tbl: null });
+        await unlink(join(stageDir, '9999_fail_fresh.sql'));
+      });
+
+      // Case B: already-tracked 53-row DB with 0042 + 9999 failure keeps schema_migrations at 53 rows
+      await withEphemeralDb('mig_rb_inc', async ({ dbUrl, db }) => {
+        const init = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+        expect(init.status, init.stderr).toBe(0);
+
+        await writeFile(
+          join(stageDir, '0042_canary_ok.sql'),
+          'CREATE TABLE canary_0042_ok (id INT PRIMARY KEY);\n',
+          'utf8',
+        );
+        await writeFile(
+          join(stageDir, '9999_fail_inc.sql'),
+          'CREATE TABLE canary_9999_fail (id INT);\nSELECT 1 / 0;\n',
+          'utf8',
+        );
+
+        const res = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+        expect(res.status).not.toBe(0);
+        expect(res.stderr).toContain('division by zero');
+        expect(res.stdout).not.toContain('Applied 0042_canary_ok.sql');
+
+        const check = await db.query<{ count: number; tbl_0042: string | null; tbl_9999: string | null }>(
+          `SELECT (SELECT count(*)::int FROM schema_migrations) AS count,
+                  to_regclass('public.canary_0042_ok')::text AS tbl_0042,
+                  to_regclass('public.canary_9999_fail')::text AS tbl_9999`,
+        );
+        expect(check.rows[0]).toEqual({ count: 53, tbl_0042: null, tbl_9999: null });
+      });
+    } finally {
+      await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 45_000);
+
+  it('fails closed with MIGRATION_CHECKSUM_MISMATCH on 1-byte edits, missing tracked files, or baseline disk tampering, while tolerating CRLF', async () => {
+    // 1. Tracked file edited by 1 byte (specifically a duplicate-prefix file 0014_trello_oauth.sql)
+    {
+      const { stageDir } = await createStagedBaselineDir();
+      try {
+        await withEphemeralDb('mig_csum_edit', async ({ dbUrl, db }) => {
+          const pass1 = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+          expect(pass1.status, pass1.stderr).toBe(0);
+
+          const targetFile = '0014_trello_oauth.sql';
+          const original = await readFile(join(stageDir, targetFile), 'utf8');
+          await writeFile(join(stageDir, targetFile), `${original}\n-- 1 byte edit\n`, 'utf8');
+          await writeFile(
+            join(stageDir, '0042_should_not_apply.sql'),
+            'CREATE TABLE should_not_apply_after_csum (id INT);\n',
+            'utf8',
+          );
+
+          const pass2 = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+          expect(pass2.status).not.toBe(0);
+          expect(pass2.stderr).toContain('MIGRATION_CHECKSUM_MISMATCH');
+          expect(pass2.stderr).toContain(targetFile);
+
+          const tblCheck = await db.query<{ tbl: string | null; count: number }>(
+            `SELECT to_regclass('public.should_not_apply_after_csum')::text AS tbl,
+                    (SELECT count(*)::int FROM schema_migrations) AS count`,
+          );
+          expect(tblCheck.rows[0]).toEqual({ tbl: null, count: 53 });
+        });
+      } finally {
+        await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+
+    // 2. Tracked file missing from disk
+    {
+      const { stageDir } = await createStagedBaselineDir();
+      try {
+        await withEphemeralDb('mig_csum_missing', async ({ dbUrl }) => {
+          const pass1 = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+          expect(pass1.status, pass1.stderr).toBe(0);
+
+          const missingFile = '0019_telegram_oauth_and_digest.sql';
+          await unlink(join(stageDir, missingFile));
+
+          const pass2 = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+          expect(pass2.status).not.toBe(0);
+          expect(pass2.stderr).toContain('MIGRATION_CHECKSUM_MISMATCH');
+          expect(pass2.stderr).toContain(missingFile);
+        });
+      } finally {
+        await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+
+    // 3. Legacy 0041 baseline bootstrap when disk baseline file disagrees with baseline-0041.json
+    {
+      const { stageDir, baselineFiles } = await createStagedBaselineDir();
+      try {
+        await withEphemeralDb('mig_csum_base_tamper', async ({ dbUrl, db }) => {
+          await applySqlRangeDirectly(db, baselineFiles);
+
+          const tamperedFile = '0041_telegram_team_scope_per_workspace.sql';
+          const original = await readFile(join(stageDir, tamperedFile), 'utf8');
+          await writeFile(join(stageDir, tamperedFile), `${original}\n-- tampered on disk\n`, 'utf8');
+
+          const res = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+          expect(res.status).not.toBe(0);
+          expect(res.stderr).toContain('MIGRATION_CHECKSUM_MISMATCH');
+          expect(res.stderr).toContain(tamperedFile);
+
+          const ledgerCheck = await db.query<{ tbl: string | null }>(
+            `SELECT to_regclass('public.schema_migrations')::text AS tbl`,
+          );
+          expect(ledgerCheck.rows[0]?.tbl).toBeNull();
+        });
+      } finally {
+        await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+
+    // 4. CRLF vs LF consistency: rewriting tracked file with CRLF still succeeds as no-op
+    {
+      const { stageDir } = await createStagedBaselineDir();
+      try {
+        await withEphemeralDb('mig_csum_crlf', async ({ dbUrl }) => {
+          const pass1 = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+          expect(pass1.status, pass1.stderr).toBe(0);
+
+          const targetFile = '0038_slack_digest_schedule_kind.sql';
+          const lfContent = (await readFile(join(stageDir, targetFile), 'utf8')).replace(/\r\n/g, '\n');
+          await writeFile(join(stageDir, targetFile), lfContent.replace(/\n/g, '\r\n'), 'utf8');
+
+          const pass2 = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+          expect(pass2.status, pass2.stderr).toBe(0);
+          expect(pass2.stdout.trim()).toBe('');
+        });
+      } finally {
+        await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  }, 60_000);
+
+  it('serializes two concurrent migrate.mjs processes cleanly on both fresh DB and legacy 0041 DB', async () => {
+    const { stageDir, baselineFiles } = await createStagedBaselineDir();
+    try {
+      // Concurrent fresh DB
+      await withEphemeralDb('mig_conc_fresh', async ({ dbUrl, db }) => {
+        const [a, b] = await Promise.all([
+          runMigrateAsync(join(stageDir, 'migrate.mjs'), dbUrl),
+          runMigrateAsync(join(stageDir, 'migrate.mjs'), dbUrl),
+        ]);
+        expect(a.status, a.stderr).toBe(0);
+        expect(b.status, b.stderr).toBe(0);
+
+        const stdouts = [a.stdout.trim(), b.stdout.trim()].sort();
+        expect(stdouts[0]).toBe('');
+        expect(stdouts[1]!.split(/\r?\n/)).toEqual(baselineFiles.map((f) => `Applied ${f}`));
+
+        const countRes = await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM schema_migrations`);
+        expect(countRes.rows[0]!.n).toBe(53);
+      });
+
+      // Concurrent legacy 0041 bootstrap + synthetic 0042 pending migration
+      await withEphemeralDb('mig_conc_legacy', async ({ dbUrl, db }) => {
+        await applySqlRangeDirectly(db, baselineFiles);
+        await writeFile(
+          join(stageDir, '0042_concurrent_pending.sql'),
+          'CREATE TABLE concurrent_pending_test (id INT PRIMARY KEY);\n',
+          'utf8',
+        );
+
+        const [a, b] = await Promise.all([
+          runMigrateAsync(join(stageDir, 'migrate.mjs'), dbUrl),
+          runMigrateAsync(join(stageDir, 'migrate.mjs'), dbUrl),
+        ]);
+        expect(a.status, a.stderr).toBe(0);
+        expect(b.status, b.stderr).toBe(0);
+
+        const stdouts = [a.stdout.trim(), b.stdout.trim()].sort();
+        expect(stdouts).toEqual(['', 'Applied 0042_concurrent_pending.sql']);
+
+        const countRes = await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM schema_migrations`);
+        expect(countRes.rows[0]!.n).toBe(54);
+      });
+    } finally {
+      await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 60_000);
+});
