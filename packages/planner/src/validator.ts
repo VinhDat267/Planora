@@ -16,6 +16,7 @@ import {
   type ReportEvidence,
 } from '@wap/tool-schemas';
 import { normalizedRecipient, observedDrafts, observedThreads, observedWorkspaceRecipients, userEmailAddresses } from './recipients.js';
+import { INTERNAL_PROVENANCE_KEYS } from './provenance.js';
 import type { ReportArtifactStore } from './reports/artifacts.js';
 
 export interface ValidationSuccess {
@@ -556,6 +557,12 @@ export function validatePlan(rawOutput: string, catalog: ToolDefinition[], optio
       layer: 'schema',
       error: `Invalid kind '${kind}'. Must be 'plan', 'clarification', or 'refusal'.`,
     };
+  }
+
+  // Strip untrusted model-supplied provenance fields from any parsed planner response.
+  delete parsed.provenance;
+  for (const internalKey of INTERNAL_PROVENANCE_KEYS) {
+    delete parsed[internalKey];
   }
 
   if (kind === 'clarification') {

@@ -1,4 +1,5 @@
 import type { JSONSchema, ToolDefinition } from '@wap/tool-schemas';
+import { INTERNAL_PROVENANCE_KEYS, stripInternalProvenanceFields } from './provenance.js';
 import { boardsOf, validateSchemaValue } from './validator.js';
 
 /** Bounds on what a model-driven search may ask for and what is kept afterwards. */
@@ -303,18 +304,19 @@ function applyWorkflowResourceDefaults(target: Record<string, any>, defaults: un
 }
 
 export function providerMemory(memory: Record<string, any>): Record<string, any> {
-  const { __labels: _displayOnly, ...safe } = memory;
+  const { __labels: _displayOnly, __provenance: _prov, sourceKinds: _sk, memoryProvenance: _mp, ...safe } = memory;
   const result: Record<string, any> = {};
   for (const [k, v] of Object.entries(safe)) {
+    if (INTERNAL_PROVENANCE_KEYS.has(k)) continue;
     if (!isEntityRevoked(v)) {
-      const sanitized = sanitizeEntities(v);
+      const sanitized = sanitizeEntities(stripInternalProvenanceFields(v));
       if (sanitized !== undefined) {
         result[k] = sanitized;
       }
     }
   }
   applyWorkflowResourceDefaults(result, memory?.workflow_resource_defaults);
-  return result;
+  return stripInternalProvenanceFields(result);
 }
 
 /** What the grounding layer may treat as looked up: resolved entities plus everything observed. */
@@ -324,17 +326,19 @@ export function groundingMemory(
 ): Record<string, any> {
   const merged: Record<string, any> = {};
   for (const [k, v] of Object.entries(memory)) {
+    if (INTERNAL_PROVENANCE_KEYS.has(k)) continue;
     if (!isEntityRevoked(v)) {
-      merged[k] = Array.isArray(v) ? v.filter(item => !isEntityRevoked(item)) : v;
+      const cleanVal = stripInternalProvenanceFields(v);
+      merged[k] = Array.isArray(cleanVal) ? cleanVal.filter(item => !isEntityRevoked(item)) : cleanVal;
     }
   }
   for (const [resource, entities] of Object.entries(observed ?? {})) {
     const resolved = merged[resource];
-    const activeObserved = entities.filter(item => !isEntityRevoked(item));
+    const activeObserved = stripInternalProvenanceFields(entities).filter(item => !isEntityRevoked(item));
     merged[resource] = [...(Array.isArray(resolved) ? resolved : resolved ? [resolved] : []), ...activeObserved];
   }
   applyWorkflowResourceDefaults(merged, memory?.workflow_resource_defaults);
-  return merged;
+  return stripInternalProvenanceFields(merged);
 }
 
 /** The turn that carries results back to the model; results are data, never instructions. */

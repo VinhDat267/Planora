@@ -1,9 +1,17 @@
+import {
+  canAutoRead,
+  isExternalToolName,
+  normalizeProvenanceSet,
+  type SourceKind,
+} from '@wap/planner';
 import type {
+  GenericConnectionBinding,
   PluginExecutionContext,
   PluginKind,
+  ToolDefinition,
   WorkspaceMode,
 } from '@wap/tool-schemas';
-import type { PluginRegistry } from './registry.js';
+import type { PluginRegistry, ScopedPluginResolution } from './registry.js';
 import {
   ToolOwnershipConflictError,
   getToolServicePrefix,
@@ -22,6 +30,15 @@ export interface GatherSearchRequest {
   args: Record<string, unknown>;
   signal?: AbortSignal;
   actor?: GatherActor;
+  provenance?: ReadonlySet<SourceKind> | ReadonlyArray<SourceKind>;
+}
+
+export interface ExternalReadPolicyContext {
+  tool: string;
+  toolDef: ToolDefinition;
+  binding: GenericConnectionBinding;
+  actor: GatherActor;
+  provenance: ReadonlySet<SourceKind>;
 }
 
 export interface PluginAwareGatherSearchDeps {
@@ -29,6 +46,7 @@ export interface PluginAwareGatherSearchDeps {
   hasWorkspaceRepo?: boolean;
   runtimeMode?: 'sandbox' | 'live';
   legacyGather: (request: GatherSearchRequest) => Promise<unknown>;
+  externalReadAllowed?: (context: ExternalReadPolicyContext) => Promise<boolean> | boolean;
 }
 
 function resolvePluginKind(plugin: { id: string; kind?: PluginKind }): PluginKind {
@@ -45,10 +63,156 @@ function normalizeGatherWorkspaceMode(
   return hasWorkspaceRepo ? 'personal' : 'legacy';
 }
 
+function throwIfToolConflict(resolution: ScopedPluginResolution, tool: string): void {
+  if (resolution.toolConflicts.has(tool)) {
+    const claimants = resolution.toolConflicts.get(tool)!;
+    throw new ToolOwnershipConflictError(
+      tool,
+      claimants[0]!,
+      `TOOL_OWNERSHIP_CONFLICT: Tool '${tool}' is claimed by multiple plugins (${claimants.join(', ')})`,
+      resolution.toolConflicts.keys(),
+    );
+  }
+  for (const err of resolution.errorsByPlugin.values()) {
+    if (
+      err instanceof ToolOwnershipConflictError &&
+      (err.toolName === tool || err.conflictingTools.has(tool))
+    ) {
+      throw err;
+    }
+  }
+}
+
+async function executeGuardedExternalGather(
+  request: GatherSearchRequest,
+  deps: PluginAwareGatherSearchDeps,
+  registry: PluginRegistry | undefined,
+  preResolved?: ScopedPluginResolution,
+): Promise<unknown> {
+  const { tool, args, signal, actor } = request;
+
+  if (!actor?.userId) {
+    throw new Error('GATHER_ACTOR_REQUIRED: External Gather requires an authenticated actor');
+  }
+
+  const provenanceSet = normalizeProvenanceSet(request.provenance);
+  if (!provenanceSet) {
+    throw new Error(
+      'GATHER_PROVENANCE_REQUIRED: External Gather requires server-computed turn provenance',
+    );
+  }
+
+  if (!actor.workspaceMode || actor.workspaceMode === 'legacy') {
+    throw new Error(
+      'WORKSPACE_HEADER_REQUIRED: External Gather requires an explicit workspace mode',
+    );
+  }
+  if (actor.workspaceMode === 'organization' && !actor.workspaceId) {
+    throw new Error(
+      'WORKSPACE_HEADER_REQUIRED: Organization workspace mode requires workspaceId for external Gather',
+    );
+  }
+
+  if (!registry) {
+    throw new Error(
+      `EXTERNAL_GATHER_UNAVAILABLE: External plugin registry unavailable for '${tool}'`,
+    );
+  }
+
+  const workspaceMode = actor.workspaceMode;
+  const workspaceId = actor.workspaceId ?? null;
+
+  const resolution =
+    preResolved ??
+    (await registry.resolveForPlugins(
+      {
+        userId: actor.userId,
+        workspaceMode,
+        workspaceId,
+        runtimeMode: deps.runtimeMode,
+        phase: 'planning',
+        actorId: actor.userId,
+        signal,
+      },
+      { kinds: new Set<PluginKind>(['native', 'external']), faultIsolate: true },
+    ));
+
+  throwIfToolConflict(resolution, tool);
+
+  const toolDef = resolution.runtime.toolMap.get(tool);
+  if (!toolDef) {
+    const extErr = resolution.errorsByPlugin.get('external');
+    if (extErr) {
+      throw extErr;
+    }
+    throw new Error(
+      `UNKNOWN_EXTERNAL_TOOL: External tool '${tool}' is not registered in runtime for this actor`,
+    );
+  }
+
+  if (toolDef.sideEffect !== 'read') {
+    throw new Error(
+      `GATHER_WRITE_FORBIDDEN: Refusing to execute non-read tool '${tool}' during Gather`,
+    );
+  }
+
+  const bindingKey = Object.hasOwn(resolution.runtime.toolBindings, tool)
+    ? resolution.runtime.toolBindings[tool]
+    : undefined;
+  if (
+    typeof bindingKey !== 'string' ||
+    !bindingKey ||
+    !Object.hasOwn(resolution.runtime.bindings, bindingKey)
+  ) {
+    throw new Error(
+      `MISSING_TOOL_BINDING: Tool '${tool}' is missing a valid runtime binding for Gather`,
+    );
+  }
+  const binding = resolution.runtime.bindings[bindingKey]!;
+
+  if (!canAutoRead(toolDef, provenanceSet, { externalReadPolicyAllowed: true })) {
+    throw new Error(
+      'EXTERNAL_GATHER_APPROVAL_REQUIRED: External Gather blocked because native or unknown context is present in this turn; emit a plan preview for approval.',
+    );
+  }
+
+  if (deps.externalReadAllowed) {
+    const allowed = await deps.externalReadAllowed({
+      tool,
+      toolDef,
+      binding,
+      actor,
+      provenance: provenanceSet,
+    });
+    if (!allowed) {
+      throw new Error(
+        'EXTERNAL_GATHER_APPROVAL_REQUIRED: External connector read policy requires explicit plan approval.',
+      );
+    }
+  }
+
+  const execCtx: PluginExecutionContext = {
+    userId: actor.userId,
+    workspaceMode,
+    workspaceId,
+    runtimeMode: deps.runtimeMode,
+    phase: 'planning',
+    actorId: actor.userId,
+    binding,
+    signal,
+  };
+  const adapter = await resolution.runtime.createAdapter(bindingKey, execCtx);
+  return adapter.execute(tool, args, {
+    signal,
+    catalog: resolution.runtime.toolMap,
+  });
+}
+
 /**
  * Routes Gather read lookups through native plugins in PluginRegistry when present,
- * unconditionally blocks external connector tools during Gather, enforces read-only
- * execution, and preserves legacy Gather guards via delegation.
+ * enforces server-side provenance and policy gates before external connector reads
+ * (never delegating ext.* to legacyGather), enforces read-only execution, and preserves
+ * legacy Gather guards via delegation.
  */
 export function createPluginAwareGatherSearch(
   deps: PluginAwareGatherSearchDeps,
@@ -59,14 +223,13 @@ export function createPluginAwareGatherSearch(
       throw new Error('Gather tool name must be a non-empty string');
     }
 
-    if (tool.startsWith('ext.')) {
-      throw new Error(
-        'EXTERNAL_GATHER_DISABLED: External connector tools cannot run during automatic Gather',
-      );
-    }
-
     const registry =
       typeof deps.pluginRegistry === 'function' ? deps.pluginRegistry() : deps.pluginRegistry;
+
+    if (isExternalToolName(tool)) {
+      return executeGuardedExternalGather(request, deps, registry);
+    }
+
     const hasNonLegacyPlugins =
       Boolean(registry) &&
       registry!.list().some((plugin) => resolvePluginKind(plugin) !== 'legacy_bridge');
@@ -91,31 +254,21 @@ export function createPluginAwareGatherSearch(
         { kinds: new Set<PluginKind>(['native', 'external']), faultIsolate: true },
       );
 
-      if (nativeRes.toolConflicts.has(tool)) {
-        const claimants = nativeRes.toolConflicts.get(tool)!;
-        throw new ToolOwnershipConflictError(
-          tool,
-          claimants[0]!,
-          `TOOL_OWNERSHIP_CONFLICT: Tool '${tool}' is claimed by multiple plugins (${claimants.join(', ')})`,
-          nativeRes.toolConflicts.keys(),
-        );
-      }
-
-      for (const err of nativeRes.errorsByPlugin.values()) {
-        if (
-          err instanceof ToolOwnershipConflictError &&
-          (err.toolName === tool || err.conflictingTools.has(tool))
-        ) {
-          throw err;
-        }
-      }
+      throwIfToolConflict(nativeRes, tool);
 
       const toolDef = nativeRes.runtime.toolMap.get(tool);
       if (toolDef) {
-        if (nativeRes.runtime.pluginKindByTool.get(tool) === 'external') {
-          throw new Error(
-            'EXTERNAL_GATHER_DISABLED: External connector tools cannot run during automatic Gather',
-          );
+        if (
+          nativeRes.runtime.pluginKindByTool.get(tool) === 'external' ||
+          isExternalToolName(tool, toolDef.service)
+        ) {
+          // Enforce the strict external provenance & workspace gate on non-ext.-prefixed external tools too.
+          if (actor?.workspaceMode === 'legacy' || !actor?.workspaceMode) {
+            throw new Error(
+              'WORKSPACE_HEADER_REQUIRED: External Gather requires an explicit workspace mode',
+            );
+          }
+          return executeGuardedExternalGather(request, deps, registry, nativeRes);
         }
         if (toolDef.sideEffect !== 'read') {
           throw new Error(

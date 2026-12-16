@@ -1,4 +1,5 @@
 import type pg from 'pg';
+import { INTERNAL_PROVENANCE_KEYS, sanitizeMetadataProvenance, type SourceKind } from '@wap/tool-schemas';
 import {messageOriginAllowed,sealMessageOrigin} from '../../services/slack/slack-message-origin.js';
 import { SlackDerivedLineageRepo, type DerivedSegmentInput } from './slack-derived-lineage-repo.js';
 import { SlackPolicyService } from '../../services/slack/policy-service.js';
@@ -22,6 +23,76 @@ export interface MessageRow {
   created_at: Date;
 }
 
+export function sanitizeWorkingMemoryMetadataProvenance(
+  raw: unknown,
+): Record<string, SourceKind[]> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const out: Record<string, SourceKind[]> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    const sanitized = sanitizeMetadataProvenance(v);
+    if (!sanitized) return null;
+    out[k] = sanitized;
+  }
+  return out;
+}
+
+export function sanitizePersistedMessageMetadata(role: string, metadata: any): any {
+  const snapshot = structuredClone(metadata);
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+    return snapshot;
+  }
+  delete snapshot.__provenance;
+  delete snapshot.sourceKinds;
+
+  if (snapshot.state && typeof snapshot.state === 'object' && !Array.isArray(snapshot.state)) {
+    for (const internalKey of INTERNAL_PROVENANCE_KEYS) {
+      delete snapshot.state[internalKey];
+    }
+  }
+
+  if (role === 'user') {
+    delete snapshot.provenance;
+    delete snapshot.memoryProvenance;
+    return snapshot;
+  }
+
+  if (Object.hasOwn(snapshot, 'provenance')) {
+    const sanitized = sanitizeMetadataProvenance(snapshot.provenance);
+    if (sanitized) {
+      snapshot.provenance = sanitized;
+    } else {
+      delete snapshot.provenance;
+    }
+  }
+  if (Object.hasOwn(snapshot, 'memoryProvenance')) {
+    const sanitizedMem = sanitizeWorkingMemoryMetadataProvenance(snapshot.memoryProvenance);
+    if (sanitizedMem) {
+      snapshot.memoryProvenance = sanitizedMem;
+    } else {
+      delete snapshot.memoryProvenance;
+    }
+  }
+  return snapshot;
+}
+
+export function extractMessageProvenance(row: Pick<MessageRow, 'role' | 'metadata'>): SourceKind[] {
+  let meta = row.metadata;
+  if (typeof meta === 'string') {
+    try {
+      meta = JSON.parse(meta);
+    } catch {
+      meta = null;
+    }
+  }
+  if (row.role === 'user') {
+    return ['user'];
+  }
+  return sanitizeMetadataProvenance(meta?.provenance) ?? ['unknown'];
+}
+
 export class MessageRepo {
   private readonly slack: SlackDerivedLineageRepo;
   constructor(private pool: pg.Pool, slack?: SlackDerivedLineageRepo) { this.slack = slack ?? new SlackDerivedLineageRepo(pool, new SlackPolicyService(pool)); }
@@ -34,7 +105,7 @@ export class MessageRepo {
     /** A client inside the caller's transaction; the pool otherwise. */
     db: Pick<pg.Pool | pg.PoolClient, 'query'> = this.pool,
   ): Promise<MessageRow> {
-    const snapshot=structuredClone(metadata);
+    const snapshot = sanitizePersistedMessageMetadata(role, metadata);
     if (hasSlackMarker(snapshot)) throw new Error('SLACK_PROVENANCE_REQUIRED');
     const held=db===this.pool?undefined:db as pg.PoolClient,client=held??await this.pool.connect();
     try{

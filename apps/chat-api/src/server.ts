@@ -763,6 +763,9 @@ async function bootstrap() {
     actor?: { userId: string; workspaceId?: string | null; workspaceMode?: 'legacy' | 'personal' | 'organization'; jiraContext?: boolean };
   }) => {
     if (!gatherAdapterFactory) throw new Error('Gather adapter factory is not ready');
+    if (tool.startsWith('ext.')) {
+      throw new Error('GATHER_PROVENANCE_REQUIRED: External tools cannot execute via legacyGatherSearch');
+    }
     const serviceName = tool.split('.')[0]!;
     if ((serviceName === 'myjira' || serviceName === 'jira') && !sandboxKeepsSharedJira(process.env.SANDBOX_SCENARIO, env.RUNTIME_MODE)) {
       if (serviceName === 'jira' || !jiraAvailable || !env.JIRA_LLM_EGRESS_ENABLED ||
@@ -792,13 +795,6 @@ async function bootstrap() {
   // Sandbox providers return canned plans without reading working memory, so
   // resource grounding would reject every plan; live planning always enforces it.
   const reportEvidenceStore = new ReportArtifactStore();
-  const backupPlanner = new AIPlanner({
-    provider: backupMockProvider,
-    toolCatalog: ALL_TOOLS,
-    gatherSearch,
-    requireGroundedResources: false,
-    reportEvidenceStore,
-  });
 
   const slackConnectionRepo = pool ? new SlackConnectionRepo(pool) : undefined;
   const personalSlackReads = createPersonalSlackReadRuntime({
@@ -894,6 +890,22 @@ async function bootstrap() {
     },
   });
 
+  const nativePluginIds = new Set(
+    pluginRegistry
+      .list()
+      .filter((plugin) => (plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native')) !== 'external')
+      .map((plugin) => plugin.id),
+  );
+
+  const backupPlanner = new AIPlanner({
+    provider: backupMockProvider,
+    toolCatalog: ALL_TOOLS,
+    gatherSearch,
+    nativePluginIds,
+    requireGroundedResources: false,
+    reportEvidenceStore,
+  });
+
   // One planner per call: the member's own catalog decides which services are configured.
   const plannerFor = async (actor?: {
     userId: string;
@@ -951,6 +963,7 @@ async function bootstrap() {
     serviceRegistry: serviceRegistryForRuntime(gmailAvailable || isNineServiceSandbox, mycalendarAvailable, mysheetsAvailable, jiraPlanningAllowed, pluginRegistry),
     pluginRouting: extractPluginRoutingMetadata(pluginRegistry),
     trustedReplacements: pluginRegistry.getTrustedReplacements(),
+    nativePluginIds,
     gatherSearch,
     requireGroundedResources: env.RUNTIME_MODE === 'live',
     timeZone: env.APP_TIME_ZONE,

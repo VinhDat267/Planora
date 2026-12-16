@@ -596,14 +596,14 @@ describe('Task 1E Phase 1 Exit Gate: Single-Module Plugin Registration End-to-En
     ).rejects.toThrow(/read|write|gather/i);
     expect(demoExecCalls).toHaveLength(1);
 
-    // 3. External read tool (ext.crm.search) is unconditionally blocked in Gather
+    // 3. External read tool (ext.crm.search) without provenance is rejected fail-closed at the Gather gate
     await expect(
       gatherSearch({
         tool: 'ext.crm.search',
         args: { q: 'acme' },
         actor: { userId: 'user-gather', workspaceMode: 'personal' },
       }),
-    ).rejects.toThrow(/EXTERNAL_GATHER_DISABLED/);
+    ).rejects.toThrow(/GATHER_PROVENANCE_REQUIRED/);
     expect(extExecSpy).not.toHaveBeenCalled();
 
     // 4. Legacy tools still delegate to legacyGather even though broken_native throws

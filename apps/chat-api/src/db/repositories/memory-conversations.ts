@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { AttentionPlan, AttentionRun, ConversationRow, ConversationScope } from './conversation-repo.js';
-import type { MessageRow } from './message-repo.js';
+import { sanitizePersistedMessageMetadata, type MessageRow } from './message-repo.js';
 import {
   encodeConversationCursor,
   validateConversationPage,
@@ -134,7 +134,7 @@ export function createMemoryConversationRepositories(removeLinkedData?: (convers
         conv_id: convId,
         role,
         content,
-        metadata: metadata ?? null,
+        metadata: metadata !== undefined ? sanitizePersistedMessageMetadata(role, metadata) : null,
         created_at: new Date(),
       };
       msgMap.get(convId)!.push(row);

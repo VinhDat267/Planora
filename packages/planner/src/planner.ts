@@ -24,10 +24,27 @@ import {
 } from '@wap/tool-schemas';
 import type { LLMProvider, ChatMessage, PlanningPhaseMetrics } from './types.js';
 import { WorkingMemory } from './working-memory.js';
-import { routeIntent, unavailableServiceReason, type RouteIntentOptions, type RoutedIntent } from './router.js';
+import {
+  routeIntent,
+  routeIntentDetailed,
+  unavailableServiceReason,
+  type DetailedRoutedIntent,
+  type RouteIntentOptions,
+  type RoutedIntent,
+} from './router.js';
 import { validatePlan, validateAnswer, type ValidationResult } from './validator.js';
 import { validateSchedule } from './schedule-validator.js';
 import { buildSystemPrompt } from './prompts/system-prompt.js';
+import {
+  TurnProvenanceTracker,
+  attachTurnProvenance,
+  canAutoRead,
+  classifyToolSourceKind,
+  collectInitialTurnSources,
+  isExternalToolName,
+  type ProvenanceTaggedMessage,
+  type SourceKind,
+} from './provenance.js';
 import {
   MAX_DIRECTORY_CALLS, MAX_DIRECTORY_PARENTS, MAX_RESULTS_PER_CALL, formatSearchResults, groundingMemory, parseSearchRequest, prepareSearchCall, recordObserved, recordThreadLabels, providerMemory, sanitizeEntities, searchEntities,
   type SearchOutcome,
@@ -81,6 +98,8 @@ export interface AIPlannerOptions {
   pluginRouting?: readonly PluginRoutingMetadata[];
   /** Server-configured trusted replacement allowlist for routeIntent RF-5 guard. */
   trustedReplacements?: RouteIntentOptions['trustedReplacements'];
+  /** Registered non-external plugin IDs used to classify plugin tool provenance generically. */
+  nativePluginIds?: ReadonlySet<string>;
 }
 
 export interface GatherSearchRequest {
@@ -93,6 +112,8 @@ export interface GatherSearchRequest {
     workspaceId?: string | null;
     workspaceMode?: 'legacy' | 'personal' | 'organization';
   };
+  /** Server-computed turn provenance passed to egress checks. */
+  provenance?: ReadonlySet<SourceKind> | ReadonlyArray<SourceKind>;
 }
 
 export interface GatherEvent {
@@ -103,7 +124,13 @@ export interface GatherEvent {
 
 export interface ProcessMessageInput {
   userMessage: string;
-  history?: ChatMessage[];
+  history?: ProvenanceTaggedMessage[];
+  /** Server-persisted provenance aligned by index with `history`. */
+  historyProvenance?: ReadonlyArray<ReadonlyArray<SourceKind> | ReadonlySet<SourceKind> | undefined | null>;
+  /** Extra server-known initial sources for this turn. */
+  initialSources?: Iterable<SourceKind>;
+  /** Receives the final monotonic server-computed provenance set for this turn. */
+  onTurnProvenance?: (sources: ReadonlySet<SourceKind>) => void;
   memory: WorkingMemory;
   signal?: AbortSignal;
   onGatherEvent?: (event: GatherEvent) => void;
@@ -262,6 +289,75 @@ function withJiraOpenFilter(tool: string, args: Record<string, unknown>, openJir
   return args;
 }
 
+function sanitizeHistoryMessageForProvider(message: ProvenanceTaggedMessage): ChatMessage {
+  const {
+    provenance: _p,
+    __provenance: _ip,
+    sourceKinds: _sk,
+    memoryProvenance: _mp,
+    ...rest
+  } = message as ProvenanceTaggedMessage & Record<string, unknown>;
+  return rest as ChatMessage;
+}
+
+function textMatchesExternalTools(texts: readonly string[], externalTools: readonly ToolDefinition[]): boolean {
+  if (externalTools.length === 0) return false;
+  const combined = texts.join('\n');
+  if (/(?<![\p{L}\p{N}_])ext\.[a-z0-9_-]+/iu.test(combined)) {
+    return true;
+  }
+  const tokens = new Set<string>();
+  for (const tool of externalTools) {
+    const parts = tool.name.toLowerCase().split('.');
+    if (parts[0] === 'ext' && parts[1] && parts[1].length >= 2) {
+      tokens.add(parts[1]);
+    }
+    if (tool.service && tool.service !== 'external' && tool.service.length >= 2) {
+      tokens.add(tool.service.toLowerCase());
+    }
+  }
+  for (const token of tokens) {
+    const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'iu').test(combined)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function filterHelperSnapshot(rawState: Record<string, any>, activeServices: ReadonlySet<string>): Record<string, any> {
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(rawState)) {
+    if (k.endsWith('_account')) {
+      const svc = k.slice(0, -'_account'.length);
+      if (!activeServices.has(svc)) continue;
+    }
+    if (k === 'workflow_resource_defaults' && v && typeof v === 'object' && !Array.isArray(v)) {
+      const filteredDefaults: Record<string, unknown> = {};
+      for (const [svcKey, svcVal] of Object.entries(v as Record<string, unknown>)) {
+        if (activeServices.has(svcKey)) {
+          filteredDefaults[svcKey] = svcVal;
+        }
+      }
+      if (Object.keys(filteredDefaults).length === 0) continue;
+      out[k] = filteredDefaults;
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+function scopeWorkingMemoryForTurn(memory: WorkingMemory, activeServices: ReadonlySet<string>): WorkingMemory {
+  const scoped = new WorkingMemory();
+  const cleanState = filterHelperSnapshot(memory.toCleanJSON(), activeServices);
+  scoped.fromJSON(structuredClone(cleanState), { memoryProvenance: memory.getProvenanceByKey() });
+  return scoped;
+}
+
+const EXTERNAL_GATHER_BLOCKED_NOTICE =
+  'EXTERNAL_GATHER_APPROVAL_REQUIRED: External connector auto-read is blocked when native or unknown sources are present in the turn. Return a plan preview (kind: "plan") for explicit user approval or ask a clarification instead of searching directly.';
+
 export class AIPlanner {
   private async measure<T>(phase: PlanningPhaseMetrics['phase'], input: ProcessMessageInput, work: () => Promise<T>): Promise<T> {
     const started = performance.now();
@@ -286,6 +382,7 @@ export class AIPlanner {
   private schedules: boolean;
   private reportEvidenceStore: ReportArtifactStore;
   private routeOptions?: RouteIntentOptions;
+  private nativePluginIds?: ReadonlySet<string>;
 
   constructor(options: AIPlannerOptions) {
     this.schedules = options.schedules ?? false;
@@ -302,6 +399,7 @@ export class AIPlanner {
     this.requireGroundedResources = options.requireGroundedResources ?? true;
     this.readAnswers = options.readAnswers ?? false;
     this.reportEvidenceStore = options.reportEvidenceStore ?? new ReportArtifactStore();
+    this.nativePluginIds = options.nativePluginIds;
     this.routeOptions =
       options.pluginRouting || options.trustedReplacements
         ? {
@@ -320,6 +418,8 @@ export class AIPlanner {
     input: ProcessMessageInput,
     successfulReads: SearchOutcome[],
     groundingUserTexts: string[],
+    activeTools: ToolDefinition[],
+    tracker: TurnProvenanceTracker,
   ): Promise<string> {
     let parsed: any;
     try {
@@ -445,16 +545,39 @@ export class AIPlanner {
       readArgs = priorRead.args ?? {};
       rawResult = priorRead.result;
     } else if (this.gatherSearch) {
-      const readStep = parsed.steps.find((s: any) => s && typeof s.tool === 'string' && REPORT_SOURCE_TOOLS.has(s.tool));
-      if (readStep) {
+      const readStep = parsed.steps.find(
+        (s: any) =>
+          s &&
+          typeof s.tool === 'string' &&
+          (REPORT_SOURCE_TOOLS.has(s.tool) || isExternalToolName(s.tool)),
+      );
+      if (readStep && REPORT_SOURCE_TOOLS.has(readStep.tool)) {
+        const readToolDef =
+          activeTools.find((t) => t.name === readStep.tool) ??
+          this.toolCatalog.find((t) => t.name === readStep.tool) ??
+          ({
+            name: readStep.tool,
+            service: isExternalToolName(readStep.tool) ? 'external' : (readStep.tool.split('.')[0] ?? ''),
+            sideEffect: 'read',
+          } as Pick<ToolDefinition, 'name' | 'service' | 'sideEffect'>);
+        if (!canAutoRead(readToolDef, tracker.sources, { nativePluginIds: this.nativePluginIds })) {
+          return JSON.stringify({
+            kind: 'clarification',
+            question:
+              'Yêu cầu cần đọc dữ liệu từ kết nối ngoài để tổng hợp báo cáo. Bạn muốn duyệt kế hoạch đọc dữ liệu trước khi thực thi không?',
+            context: EXTERNAL_GATHER_BLOCKED_NOTICE,
+          });
+        }
         readTool = readStep.tool;
         readArgs = withJiraOpenFilter(readStep.tool, readStep.args, requestsOpenJiraIssues(groundingUserTexts));
         readStep.args = readArgs;
+        tracker.markBeforeRead(readToolDef, this.nativePluginIds);
         rawResult = await this.gatherSearch({
           tool: readStep.tool,
           args: readArgs,
           signal: input.signal,
           actor: input.actor,
+          provenance: tracker.sources,
         });
       }
     }
@@ -638,13 +761,84 @@ export class AIPlanner {
    * turn: managing the schedule needs none of its services, which the request
    * that created it may have named before one was unconfigured.
    */
-  private route(text: string, input: ProcessMessageInput): RoutedIntent {
-    const route = routeIntent(text, this.toolCatalog, this.serviceRegistry, this.routeOptions);
+  private routeDetailed(text: string, input: ProcessMessageInput): DetailedRoutedIntent {
+    const route = routeIntentDetailed(text, this.toolCatalog, this.serviceRegistry, this.routeOptions);
     if (!input.schedule) return route;
-    const current = text === input.userMessage ? route : routeIntent(input.userMessage, this.toolCatalog, this.serviceRegistry, this.routeOptions);
+    const current =
+      text === input.userMessage
+        ? route
+        : routeIntentDetailed(input.userMessage, this.toolCatalog, this.serviceRegistry, this.routeOptions);
     if (current.unavailable.length > 0) return current;
     const routed = route.unavailable.length > 0 ? current.services : route.services;
-    return { services: [...new Set([...routed, ...input.schedule.services])], unavailable: [] };
+    return {
+      services: [...new Set([...routed, ...input.schedule.services])],
+      unavailable: [],
+      matchedPrimary: route.unavailable.length > 0 ? current.matchedPrimary : route.matchedPrimary,
+      matchedFallbackKeywords:
+        route.unavailable.length > 0 ? current.matchedFallbackKeywords : route.matchedFallbackKeywords,
+    };
+  }
+
+  private resolveTurnTools(
+    routingTextInput: string,
+    userTexts: string[],
+    input: ProcessMessageInput,
+  ): { route: RoutedIntent; activeTools: ToolDefinition[] } {
+    const detailed = this.routeDetailed(routingTextInput, input);
+    const externalTools = this.toolCatalog.filter((tool) => isExternalToolName(tool.name, tool.service));
+    const memoryKeys = Object.keys(input.memory.toCleanJSON());
+    const matchesExternal =
+      externalTools.length > 0 &&
+      textMatchesExternalTools([...userTexts, routingTextInput, ...memoryKeys], externalTools);
+
+    if (detailed.unavailable.length > 0) {
+      if (!detailed.matchedPrimary && detailed.matchedFallbackKeywords && matchesExternal) {
+        return {
+          route: { services: [], unavailable: [] },
+          activeTools: externalTools,
+        };
+      }
+      const route = { services: detailed.services, unavailable: detailed.unavailable };
+      return {
+        route,
+        activeTools: this.toolCatalog.filter((tool) => route.services.includes(tool.service)),
+      };
+    }
+
+    if (externalTools.length === 0) {
+      const route = { services: detailed.services, unavailable: [] };
+      return {
+        route,
+        activeTools: this.toolCatalog.filter((tool) => route.services.includes(tool.service)),
+      };
+    }
+
+    if (!detailed.matchedPrimary && !detailed.matchedFallbackKeywords && matchesExternal) {
+      return {
+        route: { services: [], unavailable: [] },
+        activeTools: externalTools,
+      };
+    }
+
+    const nativeActive = this.toolCatalog.filter(
+      (tool) => !isExternalToolName(tool.name, tool.service) && detailed.services.includes(tool.service),
+    );
+    const includeExternal = matchesExternal || detailed.services.length === 0;
+    const activeTools = includeExternal ? [...nativeActive, ...externalTools] : nativeActive;
+    return {
+      route: { services: detailed.services, unavailable: [] },
+      activeTools,
+    };
+  }
+
+  private finalizeTurnResponse<T extends PlannerResponse>(
+    response: T,
+    tracker: TurnProvenanceTracker,
+    input: ProcessMessageInput,
+  ): T {
+    const finalSources = tracker.sources;
+    input.onTurnProvenance?.(finalSources);
+    return attachTurnProvenance(response, finalSources);
   }
 
   /**
@@ -671,10 +865,13 @@ export class AIPlanner {
     return validateSchedule(output, { enabled: !input.scheduledRun, now: this.now(), timeZone: this.timeZone, hasSchedule: Boolean(input.schedule) });
   }
 
-  private async gather(input: ProcessMessageInput): Promise<PlannerResponse | undefined> {
+  private async gather(
+    input: ProcessMessageInput,
+    tracker: TurnProvenanceTracker,
+  ): Promise<PlannerResponse | undefined> {
     const { memory, userMessage, signal, onGatherEvent } = input;
     const bindings = memory.getEntity<Record<string, string>>('__gatherBindings') ?? {};
-    const pending = memory.getEntity<PendingGather>('__gatherPending');
+    const pending = memory.getEntity<PendingGather & { sourceKind?: SourceKind }>('__gatherPending');
     if (pending) {
       const choice = userMessage.trim();
       const selected = pending.candidates.find((c) =>
@@ -684,9 +881,10 @@ export class AIPlanner {
         return { kind: 'clarification', question: `Bạn muốn chọn ${pending.key} nào?`,
           options: pending.candidates.map((c) => c.name), context: `Chọn một kết quả cho ${pending.query}` };
       }
-      memory.setEntity(pending.key, selected);
+      const pendingSource: SourceKind = pending.sourceKind ?? 'unknown';
+      memory.setEntity(pending.key, selected, [pendingSource]);
       bindings[pending.key] = pending.query;
-      memory.setEntity('__gatherBindings', bindings);
+      memory.setEntity('__gatherBindings', bindings, [pendingSource]);
       memory.deleteEntity('__gatherPending');
     }
 
@@ -708,13 +906,36 @@ export class AIPlanner {
       return { kind: 'clarification', question: 'Vui lòng cung cấp ID đã xác minh của các tài nguyên được nêu.',
         context: 'Công cụ tra cứu chưa khả dụng nên chưa thể xác định tài nguyên an toàn.' };
     }
-    for (const request of requests) {
+
+    const batchChecks = tracker.classifyGatherBatch(
+      requests.map((r) => ({ tool: r.rule.tool })),
+      this.toolCatalog,
+      { nativePluginIds: this.nativePluginIds },
+    );
+
+    for (const [reqIndex, request] of requests.entries()) {
       const resolved = memory.getEntity<GatherCandidate>(request.key);
       if (resolved && (bindings[request.key]?.toLocaleLowerCase() === request.query.toLocaleLowerCase() ||
         (!bindings[request.key] && resolved.name?.toLocaleLowerCase() === request.query.toLocaleLowerCase()))) continue;
       if (resolved) for (const dependent of request.rule.invalidates ?? []) memory.deleteEntity(dependent);
       const tool = this.toolCatalog.find((candidate) => candidate.name === request.rule.tool);
-      if (!tool || tool.sideEffect !== 'read' || !tool.name.includes('.search_')) {
+      const batchEntry = batchChecks[reqIndex];
+      if (
+        tool &&
+        tool.sideEffect === 'read' &&
+        (!batchEntry?.allowed || !canAutoRead(tool, tracker.sources, { nativePluginIds: this.nativePluginIds }))
+      ) {
+        return {
+          kind: 'clarification',
+          question: 'Yêu cầu cần đọc dữ liệu từ kết nối ngoài sau ngữ cảnh nội bộ. Bạn có muốn lập kế hoạch để duyệt trước khi truy vấn không?',
+          context: EXTERNAL_GATHER_BLOCKED_NOTICE,
+        };
+      }
+      if (
+        !tool ||
+        tool.sideEffect !== 'read' ||
+        (!isExternalToolName(tool.name, tool.service) && !tool.name.includes('.search_'))
+      ) {
         throw new Error(`Gather tool ${request.rule.tool} is unavailable or not read-only`);
       }
       const args: Record<string, unknown> = { query: request.query, limit: 5 };
@@ -722,29 +943,33 @@ export class AIPlanner {
         const required = request.rule.requires;
         const parent = memory.getEntity<GatherCandidate>(required.entityKey);
         if (!parent?.id) {
-          memory.setEntity('__gatherIntent', intent);
-          memory.setEntity('__gatherMissing', { key: required.entityKey });
+          memory.setEntity('__gatherIntent', intent, ['user']);
+          memory.setEntity('__gatherMissing', { key: required.entityKey }, ['user']);
           return { kind: 'clarification', question: required.question, context: required.context };
         }
         args[required.argument] = parent.id;
       }
+      const sourceKind = tracker.markBeforeRead(tool, this.nativePluginIds);
       onGatherEvent?.({ tool: request.rule.tool, status: 'started' });
-      const candidates = asCandidates(await this.gatherSearch({ tool: request.rule.tool, args, signal, actor: input.actor }), request.rule.nameField);
+      const candidates = asCandidates(
+        await this.gatherSearch({ tool: request.rule.tool, args, signal, actor: input.actor, provenance: tracker.sources }),
+        request.rule.nameField,
+      );
       onGatherEvent?.({ tool: request.rule.tool, status: 'completed', output: candidates });
       if (candidates.length === 0) {
-        memory.setEntity('__gatherIntent', intent);
-        memory.setEntity('__gatherMissing', { key: request.key });
+        memory.setEntity('__gatherIntent', intent, ['user']);
+        memory.setEntity('__gatherMissing', { key: request.key }, ['user']);
         return { kind: 'clarification', question: `Không tìm thấy ${request.query}. Vui lòng cung cấp tên ${request.key} khác.`,
           context: `Không có ${request.key} phù hợp với kết quả tra cứu.` };
       }
       const exact = candidates.filter((c) => c.name.toLocaleLowerCase() === request.query.toLocaleLowerCase());
       if (exact.length === 1 || candidates.length === 1) {
-        memory.setEntity(request.key, exact[0] ?? candidates[0]);
+        memory.setEntity(request.key, exact[0] ?? candidates[0], [sourceKind]);
         bindings[request.key] = request.query;
-        memory.setEntity('__gatherBindings', bindings);
+        memory.setEntity('__gatherBindings', bindings, [sourceKind]);
       } else {
-        memory.setEntity('__gatherPending', { key: request.key, query: request.query, candidates });
-        memory.setEntity('__gatherIntent', intent);
+        memory.setEntity('__gatherPending', { key: request.key, query: request.query, candidates, sourceKind }, [sourceKind]);
+        memory.setEntity('__gatherIntent', intent, ['user']);
         return { kind: 'clarification', question: `Bạn muốn chọn ${request.key} nào?`,
           options: candidates.map((c) => c.name), context: `Có nhiều kết quả phù hợp với ${request.query}.` };
       }
@@ -753,27 +978,40 @@ export class AIPlanner {
     return;
   }
 
-  /** Runs the model's search calls; only read tools that pass schema checks reach the service. */
+  /** Runs the model's search calls; only read tools that pass schema and provenance checks reach the service. */
   private async runSearches(
     calls: Array<{ tool: string; args: Record<string, unknown> }>,
     activeTools: ToolDefinition[],
     input: ProcessMessageInput,
     openJiraIssues: boolean,
+    tracker: TurnProvenanceTracker,
   ): Promise<SearchOutcome[]> {
     const { signal } = input;
+    const classifications = tracker.classifyGatherBatch(calls, activeTools, {
+      nativePluginIds: this.nativePluginIds,
+    });
     // The calls of one request are independent, so they run in parallel.
-    return Promise.all(calls.map(async (call): Promise<SearchOutcome> => {
+    return Promise.all(calls.map(async (call, index): Promise<SearchOutcome> => {
       const prepared = prepareSearchCall({
         tool: call.tool,
         args: withJiraOpenFilter(call.tool, call.args, openJiraIssues),
       }, activeTools);
       if ('error' in prepared) return { tool: call.tool, args: call.args, error: prepared.error };
       const tool = activeTools.find((candidate) => candidate.name === call.tool)!;
+      const classification = classifications[index];
+      if (!classification?.allowed || !canAutoRead(tool, classification.effectiveSources, { nativePluginIds: this.nativePluginIds })) {
+        return {
+          tool: call.tool,
+          args: call.args,
+          error: EXTERNAL_GATHER_BLOCKED_NOTICE,
+        };
+      }
       // Remember the parent a scoped search ran under, e.g. the board of a member.
       const stamp = Object.fromEntries(Object.entries(tool.inputSchema.properties ?? {})
         .filter(([name, schema]) => typeof (schema as any)['x-resource'] === 'string' && typeof prepared.args[name] === 'string')
         .map(([name]) => [name, prepared.args[name]]));
-      const outcome = await this.lookup(tool, prepared.args, signal, input, stamp);
+      tracker.markBeforeRead(tool, this.nativePluginIds);
+      const outcome = await this.lookup(tool, prepared.args, signal, input, stamp, tracker);
       if (outcome.error !== undefined && signal?.aborted) throw signal.reason ?? new Error('Planning was aborted');
       return outcome;
     }));
@@ -786,12 +1024,29 @@ export class AIPlanner {
     signal: AbortSignal | undefined,
     input: ProcessMessageInput,
     stamp: Record<string, unknown> = {},
+    tracker?: TurnProvenanceTracker,
   ): Promise<SearchOutcome> {
     const { memory, onGatherEvent } = input;
+    if (tracker && !canAutoRead(tool, tracker.sources, { nativePluginIds: this.nativePluginIds })) {
+      return {
+        tool: tool.name,
+        args,
+        error: EXTERNAL_GATHER_BLOCKED_NOTICE,
+      };
+    }
     if (!this.gatherSearch) return { tool: tool.name, args, error: 'Search is unavailable in this session' };
+    const sourceKind = tracker
+      ? tracker.markBeforeRead(tool, this.nativePluginIds)
+      : classifyToolSourceKind(tool, this.nativePluginIds);
     onGatherEvent?.({ tool: tool.name, status: 'started' });
     try {
-      const raw = await this.gatherSearch({ tool: tool.name, args, signal, actor: input.actor });
+      const raw = await this.gatherSearch({
+        tool: tool.name,
+        args,
+        signal,
+        actor: input.actor,
+        provenance: tracker ? tracker.sources : new Set<SourceKind>(['user', sourceKind]),
+      });
       const outputSchema = tool.searchOutputSchema ?? tool.outputSchema;
       const list = searchEntities(raw, outputSchema);
       if (signal?.aborted) throw signal.reason ?? new Error('Lookup was aborted');
@@ -822,16 +1077,16 @@ export class AIPlanner {
         }
         // `stamp` records the parent a result was found under, e.g. the board of a member.
         const stamped = result.map((entity) => (entity && typeof entity === 'object' ? { ...enrichedStamp, ...entity } : entity));
-        memory.setEntity('__observed', recordObserved(memory.getEntity('__observed'), tool.discovers, stamped, tool.observedFields));
+        memory.setEntity('__observed', recordObserved(memory.getEntity('__observed'), tool.discovers, stamped, tool.observedFields), [sourceKind]);
         if (tool.service === 'gmail' && (tool.discovers === 'thread' || tool.discovers === 'draft')) {
           const labels = memory.getEntity('__labels') ?? {};
           const labelKey = tool.discovers === 'draft' ? 'draft' : 'thread';
-          memory.setEntity('__labels', { ...labels, [labelKey]: recordThreadLabels(labels[labelKey], stamped) });
+          memory.setEntity('__labels', { ...labels, [labelKey]: recordThreadLabels(labels[labelKey], stamped) }, [sourceKind]);
         }
       }
       const workspaceRecipients = extractWorkspaceRecipients(tool.service, raw);
       if (workspaceRecipients.length > 0) {
-        memory.setEntity('__observed', recordObserved(memory.getEntity('__observed'), 'recipient', workspaceRecipients, ['id', 'service']));
+        memory.setEntity('__observed', recordObserved(memory.getEntity('__observed'), 'recipient', workspaceRecipients, ['id', 'service']), [sourceKind]);
       }
       onGatherEvent?.({ tool: tool.name, status: 'completed', output: result });
       const cursorSchema = outputSchema.properties?.nextPageToken;
@@ -875,7 +1130,11 @@ export class AIPlanner {
    * without search rounds. Bounded by a call cap and a time budget; whatever is
    * missing the model can still search for.
    */
-  private async listDirectory(activeTools: ToolDefinition[], input: ProcessMessageInput): Promise<string[]> {
+  private async listDirectory(
+    activeTools: ToolDefinition[],
+    input: ProcessMessageInput,
+    tracker: TurnProvenanceTracker,
+  ): Promise<string[]> {
     const { memory } = input;
     const successful = new Set<string>();
     const budget = new AbortController();
@@ -888,12 +1147,27 @@ export class AIPlanner {
       .map(([argument, property]) => ({ argument, resource: property['x-resource'] as string }));
     const known = observed();
     const listable = activeTools.filter((tool) => tool.listable && tool.discovers && tool.sideEffect === 'read' && !known[tool.discovers]);
-    const run = (calls: Array<{ tool: ToolDefinition; args: Record<string, unknown>; stamp?: Record<string, unknown> }>) =>
-      Promise.race([Promise.all(calls.map(async (call) => {
-        const outcome = await this.lookup(call.tool, call.args, signal, input, call.stamp);
+    const run = (calls: Array<{ tool: ToolDefinition; args: Record<string, unknown>; stamp?: Record<string, unknown> }>) => {
+      if (calls.length === 0) return Promise.resolve();
+      const batchClassifications = tracker.classifyGatherBatch(
+        calls.map((c) => ({ tool: c.tool.name })),
+        activeTools,
+        { nativePluginIds: this.nativePluginIds },
+      );
+      const allowedCalls = calls.filter((c, i) => {
+        const entry = batchClassifications[i];
+        return Boolean(entry?.allowed && canAutoRead(c.tool, entry.effectiveSources, { nativePluginIds: this.nativePluginIds }));
+      });
+      if (allowedCalls.length === 0) return Promise.resolve();
+      for (const call of allowedCalls) {
+        tracker.markBeforeRead(call.tool, this.nativePluginIds);
+      }
+      return Promise.race([Promise.all(allowedCalls.map(async (call) => {
+        const outcome = await this.lookup(call.tool, call.args, signal, input, call.stamp, tracker);
         if (!signal.aborted && outcome.result !== undefined && outcome.error === undefined) successful.add(call.tool.service);
         return outcome;
       })), expired]);
+    };
 
     try {
       await run(listable.filter((tool) => parentsOf(tool).length === 0)
@@ -925,15 +1199,30 @@ export class AIPlanner {
    */
   private async planWithSearch(input: ProcessMessageInput): Promise<PlannerResponse> {
     const { userMessage, history = [], memory, signal } = input;
-    const conversation: ChatMessage[] = [...history, { role: 'user', content: userMessage }];
+    const sanitizedHistory = history.map(sanitizeHistoryMessageForProvider);
+    const conversation: ChatMessage[] = [...sanitizedHistory, { role: 'user', content: userMessage }];
     const userTexts = conversation.filter((message) => message.role === 'user').map((message) => message.content);
-    const groundingUserTexts = relevantGroundingUserTexts(history, userMessage);
+    const groundingUserTexts = relevantGroundingUserTexts(sanitizedHistory, userMessage);
     const openJiraIssues = requestsOpenJiraIssues(groundingUserTexts);
 
     // Route on the whole conversation: a short answer such as "Minh Anh" names no service.
-    const route = this.route(userTexts.join('\n'), input);
-    const activeTools = this.toolCatalog.filter((tool) => route.services.includes(tool.service));
-    if (this.refusedWithoutTools(activeTools, route, input)) return unroutable(route.unavailable);
+    const { route, activeTools } = this.resolveTurnTools(userTexts.join('\n'), userTexts, input);
+    const activeServices = new Set(activeTools.map((tool) => tool.service));
+    const scopedInitialMemory = scopeWorkingMemoryForTurn(memory, activeServices);
+    const tracker = new TurnProvenanceTracker(
+      collectInitialTurnSources({
+        userMessage,
+        userTexts,
+        history,
+        historyProvenance: input.historyProvenance,
+        memory: scopedInitialMemory,
+        initialSources: input.initialSources,
+      }),
+    );
+
+    if (this.refusedWithoutTools(activeTools, route, input)) {
+      return this.finalizeTurnResponse(unroutable(route.unavailable), tracker, input);
+    }
 
     if (signal?.aborted) throw signal.reason ?? new Error('Planning was aborted');
 
@@ -945,13 +1234,18 @@ export class AIPlanner {
     let usedDirectory: string[] = [];
     // Changing a schedule needs no resources: they are looked up when each run is planned.
     if (this.prefetchDirectory && this.gatherSearch && !input.schedule) {
-      usedDirectory = await this.measure('prefetch', input, () => this.listDirectory(activeTools, input));
+      usedDirectory = await this.measure('prefetch', input, () => this.listDirectory(activeTools, input, tracker));
       if (signal?.aborted) throw signal.reason ?? new Error('Planning was aborted');
     }
     // Search rounds, one final answer, and one correction of a rejected plan.
     for (let call = 0; call < this.maxSearchRounds + 2; call++) {
+      const scopedState = filterHelperSnapshot(memory.getAll(), activeServices);
       const output = await this.provider.generatePlan({
-        systemPrompt, conversationHistory: conversation, toolCatalog: activeTools, workingMemory: providerMemory(memory.getAll()), signal,
+        systemPrompt,
+        conversationHistory: conversation,
+        toolCatalog: activeTools,
+        workingMemory: providerMemory(scopedState),
+        signal,
       });
 
       const request = parseSearchRequest(output);
@@ -963,7 +1257,9 @@ export class AIPlanner {
           conversation.push({ role: 'user', content: 'The search limit was reached, so no more searches are allowed. Answer now with a plan, or ask the user for what is still missing.' });
         } else {
           searchRounds++;
-          const outcomes = await this.measure('search', input, () => this.runSearches(request.calls, activeTools, input, openJiraIssues));
+          const outcomes = await this.measure('search', input, () =>
+            this.runSearches(request.calls, activeTools, input, openJiraIssues, tracker),
+          );
           successfulReads.push(...outcomes.filter(outcome => outcome.result !== undefined && outcome.error === undefined));
           conversation.push({ role: 'user', content: formatSearchResults(outcomes, { readAnswers: this.readAnswers }) });
         }
@@ -974,7 +1270,8 @@ export class AIPlanner {
       try { answerOutput = this.readAnswers && JSON.parse(output)?.kind === 'answer'; } catch { /* Normal JSON validation reports this. */ }
       const boundOutput = answerOutput
         ? output
-        : await this.bindReportEvidenceIfApplicable(output, input, successfulReads, groundingUserTexts);
+        : await this.bindReportEvidenceIfApplicable(output, input, successfulReads, groundingUserTexts, activeTools, tracker);
+      const scopedGroundingState = filterHelperSnapshot(memory.getAll(), activeServices);
       const validation = answerOutput ? validateAnswer(output, { readAnswers: this.readAnswers,
         hasReadData: asksForPullRequests(userTexts)
           ? successfulReads.some((read) => read.tool === 'github.list_pull_requests' && read.error === undefined && read.result !== undefined)
@@ -982,29 +1279,34 @@ export class AIPlanner {
             ? successfulReads.some((read) => read.tool.endsWith('.list_events') && read.error === undefined && read.result !== undefined)
             : successfulReads.length > 0 || usedDirectory.length > 0 }) : this.scheduleValidation(boundOutput, input) ?? validatePlan(boundOutput, activeTools,
         {
-          ...(this.requireGroundedResources ? { grounding: { memory: groundingMemory(memory.getAll(), memory.getEntity('__observed')), userTexts: groundingUserTexts } } : {}),
+          ...(this.requireGroundedResources ? { grounding: { memory: groundingMemory(scopedGroundingState, scopedGroundingState.__observed), userTexts: groundingUserTexts } } : {}),
           reportEvidenceStore: this.reportEvidenceStore,
         });
       if (validation.valid) {
-        if (validation.parsed.kind === 'answer') return { ...validation.parsed,
-          lookups: successfulReads.map(answerLookup), usedDirectory };
-        return validation.parsed;
+        if (validation.parsed.kind === 'answer') {
+          return this.finalizeTurnResponse(
+            { ...validation.parsed, lookups: successfulReads.map(answerLookup), usedDirectory },
+            tracker,
+            input,
+          );
+        }
+        return this.finalizeTurnResponse(validation.parsed, tracker, input);
       }
-      if (validation.code === 'READ_ONLY_PLAN') return readOnlyQuestion();
+      if (validation.code === 'READ_ONLY_PLAN') return this.finalizeTurnResponse(readOnlyQuestion(), tracker, input);
 
       if (++rejectedPlans > 1) {
         // A turn let through without tools for its schedule ends as it would have without one.
-        if (activeTools.length === 0) return unroutable(route.unavailable);
-        if (answerOutput) return readOnlyQuestion();
-        if (validation.code === 'DEFERRED_CALENDAR_RECAP') return calendarRecapQuestion();
+        if (activeTools.length === 0) return this.finalizeTurnResponse(unroutable(route.unavailable), tracker, input);
+        if (answerOutput) return this.finalizeTurnResponse(readOnlyQuestion(), tracker, input);
+        if (validation.code === 'DEFERRED_CALENDAR_RECAP') return this.finalizeTurnResponse(calendarRecapQuestion(), tracker, input);
         if (validation.layer === 'grounding' && validation.ungrounded) {
           const resources = [...new Set(validation.ungrounded.map((u) => u.resource))];
-          return {
+          return this.finalizeTurnResponse({
             kind: 'clarification',
             question: resources.includes('recipient') ? 'Bạn muốn gửi tới địa chỉ email nào?' : `Bạn muốn dùng tài nguyên ${resources.join(', ')} nào?`,
             context: `Chưa xác minh được các giá trị này qua dịch vụ đã kết nối: ${validation.ungrounded
               .map((u) => `${u.argument}=${JSON.stringify(u.value)}`).join(', ')}. Vui lòng nêu tên tài nguyên hoặc ID chính xác.`,
-          };
+          }, tracker, input);
         }
         throw new Error(`Validation failed after retry: [${validation.layer}] ${validation.error}`);
       }
@@ -1015,45 +1317,65 @@ export class AIPlanner {
       });
     }
 
-    return {
+    return this.finalizeTurnResponse({
       kind: 'clarification',
       question: 'Chưa hoàn tất việc tra cứu tài nguyên. Bạn muốn dùng board, list hoặc channel nào?',
       context: 'Đã đạt giới hạn tra cứu trước khi có thể lập kế hoạch.',
-    };
+    }, tracker, input);
   }
 
   async processMessage(input: ProcessMessageInput): Promise<PlannerResponse> {
     input = { ...input, timingStarted: performance.now() };
     if (this.searchMode === 'llm') return this.planWithSearch(input);
     const { userMessage, history = [], memory, signal } = input;
+    const sanitizedHistory = history.map(sanitizeHistoryMessageForProvider);
 
     // Gather may clear this key after resolving the answer; keep the original
     // workflow for both service routing and the final provider turn.
     const originalIntent = memory.getEntity<string>('__gatherIntent');
-    const gathered = await this.measure('gather', input, () => this.gather(input));
-    if (gathered) return gathered;
+    const preliminaryTexts = [
+      ...sanitizedHistory.filter((m) => m.role === 'user').map((m) => m.content),
+      userMessage,
+      ...(originalIntent ? [originalIntent] : []),
+    ];
+    const { route, activeTools } = this.resolveTurnTools(originalIntent ?? userMessage, preliminaryTexts, input);
+    const activeServices = new Set(activeTools.map((tool) => tool.service));
+    const scopedInitialMemory = scopeWorkingMemoryForTurn(memory, activeServices);
+    const tracker = new TurnProvenanceTracker(
+      collectInitialTurnSources({
+        userMessage,
+        userTexts: preliminaryTexts,
+        history,
+        historyProvenance: input.historyProvenance,
+        memory: scopedInitialMemory,
+        initialSources: input.initialSources,
+      }),
+    );
+
+    const gathered = await this.measure('gather', input, () => this.gather(input, tracker));
+    if (gathered) return this.finalizeTurnResponse(gathered, tracker, input);
     // This planning turn consumes a pending intent even when gather had nothing to resolve.
     memory.deleteEntity('__gatherIntent');
     const planningMessage = originalIntent
       ? `Original request: ${originalIntent}\nClarification answer: ${userMessage}`
       : userMessage;
 
-    // 1. Hierarchical Routing: filter tool catalog by intent
-    const route = this.route(originalIntent ?? userMessage, input);
-    const activeTools = this.toolCatalog.filter((tool) => route.services.includes(tool.service));
-    if (this.refusedWithoutTools(activeTools, route, input)) return unroutable(route.unavailable);
+    // 1. Hierarchical Routing check
+    if (this.refusedWithoutTools(activeTools, route, input)) {
+      return this.finalizeTurnResponse(unroutable(route.unavailable), tracker, input);
+    }
 
     // 2. Prepare System Prompt & Conversation
     const systemPrompt = buildSystemPrompt(activeTools, { now: this.now(), timeZone: this.timeZone }, { schedules: this.scheduling(input) });
     const conversationHistory: ChatMessage[] = [
-      ...history,
+      ...sanitizedHistory,
       { role: 'user', content: planningMessage },
     ];
 
-    const groundingUserTexts = relevantGroundingUserTexts(history, planningMessage);
+    const groundingUserTexts = relevantGroundingUserTexts(sanitizedHistory, planningMessage);
     const validationOptions = {
       ...(this.requireGroundedResources ? { grounding: {
-        memory: groundingMemory(memory.getAll(), memory.getEntity('__observed')),
+        memory: groundingMemory(filterHelperSnapshot(memory.getAll(), activeServices), memory.getEntity('__observed')),
         userTexts: groundingUserTexts,
       } } : {}),
       reportEvidenceStore: this.reportEvidenceStore,
@@ -1064,17 +1386,24 @@ export class AIPlanner {
       systemPrompt,
       conversationHistory,
       toolCatalog: activeTools,
-      workingMemory: providerMemory(memory.getAll()),
+      workingMemory: providerMemory(filterHelperSnapshot(memory.getAll(), activeServices)),
       signal,
     });
-    const firstOutput = await this.bindReportEvidenceIfApplicable(firstRawOutput, input, [], groundingUserTexts);
+    const firstOutput = await this.bindReportEvidenceIfApplicable(
+      firstRawOutput,
+      input,
+      [],
+      groundingUserTexts,
+      activeTools,
+      tracker,
+    );
 
     const firstValidation = this.scheduleValidation(firstOutput, input) ?? validatePlan(firstOutput, activeTools, validationOptions);
     if (firstValidation.valid) {
-      return firstValidation.parsed;
+      return this.finalizeTurnResponse(firstValidation.parsed, tracker, input);
     }
-    if (firstValidation.code === 'READ_ONLY_PLAN') return readOnlyQuestion();
-    if (firstValidation.code === 'DEFERRED_CALENDAR_RECAP') return calendarRecapQuestion();
+    if (firstValidation.code === 'READ_ONLY_PLAN') return this.finalizeTurnResponse(readOnlyQuestion(), tracker, input);
+    if (firstValidation.code === 'DEFERRED_CALENDAR_RECAP') return this.finalizeTurnResponse(calendarRecapQuestion(), tracker, input);
 
     // 4. Attempt 2: Retry exactly 1x with feedback
     const feedbackTurn: ChatMessage[] = [
@@ -1090,31 +1419,38 @@ export class AIPlanner {
       systemPrompt,
       conversationHistory: feedbackTurn,
       toolCatalog: activeTools,
-      workingMemory: providerMemory(memory.getAll()),
+      workingMemory: providerMemory(filterHelperSnapshot(memory.getAll(), activeServices)),
       signal,
     });
-    const retryOutput = await this.bindReportEvidenceIfApplicable(retryRawOutput, input, [], groundingUserTexts);
+    const retryOutput = await this.bindReportEvidenceIfApplicable(
+      retryRawOutput,
+      input,
+      [],
+      groundingUserTexts,
+      activeTools,
+      tracker,
+    );
 
     const retryValidation = this.scheduleValidation(retryOutput, input) ?? validatePlan(retryOutput, activeTools, validationOptions);
     if (retryValidation.valid) {
-      return retryValidation.parsed;
+      return this.finalizeTurnResponse(retryValidation.parsed, tracker, input);
     }
-    if (retryValidation.code === 'READ_ONLY_PLAN') return readOnlyQuestion();
-    if (retryValidation.code === 'DEFERRED_CALENDAR_RECAP') return calendarRecapQuestion();
+    if (retryValidation.code === 'READ_ONLY_PLAN') return this.finalizeTurnResponse(readOnlyQuestion(), tracker, input);
+    if (retryValidation.code === 'DEFERRED_CALENDAR_RECAP') return this.finalizeTurnResponse(calendarRecapQuestion(), tracker, input);
     // A turn let through without tools for its schedule ends as it would have without one.
-    if (activeTools.length === 0) return unroutable(route.unavailable);
+    if (activeTools.length === 0) return this.finalizeTurnResponse(unroutable(route.unavailable), tracker, input);
 
     // Never preview a plan built on invented IDs; ask for the resources and
     // keep the original request so the answer resumes the same workflow.
     if (retryValidation.layer === 'grounding' && retryValidation.ungrounded) {
-      memory.setEntity('__gatherIntent', originalIntent ?? userMessage);
+      memory.setEntity('__gatherIntent', originalIntent ?? userMessage, ['user']);
       const resources = [...new Set(retryValidation.ungrounded.map((u) => u.resource))];
-      return {
+      return this.finalizeTurnResponse({
         kind: 'clarification',
         question: resources.includes('recipient') ? 'Bạn muốn gửi tới địa chỉ email nào?' : `Bạn muốn dùng tài nguyên ${resources.join(', ')} nào?`,
         context: `Chưa xác minh được các giá trị này qua dịch vụ đã kết nối: ${retryValidation.ungrounded
           .map((u) => `${u.argument}=${JSON.stringify(u.value)}`).join(', ')}. Vui lòng nêu tên tài nguyên (ví dụ "board Frontend list To Do") hoặc ID chính xác.`,
-      };
+      }, tracker, input);
     }
 
     // If both failed, throw error
