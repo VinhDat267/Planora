@@ -231,12 +231,15 @@ async function resolveActorMembership(
     throw new ConnectorPolicyError(403, 'WORKSPACE_ACCESS_DENIED', 'Invalid userId.');
   }
 
+  const normalizedUserId = actor.userId.toLowerCase();
+  const normalizedTargetUserId =
+    targetUserId !== undefined ? targetUserId.toLowerCase() : undefined;
   const shareLock = options?.lockMembership ? ' FOR SHARE' : '';
 
   if (actor.workspaceMode === 'personal') {
     const userRes = await queryable.query<{ status: string }>(
       `SELECT status FROM users WHERE id = $1${shareLock}`,
-      [actor.userId],
+      [normalizedUserId],
     );
     if (userRes.rows[0]?.status !== 'active') {
       throw new ConnectorPolicyError(403, 'ACCOUNT_INACTIVE', 'User account is not active.');
@@ -244,15 +247,16 @@ async function resolveActorMembership(
     const ownerScope: ScopedOwnerTarget = {
       ownerType: 'personal',
       workspaceId: null,
-      ownerUserId: actor.userId,
+      ownerUserId: normalizedUserId,
     };
     const verifiedActor: ConnectorActor = {
       ...actor,
+      userId: normalizedUserId,
       workspaceId: null,
       orgRole: null,
       membershipStatus: null,
     };
-    assertConnectorPermission(verifiedActor, ownerScope, action, targetUserId);
+    assertConnectorPermission(verifiedActor, ownerScope, action, normalizedTargetUserId);
     return { verifiedActor, ownerScope };
   }
 
@@ -263,6 +267,7 @@ async function resolveActorMembership(
       'Valid organization workspaceId is required.',
     );
   }
+  const normalizedWorkspaceId = actor.workspaceId.toLowerCase();
 
   // Lock workspace_members BEFORE users to match AdminUserRepo.mutateForWorkspace lock order.
   const memberRes = await queryable.query<{
@@ -272,11 +277,11 @@ async function resolveActorMembership(
     `SELECT role, status
      FROM workspace_members
      WHERE workspace_id = $1 AND user_id = $2${shareLock}`,
-    [actor.workspaceId, actor.userId],
+    [normalizedWorkspaceId, normalizedUserId],
   );
   const userRes = await queryable.query<{ status: string }>(
     `SELECT status FROM users WHERE id = $1${shareLock}`,
-    [actor.userId],
+    [normalizedUserId],
   );
   if (userRes.rows[0]?.status !== 'active') {
     throw new ConnectorPolicyError(403, 'ACCOUNT_INACTIVE', 'User account is not active.');
@@ -284,15 +289,17 @@ async function resolveActorMembership(
   const row = memberRes.rows[0];
   const verifiedActor: ConnectorActor = {
     ...actor,
+    userId: normalizedUserId,
+    workspaceId: normalizedWorkspaceId,
     orgRole: row?.role ?? null,
     membershipStatus: row?.status ?? null,
   };
   const ownerScope: ScopedOwnerTarget = {
     ownerType: 'organization',
-    workspaceId: actor.workspaceId,
+    workspaceId: normalizedWorkspaceId,
     ownerUserId: null,
   };
-  assertConnectorPermission(verifiedActor, ownerScope, action, targetUserId);
+  assertConnectorPermission(verifiedActor, ownerScope, action, normalizedTargetUserId);
   return { verifiedActor, ownerScope };
 }
 
@@ -539,6 +546,9 @@ export async function executeConditionalRefreshUpdate(
     actorUserId?: string;
   },
 ): Promise<{ committed: boolean }> {
+  const normalizedAttemptId = params.refreshAttemptId.toLowerCase();
+  const normalizedActorUserId = params.actorUserId?.toLowerCase();
+
   const connRes = await client.query<ConnectorRow>(
     `SELECT * FROM external_connectors WHERE id = $1 FOR UPDATE`,
     [params.connectorId],
@@ -559,7 +569,7 @@ export async function executeConditionalRefreshUpdate(
     !cred ||
     cred.status !== 'active' ||
     cred.refresh_state !== 'refreshing' ||
-    cred.refresh_attempt_id !== params.refreshAttemptId ||
+    cred.refresh_attempt_id !== normalizedAttemptId ||
     cred.identity_version !== params.identityVersion
   ) {
     return { committed: false };
@@ -572,7 +582,7 @@ export async function executeConditionalRefreshUpdate(
     revokeOwnerGrant = true;
     const ownerMatches =
       conn.owner_user_id !== null &&
-      (!params.actorUserId || params.actorUserId === conn.owner_user_id);
+      (!normalizedActorUserId || normalizedActorUserId === conn.owner_user_id);
     if (ownerMatches) {
       const userRes = await client.query<{ status: string }>(
         `SELECT status FROM users WHERE id = $1 FOR SHARE`,
@@ -586,7 +596,7 @@ export async function executeConditionalRefreshUpdate(
       conn.auth_ownership === 'per_member' &&
       conn.workspace_id !== null &&
       cred.user_id !== null &&
-      (!params.actorUserId || params.actorUserId === cred.user_id);
+      (!normalizedActorUserId || normalizedActorUserId === cred.user_id);
     if (ownerMatches) {
       const memberRes = await client.query<{ status: string }>(
         `SELECT status FROM workspace_members
@@ -609,16 +619,16 @@ export async function executeConditionalRefreshUpdate(
         ? conn.auth_ownership === 'shared'
         : conn.auth_type === 'oauth2_pkce';
     if (kindMatches && conn.workspace_id !== null) {
-      if (params.actorUserId) {
+      if (normalizedActorUserId) {
         const memberRes = await client.query<{ role: string; status: string }>(
           `SELECT role, status FROM workspace_members
            WHERE workspace_id = $1 AND user_id = $2
            FOR SHARE`,
-          [conn.workspace_id, params.actorUserId],
+          [conn.workspace_id, normalizedActorUserId],
         );
         const userRes = await client.query<{ status: string }>(
           `SELECT status FROM users WHERE id = $1 FOR SHARE`,
-          [params.actorUserId],
+          [normalizedActorUserId],
         );
         authorized =
           memberRes.rows[0]?.status === 'active' &&
@@ -645,7 +655,7 @@ export async function executeConditionalRefreshUpdate(
          WHERE id = $1`,
         [cred.id],
       );
-      const actorId = params.actorUserId ?? cred.user_id ?? conn.owner_user_id ?? conn.created_by;
+      const actorId = normalizedActorUserId ?? cred.user_id ?? conn.owner_user_id ?? conn.created_by;
       await client.query(
         `INSERT INTO external_connector_audit_log (connector_id, actor_user_id, action, details)
          VALUES ($1, $2, 'credentials_revoked', $3::jsonb)`,
@@ -679,7 +689,7 @@ export async function executeConditionalRefreshUpdate(
            WHERE id = $1`,
           [cred.id],
         );
-        const actorId = params.actorUserId ?? conn.created_by;
+        const actorId = normalizedActorUserId ?? conn.created_by;
         await client.query(
           `INSERT INTO external_connector_audit_log (connector_id, actor_user_id, action, details)
            VALUES ($1, $2, 'credentials_invalidated_on_config_change', $3::jsonb)`,
@@ -1015,7 +1025,7 @@ export class ExternalCredentialVault {
             'shared_secret is not valid when auth_ownership is per_member.',
           );
         }
-        if (options?.userId !== undefined && options.userId !== verifiedActor.userId) {
+        if (options?.userId !== undefined && options.userId.toLowerCase() !== verifiedActor.userId) {
           throw new ConnectorPolicyError(
             403,
             'CONNECTOR_FORBIDDEN',
@@ -1308,10 +1318,12 @@ export class ExternalCredentialVault {
         [params.credentialId, params.connectorId],
       );
       const cred = credRes.rows[0];
+      const normalizedAttemptId = params.refreshAttemptId.toLowerCase();
+      const normalizedActorUserId = params.actorUserId?.toLowerCase();
       if (
         !cred ||
         cred.refresh_state !== 'refreshing' ||
-        cred.refresh_attempt_id !== params.refreshAttemptId ||
+        cred.refresh_attempt_id !== normalizedAttemptId ||
         cred.identity_version !== params.identityVersion
       ) {
         await client.query('COMMIT');
@@ -1332,7 +1344,7 @@ export class ExternalCredentialVault {
            WHERE id = $1`,
           [cred.id],
         );
-        const actorId = params.actorUserId ?? cred.user_id ?? conn.owner_user_id ?? conn.created_by;
+        const actorId = normalizedActorUserId ?? cred.user_id ?? conn.owner_user_id ?? conn.created_by;
         await client.query(
           `INSERT INTO external_connector_audit_log (connector_id, actor_user_id, action, details)
            VALUES ($1, $2, 'credentials_invalidated_on_config_change', $3::jsonb)`,
@@ -1421,7 +1433,7 @@ export class ExternalCredentialVault {
       if (conn.auth_type === 'none') {
         if (expectedBinding) {
           if (
-            expectedBinding.connectorId !== conn.id ||
+            expectedBinding.connectorId.toLowerCase() !== conn.id ||
             expectedBinding.credentialId !== 'none' ||
             expectedBinding.identityVersion !== 0 ||
             expectedBinding.endpointOrigin !== conn.endpoint_origin ||
@@ -1477,8 +1489,8 @@ export class ExternalCredentialVault {
 
       if (expectedBinding) {
         if (
-          expectedBinding.connectorId !== conn.id ||
-          expectedBinding.credentialId !== cred.id ||
+          expectedBinding.connectorId.toLowerCase() !== conn.id ||
+          expectedBinding.credentialId.toLowerCase() !== cred.id ||
           expectedBinding.identityVersion !== cred.identity_version ||
           expectedBinding.endpointOrigin !== conn.endpoint_origin ||
           expectedBinding.authConfigHash !== conn.auth_config_hash ||

@@ -1046,5 +1046,105 @@ describe.skipIf(!process.env.DATABASE_URL)(
       ).rejects.toMatchObject({ status: 404, code: 'CONNECTOR_NOT_FOUND' });
       expect(JSON.stringify(persAfterAll)).not.toContain('personal-secret-888');
     });
+
+    it('P3: normalizes uppercase UUIDs consistently across forActor, ExternalCredentialVault, and policy checks', async () => {
+      const orgAdmin = await createUser(db, 'p3-admin');
+      const memberA = await createUser(db, 'p3-member');
+      const org = await workspaceRepo.create(orgAdmin.id, 'P3 Upper UUID Org', true);
+      await addOrgMember(db, org.id, memberA.id, 'member', 'active');
+
+      const adminUpper: ConnectorActor = {
+        userId: orgAdmin.id.toUpperCase(),
+        workspaceMode: 'organization',
+        workspaceId: org.id.toUpperCase(),
+      };
+      const memberUpper: ConnectorActor = {
+        userId: memberA.id.toUpperCase(),
+        workspaceMode: 'organization',
+        workspaceId: org.id.toUpperCase(),
+      };
+
+      const conn = await connectorRepo.createConnector(adminUpper, {
+        slug: 'p3-upper-crm',
+        displayName: 'P3 Upper CRM',
+        driverType: 'openapi_rest',
+        baseUrl: 'https://p3-upper.example.com/v1',
+        authType: 'oauth2_pkce',
+        authOwnership: 'per_member',
+        authConfig: { issuer: 'https://idp.example.com' },
+      });
+
+      const cred = await vault.upsertSecret(memberUpper, {
+        connectorId: conn.id.toUpperCase(),
+        credentialKind: 'member_grant',
+        secretPayload: { accessToken: 'upper-tok-1', refreshToken: 'upper-ref-1' },
+      });
+
+      // 1. forActor with uppercase userId and workspaceId must return member_grant binding
+      const bindings = await connectorRepo.forActor({
+        userId: memberA.id.toUpperCase(),
+        workspaceMode: 'organization',
+        workspaceId: org.id.toUpperCase(),
+      });
+      expect(bindings).toHaveLength(1);
+      expect(bindings[0]!.credentialId).toBe(cred.id);
+
+      // 2. getActiveSecretForDispatch with uppercase actor, connectorId, and expectedBinding UUIDs
+      const upperBinding = {
+        ...bindings[0]!.credentialBinding!,
+        connectorId: conn.id.toUpperCase(),
+        credentialId: cred.id.toUpperCase(),
+      };
+      const dispatchSecret = await vault.getActiveSecretForDispatch(
+        memberUpper,
+        conn.id.toUpperCase(),
+        upperBinding,
+      );
+      expect(dispatchSecret.secret).toEqual({ accessToken: 'upper-tok-1', refreshToken: 'upper-ref-1' });
+
+      // 3. acquireRefreshLease & commitConditionalRefresh with uppercase UUIDs
+      const snap = await vault.acquireRefreshLease(
+        conn.id.toUpperCase(),
+        cred.id.toUpperCase(),
+        30_000,
+        memberUpper,
+      );
+      const refreshed = await vault.commitConditionalRefresh(
+        {
+          ...snap,
+          connectorId: snap.connectorId.toUpperCase(),
+          credentialId: snap.credentialId.toUpperCase(),
+          refreshAttemptId: snap.refreshAttemptId.toUpperCase(),
+          actorUserId: memberA.id.toUpperCase(),
+        },
+        { accessToken: 'upper-tok-2', refreshToken: 'upper-ref-2' },
+        new Date(Date.now() + 60_000),
+      );
+      expect(refreshed.committed).toBe(true);
+
+      // 4. releaseOrInvalidateExpiredRefresh with uppercase UUIDs
+      const snap2 = await vault.acquireRefreshLease(
+        conn.id.toUpperCase(),
+        cred.id.toUpperCase(),
+        25,
+        memberUpper,
+      );
+      await new Promise((r) => setTimeout(r, 50));
+      const released = await vault.releaseOrInvalidateExpiredRefresh({
+        connectorId: snap2.connectorId.toUpperCase(),
+        credentialId: snap2.credentialId.toUpperCase(),
+        refreshAttemptId: snap2.refreshAttemptId.toUpperCase(),
+        identityVersion: snap2.identityVersion,
+        rotatingRefreshTokens: false,
+        actorUserId: memberA.id.toUpperCase(),
+      });
+      expect(released.action).toBe('released');
+
+      // 5. disconnectGrant with uppercase connectorId, actor, and options.userId
+      const revoked = await vault.disconnectGrant(memberUpper, conn.id.toUpperCase(), {
+        userId: memberA.id.toUpperCase(),
+      });
+      expect(revoked).toBe(1);
+    });
   },
 );

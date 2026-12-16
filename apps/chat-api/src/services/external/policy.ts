@@ -696,7 +696,7 @@ export function assertConnectorPermission(
     if (
       connector.ownerType !== 'personal' ||
       connector.workspaceId !== null ||
-      connector.ownerUserId !== actor.userId
+      connector.ownerUserId?.toLowerCase() !== actor.userId.toLowerCase()
     ) {
       throw new ConnectorPolicyError(
         403,
@@ -747,7 +747,7 @@ export function assertConnectorPermission(
 
   if (
     connector.ownerType !== 'organization' ||
-    connector.workspaceId !== actor.workspaceId ||
+    connector.workspaceId?.toLowerCase() !== actor.workspaceId.toLowerCase() ||
     connector.ownerUserId !== null
   ) {
     throw new ConnectorPolicyError(
@@ -776,7 +776,7 @@ export function assertConnectorPermission(
         'Connector auth_ownership is not configured as per_member.',
       );
     }
-    if (targetUserId !== undefined && targetUserId !== actor.userId) {
+    if (targetUserId !== undefined && targetUserId.toLowerCase() !== actor.userId.toLowerCase()) {
       throw new ConnectorPolicyError(
         403,
         'CONNECTOR_FORBIDDEN',

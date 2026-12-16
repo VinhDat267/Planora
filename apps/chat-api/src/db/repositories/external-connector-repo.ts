@@ -607,10 +607,11 @@ export class ExternalConnectorRepo {
     if (!ctx || !ctx.userId || !UUID_REGEX.test(ctx.userId) || ctx.workspaceMode === 'legacy') {
       return [];
     }
+    const normalizedUserId = ctx.userId.toLowerCase();
 
     const userRes = await this.pool.query<{ status: string }>(
       `SELECT status FROM users WHERE id = $1`,
-      [ctx.userId],
+      [normalizedUserId],
     );
     if (userRes.rows[0]?.status !== 'active') {
       return [];
@@ -625,17 +626,18 @@ export class ExternalConnectorRepo {
            AND owner_user_id = $1
            AND status = 'active'
          ORDER BY created_at ASC, id ASC`,
-        [ctx.userId],
+        [normalizedUserId],
       );
     } else if (ctx.workspaceMode === 'organization') {
       if (!ctx.workspaceId || !UUID_REGEX.test(ctx.workspaceId)) {
         return [];
       }
+      const normalizedWorkspaceId = ctx.workspaceId.toLowerCase();
       const memberRes = await this.pool.query<{ status: string }>(
         `SELECT status
          FROM workspace_members
          WHERE workspace_id = $1 AND user_id = $2`,
-        [ctx.workspaceId, ctx.userId],
+        [normalizedWorkspaceId, normalizedUserId],
       );
       if (memberRes.rows[0]?.status !== 'active') {
         return [];
@@ -647,7 +649,7 @@ export class ExternalConnectorRepo {
            AND workspace_id = $1
            AND status = 'active'
          ORDER BY created_at ASC, id ASC`,
-        [ctx.workspaceId],
+        [normalizedWorkspaceId],
       );
     } else {
       return [];
@@ -679,7 +681,7 @@ export class ExternalConnectorRepo {
              (credential_kind = 'shared_secret' AND user_id IS NULL)
              OR (credential_kind = 'member_grant' AND user_id = $2)
            )`,
-        [connectorIds, ctx.userId],
+        [connectorIds, normalizedUserId],
       ),
       this.pool.query<{
         connector_id: string;
@@ -721,7 +723,7 @@ export class ExternalConnectorRepo {
           (cred) =>
             cred.connector_id === conn.id &&
             cred.credential_kind === expectedKind &&
-            (expectedKind === 'shared_secret' ? cred.user_id === null : cred.user_id === ctx.userId) &&
+            (expectedKind === 'shared_secret' ? cred.user_id === null : cred.user_id === normalizedUserId) &&
             cred.bound_endpoint_origin === conn.endpoint_origin &&
             cred.bound_auth_config_hash === conn.auth_config_hash,
         );
