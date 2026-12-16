@@ -1,7 +1,7 @@
-import { readFile, readdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import { dirname } from 'node:path';
 import pg from 'pg';
+import { applyPending } from './migration-ledger.mjs';
 
 const directory = dirname(fileURLToPath(import.meta.url));
 const connectionString = process.env.DATABASE_URL;
@@ -13,15 +13,9 @@ try {
   await client.query('SELECT pg_advisory_lock($1)', [20260929]);
   await client.query('BEGIN');
   await client.query('SELECT pg_advisory_xact_lock($1)', [20260929]);
-  const files = (await readdir(directory)).filter((name) => /^\d{4}_.*\.sql$/.test(name)).sort();
-  for (const file of files) {
-    // Keep every migration inside the single outer transaction and advisory xact lock
-    // even if a shipped SQL file contains standalone top-level BEGIN;/COMMIT; statements.
-    const sql = (await readFile(join(directory, file), 'utf8')).replace(/^\s*(?:BEGIN|COMMIT)\s*;\s*$/gim, '');
-    await client.query(sql);
-  }
+  const { applied } = await applyPending(client, directory);
   await client.query('COMMIT');
-  for (const file of files) process.stdout.write(`Applied ${file}\n`);
+  for (const file of applied) process.stdout.write(`Applied ${file}\n`);
 } catch (error) {
   await client.query('ROLLBACK').catch(() => {});
   throw error;

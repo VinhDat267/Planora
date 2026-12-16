@@ -1,0 +1,2620 @@
+{
+  "version": "0041",
+  "postgresServerVersion": "16.16",
+  "files": [
+    {
+      "filename": "0001_v3_core.sql",
+      "sha256": "dfd818e29a2456afed9e20c1fd38de0bdd546e0976071848fbfe5a6cc40a9f5d"
+    },
+    {
+      "filename": "0002_v3_invariants.sql",
+      "sha256": "00b2a57413a3d3476eaedcbb49a0dc5c56322d555ea92154161d00027a1cfe0a"
+    },
+    {
+      "filename": "0003_auth_sessions.sql",
+      "sha256": "2802fbe76e36867aab24d2dc7d9e1f5a37da4fda09ebd39bd0563cc67b1267c1"
+    },
+    {
+      "filename": "0004_conversation_titles.sql",
+      "sha256": "35e798c805286fbc5b8d25e8c9f7ba74c960eae07bce9c3ffb0885547524c79f"
+    },
+    {
+      "filename": "0005_auth_tokens_outbox.sql",
+      "sha256": "d2de7c75185e0c22c0ce7f98c8c9e5b50d6a245ad23793d4e8432bb81adbf10a"
+    },
+    {
+      "filename": "0006_fe03_resource_labels.sql",
+      "sha256": "dcf47a20207b48049eaf91f719e6b1f98ea5806a50e1de7f6c8a86addb40974c"
+    },
+    {
+      "filename": "0007_oauth_states.sql",
+      "sha256": "82420477c900b189c5db20ca17d783b041772606a7e965cd16c65cf48537d554"
+    },
+    {
+      "filename": "0008_account_google_email.sql",
+      "sha256": "b7ca23ef7ab13dde77cf76f9c9f09422cb90b7f80dd9b011a3efd90d5ff157ec"
+    },
+    {
+      "filename": "0009_gmail_personal_connections.sql",
+      "sha256": "4028e5e455c91ae8ac4e597b67c5e9c49a7dfb69dfbde2a534b9d126173b4964"
+    },
+    {
+      "filename": "0010_schedules.sql",
+      "sha256": "df99dca23d471daf127e5f748b52702fe4cefa9ad49db7ddb78f7e22bfaf06d6"
+    },
+    {
+      "filename": "0011_oauth_return_to.sql",
+      "sha256": "d41d3a7b5966ced8dfe9cc899a9881c0a918a3b8c5fc744c050b6ae2d0589b95"
+    },
+    {
+      "filename": "0012_mycalendar_personal_connections.sql",
+      "sha256": "46d2ee18ee1d97bf16b19818b121bcf7bce5e82e2c1a52493825aa79698b1d66"
+    },
+    {
+      "filename": "0013_mysheets_personal_connections.sql",
+      "sha256": "ca286890fc9b4d267370b783a6f3f3174ca61f1295784fc6a25f50822577a3b6"
+    },
+    {
+      "filename": "0014_slack_oauth_connections.sql",
+      "sha256": "7538cac474af476f638297a1445219af35aaf1f01f3bc25ee7dfb2fcedcdaa64"
+    },
+    {
+      "filename": "0014_trello_oauth.sql",
+      "sha256": "6a9c6704705cb8bbd9fcc8da5f4acfa9c6b60cf9bdf1744457f3c459c9590db2"
+    },
+    {
+      "filename": "0015_slack_callback_order.sql",
+      "sha256": "ef3463cd0d742781db81336c39ffe2255aa40072889414541e88b1620724fd20"
+    },
+    {
+      "filename": "0015_workspaces.sql",
+      "sha256": "b366658b1636a678269b9b757c159d4466e2d887e63846b14e0dcecf4b347170"
+    },
+    {
+      "filename": "0016_sheets_automation_and_digest.sql",
+      "sha256": "901ecf6b15475d680f876fd8af58f67be436cf7a612b834983ae583d525e4624"
+    },
+    {
+      "filename": "0016_slack_processing_consents.sql",
+      "sha256": "9e3fc7adbf5f5ca34bb46efc7fdc3bb8c6bf80edc283b4658e394889bc931e23"
+    },
+    {
+      "filename": "0017_calendar_automation_digest.sql",
+      "sha256": "58b010a29918a48e55d5446a4eea635e7d1faf3b3c9645f1319c4e2a64e01ef5"
+    },
+    {
+      "filename": "0017_slack_source_store.sql",
+      "sha256": "f12bf8684fbd2fde6f90d4811e3c70506651671a2cde29d717c72d38937990e7"
+    },
+    {
+      "filename": "0018_github_oauth_and_digest.sql",
+      "sha256": "92afe5ad67375962aa2384f3f0d87b49d2d06abd144f2849d210700a085519dc"
+    },
+    {
+      "filename": "0018_slack_derived_lineage_and_purge.sql",
+      "sha256": "2127f2253536073ff4df123e98c0034dfe94bad18d7a62b13ef7423a46ad9459"
+    },
+    {
+      "filename": "0019_jira_workspaces.sql",
+      "sha256": "c14ec37289ff67b179a5e8cddc729e975283ea83ce9677653c6637b5f9bedbcc"
+    },
+    {
+      "filename": "0019_slack_signed_event_ingress.sql",
+      "sha256": "1cee8ad1b435c4553010181f0637bdd22fea95c4bb37932718166038fad22d70"
+    },
+    {
+      "filename": "0019_telegram_oauth_and_digest.sql",
+      "sha256": "16440de274a21bbbc75253d82c5390c608cc60a81e3544f24570720750ad1247"
+    },
+    {
+      "filename": "0020_notion_oauth_and_digest.sql",
+      "sha256": "0ee77231c2bbe24a9c68ea73fcd97bb5382d2692f907ca3f20403c83a92bfee1"
+    },
+    {
+      "filename": "0020_slack_lifecycle_validation_leases.sql",
+      "sha256": "fa79734c55dfaa25aaf26b448225a87bf2da28c5264500525fd5b4b7e3e29ebe"
+    },
+    {
+      "filename": "0020_telegram_update_inbox.sql",
+      "sha256": "11f8c6c882295e7ec2cbad185130b02bc659897fcbc21b19735bd2e7872eefbb"
+    },
+    {
+      "filename": "0021_calendar_digest_delivery.sql",
+      "sha256": "f513bba1c0212cca935bd83e35e39772b18d41aa84bb1e68f52829a8e566f9e3"
+    },
+    {
+      "filename": "0021_jira_oauth_token.sql",
+      "sha256": "40f8bb3f60ca705b6465430b22c484c1e8bb37120c1d2dca9f37bab50711228c"
+    },
+    {
+      "filename": "0021_slack_message_lineage_manifest.sql",
+      "sha256": "0f8e0c8b9099702742f69ef678722867577f154568e6298f12a8d936016c1b4b"
+    },
+    {
+      "filename": "0022_jira_authorization_leases.sql",
+      "sha256": "08bb5e2516522a8ca4897a9b58cf1b2172520511353ed15bcceb883dcf10e2b9"
+    },
+    {
+      "filename": "0022_slack_plan_execution_lineage.sql",
+      "sha256": "3c34b1b36beea89f9b5007fe57070da0c451038d4b0721023e5a91e3faeade49"
+    },
+    {
+      "filename": "0023_slack_schedule_lineage.sql",
+      "sha256": "8325d3bd991859e84c38448289997ddaa37f09ea1a870cf9b8858305a6637973"
+    },
+    {
+      "filename": "0024_slack_derived_expiry_proofs.sql",
+      "sha256": "b8c00c44f03a04789ebdf866dae8cad289aa1ae49c779dc3faff64b5797e29b0"
+    },
+    {
+      "filename": "0025_slack_message_origin.sql",
+      "sha256": "5abf0bedc822825344c5515663872e0cb73ea3563cca1a3bb0dffe190c8e26df"
+    },
+    {
+      "filename": "0026_slack_plan_origin.sql",
+      "sha256": "8252f950ab877a0825ad958d6264b91e78c8ad61f1ddbbb2edb6dd248ac7a903"
+    },
+    {
+      "filename": "0027_slack_schedule_origin.sql",
+      "sha256": "772d1b19880a06773bb77dd957be5fb6a8881c11060d5022cbfeae358b917f4a"
+    },
+    {
+      "filename": "0028_slack_authorization_fanout.sql",
+      "sha256": "d0ae91e7612e52da93b91f6465dda9b469e722e1772a9e71bbbb2085a924fe51"
+    },
+    {
+      "filename": "0029_slack_write_outbox.sql",
+      "sha256": "25e1f4926fad63bfcb92acaacc8fe3f0b84473425956d5ecc21babf712ad9fe1"
+    },
+    {
+      "filename": "0030_slack_assistant_modes.sql",
+      "sha256": "4cc0602994e128ef7f4da3f10f406d5f7decc66701da9d4216c04c50ab0fd1db"
+    },
+    {
+      "filename": "0031_slack_inbox_and_digest.sql",
+      "sha256": "cf8d89fa45318a04c2459fcdf21774a2ef0b707aac77a871425de880bea95dbb"
+    },
+    {
+      "filename": "0032_jira_digest_schedule_kind.sql",
+      "sha256": "05babedc601b7e9fdaaa04485bd56ada1e8193baf6007fcf97210d768b310a64"
+    },
+    {
+      "filename": "0033_sheets_digest_v2_remediation.sql",
+      "sha256": "51492ab42c265b19ec9c3f8f60e5205f81640de16083417ba798ddaf8a8219ce"
+    },
+    {
+      "filename": "0034_github_workspace_scoped_team_scope.sql",
+      "sha256": "4b2a0664936ed86f3452098c0988b34ca4abb8048a6ba03a315069289da1e8f5"
+    },
+    {
+      "filename": "0035_sheets_gas_r2_remediation.sql",
+      "sha256": "170e410a4f190654dfa19fe32148b13cfa9f0a50e47cd343c3baf7dccf958dc4"
+    },
+    {
+      "filename": "0036_notion_oauth_durability.sql",
+      "sha256": "7511b9bfec96cb013ad2bce2cc36162e9c5a7f444b3adc3e5d430eb62b8b4a4b"
+    },
+    {
+      "filename": "0037_telegram_chat_messages.sql",
+      "sha256": "e439b4fd9e88c390164035e517119789d8b9f341ae8ef743727ddf64bb3e3c9e"
+    },
+    {
+      "filename": "0038_slack_digest_schedule_kind.sql",
+      "sha256": "faba9ae62929722d3c1bcb1fc79b909385bdc19e6ae4887f97c2af098c105ecd"
+    },
+    {
+      "filename": "0039_calendar_event_triggers.sql",
+      "sha256": "519f0d890a1db6a0b325bf477f354ba0b5ce8d8411d624daf5e544d30218c3db"
+    },
+    {
+      "filename": "0040_calendar_trigger_reliability.sql",
+      "sha256": "2005b9e4abe9dc253666f134c565907e0b37c9b73a8f6808e64fe88f2b20c403"
+    },
+    {
+      "filename": "0041_telegram_team_scope_per_workspace.sql",
+      "sha256": "9375d3a6cff55460faab4dacfd392713cf286d9ab9de3efaaa57235b509124e4"
+    }
+  ],
+  "landmarkTables": [
+    "ati_workspace_invites",
+    "ati_workspace_jira_projects",
+    "ati_workspace_jira_sites",
+    "ati_workspace_memberships",
+    "ati_workspaces",
+    "auth_session_refresh_history",
+    "auth_sessions",
+    "auth_tokens",
+    "calendar_event_triggers",
+    "calendar_trigger_consumed_previews",
+    "calendar_trigger_dispatches",
+    "calendar_trigger_watch_channels",
+    "conversations",
+    "email_outbox",
+    "execution_steps",
+    "github_team_repos",
+    "github_team_repos_legacy_archive",
+    "github_team_scope",
+    "github_team_scope_legacy_archive",
+    "jira_accounts",
+    "jira_authorization_audit",
+    "jira_authorization_leases",
+    "jira_grant_sites",
+    "jira_oauth_grants",
+    "messages",
+    "notion_connections",
+    "notion_oauth_states",
+    "oauth_states",
+    "plans",
+    "schedule_runs",
+    "schedules",
+    "service_credentials",
+    "sheets_append_leases",
+    "sheets_digest_v2_migration_audit",
+    "slack_assistant_artifacts",
+    "slack_assistant_budget_usage",
+    "slack_assistant_model_attempts",
+    "slack_connections",
+    "slack_derived_copies",
+    "slack_derived_expiry_proofs",
+    "slack_derived_provenance_segments",
+    "slack_echo_candidates",
+    "slack_event_receipts",
+    "slack_fanout_runtime",
+    "slack_followed_threads",
+    "slack_invalidation_barriers",
+    "slack_invalidation_intents",
+    "slack_invalidation_receipts",
+    "slack_lifecycle_intents",
+    "slack_message_origin_cutovers",
+    "slack_message_origins",
+    "slack_oauth_states",
+    "slack_plan_origin_cutovers",
+    "slack_plan_origins",
+    "slack_policy_events",
+    "slack_processing_consents",
+    "slack_processing_controls",
+    "slack_schedule_origin_cutovers",
+    "slack_schedule_origins",
+    "slack_sources",
+    "slack_triage_decisions",
+    "slack_triage_jobs",
+    "slack_trusted_providers",
+    "slack_workspace_configs",
+    "slack_write_outbox",
+    "telegram_chat_messages",
+    "telegram_team_chats",
+    "telegram_team_scope",
+    "telegram_update_cursors",
+    "telegram_update_inbox",
+    "trello_team_boards",
+    "trello_team_scope",
+    "users",
+    "workspace_members",
+    "workspaces"
+  ],
+  "tableColumns": {
+    "ati_workspace_invites": [
+      "created_at",
+      "expires_at",
+      "id",
+      "inviter_user_id",
+      "revoked_at",
+      "token_hash",
+      "workspace_id"
+    ],
+    "ati_workspace_jira_projects": [
+      "cloud_id",
+      "created_at",
+      "id",
+      "numeric_project_id",
+      "policy_version",
+      "project_key",
+      "project_name",
+      "selected",
+      "site_id",
+      "updated_at",
+      "workspace_id"
+    ],
+    "ati_workspace_jira_sites": [
+      "active",
+      "admin_verified_at",
+      "cloud_id",
+      "created_at",
+      "id",
+      "linked_by",
+      "policy_version",
+      "site_name",
+      "site_url",
+      "updated_at",
+      "verified_admin_by",
+      "workspace_id"
+    ],
+    "ati_workspace_memberships": [
+      "created_at",
+      "decided_at",
+      "decided_by",
+      "requested_at",
+      "role",
+      "status",
+      "updated_at",
+      "user_id",
+      "version",
+      "workspace_id"
+    ],
+    "ati_workspaces": [
+      "archived_at",
+      "created_at",
+      "created_by",
+      "id",
+      "slug",
+      "status",
+      "updated_at",
+      "version"
+    ],
+    "auth_session_refresh_history": [
+      "replaced_at",
+      "session_id",
+      "token_hash"
+    ],
+    "auth_sessions": [
+      "created_at",
+      "expires_at",
+      "id",
+      "last_used_at",
+      "previous_token_hash",
+      "refresh_token_hash",
+      "revoked_at",
+      "rotated_at",
+      "user_agent",
+      "user_id"
+    ],
+    "auth_tokens": [
+      "created_at",
+      "expires_at",
+      "id",
+      "purpose",
+      "token_hash",
+      "used_at",
+      "user_id"
+    ],
+    "calendar_event_triggers": [
+      "approved_config_hash",
+      "calendar_ids",
+      "created_at",
+      "credential_id",
+      "destination",
+      "evaluation_expires_at",
+      "evaluation_id",
+      "id",
+      "last_checked_at",
+      "last_error",
+      "lead_minutes",
+      "name",
+      "pause_reason",
+      "snapshot",
+      "status",
+      "trigger_type",
+      "updated_at",
+      "user_id",
+      "version",
+      "watch_channel_id",
+      "watch_expiration",
+      "watch_resource_id"
+    ],
+    "calendar_trigger_consumed_previews": [
+      "expires_at",
+      "id"
+    ],
+    "calendar_trigger_dispatches": [
+      "created_at",
+      "dedupe_key",
+      "delivery_status",
+      "event_id",
+      "id",
+      "sent_at",
+      "summary",
+      "trigger_id",
+      "user_id"
+    ],
+    "calendar_trigger_watch_channels": [
+      "calendar_id",
+      "callback_url",
+      "channel_id",
+      "credential_id",
+      "expires_at",
+      "registered_at",
+      "requested_at",
+      "resource_id",
+      "retire_at",
+      "trigger_id",
+      "user_id"
+    ],
+    "conversations": [
+      "created_at",
+      "id",
+      "jira_context",
+      "slack_lineage_manifest",
+      "slack_title_manual_fingerprint",
+      "status",
+      "title",
+      "updated_at",
+      "user_id",
+      "workspace_id",
+      "workspace_mode"
+    ],
+    "email_outbox": [
+      "body_html",
+      "body_text",
+      "created_at",
+      "id",
+      "subject",
+      "to_address"
+    ],
+    "execution_steps": [
+      "args_json",
+      "completed_at",
+      "duration_ms",
+      "error_json",
+      "id",
+      "output_json",
+      "plan_id",
+      "requested_by",
+      "slack_lineage_manifest",
+      "started_at",
+      "status",
+      "step_id",
+      "tool"
+    ],
+    "github_team_repos": [
+      "created_at",
+      "full_name",
+      "id",
+      "name",
+      "position",
+      "repo_id",
+      "scope_id"
+    ],
+    "github_team_repos_legacy_archive": [
+      "archive_row_id",
+      "archived_at",
+      "created_at",
+      "full_name",
+      "id",
+      "legacy_scope_id",
+      "name",
+      "position",
+      "repo_id",
+      "snapshot_id"
+    ],
+    "github_team_scope": [
+      "chosen_by",
+      "id",
+      "updated_at"
+    ],
+    "github_team_scope_legacy_archive": [
+      "archived_at",
+      "chosen_by",
+      "legacy_id",
+      "snapshot_id",
+      "updated_at"
+    ],
+    "jira_accounts": [
+      "atlassian_account_id",
+      "created_at",
+      "display_name",
+      "id",
+      "identity_version",
+      "status",
+      "updated_at",
+      "user_id"
+    ],
+    "jira_authorization_audit": [
+      "action",
+      "actor_id",
+      "created_at",
+      "decision",
+      "details",
+      "id",
+      "site_id",
+      "version",
+      "workspace_id"
+    ],
+    "jira_authorization_leases": [
+      "acquired_at",
+      "ati_user_id",
+      "atlassian_account_id",
+      "cloud_id",
+      "created_at",
+      "expires_at",
+      "grant_id",
+      "id",
+      "identity_version",
+      "jira_account_id",
+      "lease_id",
+      "membership_version",
+      "project_id",
+      "project_policy_version",
+      "released_at",
+      "site_policy_version",
+      "status",
+      "ttl_ms",
+      "workspace_id",
+      "workspace_version"
+    ],
+    "jira_grant_sites": [
+      "cloud_id",
+      "grant_id",
+      "id",
+      "last_verified_at",
+      "product_type",
+      "scopes",
+      "site_name",
+      "site_url"
+    ],
+    "jira_oauth_grants": [
+      "account_id",
+      "app_client_id",
+      "created_at",
+      "encrypted_access_token",
+      "encrypted_refresh_token",
+      "expires_at",
+      "grant_kind",
+      "id",
+      "refresh_attempt_id",
+      "refresh_started_at",
+      "refresh_state",
+      "scopes",
+      "status",
+      "status_reason",
+      "token_version",
+      "updated_at"
+    ],
+    "messages": [
+      "content",
+      "conv_id",
+      "created_at",
+      "id",
+      "metadata",
+      "role",
+      "slack_lineage_manifest"
+    ],
+    "notion_connections": [
+      "actor_id",
+      "allowed_databases",
+      "app_id",
+      "auth_failure_code",
+      "bot_id",
+      "config",
+      "connected_at",
+      "id",
+      "identity_version",
+      "is_default",
+      "refresh_in_flight",
+      "scopes",
+      "selected_databases",
+      "status",
+      "user_id",
+      "workspace_id",
+      "workspace_name"
+    ],
+    "notion_oauth_states": [
+      "browser_hash",
+      "expires_at",
+      "id",
+      "return_to",
+      "session_id",
+      "state_hash",
+      "used_at",
+      "user_id"
+    ],
+    "oauth_states": [
+      "browser_binding_hash",
+      "code_verifier",
+      "created_at",
+      "expires_at",
+      "id",
+      "mode",
+      "nonce",
+      "return_to",
+      "session_id",
+      "state_hash",
+      "used_at",
+      "user_id"
+    ],
+    "plans": [
+      "conv_id",
+      "created_at",
+      "decided_at",
+      "expires_at",
+      "id",
+      "plan_hash",
+      "plan_json",
+      "plan_text",
+      "resource_labels",
+      "slack_lineage_manifest",
+      "status"
+    ],
+    "schedule_runs": [
+      "conv_id",
+      "created_at",
+      "delivery",
+      "delivery_followup_run_id",
+      "delivery_resolution",
+      "delivery_resolved_at",
+      "delivery_resolved_by",
+      "delivery_started_at",
+      "dispatched_config",
+      "dispatched_config_hash",
+      "due_at",
+      "error",
+      "id",
+      "missed_count",
+      "plan_id",
+      "schedule_id",
+      "schedule_version",
+      "slack_lineage_manifest",
+      "status",
+      "trigger",
+      "updated_at"
+    ],
+    "schedules": [
+      "conv_id",
+      "created_at",
+      "digest_approved_at",
+      "digest_config",
+      "digest_config_hash",
+      "id",
+      "kind",
+      "last_proposal_id",
+      "name",
+      "next_run_at",
+      "pause_reason",
+      "recurrence",
+      "request",
+      "services",
+      "slack_lineage_manifest",
+      "status",
+      "updated_at",
+      "user_id",
+      "version",
+      "workspace_id",
+      "workspace_mode"
+    ],
+    "service_credentials": [
+      "config",
+      "created_at",
+      "id",
+      "service",
+      "status",
+      "status_changed_at",
+      "user_id",
+      "workspace_id"
+    ],
+    "sheets_append_leases": [
+      "acquired_at",
+      "dispatched_at",
+      "dispatched_meta",
+      "expires_at",
+      "fencing_token",
+      "heartbeat_at",
+      "lease_id",
+      "owner_id",
+      "reconciled_at",
+      "released_at",
+      "scope_key",
+      "sheet_title",
+      "spreadsheet_id",
+      "status",
+      "unknown_reason"
+    ],
+    "sheets_digest_v2_migration_audit": [
+      "id",
+      "migrated_at",
+      "migrated_schedule_ver",
+      "outcome",
+      "previous_config_hash",
+      "previous_config_version",
+      "previous_digest_config",
+      "previous_next_run_at",
+      "previous_pause_reason",
+      "previous_schedule_ver",
+      "previous_status",
+      "reason_code",
+      "reason_detail",
+      "rollback_outcome",
+      "rolled_back_at",
+      "schedule_id",
+      "user_id",
+      "workspace_id",
+      "workspace_mode"
+    ],
+    "slack_assistant_artifacts": [
+      "active_plan_id",
+      "body_json",
+      "config_version",
+      "connection_id",
+      "conv_id",
+      "created_at",
+      "dedupe_hash",
+      "id",
+      "identity_version",
+      "kind",
+      "local_date",
+      "payload_revision",
+      "review_expires_at",
+      "revision",
+      "slack_user_id",
+      "status",
+      "updated_at",
+      "user_id",
+      "workspace_id"
+    ],
+    "slack_assistant_budget_usage": [
+      "actual_tokens",
+      "calls",
+      "connection_id",
+      "period_kind",
+      "period_start",
+      "reported_calls",
+      "reserved_tokens"
+    ],
+    "slack_assistant_model_attempts": [
+      "actual_tokens",
+      "connection_id",
+      "created_at",
+      "day_start",
+      "id",
+      "job_id",
+      "lease_token",
+      "month_start",
+      "reported_at",
+      "reserved_tokens",
+      "user_id"
+    ],
+    "slack_connections": [
+      "actor_id",
+      "app_id",
+      "config",
+      "connected_at",
+      "id",
+      "identity_epoch_at",
+      "identity_version",
+      "last_state_order",
+      "refresh_in_flight",
+      "scopes",
+      "status",
+      "user_id",
+      "workspace_id",
+      "workspace_name"
+    ],
+    "slack_derived_copies": [
+      "ati_user_id",
+      "created_at",
+      "id",
+      "purge_reason",
+      "purged_at",
+      "retired_at",
+      "retired_reason",
+      "status",
+      "target_fingerprint",
+      "target_id",
+      "target_kind",
+      "target_sub_id",
+      "target_version",
+      "updated_at"
+    ],
+    "slack_derived_expiry_proofs": [
+      "captured_at",
+      "created_at",
+      "cutoff_at",
+      "derived_copy_id",
+      "expires_at",
+      "segment_index",
+      "snapshot",
+      "source_event_key",
+      "target_version"
+    ],
+    "slack_derived_provenance_segments": [
+      "acquisition_purpose",
+      "acquisition_requested_retention_days",
+      "ati_user_id",
+      "capture_hash",
+      "captured_at",
+      "channel_id",
+      "config_fingerprint",
+      "connection_id",
+      "consent_revision",
+      "created_at",
+      "derived_copy_id",
+      "effective_retention_days",
+      "expires_at",
+      "id",
+      "identity_version",
+      "owner_source_key",
+      "policy_purpose",
+      "policy_version",
+      "provider_profile_id",
+      "provider_revision",
+      "raw_source_id",
+      "resource_id",
+      "resource_type",
+      "revision",
+      "segment_index",
+      "slack_user_id",
+      "storage_requested_retention_days",
+      "workspace_id"
+    ],
+    "slack_echo_candidates": [
+      "client_msg_id",
+      "created_at",
+      "native_ts",
+      "operation_id",
+      "receipt_id",
+      "status"
+    ],
+    "slack_event_receipts": [
+      "channel_id",
+      "created_at",
+      "discard_reason",
+      "event_context",
+      "event_id",
+      "event_subtype",
+      "event_type",
+      "fanout_attempts",
+      "fanout_error_code",
+      "fanout_lease_owner",
+      "fanout_lease_token",
+      "fanout_lease_until",
+      "fanout_next_attempt_at",
+      "id",
+      "message_ts",
+      "payload_hash",
+      "processed_at",
+      "slack_app_id",
+      "source_event_time",
+      "source_event_ts",
+      "status",
+      "team_id",
+      "thread_ts"
+    ],
+    "slack_fanout_runtime": [
+      "app_id",
+      "enabled",
+      "gap_detected_at",
+      "processing_started_at",
+      "version"
+    ],
+    "slack_followed_threads": [
+      "channel_id",
+      "connection_id",
+      "followed_at",
+      "id",
+      "identity_version",
+      "thread_ts",
+      "unfollowed_at"
+    ],
+    "slack_invalidation_barriers": [
+      "active",
+      "barrier_type",
+      "channel_id",
+      "connection_id",
+      "created_at",
+      "credential_fingerprint",
+      "deleted",
+      "effect_key",
+      "epoch_hash",
+      "epoch_json",
+      "id",
+      "identity_version",
+      "min_valid_revision",
+      "provisional",
+      "provisional_action",
+      "provisional_source_event_key",
+      "reason",
+      "resource_id",
+      "resource_type",
+      "slack_user_id",
+      "source_event_key",
+      "user_id",
+      "workspace_id"
+    ],
+    "slack_invalidation_intents": [
+      "attempts",
+      "completed_at",
+      "created_at",
+      "effect_key",
+      "id",
+      "last_error",
+      "leased_until",
+      "purge_target",
+      "source_event_key",
+      "status",
+      "target_kind",
+      "worker_id"
+    ],
+    "slack_invalidation_receipts": [
+      "created_at",
+      "id",
+      "payload_hash",
+      "source_event_key"
+    ],
+    "slack_lifecycle_intents": [
+      "applied_at",
+      "created_at",
+      "effect_key",
+      "id",
+      "intent_type",
+      "payload_json",
+      "receipt_id",
+      "status",
+      "team_id",
+      "validation_attempts",
+      "validation_last_error_code",
+      "validation_lease_owner",
+      "validation_lease_token",
+      "validation_lease_until",
+      "validation_next_attempt_at",
+      "validation_outcome"
+    ],
+    "slack_message_origin_cutovers": [
+      "activated_at",
+      "enabled",
+      "id"
+    ],
+    "slack_message_origins": [
+      "artifact_id",
+      "artifact_table",
+      "ati_user_id",
+      "conv_id",
+      "cutover_id",
+      "producer",
+      "recorded_at",
+      "remainder_fingerprint",
+      "selectors"
+    ],
+    "slack_oauth_states": [
+      "browser_hash",
+      "expires_at",
+      "id",
+      "order_seq",
+      "return_to",
+      "session_id",
+      "state_hash",
+      "used_at",
+      "user_id"
+    ],
+    "slack_plan_origin_cutovers": [
+      "activated_at",
+      "enabled",
+      "id"
+    ],
+    "slack_plan_origins": [
+      "artifact_id",
+      "artifact_table",
+      "ati_user_id",
+      "conv_id",
+      "cutover_id",
+      "plan_id",
+      "producer",
+      "recorded_at",
+      "remainder_fingerprint"
+    ],
+    "slack_policy_events": [
+      "consent_revision",
+      "event_type",
+      "id",
+      "occurred_at",
+      "policy_version",
+      "provider_id",
+      "provider_revision",
+      "reason",
+      "workspace_id"
+    ],
+    "slack_processing_consents": [
+      "created_at",
+      "evidence_ref",
+      "granted_at",
+      "id",
+      "organization_representative",
+      "policy_version",
+      "processing_effective_at",
+      "provider_id",
+      "purposes",
+      "recorded_by",
+      "retention_days",
+      "revision",
+      "revoked_at",
+      "status",
+      "updated_at",
+      "workspace_id"
+    ],
+    "slack_processing_controls": [
+      "config_revision_at",
+      "connection_id",
+      "enabled",
+      "identity_version",
+      "processing_started_at",
+      "resumed_at",
+      "user_id",
+      "version"
+    ],
+    "slack_schedule_origin_cutovers": [
+      "activated_at",
+      "enabled",
+      "id"
+    ],
+    "slack_schedule_origins": [
+      "ati_user_id",
+      "conv_id",
+      "cutover_id",
+      "producer",
+      "recorded_at",
+      "remainder_fingerprint",
+      "schedule_id"
+    ],
+    "slack_sources": [
+      "captured_at",
+      "connection_id",
+      "created_at",
+      "expires_at",
+      "id",
+      "identity_version",
+      "metadata",
+      "owner_source_key",
+      "policy_epoch_hash",
+      "policy_ref",
+      "policy_requested_retention_days",
+      "purged_at",
+      "resource_id",
+      "resource_type",
+      "retention_days",
+      "revision",
+      "slack_user_id",
+      "tombstone_reason",
+      "tombstoned_at",
+      "untrusted_content",
+      "user_id",
+      "workspace_id"
+    ],
+    "slack_triage_decisions": [
+      "config_version",
+      "decided_at",
+      "job_id",
+      "kind"
+    ],
+    "slack_triage_jobs": [
+      "attention_code",
+      "available_at",
+      "batch_job_ids",
+      "claimed_config_version",
+      "connection_id",
+      "created_at",
+      "expires_at",
+      "held_until",
+      "id",
+      "identity_version",
+      "lease_owner",
+      "lease_token",
+      "lease_until",
+      "policy_reference",
+      "processing_version",
+      "receipt_id",
+      "runtime_version",
+      "slack_user_id",
+      "status",
+      "user_id",
+      "workspace_id"
+    ],
+    "slack_trusted_providers": [
+      "configuration_fingerprint",
+      "created_at",
+      "evidence_ref",
+      "id",
+      "max_retention_days",
+      "name",
+      "no_training",
+      "processing_effective_at",
+      "revision",
+      "updated_at",
+      "verified",
+      "verified_at",
+      "verified_by"
+    ],
+    "slack_workspace_configs": [
+      "config_json",
+      "connection_id",
+      "identity_version",
+      "paused_reason",
+      "updated_at",
+      "user_id",
+      "version"
+    ],
+    "slack_write_outbox": [
+      "app_id",
+      "attempt_id",
+      "channel_id",
+      "client_msg_id",
+      "confirmed_at",
+      "connection_id",
+      "created_at",
+      "dispatched_at",
+      "identity_version",
+      "lease_token",
+      "lease_until",
+      "operation_id",
+      "plan_hash",
+      "plan_id",
+      "provider_ts",
+      "request_hash",
+      "slack_user_id",
+      "status",
+      "step_id",
+      "thread_ts",
+      "user_id",
+      "workspace_id"
+    ],
+    "telegram_chat_messages": [
+      "bot_key",
+      "chat_id",
+      "expires_at",
+      "message_id",
+      "sender_name",
+      "sent_at",
+      "text"
+    ],
+    "telegram_team_chats": [
+      "chat_id",
+      "chat_type",
+      "created_at",
+      "id",
+      "position",
+      "scope_id",
+      "title"
+    ],
+    "telegram_team_scope": [
+      "chosen_by",
+      "id",
+      "updated_at"
+    ],
+    "telegram_update_cursors": [
+      "bot_key",
+      "next_update_id",
+      "updated_at"
+    ],
+    "telegram_update_inbox": [
+      "bot_key",
+      "expires_at",
+      "payload",
+      "update_id"
+    ],
+    "trello_team_boards": [
+      "board_id",
+      "board_name",
+      "created_at",
+      "id",
+      "position",
+      "scope_id",
+      "workspace_id"
+    ],
+    "trello_team_scope": [
+      "chosen_by",
+      "id",
+      "updated_at",
+      "workspace_id",
+      "workspace_name"
+    ],
+    "users": [
+      "created_at",
+      "email",
+      "email_verified",
+      "google_email",
+      "google_sub",
+      "id",
+      "name",
+      "password",
+      "role",
+      "status",
+      "updated_at"
+    ],
+    "workspace_members": [
+      "created_at",
+      "role",
+      "status",
+      "updated_at",
+      "user_id",
+      "workspace_id"
+    ],
+    "workspaces": [
+      "created_at",
+      "created_by",
+      "id",
+      "invite_code",
+      "name",
+      "require_approval",
+      "updated_at"
+    ]
+  },
+  "landmarkIndexes": [
+    {
+      "table": "ati_workspace_invites",
+      "index": "ati_workspace_invites_token_hash_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "token_hash"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "ati_workspace_jira_projects",
+      "index": "ati_workspace_jira_projects_ws_cloud_proj_uq",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "workspace_id",
+        "cloud_id",
+        "numeric_project_id"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "ati_workspace_jira_sites",
+      "index": "ati_workspace_jira_sites_ws_cloud_uq",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "workspace_id",
+        "cloud_id"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "ati_workspace_jira_sites",
+      "index": "ati_workspace_jira_sites_ws_id_cloud_uq",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "workspace_id",
+        "id",
+        "cloud_id"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "ati_workspaces",
+      "index": "ati_workspaces_slug_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "slug"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "auth_session_refresh_history",
+      "index": "idx_auth_session_refresh_history_session_id"
+    },
+    {
+      "table": "auth_sessions",
+      "index": "idx_auth_sessions_previous_token_hash"
+    },
+    {
+      "table": "auth_sessions",
+      "index": "idx_auth_sessions_refresh_token_hash",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "refresh_token_hash"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "auth_sessions",
+      "index": "idx_auth_sessions_user_id"
+    },
+    {
+      "table": "auth_tokens",
+      "index": "idx_auth_tokens_hash",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "token_hash"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "auth_tokens",
+      "index": "idx_auth_tokens_user_purpose"
+    },
+    {
+      "table": "calendar_event_triggers",
+      "index": "calendar_event_triggers_active_idx"
+    },
+    {
+      "table": "calendar_event_triggers",
+      "index": "calendar_event_triggers_user_idx"
+    },
+    {
+      "table": "calendar_event_triggers",
+      "index": "calendar_event_triggers_watch_idx"
+    },
+    {
+      "table": "calendar_trigger_dispatches",
+      "index": "calendar_trigger_dispatches_pending_idx"
+    },
+    {
+      "table": "calendar_trigger_dispatches",
+      "index": "calendar_trigger_dispatches_trigger_id_dedupe_key_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "trigger_id",
+        "dedupe_key"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "calendar_trigger_watch_channels",
+      "index": "calendar_trigger_watch_channels_trigger_idx"
+    },
+    {
+      "table": "conversations",
+      "index": "idx_conversations_jira_context"
+    },
+    {
+      "table": "conversations",
+      "index": "idx_conversations_owner_history"
+    },
+    {
+      "table": "conversations",
+      "index": "idx_conversations_user_id"
+    },
+    {
+      "table": "conversations",
+      "index": "idx_conversations_workspace_id"
+    },
+    {
+      "table": "email_outbox",
+      "index": "idx_email_outbox_recipient_created"
+    },
+    {
+      "table": "execution_steps",
+      "index": "idx_execution_steps_plan_id"
+    },
+    {
+      "table": "github_team_repos",
+      "index": "github_team_repos_scope_repo_unique",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "scope_id",
+        "full_name"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "jira_accounts",
+      "index": "jira_accounts_atlassian_active_idx",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "atlassian_account_id"
+      ],
+      "predicate": "(status = 'connected'::text)"
+    },
+    {
+      "table": "jira_accounts",
+      "index": "jira_accounts_user_active_idx",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "user_id"
+      ],
+      "predicate": "(status = 'connected'::text)"
+    },
+    {
+      "table": "jira_accounts",
+      "index": "jira_accounts_user_atlassian_uq",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "user_id",
+        "atlassian_account_id"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "jira_authorization_leases",
+      "index": "idx_jira_leases_active"
+    },
+    {
+      "table": "jira_authorization_leases",
+      "index": "idx_jira_leases_user"
+    },
+    {
+      "table": "jira_authorization_leases",
+      "index": "jira_authorization_leases_lease_id_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "lease_id"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "jira_grant_sites",
+      "index": "jira_grant_sites_grant_cloud_uq",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "grant_id",
+        "cloud_id"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "jira_oauth_grants",
+      "index": "idx_jira_oauth_grants_account"
+    },
+    {
+      "table": "messages",
+      "index": "idx_messages_conv_id"
+    },
+    {
+      "table": "notion_connections",
+      "index": "notion_connections_user_id_app_id_workspace_id_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "user_id",
+        "app_id",
+        "workspace_id"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "notion_connections",
+      "index": "notion_identity_owner",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "app_id",
+        "workspace_id",
+        "actor_id"
+      ],
+      "predicate": "(status <> 'disconnected'::text)"
+    },
+    {
+      "table": "notion_oauth_states",
+      "index": "notion_oauth_states_state_hash_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "state_hash"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "oauth_states",
+      "index": "idx_oauth_states_expiry"
+    },
+    {
+      "table": "oauth_states",
+      "index": "oauth_states_state_hash_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "state_hash"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "plans",
+      "index": "idx_plans_conv_id"
+    },
+    {
+      "table": "plans",
+      "index": "ux_plans_one_pending_per_conversation",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "conv_id"
+      ],
+      "predicate": "(status = 'pending'::text)"
+    },
+    {
+      "table": "schedule_runs",
+      "index": "schedule_runs_one_planning",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "schedule_id"
+      ],
+      "predicate": "(status = 'planning'::text)"
+    },
+    {
+      "table": "schedule_runs",
+      "index": "schedule_runs_recent"
+    },
+    {
+      "table": "schedule_runs",
+      "index": "schedule_runs_slot",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "schedule_id",
+        "due_at"
+      ],
+      "predicate": "(trigger = 'scheduled'::text)"
+    },
+    {
+      "table": "schedules",
+      "index": "idx_schedules_workspace_id"
+    },
+    {
+      "table": "schedules",
+      "index": "schedules_conv_unique",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "conv_id"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "schedules",
+      "index": "schedules_due"
+    },
+    {
+      "table": "schedules",
+      "index": "schedules_owner"
+    },
+    {
+      "table": "service_credentials",
+      "index": "idx_service_credentials_workspace_id"
+    },
+    {
+      "table": "service_credentials",
+      "index": "ux_service_credentials_service_owner",
+      "unique": true,
+      "nullsNotDistinct": true,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "service",
+        "user_id",
+        "workspace_id"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "sheets_append_leases",
+      "index": "idx_sheets_append_leases_expires_at"
+    },
+    {
+      "table": "sheets_digest_v2_migration_audit",
+      "index": "sheets_digest_v2_audit_schedule_unique",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "schedule_id"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "slack_assistant_artifacts",
+      "index": "slack_assistant_artifacts_connection_id_kind_dedupe_hash_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "connection_id",
+        "kind",
+        "dedupe_hash"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "slack_assistant_artifacts",
+      "index": "slack_assistant_artifacts_owner"
+    },
+    {
+      "table": "slack_assistant_artifacts",
+      "index": "slack_assistant_digest_day",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "connection_id",
+        "local_date"
+      ],
+      "predicate": "(kind = 'daily_digest_entry'::text)"
+    },
+    {
+      "table": "slack_assistant_model_attempts",
+      "index": "slack_assistant_attempt_lease"
+    },
+    {
+      "table": "slack_connections",
+      "index": "slack_connections_user_id_app_id_workspace_id_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "user_id",
+        "app_id",
+        "workspace_id"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "slack_connections",
+      "index": "slack_identity_owner",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "app_id",
+        "workspace_id",
+        "actor_id"
+      ],
+      "predicate": "(status <> 'disconnected'::text)"
+    },
+    {
+      "table": "slack_derived_copies",
+      "index": "idx_slack_derived_copy_lookup"
+    },
+    {
+      "table": "slack_derived_copies",
+      "index": "uq_slack_derived_copy_active",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "ati_user_id",
+        "target_kind",
+        "target_id",
+        "target_sub_id"
+      ],
+      "predicate": "(status = 'active'::text)"
+    },
+    {
+      "table": "slack_derived_copies",
+      "index": "uq_slack_derived_copy_version",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "ati_user_id",
+        "target_kind",
+        "target_id",
+        "target_sub_id",
+        "target_version"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "slack_derived_expiry_proofs",
+      "index": "slack_derived_expiry_proofs_derived_copy_id_target_version__key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "derived_copy_id",
+        "target_version",
+        "segment_index",
+        "expires_at"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "slack_derived_provenance_segments",
+      "index": "idx_slack_derived_segment_channel"
+    },
+    {
+      "table": "slack_derived_provenance_segments",
+      "index": "idx_slack_derived_segment_epoch"
+    },
+    {
+      "table": "slack_derived_provenance_segments",
+      "index": "idx_slack_derived_segment_expiry"
+    },
+    {
+      "table": "slack_derived_provenance_segments",
+      "index": "idx_slack_derived_segment_lookup"
+    },
+    {
+      "table": "slack_derived_provenance_segments",
+      "index": "uq_slack_derived_segment",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "derived_copy_id",
+        "segment_index"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "slack_event_receipts",
+      "index": "idx_slack_event_receipts_created"
+    },
+    {
+      "table": "slack_event_receipts",
+      "index": "idx_slack_event_receipts_pending"
+    },
+    {
+      "table": "slack_event_receipts",
+      "index": "idx_slack_fanout_due"
+    },
+    {
+      "table": "slack_event_receipts",
+      "index": "slack_event_receipts_slack_app_id_event_id_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "slack_app_id",
+        "event_id"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "slack_followed_threads",
+      "index": "slack_followed_open",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "connection_id",
+        "identity_version",
+        "channel_id",
+        "thread_ts"
+      ],
+      "predicate": "(unfollowed_at IS NULL)"
+    },
+    {
+      "table": "slack_invalidation_barriers",
+      "index": "idx_slack_barriers_active"
+    },
+    {
+      "table": "slack_invalidation_barriers",
+      "index": "idx_slack_barriers_connection"
+    },
+    {
+      "table": "slack_invalidation_barriers",
+      "index": "idx_slack_barriers_epoch"
+    },
+    {
+      "table": "slack_invalidation_barriers",
+      "index": "idx_slack_barriers_resource"
+    },
+    {
+      "table": "slack_invalidation_barriers",
+      "index": "uq_slack_barriers_source_effect",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "source_event_key",
+        "effect_key"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "slack_invalidation_intents",
+      "index": "idx_slack_intents_claim"
+    },
+    {
+      "table": "slack_invalidation_intents",
+      "index": "uq_slack_intents_source_effect_target",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "source_event_key",
+        "effect_key",
+        "target_kind"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "slack_invalidation_receipts",
+      "index": "slack_invalidation_receipts_source_event_key_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "source_event_key"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "slack_lifecycle_intents",
+      "index": "idx_slack_lifecycle_intents_pending"
+    },
+    {
+      "table": "slack_lifecycle_intents",
+      "index": "idx_slack_validation_due"
+    },
+    {
+      "table": "slack_lifecycle_intents",
+      "index": "slack_lifecycle_intents_receipt_id_effect_key_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "receipt_id",
+        "effect_key"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "slack_oauth_states",
+      "index": "slack_oauth_states_state_hash_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "state_hash"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "slack_policy_events",
+      "index": "idx_slack_policy_events_lookup"
+    },
+    {
+      "table": "slack_processing_consents",
+      "index": "idx_slack_processing_consents_lookup"
+    },
+    {
+      "table": "slack_processing_consents",
+      "index": "slack_processing_consents_workspace_id_provider_id_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "workspace_id",
+        "provider_id"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "slack_sources",
+      "index": "idx_slack_sources_expiration"
+    },
+    {
+      "table": "slack_sources",
+      "index": "idx_slack_sources_lookup"
+    },
+    {
+      "table": "slack_sources",
+      "index": "idx_slack_sources_workspace"
+    },
+    {
+      "table": "slack_sources",
+      "index": "uq_slack_sources_active_epoch",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "owner_source_key",
+        "policy_epoch_hash"
+      ],
+      "predicate": "(purged_at IS NULL)"
+    },
+    {
+      "table": "slack_triage_jobs",
+      "index": "idx_slack_triage_connection_pending"
+    },
+    {
+      "table": "slack_triage_jobs",
+      "index": "idx_slack_triage_owner_pending"
+    },
+    {
+      "table": "slack_triage_jobs",
+      "index": "slack_triage_due"
+    },
+    {
+      "table": "slack_triage_jobs",
+      "index": "slack_triage_jobs_receipt_id_connection_id_identity_version_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "receipt_id",
+        "connection_id",
+        "identity_version"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "slack_triage_jobs",
+      "index": "slack_triage_one_running",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "connection_id"
+      ],
+      "predicate": "(status = 'running'::text)"
+    },
+    {
+      "table": "slack_write_outbox",
+      "index": "idx_slack_outbox_echo"
+    },
+    {
+      "table": "slack_write_outbox",
+      "index": "slack_write_outbox_attempt_id_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "attempt_id"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "slack_write_outbox",
+      "index": "slack_write_outbox_client_msg_id_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "client_msg_id"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "slack_write_outbox",
+      "index": "slack_write_outbox_plan_id_step_id_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "plan_id",
+        "step_id"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "telegram_chat_messages",
+      "index": "telegram_chat_messages_expiry_idx"
+    },
+    {
+      "table": "telegram_chat_messages",
+      "index": "telegram_chat_messages_lookup_idx"
+    },
+    {
+      "table": "telegram_team_chats",
+      "index": "telegram_team_chats_scope_chat_unique",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "scope_id",
+        "chat_id"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "telegram_update_inbox",
+      "index": "telegram_update_inbox_expiry_idx"
+    },
+    {
+      "table": "trello_team_boards",
+      "index": "trello_team_boards_scope_board_unique",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "scope_id",
+        "board_id"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "trello_team_scope",
+      "index": "trello_team_scope_workspace_uq",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "id",
+        "workspace_id"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "users",
+      "index": "idx_users_google_sub",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "google_sub"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "users",
+      "index": "users_email_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "email"
+      ],
+      "predicate": null
+    },
+    {
+      "table": "workspace_members",
+      "index": "idx_workspace_members_user_id"
+    },
+    {
+      "table": "workspaces",
+      "index": "workspaces_invite_code_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "invite_code"
+      ],
+      "predicate": null
+    }
+  ],
+  "landmarkTriggers": [
+    {
+      "table": "conversations",
+      "trigger": "trg_conversations_workspace_immutable"
+    },
+    {
+      "table": "github_team_repos",
+      "trigger": "trg_check_github_team_repos_constraints"
+    },
+    {
+      "table": "schedule_runs",
+      "trigger": "trg_schedule_runs_capture_dispatched_config"
+    },
+    {
+      "table": "slack_connections",
+      "trigger": "slack_identity_epoch_fence"
+    },
+    {
+      "table": "slack_connections",
+      "trigger": "slack_triage_connection_fence"
+    },
+    {
+      "table": "slack_fanout_runtime",
+      "trigger": "slack_triage_runtime_fence"
+    },
+    {
+      "table": "slack_processing_consents",
+      "trigger": "slack_consent_time_fence"
+    },
+    {
+      "table": "slack_processing_controls",
+      "trigger": "slack_triage_processing_fence"
+    },
+    {
+      "table": "slack_triage_jobs",
+      "trigger": "slack_triage_window"
+    },
+    {
+      "table": "slack_trusted_providers",
+      "trigger": "slack_provider_time_fence"
+    },
+    {
+      "table": "telegram_team_chats",
+      "trigger": "trg_check_telegram_team_chats_constraints"
+    },
+    {
+      "table": "trello_team_boards",
+      "trigger": "trg_check_trello_team_boards_constraints"
+    },
+    {
+      "table": "users",
+      "trigger": "slack_triage_owner_fence"
+    }
+  ],
+  "landmarkFunctions": [
+    {
+      "name": "cancel_slack_triage_connection",
+      "identityArgs": ""
+    },
+    {
+      "name": "cancel_slack_triage_owner",
+      "identityArgs": ""
+    },
+    {
+      "name": "cancel_slack_triage_processing",
+      "identityArgs": ""
+    },
+    {
+      "name": "cancel_slack_triage_runtime",
+      "identityArgs": ""
+    },
+    {
+      "name": "capture_schedule_run_dispatched_config",
+      "identityArgs": ""
+    },
+    {
+      "name": "check_github_team_repos_constraints",
+      "identityArgs": ""
+    },
+    {
+      "name": "check_telegram_team_chats_constraints",
+      "identityArgs": ""
+    },
+    {
+      "name": "check_trello_team_boards_constraints",
+      "identityArgs": ""
+    },
+    {
+      "name": "slack_artifact_erased",
+      "identityArgs": "kind text, selector text, payload jsonb"
+    },
+    {
+      "name": "slack_message_selector_value",
+      "identityArgs": "content text, metadata jsonb, kind text, selector text"
+    },
+    {
+      "name": "slack_selector_decode",
+      "identityArgs": "v text"
+    },
+    {
+      "name": "stamp_slack_identity_epoch",
+      "identityArgs": ""
+    },
+    {
+      "name": "stamp_slack_processing_effective",
+      "identityArgs": ""
+    },
+    {
+      "name": "stamp_slack_triage_window",
+      "identityArgs": ""
+    },
+    {
+      "name": "trg_conversations_workspace_immutable",
+      "identityArgs": ""
+    }
+  ],
+  "schedulesKindCheck": {
+    "schema": "public",
+    "table": "schedules",
+    "constraint": "schedules_kind_check",
+    "requiredTokens": [
+      "'slack_digest'"
+    ]
+  },
+  "requiredConstraints": [
+    {
+      "schema": "public",
+      "table": "schedules",
+      "constraint": "schedules_kind_check",
+      "requiredTokens": [
+        "'plan'",
+        "'sheets_digest'",
+        "'calendar_digest'",
+        "'github_digest'",
+        "'telegram_digest'",
+        "'slack_digest'",
+        "'trello_digest'",
+        "'notion_digest'",
+        "'myjira_digest'"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "schedules",
+      "constraint": "schedules_kind_digest_check",
+      "requiredTokens": [
+        "'sheets_digest'",
+        "'calendar_digest'",
+        "'github_digest'",
+        "'telegram_digest'",
+        "'slack_digest'",
+        "'trello_digest'",
+        "'notion_digest'",
+        "'myjira_digest'",
+        "jsonb_typeof",
+        "^[0-9a-f]{64}$"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "schedule_runs",
+      "constraint": "schedule_runs_status_check",
+      "requiredTokens": [
+        "'planning'",
+        "'planned'",
+        "'needs_attention'",
+        "'planning_failed'",
+        "'interrupted'",
+        "'discarded'",
+        "'missed'",
+        "'blocked'",
+        "'digest_sent'",
+        "'digest_failed'"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "schedule_runs",
+      "constraint": "schedule_runs_delivery_check",
+      "requiredTokens": [
+        "'digest_sent'",
+        "jsonb_typeof"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "schedule_runs",
+      "constraint": "schedule_runs_delivery_resolution_check",
+      "requiredTokens": [
+        "'confirmed_sent'",
+        "'retried_new_run'"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "oauth_states",
+      "constraint": "oauth_states_mode_check",
+      "requiredTokens": [
+        "'login'",
+        "'link'",
+        "'connect_gmail'",
+        "'connect_mycalendar'",
+        "'connect_mysheets'",
+        "'connect_trello'",
+        "'connect_github'",
+        "'connect_telegram'",
+        "'connect_notion'",
+        "'connect_jira_identity'",
+        "'connect_jira_sites'"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "oauth_states",
+      "constraint": "oauth_states_mode_owner_check",
+      "requiredTokens": [
+        "'login'",
+        "'link'",
+        "'connect_gmail'",
+        "'connect_mycalendar'",
+        "'connect_mysheets'",
+        "'connect_trello'",
+        "'connect_github'",
+        "'connect_telegram'",
+        "'connect_notion'",
+        "'connect_jira_identity'",
+        "'connect_jira_sites'",
+        "user_id IS NOT NULL",
+        "session_id IS NOT NULL"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "oauth_states",
+      "constraint": "oauth_states_return_to_check",
+      "requiredTokens": [
+        "'connect_gmail'",
+        "'connect_mycalendar'",
+        "'connect_mysheets'",
+        "'connect_trello'",
+        "'connect_github'",
+        "'connect_telegram'",
+        "'connect_notion'",
+        "'connect_jira_identity'",
+        "'connect_jira_sites'"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "service_credentials",
+      "constraint": "service_credentials_gmail_owner_check",
+      "requiredTokens": [
+        "'gmail'",
+        "user_id IS NOT NULL"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "service_credentials",
+      "constraint": "service_credentials_mycalendar_owner_check",
+      "requiredTokens": [
+        "'mycalendar'",
+        "user_id IS NOT NULL"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "service_credentials",
+      "constraint": "service_credentials_mysheets_owner_check",
+      "requiredTokens": [
+        "'mysheets'",
+        "user_id IS NOT NULL"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "service_credentials",
+      "constraint": "service_credentials_trello_owner_check",
+      "requiredTokens": [
+        "'trello'",
+        "user_id IS NOT NULL"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "service_credentials",
+      "constraint": "service_credentials_github_owner_check",
+      "requiredTokens": [
+        "'github'",
+        "user_id IS NOT NULL"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "service_credentials",
+      "constraint": "service_credentials_telegram_owner_check",
+      "requiredTokens": [
+        "'telegram'",
+        "user_id IS NOT NULL"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "jira_oauth_grants",
+      "constraint": "jira_oauth_grants_status_check",
+      "requiredTokens": [
+        "'active'",
+        "'reconnect_required'",
+        "'revoked'"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "jira_oauth_grants",
+      "constraint": "jira_oauth_grants_refresh_state_check",
+      "requiredTokens": [
+        "'idle'",
+        "'refreshing'",
+        "'failed'"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "jira_grant_sites",
+      "constraint": "jira_grant_sites_product_type_check",
+      "requiredTokens": [
+        "'jira'"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "github_team_scope",
+      "constraint": "github_team_scope_id_check",
+      "requiredTokens": [
+        "<> 'default'",
+        "btrim"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "github_team_repos",
+      "constraint": "github_team_repos_scope_id_check",
+      "requiredTokens": [
+        "<> 'default'",
+        "btrim"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "calendar_trigger_dispatches",
+      "constraint": "calendar_trigger_dispatches_status_v2_check",
+      "requiredTokens": [
+        "'pending'",
+        "'sent'",
+        "'failed'",
+        "'needs_attention'"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "conversations",
+      "constraint": "conversations_workspace_mode_check",
+      "requiredTokens": [
+        "'legacy'",
+        "'personal'",
+        "'organization'"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "conversations",
+      "constraint": "conversations_jira_context_check",
+      "requiredTokens": [
+        "jira_context",
+        "'organization'"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "schedules",
+      "constraint": "schedules_workspace_mode_check",
+      "requiredTokens": [
+        "'legacy'",
+        "'personal'",
+        "'organization'"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "trello_team_scope",
+      "constraint": "trello_team_scope_id_check",
+      "requiredTokens": [
+        "'default'",
+        "^personal:"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "trello_team_boards",
+      "constraint": "trello_team_boards_scope_id_check",
+      "requiredTokens": [
+        "'default'",
+        "^personal:"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "notion_connections",
+      "constraint": "notion_connections_auth_failure_code_check",
+      "requiredTokens": [
+        "'access_rejected'",
+        "'refresh_retryable'",
+        "'rotation_unknown'",
+        "'grant_rejected'",
+        "'client_misconfigured'",
+        "'identity_mismatch'"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "notion_connections",
+      "constraint": "notion_connections_disconnected_config_check",
+      "requiredTokens": [
+        "'disconnected'",
+        "config IS NULL"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "notion_connections",
+      "constraint": "notion_connections_max_databases_check",
+      "requiredTokens": [
+        "10"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "slack_message_origins",
+      "constraint": "slack_message_origins_producer_check",
+      "requiredTokens": [
+        "'message_writer'",
+        "'title_first_user'",
+        "'conversation_create'",
+        "'title_manual'",
+        "'schedule_title'",
+        "'backfill_covered'",
+        "'backfill_manual'",
+        "'physical_purge'"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "slack_plan_origins",
+      "constraint": "slack_plan_origins_producer_check",
+      "requiredTokens": [
+        "'plan_writer'",
+        "'step_writer'",
+        "'step_status'",
+        "'backfill_plain'",
+        "'physical_purge'"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "slack_triage_jobs",
+      "constraint": "slack_triage_jobs_status_check",
+      "requiredTokens": [
+        "'pending'",
+        "'running'",
+        "'held_budget'",
+        "'needs_attention'",
+        "'cancelled'",
+        "'decided'"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "slack_event_receipts",
+      "constraint": "slack_event_receipts_fanout_error_code_check",
+      "requiredTokens": [
+        "'authorization_failed'",
+        "'fanout_failed'",
+        "'aborted'",
+        "'owner_busy'",
+        "'backlog_full'"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "slack_assistant_artifacts",
+      "constraint": "slack_assistant_artifacts_status_check",
+      "requiredTokens": [
+        "'pending'",
+        "'needs_info'",
+        "'awaiting_approval'",
+        "'approved'",
+        "'rejected'",
+        "'running'",
+        "'completed'",
+        "'failed'",
+        "'stale'"
+      ]
+    },
+    {
+      "schema": "public",
+      "table": "sheets_append_leases",
+      "constraint": "sheets_append_leases_status_check",
+      "requiredTokens": [
+        "'active'",
+        "'dispatched'",
+        "'unknown_outcome'",
+        "'released'"
+      ]
+    }
+  ],
+  "validatedConstraints": [
+    {
+      "schema": "public",
+      "table": "telegram_team_scope",
+      "constraint": "telegram_team_scope_id_check",
+      "column": "id",
+      "constraintDef": "CHECK (((id = 'default'::text) OR (id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) OR (id ~* '^personal:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text)))"
+    },
+    {
+      "schema": "public",
+      "table": "telegram_team_chats",
+      "constraint": "telegram_team_chats_scope_id_check",
+      "column": "scope_id",
+      "constraintDef": "CHECK (((scope_id = 'default'::text) OR (scope_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) OR (scope_id ~* '^personal:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text)))"
+    }
+  ]
+}
