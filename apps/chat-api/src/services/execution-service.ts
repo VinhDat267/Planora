@@ -88,7 +88,10 @@ export interface ExecutionServiceOptions {
   /** Plugin IDs considered native for provenance classification (merged with non-external registered plugins). */
   nativePluginIds?: ReadonlySet<string>;
   /** Live policy hook checking whether an external read tool may run without approval on clean turns. */
-  isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
+  isExternalReadAllowed?: (
+    tool: ToolDefinition,
+    context?: { approvedDefinitionHash?: string },
+  ) => boolean;
 }
 
 export class ExecutionService {
@@ -115,7 +118,10 @@ export class ExecutionService {
   private toolCatalog?: ReadonlyMap<string, ToolDefinition>;
   private pluginRegistry?: PluginRegistry;
   private nativePluginIds?: ReadonlySet<string>;
-  private isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
+  private isExternalReadAllowed?: (
+    tool: ToolDefinition,
+    context?: { approvedDefinitionHash?: string },
+  ) => boolean;
   private runtimeMode: 'sandbox' | 'live';
 
   constructor(options: ExecutionServiceOptions) {
@@ -318,7 +324,16 @@ export class ExecutionService {
             this.pluginRegistry,
             pluginKindById,
           ),
-          isExternalReadAllowed: this.isExternalReadAllowed,
+          isExternalReadAllowed: (tool) => {
+            if (!this.isExternalReadAllowed) {
+              return false;
+            }
+            const approvedDefinitionHash = runtime.approvedDefinitionHashes.get(tool.name);
+            if (isExternalToolName(tool.name, tool.service) && !approvedDefinitionHash) {
+              return false;
+            }
+            return this.isExternalReadAllowed(tool, { approvedDefinitionHash }) === true;
+          },
         },
       );
   }

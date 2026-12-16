@@ -41,6 +41,13 @@ import {
   type TrustedReplacementRule,
 } from './tool-ownership.js';
 
+export {
+  createDefaultExternalReadPolicy,
+  defaultApprovedExternalReadAllowed,
+  type DefaultExternalReadPolicyContext,
+  type DefaultExternalReadPolicyOptions,
+  type ExternalReadPolicy,
+} from './gather-dispatch.js';
 export { isKnownLegacyTool };
 
 const STATIC_PLUGIN_TOOL_CATALOG = new Map<string, ToolDefinition>(
@@ -264,6 +271,7 @@ export interface ScopedPlanBindOptions {
   computeApprovalRequiredStepIds?: (
     tools: readonly ToolDefinition[],
     toolMap: ReadonlyMap<string, ToolDefinition>,
+    runtime?: MergedPluginRuntime,
   ) => ReadonlySet<string>;
 }
 
@@ -1332,7 +1340,11 @@ export async function bindPlanWithScopedRegistry(
   }
 
   const computedApprovalIds = options?.computeApprovalRequiredStepIds
-    ? options.computeApprovalRequiredStepIds(combinedRuntime.tools, combinedRuntime.toolMap)
+    ? options.computeApprovalRequiredStepIds(
+        combinedRuntime.tools,
+        combinedRuntime.toolMap,
+        combinedRuntime,
+      )
     : undefined;
   const mergedApprovalIds =
     computedApprovalIds || options?.approvalRequiredStepIds

@@ -424,17 +424,17 @@ export class AIPlanner {
     if (!isExternalToolName(tool.name, tool.service)) {
       return false;
     }
-    const verifiedTool = this.toolCatalog.find(
+    const catalogTool = this.toolCatalog.find(
       (candidate) => candidate.name === tool.name && candidate.sideEffect === 'read',
     );
-    if (!verifiedTool) {
+    if (!catalogTool || catalogTool.sideEffect !== 'read') {
       return false;
     }
     const policy = input?.isExternalReadAllowed ?? this.isExternalReadAllowed;
-    if (policy) {
-      return policy(verifiedTool) === true;
+    if (!policy) {
+      return false;
     }
-    return true;
+    return Boolean(policy(catalogTool));
   }
 
   private computeApprovalRequiredStepIds(
@@ -604,20 +604,17 @@ export class AIPlanner {
       readTool = priorRead.tool;
       readArgs = priorRead.args ?? {};
       rawResult = priorRead.result;
-    } else if (this.gatherSearch) {
+    } else {
       const readStep = parsed.steps.find(
-        (s: any) =>
-          s &&
-          typeof s.tool === 'string' &&
-          (REPORT_SOURCE_TOOLS.has(s.tool) || isExternalToolName(s.tool)),
+        (s: any) => s && typeof s.tool === 'string' && REPORT_SOURCE_TOOLS.has(s.tool),
       );
-      if (readStep && REPORT_SOURCE_TOOLS.has(readStep.tool)) {
+      if (readStep && this.gatherSearch) {
         const readToolDef =
           activeTools.find((t) => t.name === readStep.tool) ??
           this.toolCatalog.find((t) => t.name === readStep.tool) ??
           ({
             name: readStep.tool,
-            service: isExternalToolName(readStep.tool) ? 'external' : (readStep.tool.split('.')[0] ?? ''),
+            service: readStep.tool.split('.')[0] ?? '',
             sideEffect: 'read',
           } as Pick<ToolDefinition, 'name' | 'service' | 'sideEffect'>);
         if (
@@ -644,6 +641,41 @@ export class AIPlanner {
           actor: input.actor,
           provenance: tracker.sources,
         });
+      } else if (!readStep) {
+        const targetStepIds = new Set(targets.map((t) => t.stepId));
+        const hasApprovalRequiredExternalSource = parsed.steps.some((s: any) => {
+          if (!s || typeof s.tool !== 'string' || targetStepIds.has(s.id)) {
+            return false;
+          }
+          const stepToolDef =
+            activeTools.find((t) => t.name === s.tool) ??
+            this.toolCatalog.find((t) => t.name === s.tool);
+          if (!isExternalToolName(s.tool, stepToolDef?.service)) {
+            return false;
+          }
+          const effectiveDef =
+            stepToolDef ??
+            ({
+              name: s.tool,
+              service: 'external',
+              sideEffect: 'read',
+            } as Pick<ToolDefinition, 'name' | 'service' | 'sideEffect'>);
+          if (effectiveDef.sideEffect !== 'read') {
+            return false;
+          }
+          return !canAutoRead(effectiveDef, tracker.sources, {
+            nativePluginIds: this.nativePluginIds,
+            externalReadPolicyAllowed: this.isExternalToolAllowedForAutoRead(effectiveDef, input),
+          });
+        });
+        if (hasApprovalRequiredExternalSource) {
+          return JSON.stringify({
+            kind: 'clarification',
+            question:
+              'Yêu cầu cần đọc dữ liệu từ kết nối ngoài để tổng hợp báo cáo. Bạn muốn duyệt kế hoạch đọc dữ liệu trước khi thực thi không?',
+            context: EXTERNAL_GATHER_BLOCKED_NOTICE,
+          });
+        }
       }
     }
 

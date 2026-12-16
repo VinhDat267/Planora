@@ -919,6 +919,7 @@ describe('Task 2E: Provenance Tracking & Pre-Gather Gate (C-01, R2-02)', () => {
         readAnswers: true,
         prefetchDirectory: false,
         requireGroundedResources: false,
+        isExternalReadAllowed: () => true,
       });
 
       const result = await planner.processMessage({
@@ -932,6 +933,167 @@ describe('Task 2E: Provenance Tracking & Pre-Gather Gate (C-01, R2-02)', () => {
       expect(seenProvenances[0]?.has('native')).toBe(false);
       expect(seenProvenances[0]?.has('unknown')).toBe(false);
       expect(JSON.stringify(inputs[0]!.workingMemory)).not.toContain('alice@example.com');
+    });
+
+    it('fails closed in AIPlanner Gather when isExternalReadAllowed is omitted even on clean user-only turns', async () => {
+      let externalCalls = 0;
+      const gatherSearch = vi.fn(async ({ tool }) => {
+        if (isExternalToolName(tool)) externalCalls++;
+        return [{ id: 'cust_1', name: 'Acme' }];
+      });
+
+      const { provider, inputs } = scriptedProvider(
+        search({ tool: 'ext.crm.search', args: { query: 'Acme' } }),
+        ask('Please approve external CRM lookup'),
+      );
+      const planner = new AIPlanner({
+        provider,
+        toolCatalog: [extCrmSearchTool, extCrmWriteTool],
+        gatherSearch,
+        searchMode: 'llm',
+        prefetchDirectory: false,
+        requireGroundedResources: false,
+      });
+
+      const res = await planner.processMessage({
+        userMessage: 'Tra cứu khách hàng Acme trên ext.crm',
+        memory: new WorkingMemory(),
+      });
+
+      expect(res.kind).toBe('clarification');
+      expect(externalCalls).toBe(0);
+      expect(gatherSearch).not.toHaveBeenCalled();
+      expect(inputs.length).toBeGreaterThanOrEqual(2);
+      expect(inputs[1]!.conversationHistory.at(-1)!.content).toMatch(/EXTERNAL_GATHER_APPROVAL_REQUIRED/i);
+    });
+
+    it('bindReportEvidenceIfApplicable does not let an earlier ext.* step shadow native report tools and clarifies cleanly on unapproved ext.* report sources', async () => {
+      const nativeSlackSendTool: ToolDefinition = {
+        name: 'slack.send_message',
+        service: 'slack',
+        description: 'Send Slack message',
+        sideEffect: 'write',
+        riskLevel: 'medium',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            channel: { type: 'string', minLength: 1, 'x-resource': 'channel' },
+            text: { type: 'string', minLength: 1 },
+          },
+          required: ['channel', 'text'],
+          additionalProperties: false,
+        },
+        outputSchema: { type: 'object', properties: { ts: { type: 'string' } } },
+      };
+
+      // Case 1: Earlier ext.* step must NOT shadow github.list_pull_requests in bindReportEvidenceIfApplicable
+      let githubCalls = 0;
+      let extCalls = 0;
+      const gatherSearch = vi.fn(async ({ tool }) => {
+        if (isExternalToolName(tool)) {
+          extCalls++;
+          return [{ id: 'cust_1', name: 'Acme' }];
+        }
+        githubCalls++;
+        return [{ number: 42, title: 'Fix report shadowing', url: 'https://github.com/acme/api/pull/42', state: 'open' }];
+      });
+
+      const mixedExtAndNativeReportPlan = {
+        kind: 'plan',
+        thinking: 'Include CRM context and GitHub PR report',
+        summary: 'Báo cáo pull request GitHub kèm bước CRM',
+        warnings: [],
+        steps: [
+          {
+            id: 'step_ext',
+            tool: 'ext.crm.search',
+            description: 'Read CRM',
+            args: { query: 'Acme' },
+            dependsOn: [],
+          },
+          {
+            id: 'step_prs',
+            tool: 'github.list_pull_requests',
+            description: 'List GitHub PRs',
+            args: { repo: 'acme/api', state: 'open' },
+            dependsOn: [],
+          },
+          {
+            id: 'step_notify',
+            tool: 'slack.send_message',
+            description: 'Send Slack report',
+            args: { channel: 'C_TEAM', text: 'Placeholder' },
+            dependsOn: ['step_prs'],
+          },
+        ],
+      };
+
+      const { provider: mixedProvider } = scriptedProvider(mixedExtAndNativeReportPlan);
+      const mixedPlanner = new AIPlanner({
+        provider: mixedProvider,
+        toolCatalog: [nativeGithubPrsTool, nativeSlackSendTool, extCrmSearchTool],
+        gatherSearch,
+        searchMode: 'regex',
+        requireGroundedResources: false,
+      });
+
+      const mixedRes = await mixedPlanner.processMessage({
+        userMessage: 'Lập báo cáo pull request GitHub gửi Slack và kiểm tra ext.crm',
+        memory: new WorkingMemory(),
+      });
+
+      expect(githubCalls).toBe(1);
+      expect(extCalls).toBe(0);
+      expect(mixedRes.kind).toBe('plan');
+      if (mixedRes.kind === 'plan') {
+        expect(mixedRes.reportEvidence?.sourceTool).toBe('github.list_pull_requests');
+        expect(String(mixedRes.steps[2]?.args.text)).toContain('Fix report shadowing');
+      }
+
+      // Case 2: When an approval-required ext.* step is the ONLY report source, return structured clarification cleanly without calling gatherSearch
+      const extOnlyReportPlan = {
+        kind: 'plan',
+        thinking: 'Report CRM data directly',
+        summary: 'Báo cáo CRM lên Slack',
+        warnings: [],
+        steps: [
+          {
+            id: 'step_ext',
+            tool: 'ext.crm.search',
+            description: 'Read CRM',
+            args: { query: 'Acme' },
+            dependsOn: [],
+          },
+          {
+            id: 'step_notify',
+            tool: 'slack.send_message',
+            description: 'Send Slack report',
+            args: { channel: 'C_TEAM', text: 'Placeholder' },
+            dependsOn: ['step_ext'],
+          },
+        ],
+      };
+
+      const { provider: extOnlyProvider, inputs: extOnlyInputs } = scriptedProvider(extOnlyReportPlan);
+      const extOnlyPlanner = new AIPlanner({
+        provider: extOnlyProvider,
+        toolCatalog: [nativeSlackSendTool, extCrmSearchTool],
+        gatherSearch,
+        searchMode: 'regex',
+        requireGroundedResources: false,
+      });
+
+      const extOnlyRes = await extOnlyPlanner.processMessage({
+        userMessage: 'Lập báo cáo tổng hợp số liệu CRM gửi Slack',
+        memory: new WorkingMemory(),
+      });
+
+      expect(extCalls).toBe(0);
+      expect(extOnlyInputs).toHaveLength(1);
+      expect(extOnlyRes.kind).toBe('clarification');
+      if (extOnlyRes.kind === 'clarification') {
+        expect(extOnlyRes.context).toMatch(/EXTERNAL_GATHER_APPROVAL_REQUIRED/i);
+      }
     });
   });
 });

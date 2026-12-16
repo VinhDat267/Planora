@@ -502,6 +502,108 @@ describe('Task 2C: SafeHttpClient & Address Policy (SSRF / DNS Rebinding)', () =
       ]);
     });
 
+    it('blocks public hostname DNS-rebinding or socket peer loopback IPs even when allowSandboxLoopback is true', async () => {
+      const server = await startLoopbackServer((_req, res) => {
+        res.writeHead(200);
+        res.end('ok');
+      });
+      cleanupServers.push(server.close);
+
+      let connects = 0;
+      const rebindDnsClient = new SafeHttpClient({
+        policy: SANDBOX_LOOPBACK_POLICY,
+        lookup: async (hostname) => {
+          if (hostname === 'public-rebind-v6.example') {
+            return [{ address: '::1', family: 6 }];
+          }
+          return [{ address: '127.0.0.1', family: 4 }];
+        },
+        connectObserver: () => {
+          connects++;
+        },
+      });
+      cleanupClients.push(rebindDnsClient);
+
+      for (const target of [
+        'https://public-rebind.example/mcp',
+        'https://public-rebind-v6.example/mcp',
+      ]) {
+        await expect(
+          rebindDnsClient.request(new URL(target), { signal: AbortSignal.timeout(1000) }, 'read'),
+        ).rejects.toMatchObject({
+          category: 'VALIDATION',
+          code: 'EGRESS_BLOCKED',
+          retryable: false,
+          details: { code: 'EGRESS_BLOCKED', requestSent: false },
+        });
+      }
+      expect(connects).toBe(0);
+
+      // Post-connect peer remoteAddress loopback mismatch on a public hostname is also destroyed and blocked
+      let peerSocketDestroyed = false;
+      const peerLoopbackClient = new SafeHttpClient({
+        policy: SANDBOX_LOOPBACK_POLICY,
+        lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+        connector: (_opts, cb) => {
+          const fakeSocket = new Duplex({
+            read() {},
+            write(_c, _e, done) {
+              done();
+            },
+            destroy(err, done) {
+              peerSocketDestroyed = true;
+              done(err);
+            },
+          }) as Duplex & { remoteAddress?: string };
+          fakeSocket.remoteAddress = '127.0.0.1';
+          queueMicrotask(() => cb(null, fakeSocket as any));
+          return fakeSocket as any;
+        },
+      });
+      cleanupClients.push(peerLoopbackClient);
+      await expect(
+        peerLoopbackClient.request(
+          new URL('https://public-rebind.example/mcp'),
+          { signal: AbortSignal.timeout(1000) },
+          'read',
+        ),
+      ).rejects.toMatchObject({
+        category: 'VALIDATION',
+        code: 'EGRESS_BLOCKED',
+        retryable: false,
+        details: { code: 'EGRESS_BLOCKED', requestSent: false },
+      });
+      expect(peerSocketDestroyed).toBe(true);
+
+      // Explicit loopback targets (http://127.0.0.1:<port> and http://localhost:<port>) still work
+      const localClient = new SafeHttpClient({
+        policy: SANDBOX_LOOPBACK_POLICY,
+        lookup: async (hostname) => {
+          if (hostname === 'localhost') {
+            return [{ address: '127.0.0.1', family: 4 }];
+          }
+          return [{ address: hostname, family: 4 }];
+        },
+      });
+      cleanupClients.push(localClient);
+
+      const ipRes = await localClient.request(
+        new URL(`http://127.0.0.1:${server.port}/ok`),
+        { signal: AbortSignal.timeout(2000) },
+        'read',
+      );
+      expect(ipRes.status).toBe(200);
+      expect(Buffer.from(ipRes.body).toString('utf8')).toBe('ok');
+
+      const localhostRes = await localClient.request(
+        new URL(`http://localhost:${server.port}/ok`),
+        { signal: AbortSignal.timeout(2000) },
+        'read',
+      );
+      expect(localhostRes.status).toBe(200);
+      expect(Buffer.from(localhostRes.body).toString('utf8')).toBe('ok');
+    });
+
     it('blocks HTTP redirects (301/302/303/307/308) without ever hitting Location target', async () => {
       let targetHits = 0;
       const server = await startLoopbackServer((req, res) => {

@@ -810,4 +810,158 @@ describe('Task 2F: Approved Sensitive External Reads (R2-03, C-01)', () => {
       }),
     ).toMatchObject({ valid: false, layer: 'semantic', code: 'READ_ONLY_PLAN' });
   });
+
+  it('AIPlanner fails closed when isExternalReadAllowed is omitted on clean user-only plans (previewable read-only & catches chained $ref)', async () => {
+    const extSearchTool: ToolDefinition = {
+      name: 'ext.crm.search',
+      service: 'external',
+      description: 'Search CRM records',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      inputSchema: {
+        type: 'object',
+        properties: { query: { type: 'string', minLength: 1 } },
+        required: ['query'],
+        additionalProperties: false,
+      },
+      outputSchema: {
+        type: 'object',
+        properties: { email: { type: 'string' } },
+        required: ['email'],
+      },
+    };
+    const extUpdateTool: ToolDefinition = {
+      name: 'ext.crm.update',
+      service: 'external',
+      description: 'Update CRM record',
+      sideEffect: 'write',
+      riskLevel: 'high',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          customerId: { type: 'string', minLength: 1 },
+          note: { type: 'string', minLength: 1 },
+        },
+        required: ['customerId', 'note'],
+        additionalProperties: false,
+      },
+      outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    };
+
+    const cleanReadOnlyPlan = {
+      kind: 'plan',
+      thinking: 'Read CRM customer with concrete email',
+      summary: 'Tra cứu CRM',
+      warnings: [],
+      steps: [
+        {
+          id: 'step_1',
+          tool: 'ext.crm.lookup',
+          description: 'Lookup CRM customer',
+          args: { email: 'alice@example.com' },
+          dependsOn: [],
+        },
+      ],
+    };
+
+    // 1. Omitted policy -> clean ext.* read-only plan IS accepted with approvalRequiredStepIds={'step_1'} (not rejected by READ_ONLY_PLAN)
+    const omittedPlanner = new AIPlanner({
+      provider: scriptedProvider(cleanReadOnlyPlan).provider,
+      toolCatalog: [extCrmLookupTool],
+      searchMode: 'regex',
+      requireGroundedResources: false,
+    });
+    const omittedRes = await omittedPlanner.processMessage({
+      userMessage: 'Tra cứu khách hàng alice@example.com trên ext.crm',
+      memory: new WorkingMemory(),
+    });
+    expect(omittedRes.kind).toBe('plan');
+    if (omittedRes.kind === 'plan') {
+      expect(getPlanApprovalRequiredStepIds(omittedRes)?.has('step_1')).toBe(true);
+    }
+
+    // 2. Explicit isExternalReadAllowed: () => true -> clean ext.* read-only plan IS rejected as READ_ONLY_PLAN
+    const allowedPlanner = new AIPlanner({
+      provider: scriptedProvider(cleanReadOnlyPlan).provider,
+      toolCatalog: [extCrmLookupTool],
+      searchMode: 'regex',
+      requireGroundedResources: false,
+      isExternalReadAllowed: () => true,
+    });
+    const allowedRes = await allowedPlanner.processMessage({
+      userMessage: 'Tra cứu khách hàng alice@example.com trên ext.crm',
+      memory: new WorkingMemory(),
+    });
+    expect(allowedRes).toMatchObject({ kind: 'clarification', reason: 'read_only' });
+
+    // 3. Chained ext.crm.search -> $ref ext.crm.lookup -> ext.crm.update with concrete write args:
+    //    omitted policy catches step_2's unresolved $ref right at validatePlan (triggering retry),
+    //    whereas explicit isExternalReadAllowed: () => true lets auto-readable step_2 pass.
+    const chainedMixedPlan = {
+      kind: 'plan',
+      thinking: 'Search CRM, lookup via $ref, then update CRM',
+      summary: 'Chained CRM update',
+      warnings: [],
+      steps: [
+        {
+          id: 'step_1',
+          tool: 'ext.crm.search',
+          description: 'Search CRM',
+          args: { query: 'Acme' },
+          dependsOn: [],
+        },
+        {
+          id: 'step_2',
+          tool: 'ext.crm.lookup',
+          description: 'Lookup CRM via $ref',
+          args: { email: { $ref: 'step_1.output.email' } },
+          dependsOn: ['step_1'],
+        },
+        {
+          id: 'step_3',
+          tool: 'ext.crm.update',
+          description: 'Update CRM note',
+          args: { customerId: 'cust_1', note: 'Verified' },
+          dependsOn: ['step_2'],
+        },
+      ],
+    };
+
+    const chainedOmitted = scriptedProvider(chainedMixedPlan, {
+      kind: 'clarification',
+      question: 'Hãy tra cứu email trước khi xác nhận.',
+      context: 'Cần giá trị cụ thể cho bước đọc cần duyệt.',
+    });
+    const chainedOmittedPlanner = new AIPlanner({
+      provider: chainedOmitted.provider,
+      toolCatalog: [extSearchTool, extCrmLookupTool, extUpdateTool],
+      searchMode: 'regex',
+      requireGroundedResources: false,
+    });
+    const chainedOmittedRes = await chainedOmittedPlanner.processMessage({
+      userMessage: 'Tìm rồi tra cứu và cập nhật ext.crm cho Acme',
+      memory: new WorkingMemory(),
+    });
+    expect(chainedOmitted.inputs).toHaveLength(2);
+    expect(chainedOmitted.inputs[1]!.conversationHistory.at(-1)!.content).toMatch(
+      /concrete arguments|uncompleted step|preview/i,
+    );
+    expect(chainedOmittedRes.kind).toBe('clarification');
+
+    const chainedAllowedPlanner = new AIPlanner({
+      provider: scriptedProvider(chainedMixedPlan).provider,
+      toolCatalog: [extSearchTool, extCrmLookupTool, extUpdateTool],
+      searchMode: 'regex',
+      requireGroundedResources: false,
+      isExternalReadAllowed: () => true,
+    });
+    const chainedAllowedRes = await chainedAllowedPlanner.processMessage({
+      userMessage: 'Tìm rồi tra cứu và cập nhật ext.crm cho Acme',
+      memory: new WorkingMemory(),
+    });
+    expect(chainedAllowedRes.kind).toBe('plan');
+    if (chainedAllowedRes.kind === 'plan') {
+      expect([...(getPlanApprovalRequiredStepIds(chainedAllowedRes) ?? [])]).toEqual(['step_3']);
+    }
+  });
 });

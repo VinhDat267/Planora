@@ -39,6 +39,34 @@ export interface ExternalReadPolicyContext {
   binding: GenericConnectionBinding;
   actor: GatherActor;
   provenance: ReadonlySet<SourceKind>;
+  approvedDefinitionHash?: string;
+}
+
+export interface DefaultExternalReadPolicyContext {
+  binding?: GenericConnectionBinding;
+  approvedDefinitionHash?: string;
+  actor?: GatherActor;
+  provenance?: ReadonlySet<SourceKind>;
+}
+
+export interface DefaultExternalReadPolicyOptions {
+  pluginRegistry?: PluginRegistry | (() => PluginRegistry | undefined);
+  /**
+   * Optional Phase 3 connector lookup / approval predicate (e.g. ExternalConnectorRepo
+   * auto-read policy lookup for `binding.connectorId` or `tool.name`).
+   */
+  isConnectorReadAllowed?: (
+    tool: ToolDefinition,
+    context?: DefaultExternalReadPolicyContext,
+  ) => boolean;
+}
+
+export interface ExternalReadPolicy {
+  isExternalReadAllowed: (
+    tool: ToolDefinition,
+    context?: DefaultExternalReadPolicyContext,
+  ) => boolean;
+  externalReadAllowed: (context: ExternalReadPolicyContext) => boolean;
 }
 
 export interface PluginAwareGatherSearchDeps {
@@ -51,6 +79,76 @@ export interface PluginAwareGatherSearchDeps {
 
 function resolvePluginKind(plugin: { id: string; kind?: PluginKind }): PluginKind {
   return plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
+}
+
+/**
+ * Shared server-side policy predicate returning `true` iff `tool` is an external
+ * read-only tool with a registered external plugin and verified approved hash.
+ */
+export function defaultApprovedExternalReadAllowed(
+  tool: ToolDefinition,
+  options?: DefaultExternalReadPolicyOptions,
+  context?: DefaultExternalReadPolicyContext,
+): boolean {
+  if (!tool || tool.sideEffect !== 'read') {
+    return false;
+  }
+  if (!isExternalToolName(tool.name, tool.service)) {
+    return false;
+  }
+  if (options?.pluginRegistry !== undefined) {
+    const registry =
+      typeof options.pluginRegistry === 'function'
+        ? options.pluginRegistry()
+        : options.pluginRegistry;
+    const hasExternalPlugin =
+      Boolean(registry) &&
+      registry!.list().some((plugin) => resolvePluginKind(plugin) === 'external');
+    if (!hasExternalPlugin) {
+      return false;
+    }
+  }
+  if (context !== undefined) {
+    const hash = context.approvedDefinitionHash;
+    if (typeof hash !== 'string' || hash.trim().length === 0) {
+      return false;
+    }
+    if (
+      context.binding?.definitionHashes &&
+      Object.hasOwn(context.binding.definitionHashes, tool.name) &&
+      context.binding.definitionHashes[tool.name] !== hash
+    ) {
+      return false;
+    }
+  }
+  if (options?.isConnectorReadAllowed) {
+    return options.isConnectorReadAllowed(tool, context) === true;
+  }
+  return true;
+}
+
+/**
+ * Builds one shared external read policy adapter pair wired consistently across
+ * Gather, AIPlanner, ChatService, and ExecutionService.
+ */
+export function createDefaultExternalReadPolicy(
+  options?: DefaultExternalReadPolicyOptions,
+): ExternalReadPolicy {
+  const isExternalReadAllowed = (
+    tool: ToolDefinition,
+    context?: DefaultExternalReadPolicyContext,
+  ): boolean => defaultApprovedExternalReadAllowed(tool, options, context);
+
+  return {
+    isExternalReadAllowed,
+    externalReadAllowed: (context: ExternalReadPolicyContext): boolean =>
+      isExternalReadAllowed(context.toolDef, {
+        binding: context.binding,
+        approvedDefinitionHash: context.approvedDefinitionHash,
+        actor: context.actor,
+        provenance: context.provenance,
+      }),
+  };
 }
 
 function normalizeGatherWorkspaceMode(
@@ -219,8 +317,9 @@ async function executeGuardedExternalGather(
         binding,
         actor,
         provenance: provenanceSet,
+        approvedDefinitionHash,
       })) === true
-    : toolDef.sideEffect === 'read' && Boolean(approvedDefinitionHash);
+    : false;
 
   if (!canAutoRead(toolDef, provenanceSet, { externalReadPolicyAllowed })) {
     throw new Error(

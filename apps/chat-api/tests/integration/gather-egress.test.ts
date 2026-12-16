@@ -6,6 +6,7 @@ import type pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type {
   GenericConnectionBinding,
+  PlannerResponse,
   ServicePlugin,
   ToolDefinition,
 } from '@wap/tool-schemas';
@@ -27,7 +28,10 @@ import { PlanRepo } from '../../src/db/repositories/plan-repo.js';
 import { WorkspaceRepo } from '../../src/db/repositories/workspace-repo.js';
 import { ChatService } from '../../src/services/chat-service.js';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
-import { createPluginAwareGatherSearch } from '../../src/services/plugins/gather-dispatch.js';
+import {
+  createDefaultExternalReadPolicy,
+  createPluginAwareGatherSearch,
+} from '../../src/services/plugins/gather-dispatch.js';
 
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 const EXT_UUID = '11111111-1111-4111-8111-111111111111';
@@ -276,8 +280,27 @@ describe.skipIf(!process.env.DATABASE_URL)(
       expect(adapterCalls).toBe(0);
       expect(legacyGather).not.toHaveBeenCalled();
 
-      // 9. Clean pure-external read succeeds once
-      const res = await gatherSearch({
+      // 8b. Omitting externalReadAllowed fails closed even on clean user-only read with 0 adapter calls
+      await expect(
+        gatherSearch({
+          tool: 'ext.crm.search',
+          args: { query: 'Acme' },
+          actor: { userId, workspaceMode: 'personal' },
+          provenance: new Set<SourceKind>(['user']),
+        }),
+      ).rejects.toThrow(/EXTERNAL_GATHER_APPROVAL_REQUIRED/);
+      expect(adapterCalls).toBe(0);
+
+      // 9. Clean pure-external read succeeds once when explicit externalReadAllowed policy allows it
+      const allowedGatherSearch = createPluginAwareGatherSearch({
+        pluginRegistry: registry,
+        hasWorkspaceRepo: true,
+        runtimeMode: 'live',
+        legacyGather,
+        externalReadAllowed: createDefaultExternalReadPolicy({ pluginRegistry: registry })
+          .externalReadAllowed,
+      });
+      const res = await allowedGatherSearch({
         tool: 'ext.crm.search',
         args: { query: 'Acme' },
         actor: { userId, workspaceMode: 'personal' },
@@ -720,6 +743,14 @@ describe.skipIf(!process.env.DATABASE_URL)(
       expect(externalCalls).toBe(0);
 
       // 2. Clean pure-external turn via ChatService (even with Gmail connected) persists server-computed provenance and reaches cleanExternalCalls === 1
+      const sharedPolicy = createDefaultExternalReadPolicy({ pluginRegistry: registry });
+      const cleanGatherSearch = createPluginAwareGatherSearch({
+        pluginRegistry: registry,
+        hasWorkspaceRepo: true,
+        runtimeMode: 'live',
+        legacyGather: vi.fn(async () => [{ id: 'board_1', name: 'Frontend' }]),
+        externalReadAllowed: sharedPolicy.externalReadAllowed,
+      });
       const conv = await convRepo.createConversation(userId, { workspaceMode: 'personal' });
       const cleanProvider = makeScriptedProvider(
         { kind: 'search', thinking: 'Lookup Acme in CRM', calls: [{ tool: 'ext.crm.search', args: { query: 'Acme' } }] },
@@ -728,11 +759,12 @@ describe.skipIf(!process.env.DATABASE_URL)(
       const cleanPlanner = new AIPlanner({
         provider: cleanProvider.provider,
         toolCatalog: [extCrmSearchTool, extCrmWriteTool],
-        gatherSearch,
+        gatherSearch: cleanGatherSearch,
         searchMode: 'llm',
         readAnswers: true,
         prefetchDirectory: false,
         requireGroundedResources: false,
+        isExternalReadAllowed: sharedPolicy.isExternalReadAllowed,
       });
 
       const events: string[] = [];
@@ -742,6 +774,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         planRepo,
         workspaceRepo,
         pluginRegistry: registry,
+        isExternalReadAllowed: sharedPolicy.isExternalReadAllowed,
         gmailConnection: async () => ({ credentialId: 'gmail-1', email: 'owner@example.test' }),
         planner: {
           processMessage: (input) => cleanPlanner.processMessage(input),
@@ -765,10 +798,16 @@ describe.skipIf(!process.env.DATABASE_URL)(
       const answerMsg = savedMessages.find((m) => m.metadata?.type === 'answer');
       expect(answerMsg?.metadata?.provenance).toEqual(['user', 'external']);
 
-      // Confirm server.ts wires createPluginAwareGatherSearch into both backupPlanner & AIPlanner
+      // Confirm server.ts wires shared external read policy & createPluginAwareGatherSearch across all 5 sites
       const serverSrc = readFileSync(join(REPO_ROOT, 'apps/chat-api/src/server.ts'), 'utf8');
       expect(serverSrc).toContain('createPluginAwareGatherSearch(');
+      expect(serverSrc).toContain('createDefaultExternalReadPolicy(');
+      expect(serverSrc).toContain('externalReadAllowed: externalReadPolicy.externalReadAllowed');
       expect(serverSrc).toContain('backupPlanner = new AIPlanner');
+      const policyWireCount = (
+        serverSrc.match(/isExternalReadAllowed:\s*externalReadPolicy\.isExternalReadAllowed/g) ?? []
+      ).length;
+      expect(policyWireCount).toBe(4);
     });
 
     it('tags pure-external bound plans as user/external (NOT native) so follow-up external turns stay clean on PG16', async () => {
@@ -778,11 +817,13 @@ describe.skipIf(!process.env.DATABASE_URL)(
         if (tool === 'ext.crm.search') cleanExternalCalls++;
         return [{ id: 'cust_acme', name: 'Acme Corp' }];
       });
+      const sharedPolicy = createDefaultExternalReadPolicy({ pluginRegistry: registry });
       const gatherSearch = createPluginAwareGatherSearch({
         pluginRegistry: registry,
         hasWorkspaceRepo: true,
         runtimeMode: 'live',
         legacyGather: vi.fn(async () => []),
+        externalReadAllowed: sharedPolicy.externalReadAllowed,
       });
 
       const conv = await convRepo.createConversation(userId, { workspaceMode: 'personal' });
@@ -814,6 +855,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         readAnswers: true,
         prefetchDirectory: false,
         requireGroundedResources: false,
+        isExternalReadAllowed: sharedPolicy.isExternalReadAllowed,
       });
 
       const events1: string[] = [];
@@ -823,6 +865,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         planRepo,
         workspaceRepo,
         pluginRegistry: registry,
+        isExternalReadAllowed: sharedPolicy.isExternalReadAllowed,
         planner: {
           processMessage: (input) => turn1Planner.processMessage(input),
           routeSchedule: (req) => turn1Planner.routeSchedule(req),
@@ -860,6 +903,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         readAnswers: true,
         prefetchDirectory: false,
         requireGroundedResources: false,
+        isExternalReadAllowed: sharedPolicy.isExternalReadAllowed,
       });
 
       const events2: string[] = [];
@@ -869,6 +913,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         planRepo,
         workspaceRepo,
         pluginRegistry: registry,
+        isExternalReadAllowed: sharedPolicy.isExternalReadAllowed,
         planner: {
           processMessage: (input) => turn2Planner.processMessage(input),
           routeSchedule: (req) => turn2Planner.routeSchedule(req),
@@ -886,6 +931,112 @@ describe.skipIf(!process.env.DATABASE_URL)(
       });
 
       expect(cleanExternalCalls).toBe(2);
+    });
+
+    it('records BOTH native and external provenance on mixed pre-bind plans in ChatService and validates createDefaultExternalReadPolicy invariants', async () => {
+      const userId = await createSyntheticUser(pool, 'Mixed Plan Prov User', 'mixed-prov');
+      const registry = makeExternalRegistry(async () => ({ id: 'cust_1' }));
+      const emptyRegistry = new PluginRegistry();
+      const policy = createDefaultExternalReadPolicy({ pluginRegistry: registry });
+      const emptyPolicy = createDefaultExternalReadPolicy({ pluginRegistry: emptyRegistry });
+
+      expect(policy.isExternalReadAllowed(extCrmSearchTool)).toBe(true);
+      expect(policy.isExternalReadAllowed(extCrmWriteTool)).toBe(false);
+      expect(policy.isExternalReadAllowed(nativeTrelloReadTool)).toBe(false);
+      expect(emptyPolicy.isExternalReadAllowed(extCrmSearchTool)).toBe(false);
+      expect(
+        policy.isExternalReadAllowed(extCrmSearchTool, { approvedDefinitionHash: '' }),
+      ).toBe(false);
+
+      const conv = await convRepo.createConversation(userId, { workspaceMode: 'personal' });
+      const events: string[] = [];
+      const chatService = new ChatService({
+        msgRepo,
+        convRepo,
+        planRepo,
+        workspaceRepo,
+        pluginRegistry: registry,
+        trelloConnection: async () => ({
+          status: 'connected',
+          connection: {
+            credentialId: 'trello-1',
+            memberId: 'm1',
+            username: 'owner',
+            boardIds: ['b1'],
+          },
+        }),
+        planner: {
+          processMessage: async (): Promise<PlannerResponse> => ({
+            kind: 'plan',
+            thinking: 'Create Trello card and update CRM note',
+            summary: 'Mixed native + external plan',
+            warnings: [],
+            steps: [
+              {
+                id: 'step_1',
+                tool: 'trello.create_card',
+                description: 'Create Trello card',
+                args: { listId: 'list_1', title: 'Follow up Acme' },
+                dependsOn: [],
+              },
+              {
+                id: 'step_2',
+                tool: 'ext.crm.update_note',
+                description: 'Update CRM note',
+                args: { customerId: 'cust_1', note: 'Tracked on Trello' },
+                dependsOn: [],
+              },
+            ],
+          }),
+          routeSchedule: () => ({ services: ['trello'], unavailable: [] }),
+        },
+        eventEmitter: { emit: (ev) => events.push(ev) },
+        enforceJiraG2AContainment: false,
+      });
+
+      await chatService.handleUserMessage({
+        conversationId: conv.id,
+        userId,
+        content: 'Tạo thẻ Trello và cập nhật CRM',
+      });
+      await vi.waitFor(() => {
+        expect(events).toContain('plan_preview');
+      });
+
+      const savedMessages = await msgRepo.listMessages(conv.id);
+      const planMsg = savedMessages.find((m) => m.metadata?.type === 'plan');
+      expect(planMsg?.metadata?.provenance).toEqual(
+        expect.arrayContaining(['user', 'native', 'external']),
+      );
+
+      // Directly verify pre-bind mixed plan (without response.connections) captures BOTH native and external (Minor #4)
+      const preBindSources = (chatService as any).resolveTurnSourcesForPlan(
+        { turnProvenance: ['user'] },
+        {
+          kind: 'plan',
+          thinking: 'Mixed pre-bind plan',
+          summary: 'Mixed',
+          warnings: [],
+          steps: [
+            {
+              id: 's1',
+              tool: 'trello.create_card',
+              description: 'Trello',
+              args: { listId: 'list_1', title: 'Hi' },
+              dependsOn: [],
+            },
+            {
+              id: 's2',
+              tool: 'ext.crm.search',
+              description: 'CRM',
+              args: { query: 'Acme' },
+              dependsOn: [],
+            },
+          ],
+        },
+        null,
+      ) as Set<SourceKind>;
+      expect([...preBindSources].sort()).toEqual(['external', 'native', 'user']);
     });
   },
 );

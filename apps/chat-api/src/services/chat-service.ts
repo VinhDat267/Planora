@@ -86,7 +86,7 @@ import { JiraPlanBinder, JiraBindingError, createSourceRefsFromConnection } from
 import type { JiraHistorySanitizer } from './jira/jira-history-sanitizer.js';
 import type { JiraPolicyService } from './jira/jira-policy-service.js';
 import { validateJiraApprovalBinding } from './jira/jira-approval-guard.js';
-import type { PluginRegistry } from './plugins/registry.js';
+import type { MergedPluginRuntime, PluginRegistry } from './plugins/registry.js';
 import {
   bindPlanWithScopedRegistry,
   mergeToolCatalogWithRuntime,
@@ -288,7 +288,10 @@ export interface ChatServiceOptions {
   /** Plugin IDs considered native for provenance classification (merged with non-external registered plugins). */
   nativePluginIds?: ReadonlySet<string>;
   /** Policy hook controlling whether an external read tool may auto-read on untainted turns. */
-  isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
+  isExternalReadAllowed?: (
+    tool: ToolDefinition,
+    context?: { approvedDefinitionHash?: string },
+  ) => boolean;
   /** Optional extra tool definitions merged when computing approval requirements. */
   toolCatalog?: ReadonlyMap<string, ToolDefinition> | readonly ToolDefinition[];
 }
@@ -333,7 +336,10 @@ export class ChatService {
   private slackWrites?: SlackWriteRuntime;
   private pluginRegistry?: PluginRegistry;
   private nativePluginIds?: ReadonlySet<string>;
-  private isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
+  private isExternalReadAllowed?: (
+    tool: ToolDefinition,
+    context?: { approvedDefinitionHash?: string },
+  ) => boolean;
   private toolCatalog?: ReadonlyMap<string, ToolDefinition> | readonly ToolDefinition[];
 
   constructor(options: ChatServiceOptions) {
@@ -389,7 +395,8 @@ export class ChatService {
     if (response.kind === 'plan') {
       if (response.steps.some((step) => !isExternalToolName(step.tool))) {
         resolvedTurnSources.add('native');
-      } else if (response.steps.some((step) => isExternalToolName(step.tool))) {
+      }
+      if (response.steps.some((step) => isExternalToolName(step.tool))) {
         resolvedTurnSources.add('external');
       }
       if (response.connections) {
@@ -2468,12 +2475,30 @@ export class ChatService {
       const computeApprovalsForCatalog = (
         planSteps: readonly PlanStep[],
         runtimeToolMap?: ReadonlyMap<string, ToolDefinition>,
+        runtime?: MergedPluginRuntime,
       ): Set<string> => {
         boundCatalog = mergeToolCatalogWithRuntime(this.toolCatalog, runtimeToolMap);
         const serverRequired = requiredApprovals(planSteps, boundCatalog, preBindTurnSources, {
           nativePluginIds: nativeIds,
-          isExternalReadAllowed: (tool) =>
-            this.isExternalReadAllowed ? this.isExternalReadAllowed(tool) === true : false,
+          isExternalReadAllowed: (tool) => {
+            if (!this.isExternalReadAllowed) {
+              return false;
+            }
+            const approvedDefinitionHash = runtime?.approvedDefinitionHashes.get(tool.name);
+            if (
+              runtime &&
+              isExternalToolName(tool.name, tool.service) &&
+              !approvedDefinitionHash
+            ) {
+              return false;
+            }
+            return (
+              this.isExternalReadAllowed(
+                tool,
+                runtime ? { approvedDefinitionHash } : undefined,
+              ) === true
+            );
+          },
         });
         return new Set<string>([
           ...(plannerApprovalRequiredStepIds ?? []),
@@ -2498,8 +2523,12 @@ export class ChatService {
                 : false,
           }),
           {
-            computeApprovalRequiredStepIds: (_tools, runtimeToolMap) =>
-              computeApprovalsForCatalog(response.kind === 'plan' ? response.steps : [], runtimeToolMap),
+            computeApprovalRequiredStepIds: (_tools, runtimeToolMap, runtime) =>
+              computeApprovalsForCatalog(
+                response.kind === 'plan' ? response.steps : [],
+                runtimeToolMap,
+                runtime,
+              ),
           },
         );
         if (response.kind === 'plan') {

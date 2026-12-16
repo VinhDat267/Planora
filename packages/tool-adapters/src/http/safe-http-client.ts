@@ -11,6 +11,7 @@ import {
   type ResolvedAddressPolicyConfig,
   isBlockedIpAddress,
   isIpLiteralHost,
+  isLoopbackHostname,
   isLoopbackIpAddress,
   redactUrlForLog,
   resolveAddressPolicy,
@@ -564,18 +565,19 @@ export class SafeHttpClient {
           : 80;
       const normalizedHost = rawHost.toLowerCase().replace(/\.+$/, '');
       const isLocalhostName = normalizedHost === 'localhost' || normalizedHost.endsWith('.localhost');
+      const loopbackHost = isLoopbackHostname(rawHost);
       const requiresLoopbackOnly =
         validatedUrl.protocol === 'http:' ||
         isLocalhostName ||
         (effectivePort !== 443 && !this.policy.allowedPorts.has(effectivePort));
 
+      const isDisallowedIp = (ip: string): boolean =>
+        isBlockedIpAddress(ip, this.policy) ||
+        (requiresLoopbackOnly && !isLoopbackIpAddress(ip)) ||
+        (!loopbackHost && isLoopbackIpAddress(ip));
+
       for (const rec of resolvedRecords) {
-        if (
-          !rec ||
-          typeof rec.address !== 'string' ||
-          isBlockedIpAddress(rec.address, this.policy) ||
-          (requiresLoopbackOnly && !isLoopbackIpAddress(rec.address))
-        ) {
+        if (!rec || typeof rec.address !== 'string' || isDisallowedIp(rec.address)) {
           throw new StepError({
             message: `Egress blocked for ${redactedUrl}`,
             category: 'VALIDATION',
@@ -664,8 +666,7 @@ export class SafeHttpClient {
               if (
                 typeof remoteAddress === 'string' &&
                 remoteAddress.length > 0 &&
-                (isBlockedIpAddress(remoteAddress, this.policy) ||
-                  (requiresLoopbackOnly && !isLoopbackIpAddress(remoteAddress)))
+                isDisallowedIp(remoteAddress)
               ) {
                 destroyStreamSafely(socket);
                 callback(

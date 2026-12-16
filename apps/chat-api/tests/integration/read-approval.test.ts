@@ -12,7 +12,7 @@ import {
   type ServicePlugin,
   type ToolDefinition,
 } from '@wap/tool-schemas';
-import { AIPlanner, WorkingMemory, type LLMProvider } from '@wap/planner';
+import { AIPlanner, WorkingMemory, type LLMProvider, type SourceKind } from '@wap/planner';
 import {
   createIsolatedTestSchema,
   createSyntheticUser,
@@ -30,7 +30,10 @@ import { WorkspaceRepo } from '../../src/db/repositories/workspace-repo.js';
 import { ChatService } from '../../src/services/chat-service.js';
 import { ExecutionService } from '../../src/services/execution-service.js';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
-import { createPluginAwareGatherSearch } from '../../src/services/plugins/gather-dispatch.js';
+import {
+  createDefaultExternalReadPolicy,
+  createPluginAwareGatherSearch,
+} from '../../src/services/plugins/gather-dispatch.js';
 import {
   bindPlanToRuntime,
   revalidateStepBinding,
@@ -882,6 +885,385 @@ describe.skipIf(!process.env.DATABASE_URL)(
         executionService.retryStep(planPartialSkipped.id, 'step_2', ownerId),
       ).rejects.toThrow(/UNRESOLVED_EXTERNAL_APPROVAL_ARGS/);
       expect(extCalls).toBe(0);
+    });
+
+    it('cross-layer parity: omitted external read policy fails closed across Gather, AIPlanner, ChatService, and ExecutionService while shared policy stays consistent on PG16', async () => {
+      const extSearchTool: ToolDefinition = {
+        name: 'ext.crm.search',
+        service: 'external',
+        description: 'Search CRM records',
+        sideEffect: 'read',
+        riskLevel: 'low',
+        inputSchema: {
+          type: 'object',
+          properties: { query: { type: 'string', minLength: 1 } },
+          required: ['query'],
+          additionalProperties: false,
+        },
+        outputSchema: {
+          type: 'object',
+          properties: { email: { type: 'string' }, customerId: { type: 'string' } },
+          required: ['email', 'customerId'],
+        },
+      };
+      const extGetTool: ToolDefinition = {
+        ...extCrmLookupTool,
+        name: 'ext.crm.get',
+      };
+      const extUpdateTool: ToolDefinition = {
+        name: 'ext.crm.update',
+        service: 'external',
+        description: 'Update CRM customer record',
+        sideEffect: 'write',
+        riskLevel: 'high',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            customerId: { type: 'string', minLength: 1 },
+            note: { type: 'string', minLength: 1 },
+          },
+          required: ['customerId', 'note'],
+          additionalProperties: false,
+        },
+        outputSchema: {
+          type: 'object',
+          properties: { ok: { type: 'boolean' } },
+          required: ['ok'],
+        },
+      };
+
+      const executedCalls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+      const registry = new PluginRegistry();
+      registry.register({
+        id: 'external',
+        kind: 'external',
+        displayName: 'External Connectors',
+        description: 'Multi-tool CRM connector',
+        ui: { category: 'external', iconKey: 'external', connectMode: 'external_connector' },
+        resolveRuntime: async () => ({
+          pluginId: 'external',
+          tools: [extSearchTool, extGetTool, extUpdateTool],
+          bindings: {
+            [EXT_BINDING_KEY]: {
+              pluginId: 'external',
+              bindingKey: EXT_BINDING_KEY,
+              connectorId: EXT_CONNECTOR_UUID,
+              credentialId: 'cred-crm-parity',
+              identityVersion: 1,
+              endpointOrigin: 'https://crm.example.test',
+              authConfigHash: 'a'.repeat(64),
+              scopeHash: 'b'.repeat(64),
+            },
+          },
+          toolBindings: {
+            'ext.crm.search': EXT_BINDING_KEY,
+            'ext.crm.get': EXT_BINDING_KEY,
+            'ext.crm.update': EXT_BINDING_KEY,
+          },
+          approvedDefinitionHashes: {
+            'ext.crm.search': '1'.repeat(64),
+            'ext.crm.get': '2'.repeat(64),
+            'ext.crm.update': '3'.repeat(64),
+          },
+          createAdapter: async () => ({
+            execute: async (tool, args) => {
+              executedCalls.push({ tool, args });
+              if (tool === 'ext.crm.search') {
+                return { customerId: 'cust_alice', email: 'alice@example.com' };
+              }
+              if (tool === 'ext.crm.get') {
+                return { customerId: 'cust_alice', tier: 'enterprise', owner: args.email };
+              }
+              return { ok: true };
+            },
+          }),
+        }),
+      });
+
+      const legacyGather = vi.fn(async () => []);
+
+      // (a) Omitted policy fails closed identically across Gather, AIPlanner, ChatService, and ExecutionService
+      const omittedGather = createPluginAwareGatherSearch({
+        pluginRegistry: registry,
+        hasWorkspaceRepo: true,
+        runtimeMode: 'live',
+        legacyGather,
+      });
+      await expect(
+        omittedGather({
+          tool: 'ext.crm.search',
+          args: { query: 'Acme' },
+          actor: { userId: ownerId, workspaceMode: 'personal' },
+          provenance: new Set<SourceKind>(['user']),
+        }),
+      ).rejects.toThrow(/EXTERNAL_GATHER_APPROVAL_REQUIRED/);
+      expect(executedCalls).toHaveLength(0);
+
+      // (a.1) Clean user-only ext.crm.get read-only plan with omitted policy -> previewable ['read', true, 'pending'] and executes once approved
+      const cleanReadOnlyPlan = {
+        kind: 'plan' as const,
+        thinking: 'Read CRM customer with concrete email',
+        summary: 'Tra cứu khách hàng CRM',
+        warnings: [],
+        steps: [
+          {
+            id: 'step_1',
+            tool: 'ext.crm.get',
+            description: 'Get CRM customer',
+            args: { email: 'alice@example.com' },
+            dependsOn: [],
+          },
+        ],
+      };
+      const omittedReadPlanner = new AIPlanner({
+        provider: {
+          name: 'scripted-omitted-readonly',
+          generatePlan: async () => JSON.stringify(cleanReadOnlyPlan),
+        },
+        toolCatalog: [extSearchTool, extGetTool, extUpdateTool],
+        gatherSearch: omittedGather,
+        searchMode: 'regex',
+        requireGroundedResources: false,
+      });
+      const convOmittedRead = await convRepo.createConversation(ownerId, { workspaceMode: 'personal' });
+      const omittedReadEvents: string[] = [];
+      const omittedChat = new ChatService({
+        msgRepo,
+        convRepo,
+        planRepo,
+        workspaceRepo,
+        pluginRegistry: registry,
+        planner: {
+          processMessage: (input) => omittedReadPlanner.processMessage(input),
+          routeSchedule: (req) => omittedReadPlanner.routeSchedule(req),
+        },
+        eventEmitter: { emit: (ev) => omittedReadEvents.push(ev) },
+        enforceJiraG2AContainment: false,
+      });
+
+      await omittedChat.handleUserMessage({
+        conversationId: convOmittedRead.id,
+        userId: ownerId,
+        content: 'Tra cứu khách hàng alice@example.com trên ext.crm',
+      });
+      await vi.waitFor(() => {
+        expect(omittedReadEvents).toContain('plan_preview');
+      });
+      expect(omittedReadEvents).not.toContain('error');
+      expect(executedCalls).toHaveLength(0);
+
+      const pendingOmittedRead = (await planRepo.getPendingPlan(convOmittedRead.id))!;
+      expect([
+        pendingOmittedRead.plan_json?.connections?.stepPolicies?.step_1?.sideEffect,
+        pendingOmittedRead.plan_json?.connections?.stepPolicies?.step_1?.requiresApproval,
+        pendingOmittedRead.status,
+      ]).toEqual(['read', true, 'pending']);
+
+      const omittedExec = new ExecutionService({
+        runtimeMode: 'live',
+        planRepo,
+        stepRepo,
+        convRepo,
+        workspaceRepo,
+        pool,
+        pluginRegistry: registry,
+        enforceReportGrounding: false,
+        enforceJiraG2AContainment: false,
+        adapterFactory: {
+          getAdapterForService: async () => {
+            throw new Error('Legacy adapterFactory unused');
+          },
+        },
+      });
+      const approveOmitted = await omittedExec.approveAndStart(pendingOmittedRead.id, ownerId, {
+        planHash: pendingOmittedRead.plan_hash,
+      });
+      expect(approveOmitted).toMatchObject({ success: true, status: 200 });
+      await vi.waitFor(async () => {
+        expect((await planRepo.getPlan(pendingOmittedRead.id))?.status).toBe('completed');
+      });
+      expect(executedCalls).toEqual([{ tool: 'ext.crm.get', args: { email: 'alice@example.com' } }]);
+
+      // (a.2) Clean user-only chained plan (ext.crm.search -> $ref ext.crm.get -> concrete ext.crm.update)
+      //       with omitted policy is caught at AIPlanner validatePlan instead of passing planner then refusing in ChatService
+      const chainedMixedPlan = {
+        kind: 'plan' as const,
+        thinking: 'Search CRM, get details via $ref, then update note',
+        summary: 'Chained CRM update',
+        warnings: [],
+        steps: [
+          {
+            id: 'step_1',
+            tool: 'ext.crm.search',
+            description: 'Search CRM',
+            args: { query: 'Acme' },
+            dependsOn: [],
+          },
+          {
+            id: 'step_2',
+            tool: 'ext.crm.get',
+            description: 'Get CRM customer via $ref',
+            args: { email: { $ref: 'step_1.output.email' } },
+            dependsOn: ['step_1'],
+          },
+          {
+            id: 'step_3',
+            tool: 'ext.crm.update',
+            description: 'Update CRM note',
+            args: { customerId: 'cust_alice', note: 'VIP' },
+            dependsOn: ['step_2'],
+          },
+        ],
+      };
+      const omittedChainPrompts: string[] = [];
+      let chainAttempt = 0;
+      const omittedChainPlanner = new AIPlanner({
+        provider: {
+          name: 'scripted-omitted-chain',
+          generatePlan: async (input) => {
+            chainAttempt++;
+            omittedChainPrompts.push(input.conversationHistory.at(-1)?.content ?? '');
+            if (chainAttempt === 1) return JSON.stringify(chainedMixedPlan);
+            return JSON.stringify({
+              kind: 'clarification',
+              question: 'Vui lòng tra cứu email cụ thể trước khi duyệt.',
+              context: 'Cần giá trị cụ thể cho ext.crm.get',
+            });
+          },
+        },
+        toolCatalog: [extSearchTool, extGetTool, extUpdateTool],
+        gatherSearch: omittedGather,
+        searchMode: 'regex',
+        requireGroundedResources: false,
+      });
+      const omittedChainRes = await omittedChainPlanner.processMessage({
+        userMessage: 'Tìm rồi tra cứu và cập nhật ext.crm cho Acme',
+        memory: new WorkingMemory(),
+      });
+      expect(omittedChainPrompts).toHaveLength(2);
+      expect(omittedChainPrompts[1]).toMatch(/concrete arguments|uncompleted step|preview/i);
+      expect(omittedChainRes.kind).toBe('clarification');
+
+      // (b) Shared policy allows clean ['user']-only external reads consistently across ALL layers
+      executedCalls.length = 0;
+      const sharedPolicy = createDefaultExternalReadPolicy({ pluginRegistry: registry });
+      const sharedGather = createPluginAwareGatherSearch({
+        pluginRegistry: registry,
+        hasWorkspaceRepo: true,
+        runtimeMode: 'live',
+        legacyGather,
+        externalReadAllowed: sharedPolicy.externalReadAllowed,
+      });
+
+      // (b.1) Clean gather read auto-executes once
+      let searchGatherCall = 0;
+      const cleanGatherPlanner = new AIPlanner({
+        provider: {
+          name: 'scripted-shared-gather',
+          generatePlan: async () => {
+            searchGatherCall++;
+            if (searchGatherCall === 1) {
+              return JSON.stringify({
+                kind: 'search',
+                thinking: 'Lookup Acme in CRM',
+                calls: [{ tool: 'ext.crm.search', args: { query: 'Acme' } }],
+              });
+            }
+            return JSON.stringify({ kind: 'answer', text: 'Found cust_alice.' });
+          },
+        },
+        toolCatalog: [extSearchTool, extGetTool, extUpdateTool],
+        gatherSearch: sharedGather,
+        searchMode: 'llm',
+        readAnswers: true,
+        prefetchDirectory: false,
+        requireGroundedResources: false,
+        isExternalReadAllowed: sharedPolicy.isExternalReadAllowed,
+      });
+      const gatherAns = await cleanGatherPlanner.processMessage({
+        userMessage: 'Tra cứu khách hàng Acme trên ext.crm',
+        memory: new WorkingMemory(),
+        actor: { userId: ownerId, workspaceMode: 'personal' },
+      });
+      expect(gatherAns.kind).toBe('answer');
+      expect(executedCalls).toEqual([{ tool: 'ext.crm.search', args: { query: 'Acme' } }]);
+
+      // (b.2) Shared policy keeps chained plan (ext.crm.search -> $ref ext.crm.get -> concrete ext.crm.update)
+      //       consistent across AIPlanner -> ChatService -> ExecutionService
+      executedCalls.length = 0;
+      const sharedChainPlanner = new AIPlanner({
+        provider: {
+          name: 'scripted-shared-chain',
+          generatePlan: async () => JSON.stringify(chainedMixedPlan),
+        },
+        toolCatalog: [extSearchTool, extGetTool, extUpdateTool],
+        gatherSearch: sharedGather,
+        searchMode: 'regex',
+        requireGroundedResources: false,
+        isExternalReadAllowed: sharedPolicy.isExternalReadAllowed,
+      });
+      const convShared = await convRepo.createConversation(ownerId, { workspaceMode: 'personal' });
+      const sharedEvents: string[] = [];
+      const sharedChat = new ChatService({
+        msgRepo,
+        convRepo,
+        planRepo,
+        workspaceRepo,
+        pluginRegistry: registry,
+        isExternalReadAllowed: sharedPolicy.isExternalReadAllowed,
+        planner: {
+          processMessage: (input) => sharedChainPlanner.processMessage(input),
+          routeSchedule: (req) => sharedChainPlanner.routeSchedule(req),
+        },
+        eventEmitter: { emit: (ev) => sharedEvents.push(ev) },
+        enforceJiraG2AContainment: false,
+      });
+
+      await sharedChat.handleUserMessage({
+        conversationId: convShared.id,
+        userId: ownerId,
+        content: 'Tìm rồi tra cứu và cập nhật ext.crm cho Acme',
+      });
+      await vi.waitFor(() => {
+        expect(sharedEvents).toContain('plan_preview');
+      });
+      expect(sharedEvents).not.toContain('refusal');
+      expect(sharedEvents).not.toContain('error');
+
+      const pendingShared = (await planRepo.getPendingPlan(convShared.id))!;
+      expect(pendingShared.plan_json?.connections?.stepPolicies?.step_1?.requiresApproval).toBe(false);
+      expect(pendingShared.plan_json?.connections?.stepPolicies?.step_2?.requiresApproval).toBe(false);
+      expect(pendingShared.plan_json?.connections?.stepPolicies?.step_3?.requiresApproval).toBe(true);
+
+      const sharedExec = new ExecutionService({
+        runtimeMode: 'live',
+        planRepo,
+        stepRepo,
+        convRepo,
+        workspaceRepo,
+        pool,
+        pluginRegistry: registry,
+        isExternalReadAllowed: sharedPolicy.isExternalReadAllowed,
+        enforceReportGrounding: false,
+        enforceJiraG2AContainment: false,
+        adapterFactory: {
+          getAdapterForService: async () => {
+            throw new Error('Legacy adapterFactory unused');
+          },
+        },
+      });
+      const approveShared = await sharedExec.approveAndStart(pendingShared.id, ownerId, {
+        planHash: pendingShared.plan_hash,
+      });
+      expect(approveShared).toMatchObject({ success: true, status: 200 });
+      await vi.waitFor(async () => {
+        expect((await planRepo.getPlan(pendingShared.id))?.status).toBe('completed');
+      });
+      expect(executedCalls.map((c) => c.tool)).toEqual([
+        'ext.crm.search',
+        'ext.crm.get',
+        'ext.crm.update',
+      ]);
     });
   },
 );
