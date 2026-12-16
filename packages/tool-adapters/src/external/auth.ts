@@ -150,7 +150,7 @@ export function assertSupportedPhase3AuthType(
   if (normalizedAuthType === 'oauth2_pkce' || normalizedAuthType === 'oauth2') {
     throw new StepError({
       message: 'OAuth2 authentication is not enabled in Phase 3',
-      category: 'AUTH_ERROR',
+      category: 'VALIDATION',
       code: 'OAUTH2_NOT_ENABLED_IN_PHASE_3',
       statusCode: 400,
       retryable: false,
@@ -164,7 +164,7 @@ export function assertSupportedPhase3AuthType(
   if (!isExternalStaticAuthType(authType)) {
     throw new StepError({
       message: 'Unsupported external connector authType',
-      category: 'AUTH_ERROR',
+      category: 'VALIDATION',
       code: 'UNSUPPORTED_AUTH_TYPE',
       statusCode: 400,
       retryable: false,

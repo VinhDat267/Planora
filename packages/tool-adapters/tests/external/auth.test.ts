@@ -255,7 +255,7 @@ describe('Task 3A: ExternalDriver, Static Auth & P2-03 URL Secret Guard', () => 
         }
         expect(caught, `expected ${rawAuthType} to throw StepError`).toBeInstanceOf(StepError);
         const stepErr = caught as StepError;
-        expect(stepErr.category).toBe('AUTH_ERROR');
+        expect(stepErr.category).toBe('VALIDATION');
         expect(stepErr.code).toBe('OAUTH2_NOT_ENABLED_IN_PHASE_3');
         expect(stepErr.statusCode).toBe(400);
         expect(stepErr.retryable).toBe(false);
@@ -266,6 +266,33 @@ describe('Task 3A: ExternalDriver, Static Auth & P2-03 URL Secret Guard', () => 
         });
         expect(JSON.stringify(stepErr)).not.toContain(secret);
       }
+
+      let unsupportedErr: unknown;
+      try {
+        applyStaticExternalAuth(
+          new URL('https://api.example.com/mcp'),
+          new Headers(),
+          {
+            authType: 'digest',
+            authConfig: {},
+            secret: { token: secret },
+          } as unknown as VerifiedStaticCredential,
+        );
+      } catch (err) {
+        unsupportedErr = err;
+      }
+      expect(unsupportedErr).toBeInstanceOf(StepError);
+      const unsupportedStepErr = unsupportedErr as StepError;
+      expect(unsupportedStepErr.category).toBe('VALIDATION');
+      expect(unsupportedStepErr.code).toBe('UNSUPPORTED_AUTH_TYPE');
+      expect(unsupportedStepErr.statusCode).toBe(400);
+      expect(unsupportedStepErr.retryable).toBe(false);
+      expect(unsupportedStepErr.details).toMatchObject({
+        requestSent: false,
+        code: 'UNSUPPORTED_AUTH_TYPE',
+        oauthEnabled: false,
+      });
+      expect(JSON.stringify(unsupportedStepErr)).not.toContain(secret);
     });
   });
 
