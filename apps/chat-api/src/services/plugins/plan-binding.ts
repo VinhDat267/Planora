@@ -1772,7 +1772,10 @@ export async function resolveAndValidateExecutionPlugins(
   }
   if (targetStep && runtime.terminalOnlyTools && runtime.terminalOnlyTools.size > 0) {
     const asyncOrderError = validateAsyncOrder(
-      rawSteps.filter((s): s is PlanStep => isPlainObject(s) && typeof s.tool === 'string'),
+      rawSteps.filter(
+        (s): s is PlanStep =>
+          isPlainObject(s) && typeof s.id === 'string' && typeof s.tool === 'string',
+      ),
       runtime.terminalOnlyTools,
     );
     if (asyncOrderError) {

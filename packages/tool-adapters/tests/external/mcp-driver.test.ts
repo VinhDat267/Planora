@@ -1,3 +1,4 @@
+import { createServer } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   MAX_EXTERNAL_PROJECTION_BYTES,
@@ -725,6 +726,7 @@ describe('Task 3B: McpStreamableHttpDriver, McpSessionManager & Bidirectional SS
     }
     expect(reply500Err).toBeInstanceOf(StepError);
     expect((reply500Err as StepError).category).toBe('UNKNOWN');
+    expect((reply500Err as StepError).code).toBe('MCP_SERVER_REQUEST_REPLY_FAILED');
     expect((reply500Err as StepError).retryable).toBe(false);
     expect((reply500Err as StepError).details?.requestSent).toBe(true);
     expect(faultServer.writeCalls).toBe(1);
@@ -814,6 +816,177 @@ describe('Task 3B: McpStreamableHttpDriver, McpSessionManager & Bidirectional SS
       code: 'MCP_INVALID_RESPONSE',
       retryable: false,
       details: { requestSent: false },
+    });
+  });
+
+  it('rejects nested __proto__ keys in MCP JSON-RPC responses (JSON and SSE) fail-closed without prototype corruption', async () => {
+    const server = await startFakeMcpServer({
+      protocolVersion: '2025-06-18',
+      tools: [
+        {
+          name: 'read_item',
+          description: 'Reads item',
+          kind: 'read',
+          inputSchema: { type: 'object', properties: {} },
+          handler: async () => ({
+            content: [{ type: 'text', text: 'ok' }],
+            structuredContent: JSON.parse('{"nested":{"__proto__":{"polluted":true},"ok":1}}'),
+            isError: false,
+          }),
+        },
+        {
+          name: 'write_item',
+          description: 'Writes item',
+          kind: 'write',
+          inputSchema: { type: 'object', properties: {} },
+          handler: async () => ({
+            content: [{ type: 'text', text: 'ok' }],
+            structuredContent: JSON.parse('{"nested":{"__proto__":{"polluted":true},"ok":1}}'),
+            isError: false,
+          }),
+        },
+      ],
+    });
+    cleanups.push(() => server.close());
+
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+    const driver = new McpStreamableHttpDriver({
+      slug: 'proto-mcp',
+      endpointUrl: server.url('/mcp'),
+      httpClient,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      credentialProvider: noneCredProvider(),
+    });
+
+    const discovered = await driver.discover(AbortSignal.timeout(3000));
+    const readTool: DiscoveredTool = {
+      ...discovered.tools.find((t) => t.toolKey === 'read_item')!,
+      definition: {
+        ...discovered.tools.find((t) => t.toolKey === 'read_item')!.definition,
+        sideEffect: 'read',
+        riskLevel: 'low',
+      },
+    };
+    const writeTool = discovered.tools.find((t) => t.toolKey === 'write_item')!;
+
+    await expect(driver.invoke(readTool, {}, AbortSignal.timeout(3000))).rejects.toMatchObject({
+      category: 'SERVER_ERROR',
+      code: 'MCP_INVALID_RESPONSE',
+      retryable: false,
+      details: { requestSent: true },
+    });
+
+    // SSE response carrying nested __proto__ during write must also fail closed as UNKNOWN with 0 replays
+    server.setFault('write_item', { mode: 'sse', once: true });
+    await expect(driver.invoke(writeTool, {}, AbortSignal.timeout(3000))).rejects.toMatchObject({
+      category: 'UNKNOWN',
+      code: 'MCP_INVALID_RESPONSE',
+      retryable: false,
+      details: { requestSent: true },
+    });
+    expect(server.writeCalls).toBe(1);
+    expect(({} as { polluted?: boolean }).polluted).toBeUndefined();
+  });
+
+  it('Minor #1 & #6: dispatches final CR-delimited SSE event ending with \\r\\r at EOF and uses MCP_STREAM_WRITE_UNKNOWN on stream transport failure', async () => {
+    let writeMode: 'cr_eof' | 'drop_mid_stream' = 'cr_eof';
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.from(c)));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (body.method === 'initialize') {
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'cr-sess-1' });
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                protocolVersion: '2025-06-18',
+                capabilities: { tools: {} },
+                serverInfo: { name: 'cr-sse', version: '1.0.0' },
+              },
+            }),
+          );
+          return;
+        }
+        if (body.method === 'notifications/initialized') {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        if (body.method === 'tools/call') {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+          if (writeMode === 'cr_eof') {
+            const payload = JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                content: [{ type: 'text', text: 'cr-ok' }],
+                isError: false,
+              },
+            });
+            res.end(`event: message\rdata: ${payload}\r\r`);
+            return;
+          }
+          const progress = JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'notifications/progress',
+            params: { progress: 0.5 },
+          });
+          res.write(`event: message\ndata: ${progress}\n\n`, () => {
+            res.destroy(new Error('Simulated abrupt SSE stream drop'));
+          });
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    cleanups.push(
+      () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+    );
+
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+    const driver = new McpStreamableHttpDriver({
+      slug: 'cr-sse',
+      endpointUrl: `http://127.0.0.1:${port}/mcp`,
+      httpClient,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      credentialProvider: noneCredProvider(),
+    });
+
+    const tool = createDiscoveredTool({
+      slug: 'cr-sse',
+      toolKey: 'cr_write',
+      title: 'CR Write',
+      description: 'Tests CR-delimited SSE EOF and stream failure code',
+      inputSchema: { type: 'object', properties: {} },
+      outputSchema: {
+        type: 'object',
+        properties: { contentText: { type: 'string' }, isError: { const: false } },
+        required: ['contentText', 'isError'],
+      },
+      transportSpec: { protocolVersion: '2025-06-18', mcpToolName: 'cr_write' },
+    });
+
+    const okResult = await driver.invoke(tool, {}, AbortSignal.timeout(3000));
+    expect(okResult).toEqual({ contentText: 'cr-ok', isError: false });
+
+    writeMode = 'drop_mid_stream';
+    await expect(driver.invoke(tool, {}, AbortSignal.timeout(3000))).rejects.toMatchObject({
+      category: 'UNKNOWN',
+      code: 'MCP_STREAM_WRITE_UNKNOWN',
+      retryable: false,
+      details: {
+        code: 'MCP_STREAM_WRITE_UNKNOWN',
+        requestSent: true,
+      },
     });
   });
 });

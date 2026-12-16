@@ -256,4 +256,53 @@ describe('Task 3A: External Connector Contracts (@wap/tool-schemas)', () => {
     expect(receipt.code).toBe('ACCEPTED_ASYNC');
     expect(routingEntry.slug).toBe('acme-crm');
   });
+
+  it('fails closed on non-finite or non-positive maxBytes and strips __proto__/constructor/prototype without prototype corruption', () => {
+    for (const badBudget of [Number.NaN, -1, 0, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(truncateUtf8Text('hello world', badBudget)).toEqual({
+        text: '',
+        truncated: true,
+        byteLength: 0,
+      });
+      expect(truncateUtf8Text('', badBudget)).toEqual({
+        text: '',
+        truncated: false,
+        byteLength: 0,
+      });
+      expect(truncateExternalProjection({ ok: true }, badBudget)).toEqual({
+        value: null,
+        truncated: true,
+        byteLength: 0,
+      });
+    }
+
+    // Small payload containing __proto__, constructor, prototype (below maxBytes)
+    const smallPolluting = JSON.parse(
+      '{"__proto__":{"polluted":true},"constructor":{"bad":1},"prototype":{"bad":2},"safe":"ok","nested":{"__proto__":{"deep":true},"ok":1}}',
+    );
+    const smallResult = truncateExternalProjection(smallPolluting, MAX_EXTERNAL_PROJECTION_BYTES);
+    expect(smallResult.truncated).toBe(false);
+    const smallObj = smallResult.value as Record<string, unknown>;
+    expect(Object.getPrototypeOf(smallObj)).toBe(Object.prototype);
+    expect(Object.hasOwn(smallObj, '__proto__')).toBe(false);
+    expect(Object.hasOwn(smallObj, 'constructor')).toBe(false);
+    expect(Object.hasOwn(smallObj, 'prototype')).toBe(false);
+    expect(Object.hasOwn(smallObj.nested as Record<string, unknown>, '__proto__')).toBe(false);
+    expect(smallObj).toEqual({ safe: 'ok', nested: { ok: 1 } });
+    expect(({} as { polluted?: boolean }).polluted).toBeUndefined();
+
+    // Large payload exceeding maxBytes entering object-key truncation loop
+    const bigPolluting = JSON.parse(
+      `{"__proto__":{"polluted":true},"constructor":"bad","prototype":"bad","keep":"yes","overflow":"${'x'.repeat(200)}"}`,
+    );
+    const bigResult = truncateExternalProjection(bigPolluting, 32);
+    expect(bigResult.truncated).toBe(true);
+    const bigObj = bigResult.value as Record<string, unknown>;
+    expect(Object.getPrototypeOf(bigObj)).toBe(Object.prototype);
+    expect(Object.hasOwn(bigObj, '__proto__')).toBe(false);
+    expect(Object.hasOwn(bigObj, 'constructor')).toBe(false);
+    expect(Object.hasOwn(bigObj, 'prototype')).toBe(false);
+    expect(bigObj).toEqual({ keep: 'yes' });
+    expect(({} as { polluted?: boolean }).polluted).toBeUndefined();
+  });
 });

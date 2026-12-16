@@ -5,7 +5,6 @@ import { type AddressPolicyConfig } from '../../src/http/address-policy.js';
 import { SafeHttpClient, type SafeHttpResponse } from '../../src/http/safe-http-client.js';
 import { compileOpenApi } from '../../src/external/openapi-compiler.js';
 import { OpenApiRestDriver } from '../../src/external/openapi-driver.js';
-// @ts-expect-error - plain ESM loopback fixture in scripts/ has no .d.mts declaration
 import { startFakeOpenApiServer as startFakeOpenApiServerRaw } from '../../../../scripts/fake-openapi-server.mjs';
 
 interface FakeOpenApiServerOptions {

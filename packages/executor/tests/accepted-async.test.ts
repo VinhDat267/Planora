@@ -13,7 +13,6 @@ import {
   isAcceptedAsyncEnvelope,
   isStopOnlyUnknownStep,
 } from '../src/index.js';
-// @ts-expect-error - plain ESM loopback fixture in scripts/ has no .d.mts declaration
 import { startFakeOpenApiServer as startFakeOpenApiServerRaw } from '../../../scripts/fake-openapi-server.mjs';
 
 interface FakeOpenApiServer {

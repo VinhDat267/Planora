@@ -27,6 +27,7 @@ import {
 import { applyStaticExternalAuth } from './auth.js';
 import {
   BaseExternalDriver,
+  sanitizeParsedJson,
   type ExternalDiscoverResult,
   type ExternalDriver,
   type ExternalDriverOptions,
@@ -479,15 +480,17 @@ class SseEventParser {
 
   finish(): Array<{ event: string; data: string }> {
     const tail = this.decoder.decode();
-    return this.consumeText(tail);
+    return this.consumeText(tail, true);
   }
 
-  private consumeText(text: string): Array<{ event: string; data: string }> {
-    if (!text) return [];
-    if (this.buffer.endsWith('\r') && text.startsWith('\n')) {
-      this.buffer = `${this.buffer.slice(0, -1)}\n${text.slice(1)}`;
-    } else {
-      this.buffer += text;
+  private consumeText(text: string, flush = false): Array<{ event: string; data: string }> {
+    if (!text && (!flush || !this.buffer)) return [];
+    if (text) {
+      if (this.buffer.endsWith('\r') && text.startsWith('\n')) {
+        this.buffer = `${this.buffer.slice(0, -1)}\n${text.slice(1)}`;
+      } else {
+        this.buffer += text;
+      }
     }
 
     const events: Array<{ event: string; data: string }> = [];
@@ -496,7 +499,7 @@ class SseEventParser {
     for (let i = 0; i < this.buffer.length; i++) {
       const ch = this.buffer.charCodeAt(i);
       if (ch === 10 || ch === 13) {
-        if (ch === 13 && i === this.buffer.length - 1) {
+        if (ch === 13 && i === this.buffer.length - 1 && !flush) {
           break;
         }
         const line = this.buffer.slice(start, i);
@@ -1387,17 +1390,21 @@ export class McpStreamableHttpDriver extends BaseExternalDriver implements Exter
     }
   }
 
-  private toPostDispatchStepError(err: unknown, effect: 'read' | 'write'): StepError {
+  private toPostDispatchStepError(
+    err: unknown,
+    effect: 'read' | 'write',
+    defaultCode: string = 'MCP_SERVER_REQUEST_REPLY_FAILED',
+  ): StepError {
     if (err instanceof StepError) {
       return new StepError({
         message: sanitizeMcpErrorText(err.message),
         category: effect === 'write' ? 'UNKNOWN' : err.category,
-        code: err.code ?? 'MCP_SERVER_REQUEST_REPLY_FAILED',
+        code: err.code ?? defaultCode,
         statusCode: err.statusCode,
         retryable: false,
         details: {
           ...(isPlainObject(err.details) ? err.details : {}),
-          code: err.code ?? 'MCP_SERVER_REQUEST_REPLY_FAILED',
+          code: err.code ?? defaultCode,
           requestSent: true,
           url: this.redactedEndpointUrl,
         },
@@ -1407,10 +1414,10 @@ export class McpStreamableHttpDriver extends BaseExternalDriver implements Exter
     return new StepError({
       message: `MCP post-dispatch error for ${this.redactedEndpointUrl}: ${sanitizeMcpErrorText(rawMsg)}`,
       category: effect === 'write' ? 'UNKNOWN' : 'SERVER_ERROR',
-      code: 'MCP_SERVER_REQUEST_REPLY_FAILED',
+      code: defaultCode,
       retryable: false,
       details: {
-        code: 'MCP_SERVER_REQUEST_REPLY_FAILED',
+        code: defaultCode,
         requestSent: true,
         url: this.redactedEndpointUrl,
       },
@@ -1551,7 +1558,7 @@ export class McpStreamableHttpDriver extends BaseExternalDriver implements Exter
             const rawText = Buffer.concat(chunks).toString('utf8');
             let parsed: unknown;
             try {
-              parsed = JSON.parse(rawText);
+              parsed = sanitizeParsedJson(JSON.parse(rawText));
             } catch {
               return { kind: 'invalid_json', status: streamRes.status, responseSessionId };
             }
@@ -1600,7 +1607,11 @@ export class McpStreamableHttpDriver extends BaseExternalDriver implements Exter
                       });
                     } catch (err) {
                       streamRes.abort();
-                      throw this.toPostDispatchStepError(err, options.effect);
+                      throw this.toPostDispatchStepError(
+                        err,
+                        options.effect,
+                        'MCP_SERVER_REQUEST_REPLY_FAILED',
+                      );
                     }
                   }
                 }
@@ -1634,7 +1645,7 @@ export class McpStreamableHttpDriver extends BaseExternalDriver implements Exter
                 }
                 let parsed: unknown;
                 try {
-                  parsed = JSON.parse(ev.data);
+                  parsed = sanitizeParsedJson(JSON.parse(ev.data));
                 } catch {
                   return { kind: 'invalid_json', status: streamRes.status, responseSessionId };
                 }
@@ -1675,7 +1686,7 @@ export class McpStreamableHttpDriver extends BaseExternalDriver implements Exter
         } catch (err) {
           streamRes.abort();
           if (options.effect === 'write') {
-            throw this.toPostDispatchStepError(err, 'write');
+            throw this.toPostDispatchStepError(err, 'write', 'MCP_STREAM_WRITE_UNKNOWN');
           }
           throw err;
         }

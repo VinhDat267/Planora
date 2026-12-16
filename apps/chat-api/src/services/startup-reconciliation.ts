@@ -39,6 +39,7 @@ export async function reconcileInterruptedExecutions(pool: pg.Pool): Promise<voi
                OR error_json->>'code' = 'ACCEPTED_ASYNC'
                OR error_json->'details'->>'code' = 'ACCEPTED_ASYNC'
                OR error_json->'details'->>'deliveryState' = 'accepted_async'
+               OR error_json->>'deliveryState' = 'accepted_async'
              )
          )`,
         [plan.id],

@@ -636,7 +636,7 @@ export class PluginRegistry {
         }
       }
       for (const toolName of staged.stagedTerminalOnlyTools) {
-        if (!toolConflicts.has(toolName) && (survivingToolNames.has(toolName) || staged.stagedTools.length === 0)) {
+        if (!hasBindingConflict && survivingToolNames.has(toolName)) {
           terminalOnlyTools.add(toolName);
         }
       }

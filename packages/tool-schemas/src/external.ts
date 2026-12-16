@@ -1,5 +1,5 @@
 import { PERSONAL_OPT_IN_SERVICES, SERVICE_REGISTRY } from './registry/index.js';
-import { isPlainObject } from './schema-value.js';
+import { isPlainObject, isUnsafeObjectKey } from './schema-value.js';
 import type { JSONSchema, ToolDefinition } from './types.js';
 
 export type McpProtocolVersion = '2025-06-18' | '2025-03-26';
@@ -264,7 +264,7 @@ export function truncateUtf8Text(
   options?: { suffix?: string },
 ): Utf8TruncationResult {
   const totalBytes = utf8ByteLength(text);
-  if (maxBytes <= 0) {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
     return { text: '', truncated: text.length > 0, byteLength: 0 };
   }
   if (totalBytes <= maxBytes) {
@@ -348,6 +348,56 @@ function buildBoundedPreviewObject(serialized: string, maxBytes: number): unknow
   return jsonByteLength(strPreview) <= maxBytes ? strPreview : null;
 }
 
+function defineOwnSafeProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function cloneWithSafeProperty(
+  base: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): Record<string, unknown> {
+  const next: Record<string, unknown> = {};
+  for (const existingKey of Object.keys(base)) {
+    if (!isUnsafeObjectKey(existingKey)) {
+      defineOwnSafeProperty(next, existingKey, base[existingKey]);
+    }
+  }
+  if (!isUnsafeObjectKey(key)) {
+    defineOwnSafeProperty(next, key, value);
+  }
+  return next;
+}
+
+function sanitizeProjectionValue(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeProjectionValue(item));
+  }
+  if (!isPlainObject(value)) {
+    return value;
+  }
+  const clean: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) {
+    if (isUnsafeObjectKey(key)) {
+      continue;
+    }
+    defineOwnSafeProperty(clean, key, sanitizeProjectionValue(value[key]));
+  }
+  return clean;
+}
+
 /**
  * Bounds an arbitrary JSON-compatible value so its UTF-8 serialized representation
  * does not exceed `maxBytes` (default 16 KB) and never splits surrogate pairs.
@@ -356,15 +406,15 @@ export function truncateExternalProjection(
   value: unknown,
   maxBytes: number = MAX_EXTERNAL_PROJECTION_BYTES,
 ): ExternalProjectionResult {
-  const normalized = value === undefined ? null : value;
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+    return { value: null, truncated: true, byteLength: 0 };
+  }
+  const normalized = sanitizeProjectionValue(value === undefined ? null : value);
   const serialized = JSON.stringify(normalized);
   if (serialized === undefined) {
     return { value: null, truncated: true, byteLength: jsonByteLength(null) };
   }
   const currentBytes = utf8ByteLength(serialized);
-  if (maxBytes <= 0) {
-    return { value: null, truncated: true, byteLength: 0 };
-  }
   if (currentBytes <= maxBytes) {
     return { value: normalized, truncated: false, byteLength: currentBytes };
   }
@@ -393,19 +443,23 @@ export function truncateExternalProjection(
   if (isPlainObject(normalized)) {
     const kept: Record<string, unknown> = {};
     for (const [key, entryVal] of Object.entries(normalized)) {
-      const candidate = { ...kept, [key]: entryVal };
+      if (isUnsafeObjectKey(key)) {
+        continue;
+      }
+      const candidate = cloneWithSafeProperty(kept, key, entryVal);
       if (jsonByteLength(candidate) <= maxBytes) {
-        kept[key] = entryVal;
+        defineOwnSafeProperty(kept, key, entryVal);
         continue;
       }
       if (Array.isArray(entryVal) || isPlainObject(entryVal) || typeof entryVal === 'string') {
-        const keyOverhead = jsonByteLength({ ...kept, [key]: null }) - 4;
+        const probe = cloneWithSafeProperty(kept, key, null);
+        const keyOverhead = jsonByteLength(probe) - 4;
         const remaining = maxBytes - keyOverhead;
         if (remaining > 16) {
           const nested = truncateExternalProjection(entryVal, remaining);
-          const withNested = { ...kept, [key]: nested.value };
+          const withNested = cloneWithSafeProperty(kept, key, nested.value);
           if (jsonByteLength(withNested) <= maxBytes) {
-            kept[key] = nested.value;
+            defineOwnSafeProperty(kept, key, nested.value);
           }
         }
       }

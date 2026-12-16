@@ -19,6 +19,7 @@ import {
 } from '../http/address-policy.js';
 import {
   BaseExternalDriver,
+  sanitizeParsedJson,
   type ExternalDiscoverResult,
   type ExternalDriver,
   type ExternalDriverOptions,
@@ -93,31 +94,6 @@ function assertValidSignal(signal: AbortSignal): void {
       details: { requestSent: false, aborted: true },
     });
   }
-}
-
-function sanitizeParsedJson(value: unknown): unknown {
-  if (value === null || typeof value !== 'object') {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeParsedJson(item));
-  }
-  if (!isPlainObject(value)) {
-    return null;
-  }
-  const clean: Record<string, unknown> = {};
-  for (const key of Object.keys(value)) {
-    if (isUnsafeObjectKey(key)) {
-      throw new Error(`Unsafe key '${key}' in response JSON`);
-    }
-    Object.defineProperty(clean, key, {
-      value: sanitizeParsedJson(value[key]),
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
-  }
-  return clean;
 }
 
 function validateAgainstOpenApiSchema(

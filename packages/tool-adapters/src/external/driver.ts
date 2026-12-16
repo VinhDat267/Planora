@@ -1,4 +1,4 @@
-import type { DiscoveredTool } from '@wap/tool-schemas';
+import { isPlainObject, isUnsafeObjectKey, type DiscoveredTool } from '@wap/tool-schemas';
 import { StepError } from '../base-adapter.js';
 import {
   assertNoSecretQueryParams,
@@ -44,6 +44,31 @@ export interface AuthorizedExternalRequestOptions {
 
 export interface AuthorizedExternalResponse extends SafeHttpResponse {
   redactedTargetUrl: string;
+}
+
+export function sanitizeParsedJson(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeParsedJson(item));
+  }
+  if (!isPlainObject(value)) {
+    return null;
+  }
+  const clean: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) {
+    if (isUnsafeObjectKey(key)) {
+      throw new Error(`Unsafe key '${key}' in response JSON`);
+    }
+    Object.defineProperty(clean, key, {
+      value: sanitizeParsedJson(value[key]),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return clean;
 }
 
 /**

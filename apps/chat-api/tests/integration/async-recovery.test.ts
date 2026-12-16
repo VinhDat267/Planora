@@ -36,9 +36,7 @@ import {
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
 import { reconcileInterruptedExecutions } from '../../src/services/startup-reconciliation.js';
 import { createIsolatedTestSchema, type IsolatedTestContext } from '../helpers/jira-test-db.js';
-// @ts-expect-error - plain ESM loopback fixture in scripts/ has no .d.mts declaration
 import { startFakeOpenApiServer as startFakeOpenApiServerRaw } from '../../../../scripts/fake-openapi-server.mjs';
-// @ts-expect-error - plain ESM loopback fixture in scripts/ has no .d.mts declaration
 import { startFakeMcpServer as startFakeMcpServerRaw } from '../../../../scripts/fake-mcp-server.mjs';
 
 interface FakeOpenApiServer {
@@ -363,18 +361,21 @@ describe('Task 3D integration: HTTP 202 Accepted, crash recovery & terminalOnlyT
       .set('Authorization', `Bearer ${ownerToken}`)
       .set('X-Workspace-Id', workspaceId);
     expect(retryRes.status).toBe(409);
+    expect(retryRes.body.code).toBe('ACCEPTED_ASYNC');
 
     const skipRes = await request(app2)
       .post(`/api/executions/${plan.id}/steps/step_1/skip`)
       .set('Authorization', `Bearer ${ownerToken}`)
       .set('X-Workspace-Id', workspaceId);
     expect(skipRes.status).toBe(409);
+    expect(skipRes.body.code).toBe('ACCEPTED_ASYNC');
 
     const continueRes = await request(app2)
       .post(`/api/executions/${plan.id}/continue`)
       .set('Authorization', `Bearer ${ownerToken}`)
       .set('X-Workspace-Id', workspaceId);
     expect(continueRes.status).toBe(409);
+    expect(continueRes.body.code).toBe('ACCEPTED_ASYNC');
     expect(server.stats.writeCalls).toBe(1);
 
     const stopRes = await request(app2)
@@ -455,18 +456,21 @@ describe('Task 3D integration: HTTP 202 Accepted, crash recovery & terminalOnlyT
       .set('Authorization', `Bearer ${ownerToken}`)
       .set('X-Workspace-Id', workspaceId);
     expect(retryRes.status).toBe(409);
+    expect(retryRes.body.code).toBe('EXTERNAL_UNKNOWN_STOP_ONLY');
 
     const skipRes = await request(app)
       .post(`/api/executions/${plan.id}/steps/step_1/skip`)
       .set('Authorization', `Bearer ${ownerToken}`)
       .set('X-Workspace-Id', workspaceId);
     expect(skipRes.status).toBe(409);
+    expect(skipRes.body.code).toBe('EXTERNAL_UNKNOWN_STOP_ONLY');
 
     const continueRes = await request(app)
       .post(`/api/executions/${plan.id}/continue`)
       .set('Authorization', `Bearer ${ownerToken}`)
       .set('X-Workspace-Id', workspaceId);
     expect(continueRes.status).toBe(409);
+    expect(continueRes.body.code).toBe('EXTERNAL_UNKNOWN_STOP_ONLY');
     expect(server.stats.writeCalls).toBe(0);
     expect(server.stats.readCalls).toBe(0);
 
@@ -707,6 +711,52 @@ describe('Task 3D integration: HTTP 202 Accepted, crash recovery & terminalOnlyT
     const approvalRevalidation = revalidatePlanBindings(forgedWithoutCheck, merged);
     expect(approvalRevalidation.valid).toBe(false);
 
+    // HTTP POST /api/plans/:id/approve must return 409 + ASYNC_TERMINAL_ORDER_VIOLATION with 0 dispatches
+    const convIdForApprove = randomUUID();
+    await pool.query(
+      `INSERT INTO conversations (id, user_id, status, workspace_id, workspace_mode)
+       VALUES ($1, $2, 'chatting', $3, 'organization')`,
+      [convIdForApprove, ownerId, workspaceId],
+    );
+    const forgedPlanText = JSON.stringify(forgedWithoutCheck);
+    const forgedPlanHash = createHash('sha256').update(forgedPlanText).digest('hex');
+    const forgedPlan = await planRepo.createPlan({
+      convId: convIdForApprove,
+      planJson: forgedWithoutCheck,
+      planText: forgedPlanText,
+      planHash: forgedPlanHash,
+      expiresAt: new Date(Date.now() + 120_000),
+    });
+    const approveService = new ExecutionService({
+      planRepo,
+      stepRepo,
+      convRepo,
+      workspaceRepo,
+      pool,
+      pluginRegistry: registry,
+      enforceReportGrounding: false,
+      adapterFactory: {
+        getAdapterForService: async () => {
+          throw new Error('Legacy adapterFactory must not be called');
+        },
+      },
+    });
+    const approveApp = makeAppForService(approveService);
+    const approveRes = await request(approveApp)
+      .post(`/api/plans/${forgedPlan.id}/approve`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .set('X-Workspace-Id', workspaceId)
+      .send({ planHash: forgedPlanHash });
+    expect(approveRes.status).toBe(409);
+    expect(approveRes.body).toMatchObject({
+      success: false,
+      status: 409,
+      code: 'ASYNC_TERMINAL_ORDER_VIOLATION',
+    });
+    expect(openApiServer.stats.writeCalls).toBe(0);
+    expect(openApiServer.stats.readCalls).toBe(0);
+    expect((await planRepo.getPlan(forgedPlan.id))?.status).toBe('pending');
+
     // gather-dispatch halts cleanly on REST 202 when an external read operation returns HTTP 202
     const rest202ReadServer = await startFakeOpenApiServer({
       spec: {
@@ -884,5 +934,47 @@ describe('Task 3D integration: HTTP 202 Accepted, crash recovery & terminalOnlyT
     expect(mcpServer.methods).toContain('notifications/initialized');
     expect(mcpServer.readCalls).toBe(1);
     expect(mcpResult).toMatchObject({ isError: false });
+  });
+
+  it('Minor #7: startup reconciliation flags plans with top-level error_json.deliveryState === accepted_async as reconciliation_required', async () => {
+    const conv = await convRepo.createConversation(ownerId);
+    const planJson = {
+      kind: 'plan',
+      thinking: 'Top-level deliveryState test',
+      warnings: [],
+      steps: [
+        {
+          id: 'step_1',
+          tool: 'ext.jobs.start_async_job',
+          description: 'Async job',
+          args: {},
+          dependsOn: [],
+        },
+      ],
+    };
+    const planText = JSON.stringify(planJson);
+    const plan = await planRepo.createPlan({
+      convId: conv.id,
+      planJson,
+      planText,
+      planHash: createHash('sha256').update(planText).digest('hex'),
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    await planRepo.updatePlanStatus(plan.id, 'partial');
+    const row = await stepRepo.createStep({
+      planId: plan.id,
+      stepId: 'step_1',
+      tool: 'ext.jobs.start_async_job',
+      argsJson: {},
+      requestedBy: ownerId,
+    });
+    await stepRepo.updateStepStatus(row.id, 'failed', undefined, {
+      category: 'UNKNOWN',
+      deliveryState: 'accepted_async',
+      message: 'Accepted async top-level receipt',
+    });
+
+    await reconcileInterruptedExecutions(pool);
+    expect((await planRepo.getPlan(plan.id))?.status).toBe('reconciliation_required');
   });
 });
