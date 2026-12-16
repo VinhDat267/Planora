@@ -17,7 +17,15 @@ import {
 } from '@wap/tool-schemas';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { readableRecoveryPlan, recoveryConflict, restoredProgress, validateRecoveryAction, verifiedRecoveryPlan, verifiedRecoverySteps } from './execution-recovery.js';
+import {
+  findStopOnlyUnknownStep,
+  readableRecoveryPlan,
+  recoveryConflict,
+  restoredProgress,
+  validateRecoveryAction,
+  verifiedRecoveryPlan,
+  verifiedRecoverySteps,
+} from './execution-recovery.js';
 import { AdapterFactory, type AdapterContext } from './adapter-factory.js';
 import { validateJiraApprovalBinding } from './jira/jira-approval-guard.js';
 import { validateReportEvidenceBinding } from './report-evidence-guard.js';
@@ -992,6 +1000,9 @@ export class ExecutionService {
       });
     }
     const existingRecoveryRows = await this.stepRepo.listSteps(plan.id, 'planning');
+    // P1-01: enforce stop-only for ACCEPTED_ASYNC and external unknown steps before plugin revalidation or recovery CAS
+    const before = restoredProgress(steps, existingRecoveryRows);
+    validateRecoveryAction(plan.status, before.states, stepId, action, steps);
     const recoveryCompletedStepIds = new Set<string>(
       existingRecoveryRows
         .filter((row) => row.status === 'succeeded' || row.status === 'completed')
@@ -1010,15 +1021,13 @@ export class ExecutionService {
     }
     // Callers checked ownership with getOwnedPlan; claimRecovery checks it again in SQL.
     const context = this.executionContext(userId, connections, (plan as any).conversation);
-    const before = restoredProgress(steps, existingRecoveryRows);
-    validateRecoveryAction(plan.status, before.states, stepId, action);
     if (!await this.planRepo.claimRecovery(plan, userId, 'executing')) {
       throw recoveryConflict('Execution changed or recovery is already running');
     }
     try {
       // Read progress after the CAS: a stale request must not replay an earlier snapshot.
       const saved = restoredProgress(steps, await this.stepRepo.listSteps(plan.id,'planning'));
-      validateRecoveryAction(plan.status, saved.states, stepId, action);
+      validateRecoveryAction(plan.status, saved.states, stepId, action, steps);
       const controller = this.buildController(plan.conv_id, plan.id, steps, saved.dbIds, context, saved.states, {userId, planHash: plan.plan_hash}, (plan as any).conversation);
       this.activeControllers.set(plan.id, controller);
       return controller;
@@ -1178,7 +1187,7 @@ export class ExecutionService {
     if (['completed', 'stopped', 'failed', 'pending', 'rejected', 'superseded', 'expired'].includes(status)) {
       throw Object.assign(new Error('Cannot continue a terminal execution'), { status: 409 });
     }
-    verifiedRecoverySteps(planRow);
+    const verifiedSteps = verifiedRecoverySteps(planRow);
     let controller = this.activeControllers.get(planId);
     if (controller?.isStopped()) {
       this.activeControllers.delete(planId);
@@ -1189,7 +1198,7 @@ export class ExecutionService {
     if (controller.isExecuting()) {
       throw Object.assign(new Error('Execution is already running'), { status: 409 });
     }
-    validateRecoveryAction(status, controller.getAllStepStates(), stepId, action);
+    validateRecoveryAction(status, controller.getAllStepStates(), stepId, action, verifiedSteps);
     if (reuseController) {
       const states = controller.getAllStepStates();
       const reuseCompletedStepIds = new Set<string>(
@@ -1403,12 +1412,15 @@ export class ExecutionService {
     if (execution && !['completed', 'stopped', 'failed'].includes(execution.status)) {
       recoveryActions = ['stop'];
       try {
-        const progress = restoredProgress(verifiedRecoverySteps(plan), rows);
+        const verifiedSteps = verifiedRecoverySteps(plan);
+        const progress = restoredProgress(verifiedSteps, rows);
+        const stopOnlyUnknown = findStopOnlyUnknownStep(progress.states, verifiedSteps);
         const paused = execution.pausedStepId ? progress.states[execution.pausedStepId] : undefined;
-        if (paused?.status === 'unknown') recoveryActions = ['skip', 'stop'];
+        if (stopOnlyUnknown) recoveryActions = ['stop'];
+        else if (paused?.status === 'unknown') recoveryActions = ['skip', 'stop'];
         else if (paused?.status === 'failed' && execution.status === 'partial') recoveryActions = ['retry', 'skip', 'stop'];
         else {
-          validateRecoveryAction(plan.status, progress.states, '', 'continue');
+          validateRecoveryAction(plan.status, progress.states, '', 'continue', verifiedSteps);
           recoveryActions = ['continue', 'stop'];
         }
       } catch { /* Invalid or unstarted progress can still be stopped. */ }

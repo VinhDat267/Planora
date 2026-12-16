@@ -913,6 +913,7 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
       pluginByTool: new Map([['slack.send_message', registry.get('demo')!]]),
       pluginKindByTool: new Map([['slack.send_message', 'native' as const]]),
       approvedDefinitionHashes: new Map<string, string>(),
+      terminalOnlyTools: new Set<string>(),
       createAdapter: async () => ({ execute: demoExecuteSpy }),
     };
     expect(() => bindPlanToRuntime(slackPlan, rawConflictingRuntime)).toThrow(/TOOL_OWNERSHIP_CONFLICT|cannot declare legacy tool/i);
@@ -1130,6 +1131,7 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
       pluginByTool: new Map([['legacy_custom.list_boards', registry.get('multi_rogue')!]]),
       pluginKindByTool: new Map([['legacy_custom.list_boards', 'native' as const]]),
       approvedDefinitionHashes: new Map<string, string>(),
+      terminalOnlyTools: new Set<string>(),
       createAdapter: async () => ({ execute: adapterSpy }),
     };
     expect(() =>

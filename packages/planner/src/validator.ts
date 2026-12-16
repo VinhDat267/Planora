@@ -62,6 +62,8 @@ export interface ValidatePlanOptions {
   approvalRequiredStepIds?: ReadonlySet<string>;
   /** Completed step IDs whose outputs are already available prior to approval. */
   completedStepIds?: ReadonlySet<string>;
+  /** Tools that may return HTTP 202 Accepted and must appear only as the final terminal step. */
+  terminalOnlyTools?: ReadonlySet<string> | readonly string[];
 }
 
 export const INJECTION_PATTERNS = [
@@ -91,6 +93,47 @@ function collectReferenceTargets(value: unknown, targets: string[]): void {
 
 export const DEFERRED_CALENDAR_RECAP_ERROR =
   'Calendar recap needs literal message text before approval.';
+
+export function validateAsyncOrder(
+  steps: readonly PlanStep[],
+  terminalOnlyTools: ReadonlySet<string> | readonly string[],
+): string | null {
+  const terminalSet =
+    terminalOnlyTools instanceof Set
+      ? terminalOnlyTools
+      : new Set(terminalOnlyTools as readonly string[]);
+  if (terminalSet.size === 0 || !Array.isArray(steps) || steps.length === 0) {
+    return null;
+  }
+
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    if (!step || typeof step !== 'object' || typeof step.tool !== 'string') continue;
+    if (!terminalSet.has(step.tool)) continue;
+
+    for (const other of steps) {
+      if (!other || typeof other !== 'object' || other.id === step.id) continue;
+      if (Array.isArray(other.dependsOn) && other.dependsOn.includes(step.id)) {
+        return `Step '${other.id}' depends on async operation '${step.tool}' (step '${step.id}'), which may return HTTP 202 Accepted and must be the final step with no dependents.`;
+      }
+      const refTargets: string[] = [];
+      collectReferenceTargets(other.args, refTargets);
+      for (const rawRef of refTargets) {
+        const targetStepId = rawRef.trim().replace(/\[(\d+)\]/g, '.$1').split('.')[0];
+        if (targetStepId === step.id) {
+          return `Step '${other.id}' references output of async operation '${step.tool}' (step '${step.id}'), which may return HTTP 202 Accepted and must be the final step with no dependent references.`;
+        }
+      }
+    }
+
+    if (i < steps.length - 1) {
+      const nextStep = steps[i + 1];
+      return `Async operation '${step.tool}' (step '${step.id}') may return HTTP 202 Accepted and must be the final step in the plan (found subsequent step '${nextStep?.id ?? i + 1}').`;
+    }
+  }
+
+  return null;
+}
 
 export function hasDeferredCalendarRecap(steps: readonly PlanStep[]): boolean {
   const eventReadSteps = new Set(
@@ -878,6 +921,17 @@ export function validatePlan(rawOutput: string, catalog: ToolDefinition[], optio
           error: `Dependency cycle detected involving step '${step.id}'`,
         };
       }
+    }
+  }
+
+  if (options.terminalOnlyTools) {
+    const asyncOrderError = validateAsyncOrder(steps, options.terminalOnlyTools);
+    if (asyncOrderError) {
+      return {
+        valid: false,
+        layer: 'semantic',
+        error: asyncOrderError,
+      };
     }
   }
 

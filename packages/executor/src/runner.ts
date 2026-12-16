@@ -2,6 +2,13 @@ import type { JSONSchema, PinnedStepPolicy, PlanStep, ToolDefinition } from '@wa
 import { ALL_TOOLS, GITHUB_OAUTH_TOOLS, TRELLO_OAUTH_TOOLS, TELEGRAM_OAUTH_TOOLS, NOTION_OAUTH_TOOLS, SLACK_EXTENDED_TOOLS, SHEETS_EXTENDED_TOOLS, GMAIL_TOOLS, MYCALENDAR_TOOLS, MYSHEETS_TOOLS, MYJIRA_TOOLS, MYSLACK_DECLARED_TOOLS, SLACK_PROPOSAL_WORKFLOW_TOOLS, isPlainObject, isSlackReadTool, validateSchemaValue } from '@wap/tool-schemas';
 import { coerceStringParams, resolveArgs } from './resolver.js';
 import { executeSlackRead } from './slack/read-guard.js';
+import {
+  buildAcceptedAsyncError,
+  buildAcceptedAsyncReceiptDetails,
+  isAcceptedAsync,
+  isAcceptedAsyncEnvelope,
+  isStopOnlyUnknownStep,
+} from './accepted-async.js';
 import type {
   StepOutputs,
   StepRunnerOptions,
@@ -9,6 +16,14 @@ import type {
   StepExecutionResult,
   ErrorCategory,
 } from './types.js';
+
+export {
+  buildAcceptedAsyncError,
+  buildAcceptedAsyncReceiptDetails,
+  isAcceptedAsync,
+  isAcceptedAsyncEnvelope,
+  isStopOnlyUnknownStep,
+};
 
 // Personal tools (Gmail, MyCalendar, MySheets, MyJira) are opt-in and outside ALL_TOOLS, but their writes must never fall to the name heuristic
 // (e.g. reply/forward/trash would read as reads: shorter timeout and no UNKNOWN, so a mail could be resent).
@@ -405,6 +420,15 @@ export class StepRunner {
       });
 
       const durationMs = Date.now() - startTime;
+      if (isAcceptedAsyncEnvelope(output)) {
+        return {
+          stepId: step.id,
+          status: 'unknown',
+          output: null,
+          error: buildAcceptedAsyncError(output),
+          durationMs,
+        };
+      }
       return {
         stepId: step.id,
         status: 'success',

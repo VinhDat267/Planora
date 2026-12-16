@@ -1,4 +1,8 @@
 import {
+  buildAcceptedAsyncReceiptDetails,
+  isAcceptedAsyncEnvelope,
+} from '@wap/executor';
+import {
   canAutoRead,
   isExternalToolName,
   normalizeProvenanceSet,
@@ -338,10 +342,24 @@ async function executeGuardedExternalGather(
     signal,
   };
   const adapter = await resolution.runtime.createAdapter(bindingKey, execCtx);
-  return adapter.execute(tool, args, {
+  const output = await adapter.execute(tool, args, {
     signal,
     catalog: resolution.runtime.toolMap,
   });
+  if (isAcceptedAsyncEnvelope(output)) {
+    throw Object.assign(
+      new Error(
+        `ACCEPTED_ASYNC: External Gather read '${tool}' received HTTP 202 Accepted and halted without returning evidence`,
+      ),
+      {
+        code: 'ACCEPTED_ASYNC',
+        category: 'UNKNOWN',
+        retryable: false,
+        details: buildAcceptedAsyncReceiptDetails(output),
+      },
+    );
+  }
+  return output;
 }
 
 /**

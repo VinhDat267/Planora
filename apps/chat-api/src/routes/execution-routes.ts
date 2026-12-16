@@ -70,7 +70,10 @@ export function createExecutionRoutes(options: ExecutionRoutesOptions): Router {
         res.status(error.status).json({ error: error.message });
         return;
       }
-      res.status(error?.status || 500).json({ error: error?.message || 'Failed to continue execution' });
+      res.status(error?.status || 500).json({
+        error: error?.message || 'Failed to continue execution',
+        ...(error?.code ? { code: error.code } : {}),
+      });
     }
   });
 
@@ -183,9 +186,14 @@ export function createExecutionRoutes(options: ExecutionRoutesOptions): Router {
           return;
         }
         const msg = err?.message || '';
-        if (err?.status === 409) {
-          res.status(409).json({ error: msg });
-        } else if (msg.startsWith('Forbidden')) {
+        if (
+          err?.status === 409 ||
+          err?.code === 'ACCEPTED_ASYNC' ||
+          err?.code === 'EXTERNAL_UNKNOWN_STOP_ONLY' ||
+          /stop-only|accepted asynchronously/i.test(msg)
+        ) {
+          res.status(409).json({ error: msg, ...(err?.code ? { code: err.code } : {}) });
+        } else if (err?.status === 403 || msg.startsWith('Forbidden')) {
           res.status(403).json({ error: msg });
         } else if (msg.includes('not found') || msg.includes('No active')) {
           res.status(404).json({ error: msg });
@@ -218,9 +226,14 @@ export function createExecutionRoutes(options: ExecutionRoutesOptions): Router {
           return;
         }
         const msg = err?.message || '';
-        if (err?.status === 409) {
-          res.status(409).json({ error: msg });
-        } else if (msg.startsWith('Forbidden')) {
+        if (
+          err?.status === 409 ||
+          err?.code === 'ACCEPTED_ASYNC' ||
+          err?.code === 'EXTERNAL_UNKNOWN_STOP_ONLY' ||
+          /stop-only|accepted asynchronously/i.test(msg)
+        ) {
+          res.status(409).json({ error: msg, ...(err?.code ? { code: err.code } : {}) });
+        } else if (err?.status === 403 || msg.startsWith('Forbidden')) {
           res.status(403).json({ error: msg });
         } else if (msg.includes('not found') || msg.includes('No active')) {
           res.status(404).json({ error: msg });

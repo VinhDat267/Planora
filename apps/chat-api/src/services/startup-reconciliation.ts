@@ -31,7 +31,16 @@ export async function reconcileInterruptedExecutions(pool: pg.Pool): Promise<voi
       );
       for (const row of interrupted.rows) await resealHeldExecutionStep(client, row.id);
       const uncertain = await client.query<{ exists: boolean }>(
-        "SELECT EXISTS (SELECT 1 FROM execution_steps WHERE plan_id = $1 AND status = 'unknown')",
+        `SELECT EXISTS (
+           SELECT 1 FROM execution_steps
+           WHERE plan_id = $1
+             AND (
+               status = 'unknown'
+               OR error_json->>'code' = 'ACCEPTED_ASYNC'
+               OR error_json->'details'->>'code' = 'ACCEPTED_ASYNC'
+               OR error_json->'details'->>'deliveryState' = 'accepted_async'
+             )
+         )`,
         [plan.id],
       );
       const requiresReconciliation = uncertain.rows[0]!.exists

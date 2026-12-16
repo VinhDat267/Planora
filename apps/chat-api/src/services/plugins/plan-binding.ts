@@ -26,6 +26,7 @@ import {
 import {
   findUnresolvedExternalApprovalRefs,
   requiredApprovals,
+  validateAsyncOrder,
   type SourceKind,
 } from '@wap/planner';
 import type { MergedPluginRuntime, PluginRegistry } from './registry.js';
@@ -181,14 +182,23 @@ function findMatchingNonLegacyError(
   return errorsByPlugin.values().next().value;
 }
 
-function mergeDisjointRuntimes(
+export function mergeDisjointRuntimes(
   a: MergedPluginRuntime,
   b?: MergedPluginRuntime,
 ): MergedPluginRuntime {
-  if (!b || (b.tools.length === 0 && Object.keys(b.bindings).length === 0)) {
+  if (
+    !b ||
+    (b.tools.length === 0 &&
+      Object.keys(b.bindings).length === 0 &&
+      (b.terminalOnlyTools?.size ?? 0) === 0)
+  ) {
     return a;
   }
-  if (a.tools.length === 0 && Object.keys(a.bindings).length === 0) {
+  if (
+    a.tools.length === 0 &&
+    Object.keys(a.bindings).length === 0 &&
+    (a.terminalOnlyTools?.size ?? 0) === 0
+  ) {
     return b;
   }
   const toolMap = new Map<string, ToolDefinition>(a.toolMap);
@@ -199,6 +209,10 @@ function mergeDisjointRuntimes(
   for (const [k, v] of b.pluginKindByTool) pluginKindByTool.set(k, v);
   const approvedDefinitionHashes = new Map<string, string>(a.approvedDefinitionHashes);
   for (const [k, v] of b.approvedDefinitionHashes) approvedDefinitionHashes.set(k, v);
+  const terminalOnlyTools = new Set<string>([
+    ...(a.terminalOnlyTools ?? []),
+    ...(b.terminalOnlyTools ?? []),
+  ]);
 
   return {
     tools: [...a.tools, ...b.tools],
@@ -208,6 +222,7 @@ function mergeDisjointRuntimes(
     pluginByTool,
     pluginKindByTool,
     approvedDefinitionHashes,
+    terminalOnlyTools,
     createAdapter: async (bindingKey, execCtx) => {
       if (Object.hasOwn(a.bindings, bindingKey)) {
         return a.createAdapter(bindingKey, execCtx);
@@ -482,6 +497,13 @@ export function bindPlanToRuntime(
     throw new PlanBindingError(stepCheck.code, stepCheck.reason);
   }
   const steps = stepCheck.steps;
+
+  if (runtime.terminalOnlyTools && runtime.terminalOnlyTools.size > 0) {
+    const asyncOrderError = validateAsyncOrder(steps, runtime.terminalOnlyTools);
+    if (asyncOrderError) {
+      throw new PlanBindingError('ASYNC_TERMINAL_ORDER_VIOLATION', asyncOrderError);
+    }
+  }
 
   const hasNonLegacyOrExternal =
     options?.bindAllPluginSteps === true ||
@@ -1040,6 +1062,17 @@ export function revalidatePlanBindings(
   }
   const steps = stepCheck.steps;
   const stepIdSet = new Set(steps.map((s) => s.id));
+
+  if (runtime.terminalOnlyTools && runtime.terminalOnlyTools.size > 0) {
+    const asyncOrderError = validateAsyncOrder(steps, runtime.terminalOnlyTools);
+    if (asyncOrderError) {
+      return {
+        valid: false,
+        code: 'ASYNC_TERMINAL_ORDER_VIOLATION',
+        reason: asyncOrderError,
+      };
+    }
+  }
 
   const connections = isPlainObject(planJson.connections) ? planJson.connections : undefined;
   const rawBindings = connections?.bindings;
@@ -1736,6 +1769,15 @@ export async function resolveAndValidateExecutionPlugins(
     : revalidatePlanBindings(planJson, runtime, revalidateOptions);
   if (!check.valid) {
     return { ok: false, code: check.code, reason: check.reason };
+  }
+  if (targetStep && runtime.terminalOnlyTools && runtime.terminalOnlyTools.size > 0) {
+    const asyncOrderError = validateAsyncOrder(
+      rawSteps.filter((s): s is PlanStep => isPlainObject(s) && typeof s.tool === 'string'),
+      runtime.terminalOnlyTools,
+    );
+    if (asyncOrderError) {
+      return { ok: false, code: 'ASYNC_TERMINAL_ORDER_VIOLATION', reason: asyncOrderError };
+    }
   }
 
   return { ok: true, skipped: false, runtime, runtimeCtx };
