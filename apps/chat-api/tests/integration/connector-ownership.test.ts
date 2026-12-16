@@ -109,7 +109,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         await adminPool.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`).catch(() => {});
         await adminPool.end().catch(() => {});
       }
-    });
+    }, 30_000);
 
     beforeEach(async () => {
       await db.query(
@@ -247,7 +247,9 @@ describe.skipIf(!process.env.DATABASE_URL)(
       forgedApp.get('/forged', requireExternalConnectorWorkspace(workspaceRepo), (_req, res) => {
         res.status(200).json({ ok: true });
       });
-      const forgedRes = await request(forgedApp).get('/forged');
+      const forgedRes = await request(forgedApp)
+        .get('/forged')
+        .set('X-Workspace-Id', orgA.id);
       expect(forgedRes.status).toBe(403);
     });
 
@@ -676,6 +678,220 @@ describe.skipIf(!process.env.DATABASE_URL)(
       expect(() => validateToolKey('bad-key')).toThrow(ConnectorPolicyError);
       expect(() => validateToolKey('a')).toThrow(ConnectorPolicyError);
       expect(validateToolKey('list_invoices_v2')).toBe('list_invoices_v2');
+    });
+
+    it('hardens requireExternalConnectorWorkspace for uppercase UUIDs, missing headers on pre-populated req.workspace, and missing workspaceRepo', async () => {
+      const orgAdmin = await createUser(db, 'mw-admin');
+      const org = await workspaceRepo.create(orgAdmin.id, 'MW Harden Org', true);
+
+      // (a) Uppercase X-Workspace-Id UUID works for active member
+      const upperApp = express();
+      upperApp.use((req, _res, next) => {
+        req.user = {
+          id: orgAdmin.id,
+          email: orgAdmin.email,
+          name: orgAdmin.name,
+          role: 'member',
+          status: 'active',
+        };
+        req.workspace = {
+          mode: 'organization',
+          workspaceId: org.id,
+          role: 'admin',
+        };
+        next();
+      });
+      upperApp.get('/upper', requireExternalConnectorWorkspace(workspaceRepo), (req, res) => {
+        res.status(200).json({ workspace: req.externalWorkspace });
+      });
+      const upperRes = await request(upperApp)
+        .get('/upper')
+        .set('X-Workspace-Id', org.id.toUpperCase());
+      expect(upperRes.status).toBe(200);
+      expect(upperRes.body.workspace.workspaceId).toBe(org.id);
+
+      // (b) Missing X-Workspace-Id returns 400 even with pre-populated req.workspace
+      const missingHdrRes = await request(upperApp).get('/upper');
+      expect(missingHdrRes.status).toBe(400);
+      expect(missingHdrRes.body.code).toBe('WORKSPACE_HEADER_REQUIRED');
+
+      // (c) Omitting workspaceRepo fails closed (403) in organization mode even with pre-populated req.workspace
+      const noRepoApp = express();
+      noRepoApp.use((req, _res, next) => {
+        req.user = {
+          id: orgAdmin.id,
+          email: orgAdmin.email,
+          name: orgAdmin.name,
+          role: 'admin',
+          status: 'active',
+        };
+        req.workspace = {
+          mode: 'organization',
+          workspaceId: org.id,
+          role: 'admin',
+        };
+        next();
+      });
+      noRepoApp.get('/no-repo', requireExternalConnectorWorkspace(), (_req, res) => {
+        res.status(200).json({ ok: true });
+      });
+      const noRepoRes = await request(noRepoApp)
+        .get('/no-repo')
+        .set('X-Workspace-Id', org.id);
+      expect(noRepoRes.status).toBe(403);
+      expect(noRepoRes.body.code).toBe('WORKSPACE_ACCESS_DENIED');
+    });
+
+    it('prevents cross-tenant UUID existence oracle, enforces pre-lock actor/legacy checks, and rejects invalid disconnect credentialKind', async () => {
+      const adminA = await createUser(db, 'oracle-admin-a');
+      const adminB = await createUser(db, 'oracle-admin-b');
+      const orgA = await workspaceRepo.create(adminA.id, 'Oracle Org A', true);
+      const orgB = await workspaceRepo.create(adminB.id, 'Oracle Org B', true);
+
+      const actorOrgA: ConnectorActor = {
+        userId: adminA.id,
+        workspaceMode: 'organization',
+        workspaceId: orgA.id,
+      };
+      const actorOrgB: ConnectorActor = {
+        userId: adminB.id,
+        workspaceMode: 'organization',
+        workspaceId: orgB.id,
+      };
+      const legacyActor: ConnectorActor = {
+        userId: adminA.id,
+        workspaceMode: 'legacy',
+        workspaceId: null,
+      };
+      const invalidPersonalActor: ConnectorActor = {
+        userId: 'not-a-uuid',
+        workspaceMode: 'personal',
+        workspaceId: null,
+      };
+
+      const connA = await connectorRepo.createConnector(actorOrgA, {
+        slug: 'tenant-a-conn',
+        displayName: 'Tenant A Connector',
+        driverType: 'openapi_rest',
+        baseUrl: 'https://tenanta.example.com/v1',
+        authType: 'bearer',
+        authOwnership: 'per_member',
+      });
+
+      const unknownId = randomUUID();
+
+      // Org B admin querying/mutating Org A connectorId gets 404 (indistinguishable from unknown UUID)
+      await expect(connectorRepo.getConnectorForActor(actorOrgB, connA.id)).resolves.toBeNull();
+      await expect(connectorRepo.getConnectorForActor(actorOrgB, unknownId)).resolves.toBeNull();
+      await expect(
+        connectorRepo.updateConnectorConfig(actorOrgB, connA.id, { displayName: 'Probe' }),
+      ).rejects.toMatchObject({ status: 404, code: 'CONNECTOR_NOT_FOUND' });
+      await expect(
+        connectorRepo.updateConnectorConfig(actorOrgB, unknownId, { displayName: 'Probe' }),
+      ).rejects.toMatchObject({ status: 404, code: 'CONNECTOR_NOT_FOUND' });
+      await expect(
+        connectorRepo.deleteConnector(actorOrgB, connA.id),
+      ).rejects.toMatchObject({ status: 404, code: 'CONNECTOR_NOT_FOUND' });
+      await expect(
+        vault.upsertSecret(actorOrgB, {
+          connectorId: connA.id,
+          credentialKind: 'member_grant',
+          secretPayload: { token: 'x' },
+        }),
+      ).rejects.toMatchObject({ status: 404, code: 'CONNECTOR_NOT_FOUND' });
+
+      // Legacy actor passing unknown UUID gets 400 WORKSPACE_HEADER_REQUIRED (NOT 404)
+      await expect(
+        connectorRepo.updateConnectorConfig(legacyActor, unknownId, { displayName: 'Legacy' }),
+      ).rejects.toMatchObject({ status: 400, code: 'WORKSPACE_HEADER_REQUIRED' });
+      await expect(
+        connectorRepo.getConnectorForActor(legacyActor, unknownId),
+      ).rejects.toMatchObject({ status: 400, code: 'WORKSPACE_HEADER_REQUIRED' });
+      await expect(
+        vault.upsertSecret(legacyActor, {
+          connectorId: unknownId,
+          credentialKind: 'shared_secret',
+          secretPayload: { token: 'x' },
+        }),
+      ).rejects.toMatchObject({ status: 400, code: 'WORKSPACE_HEADER_REQUIRED' });
+      await expect(
+        vault.disconnectGrant(legacyActor, unknownId),
+      ).rejects.toMatchObject({ status: 400, code: 'WORKSPACE_HEADER_REQUIRED' });
+
+      // Personal actor with non-UUID userId rejected pre-lock
+      await expect(
+        connectorRepo.getConnectorForActor(invalidPersonalActor, unknownId),
+      ).rejects.toMatchObject({ status: 403 });
+      await expect(
+        vault.upsertSecret(invalidPersonalActor, {
+          connectorId: connA.id,
+          credentialKind: 'shared_secret',
+          secretPayload: { token: 'x' },
+        }),
+      ).rejects.toMatchObject({ status: 403 });
+
+      // disconnectGrant on per_member connector rejects explicit shared_secret kind
+      await expect(
+        vault.disconnectGrant(actorOrgA, connA.id, { credentialKind: 'shared_secret' }),
+      ).rejects.toMatchObject({ status: 400, code: 'CREDENTIAL_KIND_MISMATCH' });
+    });
+
+    it('rejects nested __proto__ and plaintext secret fields inside authConfig on createConnector and updateConnectorConfig', async () => {
+      const owner = await createUser(db, 'authcfg-owner');
+      const actor: ConnectorActor = {
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+      };
+
+      // Legitimate non-secret OAuth2/API metadata succeeds
+      const valid = await connectorRepo.createConnector(actor, {
+        slug: 'oauth-meta-ok',
+        displayName: 'OAuth Meta OK',
+        driverType: 'openapi_rest',
+        baseUrl: 'https://oauth.example.com/api',
+        authType: 'oauth2_pkce',
+        authConfig: {
+          clientId: 'pub-client-123',
+          authorizeUrl: 'https://idp.example.com/authorize',
+          tokenUrl: 'https://idp.example.com/token',
+          tokenEndpointAuthMethod: 'client_secret_post',
+          rotatingRefreshTokens: true,
+          scopes: ['read:items'],
+          headerName: 'Authorization',
+          prefix: 'Bearer',
+        },
+      });
+      expect(valid.authConfig).toMatchObject({ clientId: 'pub-client-123', rotatingRefreshTokens: true });
+
+      const pollutedNested = JSON.parse('{"nested":{"__proto__":{"polluted":true}}}');
+      const badPayloads: Array<Record<string, unknown>> = [
+        pollutedNested,
+        { apiKey: 'sk-live-123' },
+        { nested: { clientSecret: 'cs-123' } },
+        { items: [{ access_token: 'tok-123' }] },
+        { password: 'pw-123' },
+        { Authorization: 'Bearer abc' },
+      ];
+
+      for (const badAuthConfig of badPayloads) {
+        await expect(
+          connectorRepo.createConnector(actor, {
+            slug: `bad-cfg-${randomUUID().slice(0, 6)}`,
+            displayName: 'Bad Config',
+            driverType: 'openapi_rest',
+            baseUrl: 'https://bad.example.com/v1',
+            authType: 'bearer',
+            authConfig: badAuthConfig,
+          }),
+        ).rejects.toMatchObject({ status: 400, code: 'INVALID_AUTH_CONFIG' });
+
+        await expect(
+          connectorRepo.updateConnectorConfig(actor, valid.id, {
+            authConfig: badAuthConfig,
+          }),
+        ).rejects.toMatchObject({ status: 400, code: 'INVALID_AUTH_CONFIG' });
+      }
     });
   },
 );

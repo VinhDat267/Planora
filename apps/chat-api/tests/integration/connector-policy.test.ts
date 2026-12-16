@@ -116,7 +116,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         await adminPool.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`).catch(() => {});
         await adminPool.end().catch(() => {});
       }
-    });
+    }, 30_000);
 
     beforeEach(async () => {
       await db.query(
@@ -360,26 +360,60 @@ describe.skipIf(!process.env.DATABASE_URL)(
         }),
       ).toMatchObject({ sideEffect: 'read', riskLevel: 'medium', allowPostRead: true });
 
-      // 3. Param allowlist post-resolve checks
+      // Clamp allowPostRead to false when approved as write
+      expect(
+        validatePolicyApprovalTransition({
+          driverType: 'openapi_rest',
+          transportSpec: { method: 'POST', path: '/create' },
+          requestedSideEffect: 'write',
+          requestedRiskLevel: 'medium',
+          allowPostRead: true,
+        }),
+      ).toMatchObject({ sideEffect: 'write', allowPostRead: false });
+
+      // Reject malformed dotted allowlist paths and oversized regex patterns
+      for (const badAllowlists of [
+        { 'a..b': ['x'] },
+        { '.env': ['staging'] },
+        { 'a.__proto__': ['x'] },
+        { code: { pattern: 'a'.repeat(257) } },
+      ]) {
+        expect(() =>
+          validatePolicyApprovalTransition({
+            driverType: 'openapi_rest',
+            transportSpec: { method: 'GET', path: '/search' },
+            requestedSideEffect: 'read',
+            requestedRiskLevel: 'low',
+            paramAllowlists: badAllowlists,
+          }),
+        ).toThrow(ConnectorPolicyError);
+      }
+
+      // 3. Param allowlist post-resolve checks (including dotted-key shadowing bypass protection)
       const allowlists = {
         env: ['staging', 'dev'],
         limit: [10, 20],
         repo: { prefixes: ['acme/'] },
         ticket: { patterns: ['^OPS-\\d+$'] },
+        'filter.env': ['staging'],
       };
       expect(() =>
         validateParamAllowlists(
-          { env: 'staging', limit: 10, repo: 'acme/app', ticket: 'OPS-42' },
+          { env: 'staging', limit: 10, repo: 'acme/app', ticket: 'OPS-42', filter: { env: 'staging' } },
           allowlists,
         ),
       ).not.toThrow();
 
       for (const badArgs of [
-        { env: 'prod', limit: 10, repo: 'acme/app', ticket: 'OPS-42' },
-        { limit: 10, repo: 'acme/app', ticket: 'OPS-42' }, // missing env -> fail closed
-        { env: 'staging', limit: 99, repo: 'acme/app', ticket: 'OPS-42' },
-        { env: 'staging', limit: 10, repo: 'evil/app', ticket: 'OPS-42' },
-        { env: 'staging', limit: 10, repo: 'acme/app', ticket: 'DROP-1' },
+        { env: 'prod', limit: 10, repo: 'acme/app', ticket: 'OPS-42', filter: { env: 'staging' } },
+        { limit: 10, repo: 'acme/app', ticket: 'OPS-42', filter: { env: 'staging' } }, // missing env -> fail closed
+        { env: 'staging', limit: 99, repo: 'acme/app', ticket: 'OPS-42', filter: { env: 'staging' } },
+        { env: 'staging', limit: 10, repo: 'evil/app', ticket: 'OPS-42', filter: { env: 'staging' } },
+        { env: 'staging', limit: 10, repo: 'acme/app', ticket: 'DROP-1', filter: { env: 'staging' } },
+        // Dotted-key bypass / shadow-key attacks
+        { env: 'staging', limit: 10, repo: 'acme/app', ticket: 'OPS-42', 'filter.env': 'staging', filter: { env: 'prod' } },
+        { env: 'staging', limit: 10, repo: 'acme/app', ticket: 'OPS-42', 'filter.env': 'staging', filter: { env: 'staging' } },
+        { env: 'staging', limit: 10, repo: 'acme/app', ticket: 'OPS-42', 'filter.env': 'staging' },
       ]) {
         try {
           validateParamAllowlists(badArgs, allowlists);
@@ -572,6 +606,21 @@ describe.skipIf(!process.env.DATABASE_URL)(
 
       const audits = await connectorRepo.listAuditLogsForActor(actor, connector.id);
       expect(audits.some((a) => a.action === 'rug_pull_detected')).toBe(true);
+
+      // syncDiscoveredTools rejects nested unsafe prototype keys in schemas/transportSpec
+      const unsafeSchema = JSON.parse('{"type":"object","properties":{"__proto__":{"type":"string"}}}');
+      await expect(
+        connectorRepo.syncDiscoveredTools(actor, connector.id, [
+          {
+            toolKey: 'unsafe_op',
+            title: 'Unsafe Op',
+            description: 'Unsafe schema',
+            inputSchema: unsafeSchema,
+            outputSchema: { type: 'object', properties: { contentText: { type: 'string' } } },
+            transportSpec: { mcpTool: 'unsafe_op' },
+          },
+        ]),
+      ).rejects.toMatchObject({ status: 400 });
     }, 20_000);
 
     it('handles dual-connection PG16 R2-04 races: Order A (revoke/URL first), Order B (refresh first), Order C (expired lease), and Order D (reconnect)', async () => {
@@ -841,6 +890,14 @@ describe.skipIf(!process.env.DATABASE_URL)(
           new Date(Date.now() + 60_000),
         );
         expect(lateCommit.committed).toBe(false);
+
+        // ExternalConnectorRepo.commitConditionalRefresh validates v1: ciphertext & expiry Date
+        await expect(
+          connectorRepo.commitConditionalRefresh(staleSnap, 'plaintext-secret', new Date(Date.now() + 60_000)),
+        ).rejects.toMatchObject({ status: 400 });
+        await expect(
+          connectorRepo.commitConditionalRefresh(staleSnap, { accessToken: 'x' }, new Date('invalid-date')),
+        ).rejects.toMatchObject({ status: 400 });
 
         const active = await vault.getActiveSecretForDispatch(actor, connector.id);
         expect(active.identityVersion).toBe(2);

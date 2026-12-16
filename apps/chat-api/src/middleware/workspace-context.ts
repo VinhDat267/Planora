@@ -271,74 +271,58 @@ export function requireExternalConnectorWorkspace(workspaceRepo?: WorkspaceRepo)
     const header = extractWorkspaceHeader(req);
 
     try {
-      let effectiveWorkspace: WorkspaceContext | undefined = req.workspace;
+      if (!header || req.workspace?.mode === 'legacy') {
+        throw new ExternalConnectorWorkspaceError(
+          400,
+          'WORKSPACE_HEADER_REQUIRED',
+          'X-Workspace-Id header is required (personal or organization UUID).',
+        );
+      }
 
-      if (!effectiveWorkspace) {
-        if (!header) {
+      let effectiveWorkspace: WorkspaceContext;
+      if (header === 'personal') {
+        if (req.workspace && req.workspace.mode !== 'personal') {
+          throw new ExternalConnectorWorkspaceError(
+            403,
+            'WORKSPACE_ACCESS_DENIED',
+            'Bạn không thuộc không gian làm việc này.',
+          );
+        }
+        effectiveWorkspace = { mode: 'personal', workspaceId: null, role: 'admin' };
+      } else {
+        if (!UUID_REGEX.test(header)) {
           throw new ExternalConnectorWorkspaceError(
             400,
-            'WORKSPACE_HEADER_REQUIRED',
-            'X-Workspace-Id header is required (personal or organization UUID).',
+            'INVALID_WORKSPACE_ID',
+            'Mã không gian làm việc không hợp lệ.',
           );
         }
-        if (header === 'personal') {
-          effectiveWorkspace = { mode: 'personal', workspaceId: null, role: 'admin' };
-        } else {
-          if (!UUID_REGEX.test(header)) {
+        if (req.workspace) {
+          if (
+            req.workspace.mode !== 'organization' ||
+            !req.workspace.workspaceId ||
+            header.toLowerCase() !== req.workspace.workspaceId.toLowerCase()
+          ) {
             throw new ExternalConnectorWorkspaceError(
-              400,
-              'INVALID_WORKSPACE_ID',
-              'Mã không gian làm việc không hợp lệ.',
+              403,
+              'WORKSPACE_ACCESS_DENIED',
+              'Bạn không thuộc không gian làm việc này.',
             );
           }
-          const resolution = await resolveOrganizationWorkspace(workspaceRepo, header, req.user.id);
-          if (!resolution.ok) {
-            throw new ExternalConnectorWorkspaceError(
-              resolution.status,
-              resolution.code,
-              resolution.message,
-            );
-          }
-          effectiveWorkspace = resolution.context;
         }
-      } else if (effectiveWorkspace.mode === 'personal') {
-        if (header && header !== 'personal') {
+        const resolution = await resolveOrganizationWorkspace(
+          workspaceRepo,
+          header.toLowerCase(),
+          req.user.id,
+        );
+        if (!resolution.ok) {
           throw new ExternalConnectorWorkspaceError(
-            403,
-            'WORKSPACE_ACCESS_DENIED',
-            'Bạn không thuộc không gian làm việc này.',
+            resolution.status,
+            resolution.code,
+            resolution.message,
           );
         }
-      } else if (effectiveWorkspace.mode === 'organization') {
-        if (!effectiveWorkspace.workspaceId || !UUID_REGEX.test(effectiveWorkspace.workspaceId)) {
-          throw new ExternalConnectorWorkspaceError(
-            403,
-            'WORKSPACE_ACCESS_DENIED',
-            'Bạn không thuộc không gian làm việc này.',
-          );
-        }
-        if (header && header !== effectiveWorkspace.workspaceId) {
-          throw new ExternalConnectorWorkspaceError(
-            403,
-            'WORKSPACE_ACCESS_DENIED',
-            'Bạn không thuộc không gian làm việc này.',
-          );
-        }
-        if (workspaceRepo) {
-          const resolution = await resolveOrganizationWorkspace(
-            workspaceRepo,
-            effectiveWorkspace.workspaceId,
-            req.user.id,
-          );
-          if (!resolution.ok) {
-            throw new ExternalConnectorWorkspaceError(
-              resolution.status,
-              resolution.code,
-              resolution.message,
-            );
-          }
-          effectiveWorkspace = resolution.context;
-        }
+        effectiveWorkspace = resolution.context;
       }
 
       const resolved = assertExternalConnectorWorkspace(effectiveWorkspace, req.user);

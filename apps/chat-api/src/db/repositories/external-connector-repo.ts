@@ -23,6 +23,7 @@ import {
   validateConnectorSlug,
   validatePolicyApprovalTransition,
   validateToolKey,
+  type ConnectorAction,
   type ConnectorActor,
   type ConnectorAuthOwnership,
   type ConnectorAuthType,
@@ -34,10 +35,13 @@ import {
   type ParamAllowlists,
 } from '../../services/external/policy.js';
 import {
+  assertEncryptedCredentialsFormat,
   executeConditionalRefreshUpdate,
   invalidateGrants,
+  validateOptionalDate,
   type InvalidateGrantsOptions,
   type RefreshLeaseSnapshot,
+  type ScopedOwnerTarget,
 } from '../../services/external/credentials.js';
 
 export { invalidateGrants };
@@ -304,6 +308,109 @@ function rowToOwnership(row: ConnectorRow): ConnectorOwnershipRecord {
   };
 }
 
+const MAX_AUTH_CONFIG_DEPTH = 16;
+const MAX_TOOL_SCHEMA_DEPTH = 32;
+
+const FORBIDDEN_AUTH_CONFIG_KEYS = new Set([
+  'apikey',
+  'clientsecret',
+  'accesstoken',
+  'refreshtoken',
+  'bearertoken',
+  'idtoken',
+  'password',
+  'passwd',
+  'passphrase',
+  'secret',
+  'secretkey',
+  'privatekey',
+  'token',
+  'authorization',
+  'cookie',
+  'setcookie',
+  'encryptedsecret',
+  'sessiontoken',
+  'authtoken',
+  'oauthtoken',
+  'credentials',
+  'signingkey',
+  'signingsecret',
+  'webhooksecret',
+  'basicauth',
+  'tokenvalue',
+  'keyvalue',
+  'secretvalue',
+]);
+
+const SECRET_AUTH_CONFIG_SUFFIX_RE =
+  /(?:secret|password|passwd|passphrase|privatekey|apikey|accesstoken|refreshtoken|bearertoken|idtoken|encryptedsecret|authtoken|sessiontoken|signingkey|cookie)$/;
+
+function isSecretAuthConfigKey(key: string): boolean {
+  const normalized = key.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+  if (!normalized) return false;
+  return (
+    FORBIDDEN_AUTH_CONFIG_KEYS.has(normalized) ||
+    SECRET_AUTH_CONFIG_SUFFIX_RE.test(normalized)
+  );
+}
+
+function assertSafeJsonValue(
+  value: unknown,
+  label: string,
+  depth: number,
+  maxDepth: number,
+  rejectSecretKeys: boolean,
+): void {
+  if (depth > maxDepth) {
+    throw new ExternalConnectorRepoError(
+      400,
+      rejectSecretKeys ? 'INVALID_AUTH_CONFIG' : 'INVALID_TOOL_SCHEMA',
+      `${label} exceeds maximum nesting depth (${maxDepth}).`,
+    );
+  }
+  if (
+    value === null ||
+    typeof value === 'string' ||
+    typeof value === 'boolean' ||
+    (typeof value === 'number' && Number.isFinite(value))
+  ) {
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      assertSafeJsonValue(item, label, depth + 1, maxDepth, rejectSecretKeys);
+    }
+    return;
+  }
+  if (!isPlainObject(value)) {
+    throw new ExternalConnectorRepoError(
+      400,
+      rejectSecretKeys ? 'INVALID_AUTH_CONFIG' : 'INVALID_TOOL_SCHEMA',
+      `${label} must contain only JSON-serializable plain objects, arrays, and primitives.`,
+    );
+  }
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (isUnsafeObjectKey(key)) {
+      throw new ExternalConnectorRepoError(
+        400,
+        rejectSecretKeys ? 'INVALID_AUTH_CONFIG' : 'INVALID_TOOL_SCHEMA',
+        `Unsafe key '${key}' in ${label}.`,
+      );
+    }
+    if (rejectSecretKeys && isSecretAuthConfigKey(key)) {
+      throw new ExternalConnectorRepoError(
+        400,
+        'INVALID_AUTH_CONFIG',
+        `Secret-bearing field '${key}' is forbidden in unencrypted authConfig; store secrets via ExternalCredentialVault.`,
+      );
+    }
+    const prop = Object.getOwnPropertyDescriptor(value, key)?.value;
+    if (prop !== undefined) {
+      assertSafeJsonValue(prop, label, depth + 1, maxDepth, rejectSecretKeys);
+    }
+  }
+}
+
 function sanitizeAuthConfig(raw: unknown): Record<string, unknown> {
   if (raw === undefined) return {};
   if (!isPlainObject(raw)) {
@@ -313,15 +420,19 @@ function sanitizeAuthConfig(raw: unknown): Record<string, unknown> {
       'authConfig must be a plain object.',
     );
   }
-  for (const key of Object.getOwnPropertyNames(raw)) {
-    if (isUnsafeObjectKey(key)) {
-      throw new ExternalConnectorRepoError(
-        400,
-        'INVALID_AUTH_CONFIG',
-        `Unsafe key '${key}' in authConfig.`,
-      );
-    }
+  assertSafeJsonValue(raw, 'authConfig', 0, MAX_AUTH_CONFIG_DEPTH, true);
+  return raw;
+}
+
+function validateSafeToolObject(raw: unknown, label: string): Record<string, unknown> {
+  if (!isPlainObject(raw)) {
+    throw new ExternalConnectorRepoError(
+      400,
+      'INVALID_TOOL_SCHEMA',
+      `${label} must be a plain object.`,
+    );
   }
+  assertSafeJsonValue(raw, label, 0, MAX_TOOL_SCHEMA_DEPTH, false);
   return raw;
 }
 
@@ -354,56 +465,96 @@ function validateDisplayName(name: unknown): string {
   return trimmed;
 }
 
-async function resolveVerifiedActor(
+async function resolveScopedActor(
   queryable: Pick<PoolClient, 'query'>,
   actor: ConnectorActor,
-  forShare = false,
-): Promise<ConnectorActor> {
+  action: ConnectorAction,
+): Promise<{ verifiedActor: ConnectorActor; ownerScope: ScopedOwnerTarget }> {
   if (!actor || !actor.userId) {
     throw new ExternalConnectorRepoError(401, 'AUTH_REQUIRED', 'Authentication required.');
   }
-  if (actor.workspaceMode === 'legacy') {
+  if (
+    actor.workspaceMode === 'legacy' ||
+    (actor.workspaceMode !== 'personal' && actor.workspaceMode !== 'organization')
+  ) {
     throw new ExternalConnectorRepoError(
       400,
       'WORKSPACE_HEADER_REQUIRED',
       'X-Workspace-Id header is required.',
     );
   }
+  if (!UUID_REGEX.test(actor.userId)) {
+    throw new ExternalConnectorRepoError(403, 'WORKSPACE_ACCESS_DENIED', 'Invalid userId.');
+  }
+
   if (actor.workspaceMode === 'personal') {
-    return {
+    const ownerScope: ScopedOwnerTarget = {
+      ownerType: 'personal',
+      workspaceId: null,
+      ownerUserId: actor.userId,
+    };
+    const verifiedActor: ConnectorActor = {
       ...actor,
       workspaceId: null,
       orgRole: null,
       membershipStatus: null,
     };
+    assertConnectorPermission(verifiedActor, ownerScope, action);
+    return { verifiedActor, ownerScope };
   }
-  if (actor.workspaceMode !== 'organization' || !actor.workspaceId || !UUID_REGEX.test(actor.workspaceId)) {
+
+  if (!actor.workspaceId || !UUID_REGEX.test(actor.workspaceId)) {
     throw new ExternalConnectorRepoError(
       403,
       'WORKSPACE_ACCESS_DENIED',
       'Valid organization workspaceId is required.',
     );
   }
-  if (!UUID_REGEX.test(actor.userId)) {
-    throw new ExternalConnectorRepoError(403, 'WORKSPACE_ACCESS_DENIED', 'Invalid userId.');
-  }
 
-  const lockSuffix = forShare ? ' FOR SHARE' : '';
   const memberRes = await queryable.query<{
     role: 'admin' | 'member';
     status: 'active' | 'pending' | 'disabled';
   }>(
     `SELECT role, status
      FROM workspace_members
-     WHERE workspace_id = $1 AND user_id = $2${lockSuffix}`,
+     WHERE workspace_id = $1 AND user_id = $2`,
     [actor.workspaceId, actor.userId],
   );
   const member = memberRes.rows[0];
-  return {
+  const verifiedActor: ConnectorActor = {
     ...actor,
     orgRole: member?.role ?? null,
     membershipStatus: member?.status ?? null,
   };
+  const ownerScope: ScopedOwnerTarget = {
+    ownerType: 'organization',
+    workspaceId: actor.workspaceId,
+    ownerUserId: null,
+  };
+  assertConnectorPermission(verifiedActor, ownerScope, action);
+  return { verifiedActor, ownerScope };
+}
+
+async function queryScopedConnector(
+  queryable: Pick<PoolClient, 'query'>,
+  connectorId: string,
+  ownerScope: ScopedOwnerTarget,
+  forUpdate: boolean,
+): Promise<ConnectorRow | undefined> {
+  const lock = forUpdate ? ' FOR UPDATE' : '';
+  const res =
+    ownerScope.ownerType === 'personal'
+      ? await queryable.query<ConnectorRow>(
+          `SELECT * FROM external_connectors
+           WHERE id = $1 AND owner_type = 'personal' AND owner_user_id = $2${lock}`,
+          [connectorId, ownerScope.ownerUserId],
+        )
+      : await queryable.query<ConnectorRow>(
+          `SELECT * FROM external_connectors
+           WHERE id = $1 AND owner_type = 'organization' AND workspace_id = $2${lock}`,
+          [connectorId, ownerScope.workspaceId],
+        );
+  return res.rows[0];
 }
 
 export class ExternalConnectorRepo {
@@ -591,6 +742,8 @@ export class ExternalConnectorRepo {
     actor: ConnectorActor,
     input: CreateConnectorInput,
   ): Promise<ExternalConnectorDto> {
+    await resolveScopedActor(this.pool, actor, 'crud');
+
     if (!VALID_DRIVER_TYPES.has(input.driverType)) {
       throw new ExternalConnectorRepoError(400, 'INVALID_DRIVER_TYPE', 'Invalid driverType.');
     }
@@ -655,10 +808,10 @@ export class ExternalConnectorRepo {
     try {
       await client.query('BEGIN');
 
-      const verifiedActor = await resolveVerifiedActor(client, actor, true);
-      const ownerType = verifiedActor.workspaceMode === 'personal' ? 'personal' : 'organization';
-      const workspaceId = ownerType === 'organization' ? verifiedActor.workspaceId : null;
-      const ownerUserId = ownerType === 'personal' ? verifiedActor.userId : null;
+      const { verifiedActor, ownerScope } = await resolveScopedActor(client, actor, 'crud');
+      const ownerType = ownerScope.ownerType;
+      const workspaceId = ownerScope.workspaceId;
+      const ownerUserId = ownerScope.ownerUserId;
 
       assertConnectorPermission(
         verifiedActor,
@@ -778,21 +931,21 @@ export class ExternalConnectorRepo {
     if (!UUID_REGEX.test(connectorId)) {
       throw new ExternalConnectorRepoError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
     }
+    await resolveScopedActor(this.pool, actor, 'crud');
+    if (patch.authConfig !== undefined) {
+      sanitizeAuthConfig(patch.authConfig);
+    }
 
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
 
-      const connRes = await client.query<ConnectorRow>(
-        `SELECT * FROM external_connectors WHERE id = $1 FOR UPDATE`,
-        [connectorId],
-      );
-      const existing = connRes.rows[0];
+      const { verifiedActor, ownerScope } = await resolveScopedActor(client, actor, 'crud');
+      const existing = await queryScopedConnector(client, connectorId, ownerScope, true);
       if (!existing) {
         throw new ExternalConnectorRepoError(404, 'CONNECTOR_NOT_FOUND', 'External connector not found.');
       }
 
-      const verifiedActor = await resolveVerifiedActor(client, actor, true);
       assertConnectorPermission(verifiedActor, rowToOwnership(existing), 'crud');
 
       const policy = patch.addressPolicy ?? this.defaultAddressPolicy;
@@ -1012,21 +1165,18 @@ export class ExternalConnectorRepo {
     if (!UUID_REGEX.test(connectorId)) {
       throw new ExternalConnectorRepoError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
     }
+    await resolveScopedActor(this.pool, actor, 'crud');
 
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
 
-      const connRes = await client.query<ConnectorRow>(
-        `SELECT * FROM external_connectors WHERE id = $1 FOR UPDATE`,
-        [connectorId],
-      );
-      const existing = connRes.rows[0];
+      const { verifiedActor, ownerScope } = await resolveScopedActor(client, actor, 'crud');
+      const existing = await queryScopedConnector(client, connectorId, ownerScope, true);
       if (!existing) {
         throw new ExternalConnectorRepoError(404, 'CONNECTOR_NOT_FOUND', 'External connector not found.');
       }
 
-      const verifiedActor = await resolveVerifiedActor(client, actor, true);
       assertConnectorPermission(verifiedActor, rowToOwnership(existing), 'crud');
 
       // Maintain connector -> credential lock order before CASCADE deletion.
@@ -1078,6 +1228,8 @@ export class ExternalConnectorRepo {
     if (!UUID_REGEX.test(connectorId)) {
       throw new ExternalConnectorRepoError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
     }
+    await resolveScopedActor(this.pool, actor, 'sync');
+
     if (!Array.isArray(discoveredTools)) {
       throw new ExternalConnectorRepoError(
         400,
@@ -1103,6 +1255,12 @@ export class ExternalConnectorRepo {
           `Duplicate toolKey '${key}' in discoveredTools.`,
         );
       }
+      validateSafeToolObject(tool.inputSchema, `tool '${key}' inputSchema`);
+      validateSafeToolObject(tool.outputSchema, `tool '${key}' outputSchema`);
+      validateSafeToolObject(tool.transportSpec, `tool '${key}' transportSpec`);
+      if (tool.serverHints !== undefined) {
+        validateSafeToolObject(tool.serverHints, `tool '${key}' serverHints`);
+      }
       seenKeys.add(key);
     }
 
@@ -1110,16 +1268,12 @@ export class ExternalConnectorRepo {
     try {
       await client.query('BEGIN');
 
-      const connRes = await client.query<ConnectorRow>(
-        `SELECT * FROM external_connectors WHERE id = $1 FOR UPDATE`,
-        [connectorId],
-      );
-      const connector = connRes.rows[0];
+      const { verifiedActor, ownerScope } = await resolveScopedActor(client, actor, 'sync');
+      const connector = await queryScopedConnector(client, connectorId, ownerScope, true);
       if (!connector) {
         throw new ExternalConnectorRepoError(404, 'CONNECTOR_NOT_FOUND', 'External connector not found.');
       }
 
-      const verifiedActor = await resolveVerifiedActor(client, actor, true);
       assertConnectorPermission(verifiedActor, rowToOwnership(connector), 'sync');
 
       const existingRes = await client.query<ToolRow>(
@@ -1324,21 +1478,18 @@ export class ExternalConnectorRepo {
       throw new ExternalConnectorRepoError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
     }
     validateToolKey(toolKey);
+    await resolveScopedActor(this.pool, actor, 'approve_policy');
 
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
 
-      const connRes = await client.query<ConnectorRow>(
-        `SELECT * FROM external_connectors WHERE id = $1 FOR UPDATE`,
-        [connectorId],
-      );
-      const connector = connRes.rows[0];
+      const { verifiedActor, ownerScope } = await resolveScopedActor(client, actor, 'approve_policy');
+      const connector = await queryScopedConnector(client, connectorId, ownerScope, true);
       if (!connector) {
         throw new ExternalConnectorRepoError(404, 'CONNECTOR_NOT_FOUND', 'External connector not found.');
       }
 
-      const verifiedActor = await resolveVerifiedActor(client, actor, true);
       assertConnectorPermission(verifiedActor, rowToOwnership(connector), 'approve_policy');
 
       const toolRes = await client.query<ToolRow>(
@@ -1478,21 +1629,18 @@ export class ExternalConnectorRepo {
         `setToolStatus only accepts 'disabled' or 'needs_reapproval'.`,
       );
     }
+    await resolveScopedActor(this.pool, actor, 'approve_policy');
 
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
 
-      const connRes = await client.query<ConnectorRow>(
-        `SELECT * FROM external_connectors WHERE id = $1 FOR UPDATE`,
-        [connectorId],
-      );
-      const connector = connRes.rows[0];
+      const { verifiedActor, ownerScope } = await resolveScopedActor(client, actor, 'approve_policy');
+      const connector = await queryScopedConnector(client, connectorId, ownerScope, true);
       if (!connector) {
         throw new ExternalConnectorRepoError(404, 'CONNECTOR_NOT_FOUND', 'External connector not found.');
       }
 
-      const verifiedActor = await resolveVerifiedActor(client, actor, true);
       assertConnectorPermission(verifiedActor, rowToOwnership(connector), 'approve_policy');
 
       if (
@@ -1577,9 +1725,10 @@ export class ExternalConnectorRepo {
     newSecretOrEncrypted: Record<string, unknown> | string,
     newTokenExpiresAt?: Date | null,
   ): Promise<{ committed: boolean }> {
+    const tokenExpiresAt = validateOptionalDate(newTokenExpiresAt, 'newTokenExpiresAt');
     let encryptedSecret: string;
     if (typeof newSecretOrEncrypted === 'string') {
-      encryptedSecret = newSecretOrEncrypted;
+      encryptedSecret = assertEncryptedCredentialsFormat(newSecretOrEncrypted);
     } else {
       if (!this.encryptionKey) {
         throw new ExternalConnectorRepoError(
@@ -1602,7 +1751,7 @@ export class ExternalConnectorRepo {
         boundAuthConfigHash: snapshot.boundAuthConfigHash,
         authConfigVersion: snapshot.authConfigVersion,
         encryptedSecret,
-        tokenExpiresAt: newTokenExpiresAt ?? null,
+        tokenExpiresAt,
       });
       await client.query('COMMIT');
       return result;
@@ -1615,27 +1764,22 @@ export class ExternalConnectorRepo {
   }
 
   async listConnectorsForActor(actor: ConnectorActor): Promise<ExternalConnectorDto[]> {
-    const verified = await resolveVerifiedActor(this.pool, actor);
-    if (verified.workspaceMode === 'personal') {
+    const { verifiedActor, ownerScope } = await resolveScopedActor(this.pool, actor, 'use_in_chat');
+    if (ownerScope.ownerType === 'personal') {
       const res = await this.pool.query<ConnectorRow>(
         `SELECT * FROM external_connectors
          WHERE owner_type = 'personal' AND owner_user_id = $1
          ORDER BY created_at ASC, id ASC`,
-        [verified.userId],
+        [verifiedActor.userId],
       );
       return res.rows.map(toConnectorDto);
     }
 
-    assertConnectorPermission(
-      verified,
-      { ownerType: 'organization', workspaceId: verified.workspaceId, ownerUserId: null },
-      'use_in_chat',
-    );
     const res = await this.pool.query<ConnectorRow>(
       `SELECT * FROM external_connectors
        WHERE owner_type = 'organization' AND workspace_id = $1
        ORDER BY created_at ASC, id ASC`,
-      [verified.workspaceId],
+      [ownerScope.workspaceId],
     );
     return res.rows.map(toConnectorDto);
   }
@@ -1647,21 +1791,10 @@ export class ExternalConnectorRepo {
     if (!UUID_REGEX.test(connectorId)) {
       throw new ExternalConnectorRepoError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
     }
-    const verified = await resolveVerifiedActor(this.pool, actor);
-    if (verified.workspaceMode === 'organization') {
-      assertConnectorPermission(
-        verified,
-        { ownerType: 'organization', workspaceId: verified.workspaceId, ownerUserId: null },
-        'use_in_chat',
-      );
-    }
-    const res = await this.pool.query<ConnectorRow>(
-      `SELECT * FROM external_connectors WHERE id = $1`,
-      [connectorId],
-    );
-    const row = res.rows[0];
+    const { verifiedActor, ownerScope } = await resolveScopedActor(this.pool, actor, 'use_in_chat');
+    const row = await queryScopedConnector(this.pool, connectorId, ownerScope, false);
     if (!row) return null;
-    assertConnectorPermission(verified, rowToOwnership(row), 'use_in_chat');
+    assertConnectorPermission(verifiedActor, rowToOwnership(row), 'use_in_chat');
     return toConnectorDto(row);
   }
 
@@ -1672,23 +1805,12 @@ export class ExternalConnectorRepo {
     if (!UUID_REGEX.test(connectorId)) {
       throw new ExternalConnectorRepoError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
     }
-    const verified = await resolveVerifiedActor(this.pool, actor);
-    if (verified.workspaceMode === 'organization') {
-      assertConnectorPermission(
-        verified,
-        { ownerType: 'organization', workspaceId: verified.workspaceId, ownerUserId: null },
-        'use_in_chat',
-      );
-    }
-    const connRes = await this.pool.query<ConnectorRow>(
-      `SELECT * FROM external_connectors WHERE id = $1`,
-      [connectorId],
-    );
-    const conn = connRes.rows[0];
+    const { verifiedActor, ownerScope } = await resolveScopedActor(this.pool, actor, 'use_in_chat');
+    const conn = await queryScopedConnector(this.pool, connectorId, ownerScope, false);
     if (!conn) {
       throw new ExternalConnectorRepoError(404, 'CONNECTOR_NOT_FOUND', 'External connector not found.');
     }
-    assertConnectorPermission(verified, rowToOwnership(conn), 'use_in_chat');
+    assertConnectorPermission(verifiedActor, rowToOwnership(conn), 'use_in_chat');
 
     const toolsRes = await this.pool.query<ToolRow>(
       `SELECT * FROM external_connector_tools
@@ -1703,24 +1825,13 @@ export class ExternalConnectorRepo {
     actor: ConnectorActor,
     connectorId?: string,
   ): Promise<ExternalConnectorAuditLogDto[]> {
-    const verified = await resolveVerifiedActor(this.pool, actor);
-    if (verified.workspaceMode === 'organization') {
-      assertConnectorPermission(
-        verified,
-        { ownerType: 'organization', workspaceId: verified.workspaceId, ownerUserId: null },
-        'crud',
-      );
-    }
+    const { verifiedActor, ownerScope } = await resolveScopedActor(this.pool, actor, 'crud');
 
     if (connectorId !== undefined) {
       if (!UUID_REGEX.test(connectorId)) {
         throw new ExternalConnectorRepoError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
       }
-      const connRes = await this.pool.query<ConnectorRow>(
-        `SELECT * FROM external_connectors WHERE id = $1`,
-        [connectorId],
-      );
-      const conn = connRes.rows[0];
+      const conn = await queryScopedConnector(this.pool, connectorId, ownerScope, false);
       if (!conn) {
         throw new ExternalConnectorRepoError(
           404,
@@ -1728,7 +1839,7 @@ export class ExternalConnectorRepo {
           'External connector not found.',
         );
       }
-      assertConnectorPermission(verified, rowToOwnership(conn), 'crud');
+      assertConnectorPermission(verifiedActor, rowToOwnership(conn), 'crud');
 
       const logsRes = await this.pool.query<{
         id: string;
@@ -1754,7 +1865,7 @@ export class ExternalConnectorRepo {
       }));
     }
 
-    if (verified.workspaceMode === 'personal') {
+    if (ownerScope.ownerType === 'personal') {
       const logsRes = await this.pool.query<{
         id: string;
         connector_id: string | null;
@@ -1769,7 +1880,7 @@ export class ExternalConnectorRepo {
          WHERE (c.owner_type = 'personal' AND c.owner_user_id = $1)
             OR (l.connector_id IS NULL AND l.details->>'ownerType' = 'personal' AND l.details->>'ownerUserId' = $1::text)
          ORDER BY l.created_at DESC, l.id DESC`,
-        [verified.userId],
+        [verifiedActor.userId],
       );
       return logsRes.rows.map((r) => ({
         id: r.id,
@@ -1781,11 +1892,6 @@ export class ExternalConnectorRepo {
       }));
     }
 
-    assertConnectorPermission(
-      verified,
-      { ownerType: 'organization', workspaceId: verified.workspaceId, ownerUserId: null },
-      'crud',
-    );
     const logsRes = await this.pool.query<{
       id: string;
       connector_id: string | null;
@@ -1800,7 +1906,7 @@ export class ExternalConnectorRepo {
        WHERE (c.owner_type = 'organization' AND c.workspace_id = $1)
           OR (l.connector_id IS NULL AND l.details->>'ownerType' = 'organization' AND l.details->>'workspaceId' = $1::text)
        ORDER BY l.created_at DESC, l.id DESC`,
-      [verified.workspaceId],
+      [ownerScope.workspaceId],
     );
     return logsRes.rows.map((r) => ({
       id: r.id,

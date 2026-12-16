@@ -122,11 +122,19 @@ interface CredentialRow {
 }
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CANONICAL_BASE64_RE =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$/;
 const ALL_CREDENTIAL_KINDS: readonly CredentialKind[] = [
   'client_secret',
   'shared_secret',
   'member_grant',
 ];
+
+export interface ScopedOwnerTarget {
+  ownerType: 'personal' | 'organization';
+  workspaceId: string | null;
+  ownerUserId: string | null;
+}
 
 function connectorRowToOwnership(row: ConnectorRow): ConnectorOwnershipRecord {
   return {
@@ -175,40 +183,160 @@ function createBindingMismatchError(reason: string): StepError {
   });
 }
 
-async function resolveActorMembershipInTx(
-  client: PoolClient,
+async function resolveActorMembership(
+  queryable: Pick<PoolClient, 'query'>,
   actor: ConnectorActor,
-): Promise<ConnectorActor> {
-  if (actor.workspaceMode !== 'organization' || !actor.workspaceId || !actor.userId) {
-    return actor;
+  action: ConnectorAction,
+  targetUserId?: string,
+): Promise<{ verifiedActor: ConnectorActor; ownerScope: ScopedOwnerTarget }> {
+  if (!actor || !actor.userId) {
+    throw new ConnectorPolicyError(401, 'AUTH_REQUIRED', 'Authentication required.');
   }
-  if (!UUID_REGEX.test(actor.workspaceId) || !UUID_REGEX.test(actor.userId)) {
-    return { ...actor, orgRole: null, membershipStatus: null };
+  if (
+    actor.workspaceMode === 'legacy' ||
+    (actor.workspaceMode !== 'personal' && actor.workspaceMode !== 'organization')
+  ) {
+    throw new ConnectorPolicyError(
+      400,
+      'WORKSPACE_HEADER_REQUIRED',
+      'X-Workspace-Id header is required (personal or organization UUID).',
+    );
   }
-  const memberRes = await client.query<{
+  if (!UUID_REGEX.test(actor.userId)) {
+    throw new ConnectorPolicyError(403, 'WORKSPACE_ACCESS_DENIED', 'Invalid userId.');
+  }
+
+  if (actor.workspaceMode === 'personal') {
+    const ownerScope: ScopedOwnerTarget = {
+      ownerType: 'personal',
+      workspaceId: null,
+      ownerUserId: actor.userId,
+    };
+    const verifiedActor: ConnectorActor = {
+      ...actor,
+      workspaceId: null,
+      orgRole: null,
+      membershipStatus: null,
+    };
+    assertConnectorPermission(verifiedActor, ownerScope, action, targetUserId);
+    return { verifiedActor, ownerScope };
+  }
+
+  if (!actor.workspaceId || !UUID_REGEX.test(actor.workspaceId)) {
+    throw new ConnectorPolicyError(
+      403,
+      'WORKSPACE_ACCESS_DENIED',
+      'Valid organization workspaceId is required.',
+    );
+  }
+
+  const memberRes = await queryable.query<{
     role: 'admin' | 'member';
     status: 'active' | 'pending' | 'disabled';
   }>(
     `SELECT role, status
      FROM workspace_members
-     WHERE workspace_id = $1 AND user_id = $2
-     FOR SHARE`,
+     WHERE workspace_id = $1 AND user_id = $2`,
     [actor.workspaceId, actor.userId],
   );
   const row = memberRes.rows[0];
-  return {
+  const verifiedActor: ConnectorActor = {
     ...actor,
     orgRole: row?.role ?? null,
     membershipStatus: row?.status ?? null,
   };
+  const ownerScope: ScopedOwnerTarget = {
+    ownerType: 'organization',
+    workspaceId: actor.workspaceId,
+    ownerUserId: null,
+  };
+  assertConnectorPermission(verifiedActor, ownerScope, action, targetUserId);
+  return { verifiedActor, ownerScope };
 }
 
-function validateOptionalDate(value: unknown, fieldName: string): Date | null {
+async function queryScopedConnector(
+  queryable: Pick<PoolClient, 'query'>,
+  connectorId: string,
+  ownerScope: ScopedOwnerTarget,
+  forUpdate: boolean,
+): Promise<ConnectorRow | undefined> {
+  const lock = forUpdate ? ' FOR UPDATE' : '';
+  const res =
+    ownerScope.ownerType === 'personal'
+      ? await queryable.query<ConnectorRow>(
+          `SELECT * FROM external_connectors
+           WHERE id = $1 AND owner_type = 'personal' AND owner_user_id = $2${lock}`,
+          [connectorId, ownerScope.ownerUserId],
+        )
+      : await queryable.query<ConnectorRow>(
+          `SELECT * FROM external_connectors
+           WHERE id = $1 AND owner_type = 'organization' AND workspace_id = $2${lock}`,
+          [connectorId, ownerScope.workspaceId],
+        );
+  return res.rows[0];
+}
+
+export function validateOptionalDate(value: unknown, fieldName: string): Date | null {
   if (value === undefined || value === null) return null;
   if (!(value instanceof Date) || Number.isNaN(value.getTime())) {
     throw new ConnectorCredentialError(400, 'INVALID_TOKEN_EXPIRY', `${fieldName} must be a valid Date.`);
   }
   return value;
+}
+
+export function assertEncryptedCredentialsFormat(encrypted: string): string {
+  if (typeof encrypted !== 'string' || encrypted.length === 0) {
+    throw new ConnectorCredentialError(
+      400,
+      'INVALID_ENCRYPTED_SECRET',
+      'Encrypted credential payload must be a non-empty v1 ciphertext string.',
+    );
+  }
+  const parts = encrypted.split(':');
+  if (parts.length !== 4 || parts[0] !== 'v1') {
+    throw new ConnectorCredentialError(
+      400,
+      'INVALID_ENCRYPTED_SECRET',
+      'Encrypted credential payload must use v1:iv:tag:ciphertext format.',
+    );
+  }
+  const [, ivB64, tagB64, dataB64] = parts;
+  if (!ivB64 || !tagB64 || !dataB64) {
+    throw new ConnectorCredentialError(
+      400,
+      'INVALID_ENCRYPTED_SECRET',
+      'Encrypted credential payload has empty segment.',
+    );
+  }
+  if (
+    !CANONICAL_BASE64_RE.test(ivB64) ||
+    !CANONICAL_BASE64_RE.test(tagB64) ||
+    !CANONICAL_BASE64_RE.test(dataB64)
+  ) {
+    throw new ConnectorCredentialError(
+      400,
+      'INVALID_ENCRYPTED_SECRET',
+      'Encrypted credential payload contains invalid base64.',
+    );
+  }
+  const iv = Buffer.from(ivB64, 'base64');
+  const tag = Buffer.from(tagB64, 'base64');
+  const data = Buffer.from(dataB64, 'base64');
+  if (
+    iv.toString('base64') !== ivB64 ||
+    tag.toString('base64') !== tagB64 ||
+    data.toString('base64') !== dataB64 ||
+    iv.length !== 12 ||
+    tag.length !== 16 ||
+    data.length === 0
+  ) {
+    throw new ConnectorCredentialError(
+      400,
+      'INVALID_ENCRYPTED_SECRET',
+      'Encrypted credential payload failed AES-256-GCM envelope validation.',
+    );
+  }
+  return encrypted;
 }
 
 function validateSecretPayload(payload: unknown): Record<string, unknown> {
@@ -424,6 +552,21 @@ export class ExternalCredentialVault {
     if (!UUID_REGEX.test(input.connectorId)) {
       throw new ConnectorCredentialError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
     }
+    const action: ConnectorAction =
+      input.credentialKind === 'shared_secret'
+        ? 'manage_shared_secret'
+        : input.credentialKind === 'client_secret'
+          ? 'manage_client_secret'
+          : 'manage_member_grant';
+
+    // Validate actor, non-legacy workspace, UUIDs, and active membership BEFORE opening TX or locking connector
+    await resolveActorMembership(
+      this.pool,
+      actor,
+      action,
+      input.credentialKind === 'member_grant' ? actor.userId : undefined,
+    );
+
     const tokenExpiresAt = validateOptionalDate(input.tokenExpiresAt, 'tokenExpiresAt');
     const payload = validateSecretPayload(input.secretPayload);
     const encrypted = encryptCredentials(payload, this.encryptionKey);
@@ -432,22 +575,17 @@ export class ExternalCredentialVault {
     try {
       await client.query('BEGIN');
 
-      const connRes = await client.query<ConnectorRow>(
-        `SELECT * FROM external_connectors WHERE id = $1 FOR UPDATE`,
-        [input.connectorId],
+      const { verifiedActor, ownerScope } = await resolveActorMembership(
+        client,
+        actor,
+        action,
+        input.credentialKind === 'member_grant' ? actor.userId : undefined,
       );
-      const conn = connRes.rows[0];
+
+      const conn = await queryScopedConnector(client, input.connectorId, ownerScope, true);
       if (!conn) {
         throw new ConnectorCredentialError(404, 'CONNECTOR_NOT_FOUND', 'External connector not found.');
       }
-
-      const verifiedActor = await resolveActorMembershipInTx(client, actor);
-      const action: ConnectorAction =
-        input.credentialKind === 'shared_secret'
-          ? 'manage_shared_secret'
-          : input.credentialKind === 'client_secret'
-            ? 'manage_client_secret'
-            : 'manage_member_grant';
 
       assertConnectorPermission(
         verifiedActor,
@@ -631,22 +769,32 @@ export class ExternalCredentialVault {
       throw new ConnectorCredentialError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
     }
 
+    const preAction: ConnectorAction =
+      options?.credentialKind === 'client_secret'
+        ? 'manage_client_secret'
+        : options?.credentialKind === 'shared_secret'
+          ? 'manage_shared_secret'
+          : 'use_in_chat';
+    await resolveActorMembership(this.pool, actor, preAction);
+
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
 
-      const connRes = await client.query<ConnectorRow>(
-        `SELECT * FROM external_connectors WHERE id = $1 FOR UPDATE`,
-        [connectorId],
-      );
-      const conn = connRes.rows[0];
+      const { verifiedActor, ownerScope } = await resolveActorMembership(client, actor, preAction);
+      const conn = await queryScopedConnector(client, connectorId, ownerScope, true);
       if (!conn) {
         throw new ConnectorCredentialError(404, 'CONNECTOR_NOT_FOUND', 'External connector not found.');
       }
 
-      const verifiedActor = await resolveActorMembershipInTx(client, actor);
-
       if (conn.auth_ownership === 'per_member' && options?.credentialKind !== 'client_secret') {
+        if (options?.credentialKind === 'shared_secret') {
+          throw new ConnectorCredentialError(
+            400,
+            'CREDENTIAL_KIND_MISMATCH',
+            'shared_secret is not valid when auth_ownership is per_member.',
+          );
+        }
         if (options?.userId !== undefined && options.userId !== verifiedActor.userId) {
           throw new ConnectorPolicyError(
             403,
@@ -667,6 +815,14 @@ export class ExternalCredentialVault {
         });
         await client.query('COMMIT');
         return count;
+      }
+
+      if (conn.auth_ownership === 'shared' && options?.credentialKind === 'member_grant') {
+        throw new ConnectorCredentialError(
+          400,
+          'CREDENTIAL_KIND_MISMATCH',
+          'member_grant is not valid when auth_ownership is shared.',
+        );
       }
 
       const action: ConnectorAction =
@@ -709,6 +865,11 @@ export class ExternalCredentialVault {
       throw new ConnectorCredentialError(400, 'INVALID_LEASE_TTL', 'leaseTtlMs must be 1..120000.');
     }
 
+    let preVerified: { verifiedActor: ConnectorActor; ownerScope: ScopedOwnerTarget } | null = null;
+    if (actor) {
+      preVerified = await resolveActorMembership(this.pool, actor, 'use_in_chat');
+    }
+
     let encryptedSecret: string;
     let snapshotMeta: Omit<RefreshLeaseSnapshot, 'decryptedSecret'>;
 
@@ -716,11 +877,18 @@ export class ExternalCredentialVault {
     try {
       await client.query('BEGIN');
 
-      const connRes = await client.query<ConnectorRow>(
-        `SELECT * FROM external_connectors WHERE id = $1 FOR UPDATE`,
-        [connectorId],
-      );
-      const conn = connRes.rows[0];
+      let conn: ConnectorRow | undefined;
+      if (actor) {
+        const verified = await resolveActorMembership(client, actor, 'use_in_chat');
+        preVerified = verified;
+        conn = await queryScopedConnector(client, connectorId, verified.ownerScope, true);
+      } else {
+        const connRes = await client.query<ConnectorRow>(
+          `SELECT * FROM external_connectors WHERE id = $1 FOR UPDATE`,
+          [connectorId],
+        );
+        conn = connRes.rows[0];
+      }
       if (!conn || conn.status !== 'active') {
         throw createBindingMismatchError('connector_missing_or_inactive');
       }
@@ -738,8 +906,8 @@ export class ExternalCredentialVault {
         throw createBindingMismatchError('credential_missing_or_inactive');
       }
 
-      if (actor) {
-        const verifiedActor = await resolveActorMembershipInTx(client, actor);
+      if (preVerified) {
+        const verifiedActor = preVerified.verifiedActor;
         const action: ConnectorAction =
           cred.credential_kind === 'member_grant'
             ? 'manage_member_grant'
@@ -964,7 +1132,7 @@ export class ExternalCredentialVault {
     expectedBinding?: CredentialBinding,
     options?: { credentialKindOverride?: 'client_secret' },
   ): Promise<ActiveDispatchSecret> {
-    if (!actor || !actor.userId || actor.workspaceMode === 'legacy') {
+    if (!actor || !actor.userId || !UUID_REGEX.test(actor.userId) || actor.workspaceMode === 'legacy') {
       throw createBindingMismatchError('invalid_actor_or_legacy_workspace');
     }
     if (!UUID_REGEX.test(connectorId)) {
@@ -975,12 +1143,15 @@ export class ExternalCredentialVault {
     let conn: ConnectorRow | undefined;
     let cred: CredentialRow | undefined;
     try {
-      const verifiedActor = await resolveActorMembershipInTx(client, actor);
-      const connRes = await client.query<ConnectorRow>(
-        `SELECT * FROM external_connectors WHERE id = $1`,
-        [connectorId],
-      );
-      conn = connRes.rows[0];
+      let verifiedActor: ConnectorActor;
+      let ownerScope: ScopedOwnerTarget;
+      try {
+        ({ verifiedActor, ownerScope } = await resolveActorMembership(client, actor, 'use_in_chat'));
+      } catch {
+        throw createBindingMismatchError('actor_permission_denied');
+      }
+
+      conn = await queryScopedConnector(client, connectorId, ownerScope, false);
       if (!conn || conn.status !== 'active') {
         throw createBindingMismatchError('connector_missing_or_inactive');
       }

@@ -81,6 +81,20 @@ const TOOL_KEY_REGEX = /^[a-z][a-z0-9_]{1,63}$/;
 const FORBIDDEN_READ_DOWNGRADE_METHODS = new Set(['PUT', 'PATCH', 'DELETE']);
 const VALID_RISK_LEVELS = new Set<ConnectorRiskLevel>(['low', 'medium', 'high']);
 const VALID_SIDE_EFFECTS = new Set<ConnectorSideEffect>(['read', 'write']);
+const MAX_ALLOWLIST_REGEX_LENGTH = 256;
+
+function validateParamKeyPath(paramKey: string): string[] | null {
+  if (typeof paramKey !== 'string' || paramKey.length === 0 || isUnsafeObjectKey(paramKey)) {
+    return null;
+  }
+  const segments = paramKey.split('.');
+  for (const segment of segments) {
+    if (!segment || isUnsafeObjectKey(segment)) {
+      return null;
+    }
+  }
+  return segments;
+}
 
 function isPrimitiveAllowlistValue(value: unknown): value is PrimitiveAllowlistValue {
   return (
@@ -399,6 +413,13 @@ function normalizeAndValidateParamRule(
 
   const patterns: RegExp[] = [];
   for (const pat of rawPatterns) {
+    if (pat.length > MAX_ALLOWLIST_REGEX_LENGTH) {
+      throw new ConnectorPolicyError(
+        400,
+        'INVALID_PARAM_ALLOWLISTS',
+        `Param allowlist '${paramKey}' regex exceeds maximum length (${MAX_ALLOWLIST_REGEX_LENGTH}).`,
+      );
+    }
     try {
       patterns.push(new RegExp(pat));
     } catch {
@@ -442,7 +463,7 @@ export function validateParamAllowlistsDefinition(paramAllowlists: unknown): Par
 
   const cleaned: ParamAllowlists = {};
   for (const key of Object.getOwnPropertyNames(paramAllowlists)) {
-    if (!key || isUnsafeObjectKey(key)) {
+    if (!validateParamKeyPath(key)) {
       throw new ConnectorPolicyError(
         400,
         'INVALID_PARAM_ALLOWLISTS',
@@ -518,7 +539,7 @@ export function validatePolicyApprovalTransition(input: {
       }
       effectiveAllowPostRead = method === 'POST' && input.allowPostRead === true;
     } else {
-      effectiveAllowPostRead = method === 'POST' && input.allowPostRead === true;
+      effectiveAllowPostRead = false;
     }
   }
 
@@ -533,21 +554,41 @@ export function validatePolicyApprovalTransition(input: {
 
 export { validatePolicyApprovalTransition as validatePolicyTransition };
 
-function readArgPath(args: Record<string, unknown>, paramPath: string): unknown {
-  if (Object.hasOwn(args, paramPath)) {
-    return args[paramPath];
-  }
-  if (!paramPath.includes('.')) {
-    return undefined;
-  }
+function readNestedArgPath(
+  args: Record<string, unknown>,
+  segments: readonly string[],
+): { found: boolean; value: unknown } {
   let current: unknown = args;
-  for (const segment of paramPath.split('.')) {
+  for (const segment of segments) {
     if (!segment || isUnsafeObjectKey(segment) || !isPlainObject(current) || !Object.hasOwn(current, segment)) {
-      return undefined;
+      return { found: false, value: undefined };
     }
     current = current[segment];
   }
-  return current;
+  return { found: true, value: current };
+}
+
+function assertValueMatchesAllowlistRule(
+  paramKey: string,
+  value: unknown,
+  rule: NormalizedParamRule,
+): void {
+  if (value === undefined || !isPrimitiveAllowlistValue(value)) {
+    throw createAllowlistDeniedError(
+      paramKey,
+      value === undefined ? 'missing_required_allowlisted_param' : 'non_primitive_value',
+    );
+  }
+
+  const matchesValue = rule.values.some((allowed) => Object.is(value, allowed));
+  const matchesPrefix =
+    typeof value === 'string' && rule.prefixes.some((prefix) => value.startsWith(prefix));
+  const matchesPattern =
+    typeof value === 'string' && rule.patterns.some((regex) => regex.test(value));
+
+  if (!matchesValue && !matchesPrefix && !matchesPattern) {
+    throw createAllowlistDeniedError(paramKey, 'value_not_allowlisted');
+  }
 }
 
 function createAllowlistDeniedError(paramName: string, reason: string): StepError {
@@ -567,7 +608,7 @@ function createAllowlistDeniedError(paramName: string, reason: string): StepErro
 
 /**
  * Post-resolve parameter allowlist guard (§5.4).
- * Fails closed on missing, disallowed, or malformed argument/allowlist entries without sending HTTP.
+ * Fails closed on missing, disallowed, shadowed dotted-key, or malformed argument/allowlist entries without sending HTTP.
  */
 export function validateParamAllowlists(
   args: Record<string, unknown>,
@@ -588,7 +629,8 @@ export function validateParamAllowlists(
   }
 
   for (const paramKey of entries) {
-    if (!paramKey || isUnsafeObjectKey(paramKey)) {
+    const segments = validateParamKeyPath(paramKey);
+    if (!segments) {
       throw createAllowlistDeniedError(paramKey || '*', 'unsafe_param_key');
     }
 
@@ -599,23 +641,24 @@ export function validateParamAllowlists(
       throw createAllowlistDeniedError(paramKey, 'invalid_allowlist_rule');
     }
 
-    const value = readArgPath(args, paramKey);
-    if (value === undefined || !isPrimitiveAllowlistValue(value)) {
-      throw createAllowlistDeniedError(
-        paramKey,
-        value === undefined ? 'missing_required_allowlisted_param' : 'non_primitive_value',
-      );
+    if (segments.length > 1) {
+      const hasLiteralDotted = Object.hasOwn(args, paramKey);
+      const nested = readNestedArgPath(args, segments);
+      if (hasLiteralDotted && nested.found) {
+        throw createAllowlistDeniedError(paramKey, 'conflicting_dotted_param_key');
+      }
+      if (!nested.found) {
+        throw createAllowlistDeniedError(paramKey, 'missing_required_allowlisted_param');
+      }
+      if (hasLiteralDotted) {
+        assertValueMatchesAllowlistRule(paramKey, args[paramKey], rule);
+      }
+      assertValueMatchesAllowlistRule(paramKey, nested.value, rule);
+      continue;
     }
 
-    const matchesValue = rule.values.some((allowed) => Object.is(value, allowed));
-    const matchesPrefix =
-      typeof value === 'string' && rule.prefixes.some((prefix) => value.startsWith(prefix));
-    const matchesPattern =
-      typeof value === 'string' && rule.patterns.some((regex) => regex.test(value));
-
-    if (!matchesValue && !matchesPrefix && !matchesPattern) {
-      throw createAllowlistDeniedError(paramKey, 'value_not_allowlisted');
-    }
+    const value = Object.hasOwn(args, paramKey) ? args[paramKey] : undefined;
+    assertValueMatchesAllowlistRule(paramKey, value, rule);
   }
 }
 
