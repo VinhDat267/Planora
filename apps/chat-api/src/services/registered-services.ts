@@ -179,6 +179,7 @@ export async function resolveSharedServiceCatalogEntry(
     workspaceMode?: 'legacy' | 'personal' | 'organization';
     workspaceId?: string | null;
     userId?: string;
+    includeExtended?: boolean;
   },
 ): Promise<CatalogEntryResolution | null> {
   if (!credentialRepo || encryptionKey === undefined) return null;
@@ -221,7 +222,9 @@ export async function resolveSharedServiceCatalogEntry(
       .update(JSON.stringify(canonicalScope))
       .digest('hex');
 
-    const tools = getToolsForService(definition.id);
+    const tools = getToolsForService(definition.id, {
+      includeExtended: Boolean(scope?.includeExtended),
+    });
     const resolvedTools = tools.length > 0 ? tools : ALL_TOOLS.filter((t) => t.service === definition.id);
     return {
       tools: resolvedTools,

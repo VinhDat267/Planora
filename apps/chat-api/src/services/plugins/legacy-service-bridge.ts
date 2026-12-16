@@ -236,6 +236,8 @@ async function resolveRegistryServiceEntry(
     return null;
   }
 
+  const includeExtended = ctx.phase === 'planning' || ctx.phase === 'execution';
+
   if (meta.authKind === 'hybrid_shared_and_personal_oauth') {
     if (deps.notionEnabled !== false && ctx.workspaceMode !== 'organization' && ctx.userId) {
       const personal = await resolveNotionPersonalCatalogEntry({
@@ -253,6 +255,7 @@ async function resolveRegistryServiceEntry(
       workspaceMode: ctx.workspaceMode,
       workspaceId: ctx.workspaceId,
       userId: ctx.userId,
+      includeExtended,
     });
   }
 
@@ -260,6 +263,7 @@ async function resolveRegistryServiceEntry(
     workspaceMode: ctx.workspaceMode,
     workspaceId: ctx.workspaceId,
     userId: ctx.userId,
+    includeExtended,
   });
 }
 

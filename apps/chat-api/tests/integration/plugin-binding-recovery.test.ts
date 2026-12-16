@@ -1800,5 +1800,28 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     expect(rotatedRes.status).toBe(409);
     expect(dispatches).toEqual([]);
     expect((await planRepo.getPlan(second.planId))?.status).toBe('pending');
+
+    // 3. In-place token rotation & scope drift on same credential id ('cred-slack-A') -> 409 & 0 dispatches
+    activeSlackCred = {
+      id: 'cred-slack-A',
+      service: 'slack',
+      config: encryptCredentials({ botToken: 'xoxb-secret-A-rotated-inplace', allowedScope: { channels: ['C1'] } }, encKey),
+      status: 'active',
+    };
+    const authDriftedRes = await execService.approveAndStart(second.planId, ownerId, { planHash: second.planHash });
+    expect(authDriftedRes.success).toBe(false);
+    expect(authDriftedRes.status).toBe(409);
+
+    activeSlackCred = {
+      id: 'cred-slack-A',
+      service: 'slack',
+      config: encryptCredentials({ botToken: 'xoxb-secret-A', allowedScope: { channels: ['C2'] } }, encKey),
+      status: 'active',
+    };
+    const scopeDriftedRes = await execService.approveAndStart(second.planId, ownerId, { planHash: second.planHash });
+    expect(scopeDriftedRes.success).toBe(false);
+    expect(scopeDriftedRes.status).toBe(409);
+    expect(dispatches).toEqual([]);
+    expect((await planRepo.getPlan(second.planId))?.status).toBe('pending');
   });
 });

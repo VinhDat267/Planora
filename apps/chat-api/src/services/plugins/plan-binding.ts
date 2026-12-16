@@ -992,6 +992,14 @@ export async function bindPlanWithScopedRegistry(
         `TOOL_OWNERSHIP_CONFLICT: Tool '${toolName}' is declared by multiple plugins (${claimants.join(', ')})`,
       );
     }
+    for (const err of nonLegacy.errorsByPlugin.values()) {
+      if (
+        err instanceof ToolOwnershipConflictError &&
+        (err.toolName === toolName || err.conflictingTools.has(toolName))
+      ) {
+        throw new PlanBindingError('TOOL_OWNERSHIP_CONFLICT', err.message);
+      }
+    }
     if (nonLegacy.runtime.pluginKindByTool.has(toolName)) {
       continue;
     }
@@ -1012,14 +1020,6 @@ export async function bindPlanWithScopedRegistry(
         'PLUGIN_RESOLVE_FAILED',
         `Plugin for '${toolName}' failed to resolve`,
       );
-    }
-    for (const err of nonLegacy.errorsByPlugin.values()) {
-      if (
-        err instanceof ToolOwnershipConflictError &&
-        (err.toolName === toolName || err.conflictingTools.has(toolName))
-      ) {
-        throw new PlanBindingError('TOOL_OWNERSHIP_CONFLICT', err.message);
-      }
     }
     if (isKnownLegacyTool(toolName)) {
       continue;
