@@ -54,6 +54,7 @@ export interface RefreshLeaseSnapshot {
   boundEndpointOrigin: string;
   leaseExpiresAt: Date;
   decryptedSecret: Record<string, unknown>;
+  actorUserId?: string;
 }
 
 export interface ActiveDispatchSecret {
@@ -211,6 +212,7 @@ async function resolveActorMembership(
   actor: ConnectorActor,
   action: ConnectorAction,
   targetUserId?: string,
+  options?: { lockMembership?: boolean },
 ): Promise<{ verifiedActor: ConnectorActor; ownerScope: ScopedOwnerTarget }> {
   if (!actor || !actor.userId) {
     throw new ConnectorPolicyError(401, 'AUTH_REQUIRED', 'Authentication required.');
@@ -229,7 +231,16 @@ async function resolveActorMembership(
     throw new ConnectorPolicyError(403, 'WORKSPACE_ACCESS_DENIED', 'Invalid userId.');
   }
 
+  const shareLock = options?.lockMembership ? ' FOR SHARE' : '';
+
   if (actor.workspaceMode === 'personal') {
+    const userRes = await queryable.query<{ status: string }>(
+      `SELECT status FROM users WHERE id = $1${shareLock}`,
+      [actor.userId],
+    );
+    if (userRes.rows[0]?.status !== 'active') {
+      throw new ConnectorPolicyError(403, 'ACCOUNT_INACTIVE', 'User account is not active.');
+    }
     const ownerScope: ScopedOwnerTarget = {
       ownerType: 'personal',
       workspaceId: null,
@@ -253,15 +264,23 @@ async function resolveActorMembership(
     );
   }
 
+  // Lock workspace_members BEFORE users to match AdminUserRepo.mutateForWorkspace lock order.
   const memberRes = await queryable.query<{
     role: 'admin' | 'member';
     status: 'active' | 'pending' | 'disabled';
   }>(
     `SELECT role, status
      FROM workspace_members
-     WHERE workspace_id = $1 AND user_id = $2`,
+     WHERE workspace_id = $1 AND user_id = $2${shareLock}`,
     [actor.workspaceId, actor.userId],
   );
+  const userRes = await queryable.query<{ status: string }>(
+    `SELECT status FROM users WHERE id = $1${shareLock}`,
+    [actor.userId],
+  );
+  if (userRes.rows[0]?.status !== 'active') {
+    throw new ConnectorPolicyError(403, 'ACCOUNT_INACTIVE', 'User account is not active.');
+  }
   const row = memberRes.rows[0];
   const verifiedActor: ConnectorActor = {
     ...actor,
@@ -500,7 +519,11 @@ export async function invalidateGrants(
 
 /**
  * Executes the Spec r3 §4.2 R2-04 conditional refresh UPDATE inside an existing transaction,
- * enforcing the `external_connectors -> external_connector_credentials` lock order.
+ * enforcing `external_connectors (FOR UPDATE) -> external_connector_credentials (FOR UPDATE)
+ * -> workspace_members (FOR SHARE) -> users (FOR SHARE)`.
+ * Verifies live ownership/membership before writing; if authorization is no longer valid while
+ * this refresh attempt holds the active lease, refuses to write the refreshed secret and
+ * revokes/cleans the lease per revocation policy.
  */
 export async function executeConditionalRefreshUpdate(
   client: PoolClient,
@@ -513,16 +536,180 @@ export async function executeConditionalRefreshUpdate(
     authConfigVersion: number;
     encryptedSecret: string;
     tokenExpiresAt?: Date | null;
+    actorUserId?: string;
   },
 ): Promise<{ committed: boolean }> {
-  await client.query(
-    `SELECT id FROM external_connectors WHERE id = $1 FOR UPDATE`,
+  const connRes = await client.query<ConnectorRow>(
+    `SELECT * FROM external_connectors WHERE id = $1 FOR UPDATE`,
     [params.connectorId],
   );
-  await client.query(
-    `SELECT id FROM external_connector_credentials WHERE id = $1 FOR UPDATE`,
-    [params.credentialId],
+  const conn = connRes.rows[0];
+  if (!conn) {
+    return { committed: false };
+  }
+
+  const credRes = await client.query<CredentialRow>(
+    `SELECT * FROM external_connector_credentials
+     WHERE id = $1 AND connector_id = $2
+     FOR UPDATE`,
+    [params.credentialId, params.connectorId],
   );
+  const cred = credRes.rows[0];
+  if (
+    !cred ||
+    cred.status !== 'active' ||
+    cred.refresh_state !== 'refreshing' ||
+    cred.refresh_attempt_id !== params.refreshAttemptId ||
+    cred.identity_version !== params.identityVersion
+  ) {
+    return { committed: false };
+  }
+
+  let authorized = false;
+  let revokeOwnerGrant = false;
+
+  if (conn.owner_type === 'personal') {
+    revokeOwnerGrant = true;
+    const ownerMatches =
+      conn.owner_user_id !== null &&
+      (!params.actorUserId || params.actorUserId === conn.owner_user_id);
+    if (ownerMatches) {
+      const userRes = await client.query<{ status: string }>(
+        `SELECT status FROM users WHERE id = $1 FOR SHARE`,
+        [conn.owner_user_id],
+      );
+      authorized = userRes.rows[0]?.status === 'active';
+    }
+  } else if (cred.credential_kind === 'member_grant') {
+    revokeOwnerGrant = true;
+    const ownerMatches =
+      conn.auth_ownership === 'per_member' &&
+      conn.workspace_id !== null &&
+      cred.user_id !== null &&
+      (!params.actorUserId || params.actorUserId === cred.user_id);
+    if (ownerMatches) {
+      const memberRes = await client.query<{ status: string }>(
+        `SELECT status FROM workspace_members
+         WHERE workspace_id = $1 AND user_id = $2
+         FOR SHARE`,
+        [conn.workspace_id, cred.user_id],
+      );
+      const userRes = await client.query<{ status: string }>(
+        `SELECT status FROM users WHERE id = $1 FOR SHARE`,
+        [cred.user_id],
+      );
+      authorized =
+        memberRes.rows[0]?.status === 'active' &&
+        userRes.rows[0]?.status === 'active';
+    }
+  } else {
+    // Organization shared_secret or client_secret
+    const kindMatches =
+      cred.credential_kind === 'shared_secret'
+        ? conn.auth_ownership === 'shared'
+        : conn.auth_type === 'oauth2_pkce';
+    if (kindMatches && conn.workspace_id !== null) {
+      if (params.actorUserId) {
+        const memberRes = await client.query<{ role: string; status: string }>(
+          `SELECT role, status FROM workspace_members
+           WHERE workspace_id = $1 AND user_id = $2
+           FOR SHARE`,
+          [conn.workspace_id, params.actorUserId],
+        );
+        const userRes = await client.query<{ status: string }>(
+          `SELECT status FROM users WHERE id = $1 FOR SHARE`,
+          [params.actorUserId],
+        );
+        authorized =
+          memberRes.rows[0]?.status === 'active' &&
+          memberRes.rows[0]?.role === 'admin' &&
+          userRes.rows[0]?.status === 'active';
+      } else {
+        authorized = true;
+      }
+    }
+  }
+
+  if (!authorized) {
+    if (revokeOwnerGrant) {
+      await client.query(
+        `UPDATE external_connector_credentials
+         SET status = 'revoked',
+             identity_version = identity_version + 1,
+             encrypted_secret = NULL,
+             token_expires_at = NULL,
+             refresh_state = 'idle',
+             refresh_attempt_id = NULL,
+             refresh_lease_expires_at = NULL,
+             updated_at = now()
+         WHERE id = $1`,
+        [cred.id],
+      );
+      const actorId = params.actorUserId ?? cred.user_id ?? conn.owner_user_id ?? conn.created_by;
+      await client.query(
+        `INSERT INTO external_connector_audit_log (connector_id, actor_user_id, action, details)
+         VALUES ($1, $2, 'credentials_revoked', $3::jsonb)`,
+        [
+          conn.id,
+          actorId,
+          JSON.stringify(
+            buildConnectorAuditDetails(conn, {
+              reason: 'member_or_owner_inactive_during_refresh',
+              nextStatus: 'revoked',
+              credentialKind: cred.credential_kind,
+              identityVersion: cred.identity_version + 1,
+              ...(cred.user_id ? { targetUserId: cred.user_id } : {}),
+            }),
+          ),
+        ],
+      );
+    } else {
+      const rotatingRefreshTokens = conn.auth_config?.rotatingRefreshTokens !== false;
+      if (rotatingRefreshTokens) {
+        await client.query(
+          `UPDATE external_connector_credentials
+           SET status = 'reconnect_required',
+               identity_version = identity_version + 1,
+               encrypted_secret = NULL,
+               token_expires_at = NULL,
+               refresh_state = 'idle',
+               refresh_attempt_id = NULL,
+               refresh_lease_expires_at = NULL,
+               updated_at = now()
+           WHERE id = $1`,
+          [cred.id],
+        );
+        const actorId = params.actorUserId ?? conn.created_by;
+        await client.query(
+          `INSERT INTO external_connector_audit_log (connector_id, actor_user_id, action, details)
+           VALUES ($1, $2, 'credentials_invalidated_on_config_change', $3::jsonb)`,
+          [
+            conn.id,
+            actorId,
+            JSON.stringify(
+              buildConnectorAuditDetails(conn, {
+                reason: 'actor_unauthorized_during_refresh',
+                nextStatus: 'reconnect_required',
+                credentialKind: cred.credential_kind,
+                identityVersion: cred.identity_version + 1,
+              }),
+            ),
+          ],
+        );
+      } else {
+        await client.query(
+          `UPDATE external_connector_credentials
+           SET refresh_state = 'idle',
+               refresh_attempt_id = NULL,
+               refresh_lease_expires_at = NULL,
+               updated_at = now()
+           WHERE id = $1`,
+          [cred.id],
+        );
+      }
+    }
+    return { committed: false };
+  }
 
   const res = await client.query<{ id: string }>(
     `UPDATE external_connector_credentials AS c
@@ -588,7 +775,7 @@ export class ExternalCredentialVault {
           : 'manage_member_grant';
 
     // Validate actor, non-legacy workspace, UUIDs, and active membership BEFORE opening TX or locking connector
-    await resolveActorMembership(
+    const preScope = await resolveActorMembership(
       this.pool,
       actor,
       action,
@@ -603,14 +790,15 @@ export class ExternalCredentialVault {
     try {
       await client.query('BEGIN');
 
-      const { verifiedActor, ownerScope } = await resolveActorMembership(
+      // Lock connector FIRST, then lock & re-verify membership (FOR SHARE) to prevent demotion/disable TOCTOU.
+      const conn = await queryScopedConnector(client, input.connectorId, preScope.ownerScope, true);
+      const { verifiedActor } = await resolveActorMembership(
         client,
         actor,
         action,
         input.credentialKind === 'member_grant' ? actor.userId : undefined,
+        { lockMembership: true },
       );
-
-      const conn = await queryScopedConnector(client, input.connectorId, ownerScope, true);
       if (!conn) {
         throw new ConnectorCredentialError(404, 'CONNECTOR_NOT_FOUND', 'External connector not found.');
       }
@@ -805,14 +993,16 @@ export class ExternalCredentialVault {
         : options?.credentialKind === 'shared_secret'
           ? 'manage_shared_secret'
           : 'use_in_chat';
-    await resolveActorMembership(this.pool, actor, preAction);
+    const preScope = await resolveActorMembership(this.pool, actor, preAction);
 
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
 
-      const { verifiedActor, ownerScope } = await resolveActorMembership(client, actor, preAction);
-      const conn = await queryScopedConnector(client, connectorId, ownerScope, true);
+      const conn = await queryScopedConnector(client, connectorId, preScope.ownerScope, true);
+      const { verifiedActor } = await resolveActorMembership(client, actor, preAction, undefined, {
+        lockMembership: true,
+      });
       if (!conn) {
         throw new ConnectorCredentialError(404, 'CONNECTOR_NOT_FOUND', 'External connector not found.');
       }
@@ -908,10 +1098,8 @@ export class ExternalCredentialVault {
       await client.query('BEGIN');
 
       let conn: ConnectorRow | undefined;
-      if (actor) {
-        const verified = await resolveActorMembership(client, actor, 'use_in_chat');
-        preVerified = verified;
-        conn = await queryScopedConnector(client, connectorId, verified.ownerScope, true);
+      if (preVerified) {
+        conn = await queryScopedConnector(client, connectorId, preVerified.ownerScope, true);
       } else {
         const connRes = await client.query<ConnectorRow>(
           `SELECT * FROM external_connectors WHERE id = $1 FOR UPDATE`,
@@ -936,14 +1124,22 @@ export class ExternalCredentialVault {
         throw createBindingMismatchError('credential_missing_or_inactive');
       }
 
-      if (preVerified) {
-        const verifiedActor = preVerified.verifiedActor;
+      let actorUserIdForSnapshot: string | undefined;
+      if (actor) {
         const action: ConnectorAction =
           cred.credential_kind === 'member_grant'
             ? 'manage_member_grant'
             : cred.credential_kind === 'client_secret'
               ? 'manage_client_secret'
               : 'manage_shared_secret';
+        const verified = await resolveActorMembership(
+          client,
+          actor,
+          action,
+          cred.user_id ?? undefined,
+          { lockMembership: true },
+        );
+        const verifiedActor = verified.verifiedActor;
         assertConnectorPermission(
           verifiedActor,
           connectorRowToOwnership(conn),
@@ -952,6 +1148,32 @@ export class ExternalCredentialVault {
         );
         if (cred.credential_kind === 'member_grant' && cred.user_id !== verifiedActor.userId) {
           throw createBindingMismatchError('member_grant_owner_mismatch');
+        }
+        actorUserIdForSnapshot = verifiedActor.userId;
+      } else if (conn.owner_type === 'personal') {
+        const userRes = await client.query<{ status: string }>(
+          `SELECT status FROM users WHERE id = $1 FOR SHARE`,
+          [conn.owner_user_id],
+        );
+        if (userRes.rows[0]?.status !== 'active') {
+          throw createBindingMismatchError('owner_account_inactive');
+        }
+      } else if (cred.credential_kind === 'member_grant') {
+        if (!conn.workspace_id || !cred.user_id) {
+          throw createBindingMismatchError('member_grant_owner_mismatch');
+        }
+        const memberRes = await client.query<{ status: string }>(
+          `SELECT status FROM workspace_members
+           WHERE workspace_id = $1 AND user_id = $2
+           FOR SHARE`,
+          [conn.workspace_id, cred.user_id],
+        );
+        const userRes = await client.query<{ status: string }>(
+          `SELECT status FROM users WHERE id = $1 FOR SHARE`,
+          [cred.user_id],
+        );
+        if (memberRes.rows[0]?.status !== 'active' || userRes.rows[0]?.status !== 'active') {
+          throw createBindingMismatchError('member_inactive');
         }
       }
 
@@ -996,6 +1218,7 @@ export class ExternalCredentialVault {
         authConfigVersion: conn.auth_config_version,
         boundEndpointOrigin: cred.bound_endpoint_origin,
         leaseExpiresAt: updRes.rows[0]!.refresh_lease_expires_at,
+        ...(actorUserIdForSnapshot ? { actorUserId: actorUserIdForSnapshot } : {}),
       };
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
@@ -1035,6 +1258,7 @@ export class ExternalCredentialVault {
         authConfigVersion: snapshot.authConfigVersion,
         encryptedSecret: encrypted,
         tokenExpiresAt,
+        actorUserId: snapshot.actorUserId,
       });
       await client.query('COMMIT');
       return result;

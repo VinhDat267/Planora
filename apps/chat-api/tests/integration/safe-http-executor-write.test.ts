@@ -191,7 +191,7 @@ describe('P1-01 integration: SafeHttpClient -> StepRunner -> ExecutionController
     const runScenario = async (
       stepId: string,
       tool: 'ext.billing.refund' | 'ext.billing.lookup',
-      args: Record<string, unknown>,
+      args: PlanStep['args'],
       overrideUrl?: URL,
     ) => {
       const sideEffect = tool === 'ext.billing.refund' ? 'write' : 'read';

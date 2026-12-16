@@ -475,6 +475,7 @@ async function resolveScopedActor(
   queryable: Pick<PoolClient, 'query'>,
   actor: ConnectorActor,
   action: ConnectorAction,
+  options?: { lockMembership?: boolean },
 ): Promise<{ verifiedActor: ConnectorActor; ownerScope: ScopedOwnerTarget }> {
   if (!actor || !actor.userId) {
     throw new ExternalConnectorRepoError(401, 'AUTH_REQUIRED', 'Authentication required.');
@@ -493,7 +494,16 @@ async function resolveScopedActor(
     throw new ExternalConnectorRepoError(403, 'WORKSPACE_ACCESS_DENIED', 'Invalid userId.');
   }
 
+  const shareLock = options?.lockMembership ? ' FOR SHARE' : '';
+
   if (actor.workspaceMode === 'personal') {
+    const userRes = await queryable.query<{ status: string }>(
+      `SELECT status FROM users WHERE id = $1${shareLock}`,
+      [actor.userId],
+    );
+    if (userRes.rows[0]?.status !== 'active') {
+      throw new ExternalConnectorRepoError(403, 'ACCOUNT_INACTIVE', 'User account is not active.');
+    }
     const ownerScope: ScopedOwnerTarget = {
       ownerType: 'personal',
       workspaceId: null,
@@ -517,15 +527,23 @@ async function resolveScopedActor(
     );
   }
 
+  // Lock workspace_members BEFORE users to match AdminUserRepo.mutateForWorkspace lock order.
   const memberRes = await queryable.query<{
     role: 'admin' | 'member';
     status: 'active' | 'pending' | 'disabled';
   }>(
     `SELECT role, status
      FROM workspace_members
-     WHERE workspace_id = $1 AND user_id = $2`,
+     WHERE workspace_id = $1 AND user_id = $2${shareLock}`,
     [actor.workspaceId, actor.userId],
   );
+  const userRes = await queryable.query<{ status: string }>(
+    `SELECT status FROM users WHERE id = $1${shareLock}`,
+    [actor.userId],
+  );
+  if (userRes.rows[0]?.status !== 'active') {
+    throw new ExternalConnectorRepoError(403, 'ACCOUNT_INACTIVE', 'User account is not active.');
+  }
   const member = memberRes.rows[0];
   const verifiedActor: ConnectorActor = {
     ...actor,
@@ -582,6 +600,14 @@ export class ExternalConnectorRepo {
    */
   async forActor(ctx: PluginRuntimeContext): Promise<GenericConnectionBinding[]> {
     if (!ctx || !ctx.userId || !UUID_REGEX.test(ctx.userId) || ctx.workspaceMode === 'legacy') {
+      return [];
+    }
+
+    const userRes = await this.pool.query<{ status: string }>(
+      `SELECT status FROM users WHERE id = $1`,
+      [ctx.userId],
+    );
+    if (userRes.rows[0]?.status !== 'active') {
       return [];
     }
 
@@ -749,7 +775,7 @@ export class ExternalConnectorRepo {
     actor: ConnectorActor,
     input: CreateConnectorInput,
   ): Promise<ExternalConnectorDto> {
-    await resolveScopedActor(this.pool, actor, 'crud');
+    const preScope = await resolveScopedActor(this.pool, actor, 'crud');
 
     if (!VALID_DRIVER_TYPES.has(input.driverType)) {
       throw new ExternalConnectorRepoError(400, 'INVALID_DRIVER_TYPE', 'Invalid driverType.');
@@ -815,22 +841,25 @@ export class ExternalConnectorRepo {
     try {
       await client.query('BEGIN');
 
-      const { verifiedActor, ownerScope } = await resolveScopedActor(client, actor, 'crud');
-      const ownerType = ownerScope.ownerType;
-      const workspaceId = ownerScope.workspaceId;
-      const ownerUserId = ownerScope.ownerUserId;
-
-      assertConnectorPermission(
-        verifiedActor,
-        { ownerType, workspaceId, ownerUserId, authOwnership },
-        'crud',
-      );
+      const ownerType = preScope.ownerScope.ownerType;
+      const workspaceId = preScope.ownerScope.workspaceId;
+      const ownerUserId = preScope.ownerScope.ownerUserId;
 
       const ownerScopeKey =
         ownerType === 'personal' ? `personal:${ownerUserId}` : `organization:${workspaceId}`;
       await client.query(
         `SELECT pg_advisory_xact_lock(hashtext('ext_conn_quota:' || $1))`,
         [ownerScopeKey],
+      );
+
+      const { verifiedActor } = await resolveScopedActor(client, actor, 'crud', {
+        lockMembership: true,
+      });
+
+      assertConnectorPermission(
+        verifiedActor,
+        { ownerType, workspaceId, ownerUserId, authOwnership },
+        'crud',
       );
 
       const countRes =
@@ -939,7 +968,7 @@ export class ExternalConnectorRepo {
     if (!UUID_REGEX.test(connectorId)) {
       throw new ExternalConnectorRepoError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
     }
-    await resolveScopedActor(this.pool, actor, 'crud');
+    const preScope = await resolveScopedActor(this.pool, actor, 'crud');
     if (patch.authConfig !== undefined) {
       sanitizeAuthConfig(patch.authConfig);
     }
@@ -948,8 +977,10 @@ export class ExternalConnectorRepo {
     try {
       await client.query('BEGIN');
 
-      const { verifiedActor, ownerScope } = await resolveScopedActor(client, actor, 'crud');
-      const existing = await queryScopedConnector(client, connectorId, ownerScope, true);
+      const existing = await queryScopedConnector(client, connectorId, preScope.ownerScope, true);
+      const { verifiedActor } = await resolveScopedActor(client, actor, 'crud', {
+        lockMembership: true,
+      });
       if (!existing) {
         throw new ExternalConnectorRepoError(404, 'CONNECTOR_NOT_FOUND', 'External connector not found.');
       }
@@ -1093,15 +1124,16 @@ export class ExternalConnectorRepo {
       const updated = updRes.rows[0]!;
 
       if (configChanged) {
-        const invalidatedCount = await invalidateGrants(client, connectorId, undefined, {
-          nextStatus: 'reconnect_required',
-          actorUserId: verifiedActor.userId,
-          reason: endpointChanged ? 'endpoint_changed' : 'auth_config_changed',
-          skipAudit: true,
-        });
-
+        // Maintain canonical lock order: connectors -> workspace_members -> users -> tools -> credentials
         let reapprovalToolCount = 0;
         if (endpointChanged) {
+          await client.query(
+            `SELECT id FROM external_connector_tools
+             WHERE connector_id = $1
+             ORDER BY tool_key ASC
+             FOR UPDATE`,
+            [connectorId],
+          );
           const toolUpd = await client.query<{ id: string }>(
             `UPDATE external_connector_tools
              SET policy_status = 'needs_reapproval',
@@ -1123,6 +1155,13 @@ export class ExternalConnectorRepo {
             updated.policy_version = bumped.rows[0]!.policy_version;
           }
         }
+
+        const invalidatedCount = await invalidateGrants(client, connectorId, undefined, {
+          nextStatus: 'reconnect_required',
+          actorUserId: verifiedActor.userId,
+          reason: endpointChanged ? 'endpoint_changed' : 'auth_config_changed',
+          skipAudit: true,
+        });
 
         const prevUrl = existing.endpoint_url ?? existing.base_url;
         const nextUrl = nextEndpointUrl ?? nextBaseUrl;
@@ -1177,14 +1216,16 @@ export class ExternalConnectorRepo {
     if (!UUID_REGEX.test(connectorId)) {
       throw new ExternalConnectorRepoError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
     }
-    await resolveScopedActor(this.pool, actor, 'crud');
+    const preScope = await resolveScopedActor(this.pool, actor, 'crud');
 
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
 
-      const { verifiedActor, ownerScope } = await resolveScopedActor(client, actor, 'crud');
-      const existing = await queryScopedConnector(client, connectorId, ownerScope, true);
+      const existing = await queryScopedConnector(client, connectorId, preScope.ownerScope, true);
+      const { verifiedActor } = await resolveScopedActor(client, actor, 'crud', {
+        lockMembership: true,
+      });
       if (!existing) {
         throw new ExternalConnectorRepoError(404, 'CONNECTOR_NOT_FOUND', 'External connector not found.');
       }
@@ -1238,7 +1279,7 @@ export class ExternalConnectorRepo {
     if (!UUID_REGEX.test(connectorId)) {
       throw new ExternalConnectorRepoError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
     }
-    await resolveScopedActor(this.pool, actor, 'sync');
+    const preScope = await resolveScopedActor(this.pool, actor, 'sync');
 
     if (!Array.isArray(discoveredTools)) {
       throw new ExternalConnectorRepoError(
@@ -1278,8 +1319,10 @@ export class ExternalConnectorRepo {
     try {
       await client.query('BEGIN');
 
-      const { verifiedActor, ownerScope } = await resolveScopedActor(client, actor, 'sync');
-      const connector = await queryScopedConnector(client, connectorId, ownerScope, true);
+      const connector = await queryScopedConnector(client, connectorId, preScope.ownerScope, true);
+      const { verifiedActor } = await resolveScopedActor(client, actor, 'sync', {
+        lockMembership: true,
+      });
       if (!connector) {
         throw new ExternalConnectorRepoError(404, 'CONNECTOR_NOT_FOUND', 'External connector not found.');
       }
@@ -1496,14 +1539,16 @@ export class ExternalConnectorRepo {
       throw new ExternalConnectorRepoError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
     }
     validateToolKey(toolKey);
-    await resolveScopedActor(this.pool, actor, 'approve_policy');
+    const preScope = await resolveScopedActor(this.pool, actor, 'approve_policy');
 
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
 
-      const { verifiedActor, ownerScope } = await resolveScopedActor(client, actor, 'approve_policy');
-      const connector = await queryScopedConnector(client, connectorId, ownerScope, true);
+      const connector = await queryScopedConnector(client, connectorId, preScope.ownerScope, true);
+      const { verifiedActor } = await resolveScopedActor(client, actor, 'approve_policy', {
+        lockMembership: true,
+      });
       if (!connector) {
         throw new ExternalConnectorRepoError(404, 'CONNECTOR_NOT_FOUND', 'External connector not found.');
       }
@@ -1657,14 +1702,16 @@ export class ExternalConnectorRepo {
         `setToolStatus only accepts 'disabled' or 'needs_reapproval'.`,
       );
     }
-    await resolveScopedActor(this.pool, actor, 'approve_policy');
+    const preScope = await resolveScopedActor(this.pool, actor, 'approve_policy');
 
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
 
-      const { verifiedActor, ownerScope } = await resolveScopedActor(client, actor, 'approve_policy');
-      const connector = await queryScopedConnector(client, connectorId, ownerScope, true);
+      const connector = await queryScopedConnector(client, connectorId, preScope.ownerScope, true);
+      const { verifiedActor } = await resolveScopedActor(client, actor, 'approve_policy', {
+        lockMembership: true,
+      });
       if (!connector) {
         throw new ExternalConnectorRepoError(404, 'CONNECTOR_NOT_FOUND', 'External connector not found.');
       }
@@ -1789,6 +1836,7 @@ export class ExternalConnectorRepo {
         authConfigVersion: snapshot.authConfigVersion,
         encryptedSecret,
         tokenExpiresAt,
+        actorUserId: snapshot.actorUserId,
       });
       await client.query('COMMIT');
       return result;

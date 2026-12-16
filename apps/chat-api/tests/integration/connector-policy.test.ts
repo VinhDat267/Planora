@@ -1096,5 +1096,460 @@ describe.skipIf(!process.env.DATABASE_URL)(
       expect(reenableAdminDisabled.policyVersion).toBe(9);
       expect(reenableAdminDisabled.tool.policyStatus).toBe('enabled');
     });
+
+    it('P1-02: blocks demoted org admin or disabled user waiting on connector lock across approveToolPolicy, updateConnectorConfig, syncDiscoveredTools, and upsertSecret', async () => {
+      const admin1Id = await createUser(db, 'p102-admin1');
+      const admin2Id = await createUser(db, 'p102-admin2');
+      const org = await workspaceRepo.create(admin1Id, 'P1-02 Race Org', true);
+      await addOrgAdmin(db, org.id, admin2Id);
+
+      const admin1Actor: ConnectorActor = {
+        userId: admin1Id,
+        workspaceMode: 'organization',
+        workspaceId: org.id,
+        orgRole: 'admin',
+        membershipStatus: 'active',
+      };
+
+      const connector = await connectorRepo.createConnector(admin1Actor, {
+        slug: 'p102-erp',
+        displayName: 'P1-02 ERP',
+        driverType: 'openapi_rest',
+        baseUrl: 'https://p102.example.com/v1',
+        authType: 'bearer',
+        authOwnership: 'shared',
+        authConfig: {},
+      });
+
+      const synced = await connectorRepo.syncDiscoveredTools(admin1Actor, connector.id, [
+        {
+          toolKey: 'create_invoice',
+          title: 'Create Invoice',
+          description: 'Create invoice',
+          inputSchema: { type: 'object', properties: {} },
+          outputSchema: { type: 'object', properties: { id: { type: 'string' } } },
+          transportSpec: { method: 'POST', path: '/invoices' },
+        },
+      ]);
+      const tool = synced.tools[0]!;
+
+      const runWaitDemoteRace = async (
+        appName: string,
+        fn: (raceRepo: ExternalConnectorRepo, raceVault: ExternalCredentialVault) => Promise<unknown>,
+      ) => {
+        const holderPool = new pg.Pool({ connectionString: dbUrl, max: 2, application_name: `${appName}_holder` });
+        const waiterPool = new pg.Pool({ connectionString: dbUrl, max: 2, application_name: appName });
+        holderPool.on('error', () => {});
+        waiterPool.on('error', () => {});
+        const holderClient = await holderPool.connect();
+        const raceRepo = new ExternalConnectorRepo(waiterPool, { encryptionKey: ENCRYPTION_KEY });
+        const raceVault = new ExternalCredentialVault(waiterPool, ENCRYPTION_KEY);
+
+        try {
+          await holderClient.query('BEGIN');
+          await holderClient.query('SELECT id FROM external_connectors WHERE id = $1 FOR UPDATE', [connector.id]);
+
+          const opPromise = fn(raceRepo, raceVault);
+          await waitForBlockedApp(db, [appName]);
+
+          // Independent connection demotes admin1 to regular member and commits while op waits on connector lock
+          await db.query(
+            `UPDATE workspace_members SET role = 'member', updated_at = now()
+             WHERE workspace_id = $1 AND user_id = $2`,
+            [org.id, admin1Id],
+          );
+
+          await holderClient.query('COMMIT');
+          await expect(opPromise).rejects.toMatchObject({
+            status: 403,
+            code: 'ORG_ADMIN_REQUIRED',
+          });
+        } finally {
+          await holderClient.query('ROLLBACK').catch(() => {});
+          holderClient.release();
+          await holderPool.end();
+          await waiterPool.end();
+        }
+      };
+
+      // 1. approveToolPolicy while demoted -> rejected, tool remains pending_review with approved_by NULL
+      await runWaitDemoteRace('p102_approve', (raceRepo) =>
+        raceRepo.approveToolPolicy(admin1Actor, connector.id, 'create_invoice', {
+          expectedDefinitionHash: tool.definitionHash,
+          expectedPolicyVersion: connector.policyVersion,
+          sideEffect: 'write',
+          riskLevel: 'high',
+        }),
+      );
+      const toolAfter = await db.query<{ policy_status: string; approved_by: string | null }>(
+        `SELECT policy_status, approved_by FROM external_connector_tools WHERE id = $1`,
+        [tool.id],
+      );
+      expect(toolAfter.rows[0]).toEqual({ policy_status: 'pending_review', approved_by: null });
+
+      // 2. Re-promote and test updateConnectorConfig
+      await db.query(
+        `UPDATE workspace_members SET role = 'admin', updated_at = now() WHERE workspace_id = $1 AND user_id = $2`,
+        [org.id, admin1Id],
+      );
+      await runWaitDemoteRace('p102_update', (raceRepo) =>
+        raceRepo.updateConnectorConfig(admin1Actor, connector.id, { displayName: 'Hijacked After Demote' }),
+      );
+      const connAfter = await db.query<{ display_name: string }>(
+        `SELECT display_name FROM external_connectors WHERE id = $1`,
+        [connector.id],
+      );
+      expect(connAfter.rows[0]!.display_name).toBe('P1-02 ERP');
+
+      // 3. Re-promote and test syncDiscoveredTools
+      await db.query(
+        `UPDATE workspace_members SET role = 'admin', updated_at = now() WHERE workspace_id = $1 AND user_id = $2`,
+        [org.id, admin1Id],
+      );
+      await runWaitDemoteRace('p102_sync', (raceRepo) =>
+        raceRepo.syncDiscoveredTools(admin1Actor, connector.id, []),
+      );
+      const toolStillPresent = await db.query<{ discovery_status: string; policy_status: string }>(
+        `SELECT discovery_status, policy_status FROM external_connector_tools WHERE id = $1`,
+        [tool.id],
+      );
+      expect(toolStillPresent.rows[0]).toEqual({ discovery_status: 'present', policy_status: 'pending_review' });
+
+      // 4. Re-promote and test ExternalCredentialVault.upsertSecret (shared_secret)
+      await db.query(
+        `UPDATE workspace_members SET role = 'admin', updated_at = now() WHERE workspace_id = $1 AND user_id = $2`,
+        [org.id, admin1Id],
+      );
+      await runWaitDemoteRace('p102_secret', (_raceRepo, raceVault) =>
+        raceVault.upsertSecret(admin1Actor, {
+          connectorId: connector.id,
+          credentialKind: 'shared_secret',
+          secretPayload: { accessToken: 'unauthorized-secret' },
+        }),
+      );
+      const credCount = await db.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM external_connector_credentials WHERE connector_id = $1`,
+        [connector.id],
+      );
+      expect(credCount.rows[0]!.n).toBe(0);
+
+      // 5. Personal owner disabled (users.status = 'disabled') while waiting on connector lock
+      const persOwnerId = await createUser(db, 'p102-pers');
+      const persActor: ConnectorActor = {
+        userId: persOwnerId,
+        workspaceMode: 'personal',
+        workspaceId: null,
+      };
+      const persConn = await connectorRepo.createConnector(persActor, {
+        slug: 'p102-pers-api',
+        displayName: 'Personal API',
+        driverType: 'openapi_rest',
+        baseUrl: 'https://pers-p102.example.com/v1',
+        authType: 'none',
+      });
+      const persHolderPool = new pg.Pool({ connectionString: dbUrl, max: 2, application_name: 'p102_pers_holder' });
+      const persWaiterPool = new pg.Pool({ connectionString: dbUrl, max: 2, application_name: 'p102_pers_waiter' });
+      persHolderPool.on('error', () => {});
+      persWaiterPool.on('error', () => {});
+      const persHolder = await persHolderPool.connect();
+      try {
+        await persHolder.query('BEGIN');
+        await persHolder.query('SELECT id FROM external_connectors WHERE id = $1 FOR UPDATE', [persConn.id]);
+        const persRepo = new ExternalConnectorRepo(persWaiterPool, { encryptionKey: ENCRYPTION_KEY });
+        const persPromise = persRepo.updateConnectorConfig(persActor, persConn.id, {
+          displayName: 'Should Fail Disabled',
+        });
+        await waitForBlockedApp(db, ['p102_pers_waiter']);
+        await db.query(`UPDATE users SET status = 'disabled', updated_at = now() WHERE id = $1`, [persOwnerId]);
+        await persHolder.query('COMMIT');
+        await expect(persPromise).rejects.toMatchObject({ status: 403 });
+      } finally {
+        await persHolder.query('ROLLBACK').catch(() => {});
+        persHolder.release();
+        await persHolderPool.end();
+        await persWaiterPool.end();
+      }
+    }, 30_000);
+
+    it('P1-03: rejects commitConditionalRefresh when member/owner is disabled or admin is demoted, and revokes/cleans lease atomically', async () => {
+      const admin1Id = await createUser(db, 'p103-admin1');
+      const admin2Id = await createUser(db, 'p103-admin2');
+      const memberId = await createUser(db, 'p103-member');
+      const org = await workspaceRepo.create(admin1Id, 'P1-03 Refresh Org', true);
+      await addOrgAdmin(db, org.id, admin2Id);
+      await db.query(
+        `INSERT INTO workspace_members (workspace_id, user_id, role, status) VALUES ($1, $2, 'member', 'active')`,
+        [org.id, memberId],
+      );
+
+      const admin1Actor: ConnectorActor = {
+        userId: admin1Id,
+        workspaceMode: 'organization',
+        workspaceId: org.id,
+        orgRole: 'admin',
+        membershipStatus: 'active',
+      };
+      const memberActor: ConnectorActor = {
+        userId: memberId,
+        workspaceMode: 'organization',
+        workspaceId: org.id,
+        orgRole: 'member',
+        membershipStatus: 'active',
+      };
+
+      // --- Case A: per_member member_grant disabled mid-refresh -> committed: false, grant revoked, stays revoked after re-enable ---
+      const pmConn = await connectorRepo.createConnector(admin1Actor, {
+        slug: 'p103-pm',
+        displayName: 'P1-03 Per-Member',
+        driverType: 'openapi_rest',
+        baseUrl: 'https://p103-pm.example.com/v1',
+        authType: 'oauth2_pkce',
+        authOwnership: 'per_member',
+        authConfig: { issuer: 'https://idp.example.com' },
+      });
+      const memberCred = await vault.upsertSecret(memberActor, {
+        connectorId: pmConn.id,
+        credentialKind: 'member_grant',
+        secretPayload: { accessToken: 'member-init-tok', refreshToken: 'member-init-ref' },
+        tokenExpiresAt: new Date(Date.now() + 60_000),
+      });
+
+      const snapA = await vault.acquireRefreshLease(pmConn.id, memberCred.id, 30_000, memberActor);
+
+      // Admin disables member
+      await db.query(
+        `UPDATE workspace_members SET status = 'disabled', updated_at = now()
+         WHERE workspace_id = $1 AND user_id = $2`,
+        [org.id, memberId],
+      );
+
+      expect(
+        await connectorRepo.forActor({
+          userId: memberId,
+          workspaceMode: 'organization',
+          workspaceId: org.id,
+        }),
+      ).toEqual([]);
+
+      const refreshSecretA = 'refreshed-while-disabled-secret-xyz';
+      const commitResA = await vault.commitConditionalRefresh(
+        snapA,
+        { accessToken: refreshSecretA, refreshToken: 'new-rot-a' },
+        new Date(Date.now() + 3600_000),
+      );
+      expect(commitResA.committed).toBe(false);
+
+      const rowA = await db.query<{
+        status: string;
+        encrypted_secret: string | null;
+        refresh_state: string;
+        refresh_attempt_id: string | null;
+        refresh_lease_expires_at: Date | null;
+        identity_version: number;
+      }>(
+        `SELECT status, encrypted_secret, refresh_state, refresh_attempt_id, refresh_lease_expires_at, identity_version
+         FROM external_connector_credentials WHERE id = $1`,
+        [memberCred.id],
+      );
+      expect(rowA.rows[0]).toEqual({
+        status: 'revoked',
+        encrypted_secret: null,
+        refresh_state: 'idle',
+        refresh_attempt_id: null,
+        refresh_lease_expires_at: null,
+        identity_version: 2,
+      });
+
+      // Dispatch while disabled is blocked
+      await expect(vault.getActiveSecretForDispatch(memberActor, pmConn.id)).rejects.toMatchObject({
+        category: 'AUTH_ERROR',
+      });
+
+      // Re-enable member -> MUST NOT inherit token refreshed while disabled (must reconnect!)
+      await db.query(
+        `UPDATE workspace_members SET status = 'active', updated_at = now()
+         WHERE workspace_id = $1 AND user_id = $2`,
+        [org.id, memberId],
+      );
+      expect(
+        await connectorRepo.forActor({
+          userId: memberId,
+          workspaceMode: 'organization',
+          workspaceId: org.id,
+        }),
+      ).toEqual([]);
+      await expect(vault.getActiveSecretForDispatch(memberActor, pmConn.id)).rejects.toMatchObject({
+        category: 'AUTH_ERROR',
+      });
+
+      // Audit log recorded revocation with owner metadata and zero secret
+      const auditsA = await connectorRepo.listAuditLogsForActor(admin1Actor, pmConn.id);
+      expect(auditsA.some((a) => a.action === 'credentials_revoked')).toBe(true);
+      expect(JSON.stringify(auditsA)).not.toContain(refreshSecretA);
+
+      // --- Case B: Background refresh WITHOUT actor arg + dual-connection lock race while member gets disabled ---
+      const memberCredB = await vault.upsertSecret(memberActor, {
+        connectorId: pmConn.id,
+        credentialKind: 'member_grant',
+        secretPayload: { accessToken: 'member-reconnected-tok', refreshToken: 'member-ref-2' },
+      });
+      const snapB = await vault.acquireRefreshLease(pmConn.id, memberCredB.id, 30_000); // omitted actor!
+
+      const holderPool = new pg.Pool({ connectionString: dbUrl, max: 2, application_name: 'p103_holder' });
+      const refreshPool = new pg.Pool({ connectionString: dbUrl, max: 2, application_name: 'p103_refresh' });
+      holderPool.on('error', () => {});
+      refreshPool.on('error', () => {});
+      const holderClient = await holderPool.connect();
+      try {
+        await holderClient.query('BEGIN');
+        await holderClient.query('SELECT id FROM external_connectors WHERE id = $1 FOR UPDATE', [pmConn.id]);
+
+        const raceVault = new ExternalCredentialVault(refreshPool, ENCRYPTION_KEY);
+        const raceCommit = raceVault.commitConditionalRefresh(
+          snapB,
+          { accessToken: 'bg-refreshed-while-disabled' },
+          new Date(Date.now() + 3600_000),
+        );
+        await waitForBlockedApp(db, ['p103_refresh']);
+
+        await db.query(
+          `UPDATE workspace_members SET status = 'disabled', updated_at = now()
+           WHERE workspace_id = $1 AND user_id = $2`,
+          [org.id, memberId],
+        );
+        await holderClient.query('COMMIT');
+
+        expect((await raceCommit).committed).toBe(false);
+        const rowB = await db.query<{ status: string; encrypted_secret: string | null; refresh_state: string }>(
+          `SELECT status, encrypted_secret, refresh_state FROM external_connector_credentials WHERE id = $1`,
+          [memberCredB.id],
+        );
+        expect(rowB.rows[0]).toEqual({
+          status: 'revoked',
+          encrypted_secret: null,
+          refresh_state: 'idle',
+        });
+      } finally {
+        await holderClient.query('ROLLBACK').catch(() => {});
+        holderClient.release();
+        await holderPool.end();
+        await refreshPool.end();
+      }
+
+      // --- Case C: shared_secret refresh when initiating org admin is demoted (rotating vs non-rotating) ---
+      const sharedRotConn = await connectorRepo.createConnector(admin1Actor, {
+        slug: 'p103-shared-rot',
+        displayName: 'P1-03 Shared Rotating',
+        driverType: 'openapi_rest',
+        baseUrl: 'https://p103-srot.example.com/v1',
+        authType: 'oauth2_pkce',
+        authOwnership: 'shared',
+        authConfig: { issuer: 'https://idp.example.com', rotatingRefreshTokens: true },
+      });
+      const sharedRotCred = await vault.upsertSecret(admin1Actor, {
+        connectorId: sharedRotConn.id,
+        credentialKind: 'shared_secret',
+        secretPayload: { accessToken: 'srot-init', refreshToken: 'srot-ref' },
+      });
+      const sharedNonRotConn = await connectorRepo.createConnector(admin1Actor, {
+        slug: 'p103-shared-nonrot',
+        displayName: 'P1-03 Shared Non-Rotating',
+        driverType: 'openapi_rest',
+        baseUrl: 'https://p103-snrot.example.com/v1',
+        authType: 'oauth2_pkce',
+        authOwnership: 'shared',
+        authConfig: { issuer: 'https://idp.example.com', rotatingRefreshTokens: false },
+      });
+      const sharedNonRotCred = await vault.upsertSecret(admin1Actor, {
+        connectorId: sharedNonRotConn.id,
+        credentialKind: 'shared_secret',
+        secretPayload: { accessToken: 'snrot-init', refreshToken: 'snrot-ref' },
+      });
+
+      const snapRot = await vault.acquireRefreshLease(sharedRotConn.id, sharedRotCred.id, 30_000, admin1Actor);
+      const snapNonRot = await vault.acquireRefreshLease(
+        sharedNonRotConn.id,
+        sharedNonRotCred.id,
+        30_000,
+        admin1Actor,
+      );
+
+      // Demote admin1 -> member
+      await db.query(
+        `UPDATE workspace_members SET role = 'member', updated_at = now()
+         WHERE workspace_id = $1 AND user_id = $2`,
+        [org.id, admin1Id],
+      );
+
+      expect(
+        (await vault.commitConditionalRefresh(snapRot, { accessToken: 'demoted-rot-new' })).committed,
+      ).toBe(false);
+      const rotRow = await db.query<{ status: string; encrypted_secret: string | null; refresh_state: string }>(
+        `SELECT status, encrypted_secret, refresh_state FROM external_connector_credentials WHERE id = $1`,
+        [sharedRotCred.id],
+      );
+      expect(rotRow.rows[0]).toEqual({
+        status: 'reconnect_required',
+        encrypted_secret: null,
+        refresh_state: 'idle',
+      });
+
+      expect(
+        (await vault.commitConditionalRefresh(snapNonRot, { accessToken: 'demoted-nonrot-new' })).committed,
+      ).toBe(false);
+      const nonRotRow = await db.query<{ status: string; refresh_state: string; refresh_attempt_id: string | null }>(
+        `SELECT status, refresh_state, refresh_attempt_id FROM external_connector_credentials WHERE id = $1`,
+        [sharedNonRotCred.id],
+      );
+      expect(nonRotRow.rows[0]).toEqual({
+        status: 'active',
+        refresh_state: 'idle',
+        refresh_attempt_id: null,
+      });
+      const admin2Actor: ConnectorActor = {
+        userId: admin2Id,
+        workspaceMode: 'organization',
+        workspaceId: org.id,
+        orgRole: 'admin',
+        membershipStatus: 'active',
+      };
+      const stillOriginal = await vault.getActiveSecretForDispatch(admin2Actor, sharedNonRotConn.id);
+      expect(stillOriginal.secret).toEqual({ accessToken: 'snrot-init', refreshToken: 'snrot-ref' });
+
+      // --- Case D: Personal connector owner disabled mid-refresh -> committed: false, revoked ---
+      const persOwnerId = await createUser(db, 'p103-pers');
+      const persActor: ConnectorActor = {
+        userId: persOwnerId,
+        workspaceMode: 'personal',
+        workspaceId: null,
+      };
+      const persConn = await connectorRepo.createConnector(persActor, {
+        slug: 'p103-pers-api',
+        displayName: 'P1-03 Personal',
+        driverType: 'openapi_rest',
+        baseUrl: 'https://p103-pers.example.com/v1',
+        authType: 'oauth2_pkce',
+        authConfig: { issuer: 'https://idp.example.com' },
+      });
+      const persCred = await vault.upsertSecret(persActor, {
+        connectorId: persConn.id,
+        credentialKind: 'shared_secret',
+        secretPayload: { accessToken: 'pers-init', refreshToken: 'pers-ref' },
+      });
+      const persSnap = await vault.acquireRefreshLease(persConn.id, persCred.id, 30_000, persActor);
+      await db.query(`UPDATE users SET status = 'disabled', updated_at = now() WHERE id = $1`, [persOwnerId]);
+      expect(
+        (await vault.commitConditionalRefresh(persSnap, { accessToken: 'pers-refreshed-disabled' })).committed,
+      ).toBe(false);
+      const persRow = await db.query<{ status: string; encrypted_secret: string | null; refresh_state: string }>(
+        `SELECT status, encrypted_secret, refresh_state FROM external_connector_credentials WHERE id = $1`,
+        [persCred.id],
+      );
+      expect(persRow.rows[0]).toEqual({
+        status: 'revoked',
+        encrypted_secret: null,
+        refresh_state: 'idle',
+      });
+    }, 30_000);
   },
 );
