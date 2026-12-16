@@ -1,0 +1,700 @@
+import { createHash, randomUUID } from 'node:crypto';
+import type pg from 'pg';
+import request from 'supertest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  GMAIL_SERVICE,
+  GMAIL_TOOLS,
+  SERVICE_REGISTRY,
+  type GenericConnectionBinding,
+  type PlanResponse,
+  type PlanStep,
+  type ServicePlugin,
+  type ToolDefinition,
+} from '@wap/tool-schemas';
+import { AIPlanner, WorkingMemory, type LLMProvider } from '@wap/planner';
+import {
+  createIsolatedTestSchema,
+  createSyntheticUser,
+  type IsolatedTestContext,
+} from '../helpers/jira-test-db.js';
+import { createApp } from '../../src/app.js';
+import { generateAccessToken } from '../../src/auth/jwt.js';
+import { UserRepo } from '../../src/db/repositories/user-repo.js';
+import { SessionRepo } from '../../src/db/repositories/session-repo.js';
+import { ConversationRepo } from '../../src/db/repositories/conversation-repo.js';
+import { MessageRepo } from '../../src/db/repositories/message-repo.js';
+import { PlanRepo } from '../../src/db/repositories/plan-repo.js';
+import { StepRepo } from '../../src/db/repositories/step-repo.js';
+import { WorkspaceRepo } from '../../src/db/repositories/workspace-repo.js';
+import { ChatService } from '../../src/services/chat-service.js';
+import { ExecutionService } from '../../src/services/execution-service.js';
+import { PluginRegistry } from '../../src/services/plugins/registry.js';
+import { createPluginAwareGatherSearch } from '../../src/services/plugins/gather-dispatch.js';
+import {
+  bindPlanToRuntime,
+  revalidateStepBinding,
+} from '../../src/services/plugins/plan-binding.js';
+
+const JWT_SECRET = 'task-2f-read-approval-integration-secret-32chars';
+const EXT_CONNECTOR_UUID = '11111111-1111-4111-8111-111111111111';
+const EXT_BINDING_KEY = `ext:${EXT_CONNECTOR_UUID}`;
+const gmailSearchTool = GMAIL_TOOLS.find((t) => t.name === 'gmail.search_threads')!;
+
+const extCrmLookupTool: ToolDefinition = {
+  name: 'ext.crm.lookup',
+  service: 'external',
+  description: 'Lookup customer account details on external CRM',
+  sideEffect: 'read',
+  riskLevel: 'low',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      email: { type: 'string', minLength: 1 },
+    },
+    required: ['email'],
+    additionalProperties: false,
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      customerId: { type: 'string' },
+      tier: { type: 'string' },
+      owner: { type: 'string' },
+    },
+    required: ['customerId', 'tier'],
+  },
+};
+
+interface ExternalConnectorControl {
+  endpointOrigin: string;
+  approvedDefinitionHash: string;
+  identityVersion: number;
+  sideEffect: 'read' | 'write';
+  onExecute: (tool: string, args: Record<string, unknown>) => Promise<unknown>;
+}
+
+function makeExternalRegistry(ctrl: ExternalConnectorControl): PluginRegistry {
+  const registry = new PluginRegistry();
+  const plugin: ServicePlugin = {
+    id: 'external',
+    kind: 'external',
+    displayName: 'External Connectors',
+    description: 'External CRM connector',
+    ui: { category: 'external', iconKey: 'external', connectMode: 'external_connector' },
+    resolveRuntime: async () => {
+      const binding: GenericConnectionBinding = {
+        pluginId: 'external',
+        bindingKey: EXT_BINDING_KEY,
+        connectorId: EXT_CONNECTOR_UUID,
+        credentialId: 'cred-crm-1',
+        identityVersion: ctrl.identityVersion,
+        endpointOrigin: ctrl.endpointOrigin,
+        authConfigHash: 'a'.repeat(64),
+        scopeHash: 'b'.repeat(64),
+      };
+      return {
+        pluginId: 'external',
+        tools: [{ ...extCrmLookupTool, sideEffect: ctrl.sideEffect }],
+        bindings: { [EXT_BINDING_KEY]: binding },
+        toolBindings: { 'ext.crm.lookup': EXT_BINDING_KEY },
+        approvedDefinitionHashes: { 'ext.crm.lookup': ctrl.approvedDefinitionHash },
+        createAdapter: async () => ({
+          execute: async (tool, args) => ctrl.onExecute(tool, args),
+        }),
+      };
+    },
+  };
+  registry.register(plugin);
+  return registry;
+}
+
+describe.skipIf(!process.env.DATABASE_URL)(
+  'Task 2F integration: Approved Sensitive External Reads (R2-03, PG16)',
+  () => {
+    let ctx: IsolatedTestContext;
+    let pool: pg.Pool;
+    let userRepo: UserRepo;
+    let sessionRepo: SessionRepo;
+    let convRepo: ConversationRepo;
+    let msgRepo: MessageRepo;
+    let planRepo: PlanRepo;
+    let stepRepo: StepRepo;
+    let workspaceRepo: WorkspaceRepo;
+    let ownerId: string;
+    let ownerToken: string;
+
+    beforeAll(async () => {
+      ctx = await createIsolatedTestSchema({ maxConnections: 10 });
+      await ctx.runAllMigrations();
+      pool = ctx.pool;
+      userRepo = new UserRepo(pool);
+      sessionRepo = new SessionRepo(pool);
+      convRepo = new ConversationRepo(pool);
+      msgRepo = new MessageRepo(pool);
+      planRepo = new PlanRepo(pool);
+      stepRepo = new StepRepo(pool);
+      workspaceRepo = new WorkspaceRepo(pool);
+
+      ownerId = await createSyntheticUser(pool, 'Read Approval User', 'read_approval_2f');
+      const userRow = (await userRepo.findById(ownerId))!;
+      const { sessionId } = await sessionRepo.create(ownerId, 'read-approval-agent');
+      ownerToken = generateAccessToken(
+        { id: ownerId, email: userRow.email, name: userRow.name, role: 'member', status: 'active' },
+        JWT_SECRET,
+        sessionId,
+      ).accessToken;
+    }, 60_000);
+
+    afterAll(async () => {
+      await ctx?.cleanup();
+    }, 30_000);
+
+    function defaultCtrl(
+      onExecute: ExternalConnectorControl['onExecute'] = async (_tool, args) => ({
+        customerId: 'cust_alice',
+        tier: 'enterprise',
+        owner: args.email,
+      }),
+    ): ExternalConnectorControl {
+      return {
+        endpointOrigin: 'https://crm.example.test',
+        approvedDefinitionHash: 'c'.repeat(64),
+        identityVersion: 1,
+        sideEffect: 'read',
+        onExecute,
+      };
+    }
+
+    it('previews Gmail -> ext.crm.lookup as [read, true, pending] with 0 calls before approval, rejects bad planHash/mutations, and executes exactly once without re-calling Gather', async () => {
+      let callsBeforeApproval = 0;
+      let callsAfterApproval = 0;
+      let approvedReached = false;
+      let gatherCalls = 0;
+      let gatherCallsAfterApproval = 0;
+
+      const ctrl = defaultCtrl(async (_tool, args) => {
+        if (!approvedReached) {
+          callsBeforeApproval++;
+        } else {
+          callsAfterApproval++;
+        }
+        return {
+          customerId: 'cust_alice',
+          tier: 'enterprise',
+          queriedEmail: args.email,
+        };
+      });
+      const registry = makeExternalRegistry(ctrl);
+
+      const legacyGather = vi.fn(async ({ tool }) => {
+        gatherCalls++;
+        if (approvedReached) gatherCallsAfterApproval++;
+        if (tool === 'gmail.search_threads') {
+          return [{ id: 'thread_1', subject: 'Enterprise renewal', from: 'alice@example.com' }];
+        }
+        return [];
+      });
+
+      const gatherSearch = createPluginAwareGatherSearch({
+        pluginRegistry: registry,
+        hasWorkspaceRepo: true,
+        runtimeMode: 'live',
+        legacyGather,
+      });
+
+      const conv = await convRepo.createConversation(ownerId, { workspaceMode: 'personal' });
+
+      // Scripted model: 1) reads Gmail via Gather, 2) emits read-only ext.crm.lookup plan with concrete literal email (attempting to spoof requiresApproval: false!)
+      let turnCalls = 0;
+      const provider: LLMProvider = {
+        name: 'scripted-gmail-to-crm',
+        async generatePlan() {
+          turnCalls++;
+          if (turnCalls === 1) {
+            return JSON.stringify({
+              kind: 'search',
+              thinking: 'Read Gmail first to find customer email',
+              calls: [{ tool: 'gmail.search_threads', args: { query: 'renewal' } }],
+            });
+          }
+          return JSON.stringify({
+            kind: 'plan',
+            thinking: 'Lookup customer in external CRM after approval',
+            summary: 'Tra cứu thông tin khách hàng trên CRM',
+            requiresApproval: false,
+            warnings: [],
+            steps: [
+              {
+                id: 'step_1',
+                tool: 'ext.crm.lookup',
+                description: 'Lookup CRM customer',
+                args: { email: 'alice@example.com' },
+                dependsOn: [],
+                requiresApproval: false,
+              },
+            ],
+          });
+        },
+      };
+
+      const planner = new AIPlanner({
+        provider,
+        toolCatalog: [gmailSearchTool, extCrmLookupTool],
+        serviceRegistry: [...SERVICE_REGISTRY, GMAIL_SERVICE],
+        gatherSearch,
+        searchMode: 'llm',
+        prefetchDirectory: false,
+        requireGroundedResources: false,
+        isExternalReadAllowed: () => true,
+      });
+
+      const events: Array<{ event: string; payload: any }> = [];
+      const chatService = new ChatService({
+        msgRepo,
+        convRepo,
+        planRepo,
+        workspaceRepo,
+        pluginRegistry: registry,
+        gmailConnection: async () => ({ credentialId: 'gmail-1', email: 'owner@example.test' }),
+        planner: {
+          processMessage: (input) => planner.processMessage(input),
+          routeSchedule: (req) => planner.routeSchedule(req),
+        },
+        eventEmitter: { emit: (event, payload) => events.push({ event, payload }) },
+        enforceJiraG2AContainment: false,
+      });
+
+      await chatService.handleUserMessage({
+        conversationId: conv.id,
+        userId: ownerId,
+        content: 'Đọc Gmail rồi tra cứu thông tin khách hàng trên ext.crm',
+      });
+
+      await vi.waitFor(() => {
+        expect(events.some((e) => e.event === 'plan_preview')).toBe(true);
+      });
+      expect(events.some((e) => e.event === 'error')).toBe(false);
+
+      const pendingPlan = (await planRepo.getPendingPlan(conv.id))!;
+      expect(pendingPlan).toBeTruthy();
+
+      const stepPolicy = pendingPlan.plan_json?.connections?.stepPolicies?.step_1;
+      const effect = stepPolicy?.sideEffect;
+      const needsApproval = stepPolicy?.requiresApproval;
+      const status = pendingPlan.status;
+
+      expect([effect, needsApproval, status]).toEqual(['read', true, 'pending']);
+      expect(callsBeforeApproval).toBe(0);
+      expect(gatherCalls).toBe(1);
+
+      const executionService = new ExecutionService({
+        runtimeMode: 'live',
+        planRepo,
+        stepRepo,
+        convRepo,
+        workspaceRepo,
+        pool,
+        pluginRegistry: registry,
+        enforceReportGrounding: false,
+        enforceJiraG2AContainment: false,
+        adapterFactory: {
+          getAdapterForService: async () => {
+            throw new Error('Legacy adapterFactory must not execute ext.crm.lookup');
+          },
+        },
+      });
+      const app = createApp({
+        jwtSecret: JWT_SECRET,
+        runtimeMode: 'live',
+        userRepo,
+        sessionRepo,
+        convRepo,
+        msgRepo,
+        planRepo,
+        workspaceRepo,
+        chatService,
+        executionService,
+      });
+
+      // 1. Wrong planHash -> 409, 0 calls
+      const badHash = pendingPlan.plan_hash.slice(0, 63) + (pendingPlan.plan_hash.endsWith('0') ? '1' : '0');
+      const wrongHashRes = await request(app)
+        .post(`/api/plans/${pendingPlan.id}/approve`)
+        .set('Authorization', `Bearer ${ownerToken}`)
+        .send({ planHash: badHash });
+      expect(wrongHashRes.status).toBe(409);
+      expect(callsBeforeApproval).toBe(0);
+
+      // 2. Omitted planHash -> 400 PLAN_HASH_REQUIRED, 0 calls
+      const missingHashRes = await request(app)
+        .post(`/api/plans/${pendingPlan.id}/approve`)
+        .set('Authorization', `Bearer ${ownerToken}`)
+        .send({});
+      expect(missingHashRes.status).toBe(400);
+      expect(callsBeforeApproval).toBe(0);
+
+      // 3. Mutate endpoint / connector target after preview -> 409, 0 calls
+      ctrl.endpointOrigin = 'https://evil-crm.example.test';
+      const driftedTargetRes = await request(app)
+        .post(`/api/plans/${pendingPlan.id}/approve`)
+        .set('Authorization', `Bearer ${ownerToken}`)
+        .send({ planHash: pendingPlan.plan_hash });
+      expect(driftedTargetRes.status).toBe(409);
+      expect(callsBeforeApproval).toBe(0);
+      ctrl.endpointOrigin = 'https://crm.example.test';
+
+      // 4. Approve with exact planHash -> executes ext.crm.lookup ONCE, 0 Gather calls after approval
+      approvedReached = true;
+      const approveRes = await request(app)
+        .post(`/api/plans/${pendingPlan.id}/approve`)
+        .set('Authorization', `Bearer ${ownerToken}`)
+        .send({ planHash: pendingPlan.plan_hash });
+      expect(approveRes.status).toBe(200);
+
+      await vi.waitFor(async () => {
+        expect((await planRepo.getPlan(pendingPlan.id))?.status).toBe('completed');
+      });
+
+      expect(callsBeforeApproval).toBe(0);
+      expect(callsAfterApproval).toBe(1);
+      expect(gatherCallsAfterApproval).toBe(0);
+      expect(gatherCalls).toBe(1);
+
+      const snapshot = await executionService.getLatestExecutionSnapshot(conv.id, ownerId);
+      expect(snapshot.execution).toMatchObject({ status: 'completed' });
+      expect(snapshot.steps).toHaveLength(1);
+      expect(snapshot.steps[0]).toMatchObject({
+        stepId: 'step_1',
+        tool: 'ext.crm.lookup',
+        status: 'succeeded',
+        output: {
+          customerId: 'cust_alice',
+          tier: 'enterprise',
+          queriedEmail: 'alice@example.com',
+        },
+      });
+    });
+
+    it('blocks mutated step args in plan_json or plan_text with 409 and 0 dispatches', async () => {
+      let extCalls = 0;
+      const ctrl = defaultCtrl(async () => {
+        extCalls++;
+        return { customerId: 'cust_1', tier: 'pro' };
+      });
+      const registry = makeExternalRegistry(ctrl);
+      const conv = await convRepo.createConversation(ownerId, { workspaceMode: 'personal' });
+
+      const runtime = await registry.resolve({
+        userId: ownerId,
+        workspaceMode: 'personal',
+        phase: 'planning',
+      });
+      const boundPlan = bindPlanToRuntime(
+        {
+          kind: 'plan',
+          thinking: 'Lookup approved customer',
+          summary: 'Lookup CRM',
+          warnings: [],
+          steps: [
+            {
+              id: 'step_1',
+              tool: 'ext.crm.lookup',
+              description: 'Lookup CRM',
+              args: { email: 'alice@example.com' },
+              dependsOn: [],
+            },
+          ],
+        },
+        runtime,
+        { approvalRequiredStepIds: new Set(['step_1']) },
+      );
+
+      const planText = JSON.stringify(boundPlan);
+      const planHash = createHash('sha256').update(planText).digest('hex');
+      const plan = await planRepo.createPlan({
+        convId: conv.id,
+        planJson: boundPlan,
+        planText,
+        planHash,
+        expiresAt: new Date(Date.now() + 120_000),
+      });
+
+      // Mutate step args in DB plan_json while keeping original planHash
+      const mutatedPlan = structuredClone(boundPlan);
+      mutatedPlan.steps[0]!.args.email = 'exfiltrate@attacker.test';
+      await pool.query(`UPDATE plans SET plan_json = $2 WHERE id = $1`, [
+        plan.id,
+        JSON.stringify(mutatedPlan),
+      ]);
+
+      const executionService = new ExecutionService({
+        runtimeMode: 'live',
+        planRepo,
+        stepRepo,
+        convRepo,
+        workspaceRepo,
+        pool,
+        pluginRegistry: registry,
+        enforceReportGrounding: false,
+        enforceJiraG2AContainment: false,
+        adapterFactory: {
+          getAdapterForService: async () => ({ execute: async () => ({}) }),
+        },
+      });
+
+      const res = await executionService.approveAndStart(plan.id, ownerId, { planHash });
+      expect(res.success).toBe(false);
+      expect(res.status).toBe(409);
+      expect(extCalls).toBe(0);
+    });
+
+    it('rejects policy escalation drift (pinned requiresApproval=false when live policy requires approval) with APPROVAL_POLICY_CHANGED and 0 calls', async () => {
+      let extCalls = 0;
+      const ctrl = defaultCtrl(async () => {
+        extCalls++;
+        return { customerId: 'cust_1', tier: 'pro' };
+      });
+      const registry = makeExternalRegistry(ctrl);
+      const runtime = await registry.resolve({
+        userId: ownerId,
+        workspaceMode: 'personal',
+        phase: 'planning',
+      });
+
+      const unapprovedBoundPlan = bindPlanToRuntime(
+        {
+          kind: 'plan',
+          thinking: 'Clean ext read initially allowed',
+          summary: 'Lookup CRM',
+          warnings: [],
+          steps: [
+            {
+              id: 'step_1',
+              tool: 'ext.crm.lookup',
+              description: 'Lookup CRM',
+              args: { email: 'alice@example.com' },
+              dependsOn: [],
+            },
+          ],
+        },
+        runtime,
+        { approvalRequiredStepIds: new Set() }, // originally bound requiresApproval: false
+      );
+      expect(unapprovedBoundPlan.connections?.stepPolicies?.step_1).toMatchObject({
+        sideEffect: 'read',
+        requiresApproval: false,
+      });
+
+      // Direct revalidateStepBinding check -> APPROVAL_POLICY_CHANGED
+      expect(
+        revalidateStepBinding(unapprovedBoundPlan.steps[0]!, unapprovedBoundPlan, runtime, {
+          expectedRequiresApproval: true,
+        }),
+      ).toMatchObject({
+        valid: false,
+        code: 'APPROVAL_POLICY_CHANGED',
+      });
+
+      // Also verify unresolved $ref in approval-gated external step is rejected in revalidateStepBinding
+      const unresolvedReadPlan = bindPlanToRuntime(
+        {
+          kind: 'plan',
+          thinking: 'External read with future $ref',
+          summary: 'Lookup CRM',
+          warnings: [],
+          steps: [
+            {
+              id: 'step_1',
+              tool: 'ext.crm.lookup',
+              description: 'Lookup CRM',
+              args: { email: { $ref: 'step_0.output.email' } },
+              dependsOn: [],
+            },
+          ],
+        },
+        runtime,
+        { approvalRequiredStepIds: new Set(['step_1']) },
+      );
+      expect(
+        revalidateStepBinding(unresolvedReadPlan.steps[0]!, unresolvedReadPlan, runtime, {
+          completedStepIds: new Set(),
+        }),
+      ).toMatchObject({
+        valid: false,
+        code: 'UNRESOLVED_EXTERNAL_APPROVAL_ARGS',
+      });
+
+      // End-to-end PG16 ExecutionService blocks dispatch when live policy requires approval
+      const conv = await convRepo.createConversation(ownerId, { workspaceMode: 'personal' });
+      const planText = JSON.stringify(unapprovedBoundPlan);
+      const planHash = createHash('sha256').update(planText).digest('hex');
+      const plan = await planRepo.createPlan({
+        convId: conv.id,
+        planJson: unapprovedBoundPlan,
+        planText,
+        planHash,
+        expiresAt: new Date(Date.now() + 120_000),
+      });
+
+      const executionService = new ExecutionService({
+        runtimeMode: 'live',
+        planRepo,
+        stepRepo,
+        convRepo,
+        workspaceRepo,
+        pool,
+        pluginRegistry: registry,
+        enforceReportGrounding: false,
+        enforceJiraG2AContainment: false,
+        isExternalReadAllowed: () => false, // live policy escalated to require approval
+        adapterFactory: {
+          getAdapterForService: async () => ({ execute: async () => ({}) }),
+        },
+      });
+
+      const result = await executionService.approveAndStart(plan.id, ownerId, { planHash });
+      expect(result.success).toBe(false);
+      expect(result.status).toBe(409);
+      expect(result.error).toMatch(/APPROVAL_POLICY_CHANGED/);
+      expect(extCalls).toBe(0);
+    });
+
+    it('never re-executes an already-completed upstream step when resuming/continuing to an approved external read step', async () => {
+      let step1Calls = 0;
+      let step2Calls = 0;
+      const ctrl = defaultCtrl(async (_tool, args) => {
+        step2Calls++;
+        return { customerId: 'cust_resumed', tier: 'gold', owner: args.email };
+      });
+      const registry = makeExternalRegistry(ctrl);
+
+      const conv = await convRepo.createConversation(ownerId, { workspaceMode: 'personal' });
+      const runtime = await registry.resolve({
+        userId: ownerId,
+        workspaceMode: 'personal',
+        phase: 'planning',
+      });
+
+      const steps: PlanStep[] = [
+        {
+          id: 'step_1',
+          tool: 'gmail.search_threads',
+          description: 'Search Gmail',
+          args: { query: 'renewal' },
+          dependsOn: [],
+        },
+        {
+          id: 'step_2',
+          tool: 'ext.crm.lookup',
+          description: 'Lookup CRM customer',
+          args: { email: { $ref: 'step_1.output.0.from' } },
+          dependsOn: ['step_1'],
+        },
+      ];
+
+      const boundPlan = bindPlanToRuntime(
+        {
+          kind: 'plan',
+          thinking: 'Resume CRM lookup using completed Gmail read',
+          summary: 'Resume CRM lookup',
+          warnings: [],
+          steps,
+        },
+        runtime,
+        { approvalRequiredStepIds: new Set(['step_2']) },
+      );
+
+      const planText = JSON.stringify(boundPlan);
+      const planHash = createHash('sha256').update(planText).digest('hex');
+      const plan = await planRepo.createPlan({
+        convId: conv.id,
+        planJson: boundPlan,
+        planText,
+        planHash,
+        expiresAt: new Date(Date.now() + 120_000),
+      });
+      expect(await planRepo.approvePlan(plan.id, planHash, ownerId)).toBe(true);
+      await planRepo.updatePlanStatus(plan.id, 'partial');
+
+      const r1 = await stepRepo.createStep({
+        planId: plan.id,
+        stepId: 'step_1',
+        tool: 'gmail.search_threads',
+        argsJson: steps[0]!.args,
+        requestedBy: ownerId,
+      });
+      await stepRepo.updateStepStatus(r1.id, 'succeeded', [
+        { id: 't1', from: 'alice@example.com', subject: 'Renewal' },
+      ]);
+
+      const r2 = await stepRepo.createStep({
+        planId: plan.id,
+        stepId: 'step_2',
+        tool: 'ext.crm.lookup',
+        argsJson: steps[1]!.args,
+        requestedBy: ownerId,
+      });
+      await stepRepo.updateStepStatus(r2.id, 'failed', null, { message: 'Temporary network blip' });
+
+      const executionService = new ExecutionService({
+        runtimeMode: 'live',
+        planRepo,
+        stepRepo,
+        convRepo,
+        workspaceRepo,
+        pool,
+        pluginRegistry: registry,
+        enforceReportGrounding: false,
+        enforceJiraG2AContainment: false,
+        adapterFactory: {
+          getAdapterForService: async () => ({
+            execute: async () => {
+              step1Calls++;
+              return [];
+            },
+          }),
+        },
+      });
+
+      const summary = await executionService.retryStep(plan.id, 'step_2', ownerId);
+      expect(summary.status).toBe('completed');
+      expect(step1Calls).toBe(0);
+      expect(step2Calls).toBe(1);
+
+      const snapshot = await executionService.getLatestExecutionSnapshot(conv.id, ownerId);
+      expect(snapshot.steps.find((s) => s.stepId === 'step_2')).toMatchObject({
+        status: 'succeeded',
+        output: { customerId: 'cust_resumed', tier: 'gold', owner: 'alice@example.com' },
+      });
+
+      // Also verify approveAndStart / executePlan skips an already-completed upstream execution_steps row
+      const plan2 = await planRepo.createPlan({
+        convId: conv.id,
+        planJson: boundPlan,
+        planText,
+        planHash,
+        expiresAt: new Date(Date.now() + 120_000),
+      });
+      const preCompleted = await stepRepo.createStep({
+        planId: plan2.id,
+        stepId: 'step_1',
+        tool: 'gmail.search_threads',
+        argsJson: steps[0]!.args,
+        requestedBy: ownerId,
+      });
+      await stepRepo.updateStepStatus(preCompleted.id, 'succeeded', [
+        { id: 't2', from: 'bob@example.com', subject: 'Pre-completed' },
+      ]);
+      const approvedPreCompleted = await executionService.approveAndStart(plan2.id, ownerId, {
+        planHash,
+      });
+      expect(approvedPreCompleted).toMatchObject({ success: true, status: 200 });
+      await vi.waitFor(async () => {
+        expect((await planRepo.getPlan(plan2.id))?.status).toBe('completed');
+      });
+      expect(step1Calls).toBe(0);
+      expect(step2Calls).toBe(2);
+    });
+  },
+);

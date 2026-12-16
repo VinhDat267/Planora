@@ -999,6 +999,7 @@ async function bootstrap() {
 
   const chatService = new ChatService({
     pluginRegistry,
+    nativePluginIds,
     slackWrites:personalSlackWrites,
     slackReads:personalSlackReads?.proposals,
     msgRepo,
@@ -1351,6 +1352,7 @@ async function bootstrap() {
   const executionService = new ExecutionService({
     runtimeMode: env.RUNTIME_MODE,
     pluginRegistry,
+    nativePluginIds,
     slackRead:personalSlackReads?.execution,
     slackWrite:personalSlackWrites,
     planRepo,

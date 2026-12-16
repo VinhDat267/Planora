@@ -14,8 +14,11 @@ import {
   routeIntent,
   classifyToolSourceKind,
   collectInitialTurnSources,
+  findUnresolvedExternalApprovalRefs,
+  getPlanApprovalRequiredStepIds,
   getTurnProvenance,
   isExternalToolName,
+  requiredApprovals,
   sanitizeMetadataProvenance,
   type ChatMessage,
   type ProcessMessageInput,
@@ -41,6 +44,7 @@ import {
   type ScheduleView,
   type SlackDigestConfig,
   type TelegramDigestConfig,
+  type ToolDefinition,
   type WorkflowContext,
 } from '@wap/tool-schemas';
 import { filterPermittedWorkflowDefaults } from './workflow-context-guard.js';
@@ -85,6 +89,8 @@ import { validateJiraApprovalBinding } from './jira/jira-approval-guard.js';
 import type { PluginRegistry } from './plugins/registry.js';
 import {
   bindPlanWithScopedRegistry,
+  mergeToolCatalogWithRuntime,
+  resolveNativePluginIds,
   stripForgedPluginBindings,
 } from './plugins/plan-binding.js';
 
@@ -279,6 +285,12 @@ export interface ChatServiceOptions {
   reportEvidenceStore?: ReportArtifactStore;
   /** Optional PluginRegistry wired from composition root (preserved optional for existing tests). */
   pluginRegistry?: PluginRegistry;
+  /** Plugin IDs considered native for provenance classification (merged with non-external registered plugins). */
+  nativePluginIds?: ReadonlySet<string>;
+  /** Policy hook controlling whether an external read tool may auto-read on untainted turns. */
+  isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
+  /** Optional extra tool definitions merged when computing approval requirements. */
+  toolCatalog?: ReadonlyMap<string, ToolDefinition> | readonly ToolDefinition[];
 }
 
 type Correlation = { replyToMessageId?: string; requestId?: string };
@@ -320,6 +332,9 @@ export class ChatService {
   private slackReads?: SlackReadProposalService;
   private slackWrites?: SlackWriteRuntime;
   private pluginRegistry?: PluginRegistry;
+  private nativePluginIds?: ReadonlySet<string>;
+  private isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
+  private toolCatalog?: ReadonlyMap<string, ToolDefinition> | readonly ToolDefinition[];
 
   constructor(options: ChatServiceOptions) {
     this.slackReads=options.slackReads;this.slackWrites=options.slackWrites;
@@ -350,6 +365,56 @@ export class ChatService {
     this.eventEmitter = options.eventEmitter;
     this.schedules = options.schedules;
     this.pluginRegistry = options.pluginRegistry;
+    this.nativePluginIds = options.nativePluginIds;
+    this.isExternalReadAllowed = options.isExternalReadAllowed;
+    this.toolCatalog = options.toolCatalog;
+  }
+
+  private resolveTurnSourcesForPlan(
+    target: {
+      turnProvenance?: SourceKind[];
+      slackContext?: SlackMessageWriteContext;
+      slackReadPlan?: boolean;
+      slackWritePlan?: boolean;
+    },
+    response: PlannerResponse,
+    maskedMetadata: Record<string, unknown> | null,
+  ): Set<SourceKind> {
+    const resolvedTurnSources = new Set<SourceKind>(
+      sanitizeMetadataProvenance(target.turnProvenance) ?? ['unknown'],
+    );
+    if (target.slackContext || target.slackReadPlan || target.slackWritePlan) {
+      resolvedTurnSources.add('native');
+    }
+    if (response.kind === 'plan') {
+      if (response.steps.some((step) => !isExternalToolName(step.tool))) {
+        resolvedTurnSources.add('native');
+      } else if (response.steps.some((step) => isExternalToolName(step.tool))) {
+        resolvedTurnSources.add('external');
+      }
+      if (response.connections) {
+        const hasNonPluginConnectionKey = Object.keys(response.connections).some(
+          (k) => k !== 'bindings' && k !== 'stepPolicies',
+        );
+        const policyEntries = Object.values(response.connections.stepPolicies ?? {});
+        const bindingEntries = Object.values(response.connections.bindings ?? {});
+        const hasNonExternalPolicy = policyEntries.some((p) => p?.pluginId !== 'external');
+        const hasNonExternalBinding = bindingEntries.some((b) => b?.pluginId !== 'external');
+        if (hasNonPluginConnectionKey || hasNonExternalPolicy || hasNonExternalBinding) {
+          resolvedTurnSources.add('native');
+        }
+        if (
+          policyEntries.some((p) => p?.pluginId === 'external') ||
+          bindingEntries.some((b) => b?.pluginId === 'external')
+        ) {
+          resolvedTurnSources.add('external');
+        }
+      }
+    }
+    if (maskedMetadata) {
+      resolvedTurnSources.add('unknown');
+    }
+    return resolvedTurnSources;
   }
 
   async handleUserMessage(input: HandleUserMessageInput): Promise<IngestionResult> {
@@ -2196,6 +2261,7 @@ export class ChatService {
       memoryState?: unknown;
       memoryProvenance?: Record<string, SourceKind[]>;
       turnProvenance?: SourceKind[];
+      approvalRequiredStepIds?: ReadonlySet<string>;
       slackContext?: SlackMessageWriteContext;
       memorySelectors?: string[];
       slackReadPlan?: boolean;
@@ -2223,6 +2289,9 @@ export class ChatService {
     } else if (actor.workspaceMode === 'personal' && target.userId) {
       scopeId = `personal:${target.userId}`;
     }
+    const plannerApprovalRequiredStepIds =
+      target.approvalRequiredStepIds ??
+      (planned.kind === 'plan' ? getPlanApprovalRequiredStepIds(planned) : undefined);
     let response = planned.kind === 'plan' && !target.slackReadPlan && !target.slackWritePlan
       ? await this.bindConnections(
           planned,
@@ -2393,20 +2462,71 @@ export class ChatService {
     }
     if (response.kind === 'plan') {
       response = stripForgedPluginBindings(response);
+      const preBindTurnSources = this.resolveTurnSourcesForPlan(target, response, maskedMetadata);
+      const nativeIds = resolveNativePluginIds(this.nativePluginIds, this.pluginRegistry);
+      const computeApprovalsForCatalog = (
+        planSteps: readonly PlanStep[],
+        runtimeToolMap?: ReadonlyMap<string, ToolDefinition>,
+      ): Set<string> => {
+        const mergedCatalog = mergeToolCatalogWithRuntime(this.toolCatalog, runtimeToolMap);
+        const serverRequired = requiredApprovals(planSteps, mergedCatalog, preBindTurnSources, {
+          nativePluginIds: nativeIds,
+          isExternalReadAllowed: (tool) =>
+            this.isExternalReadAllowed ? this.isExternalReadAllowed(tool) === true : false,
+        });
+        return new Set<string>([
+          ...(plannerApprovalRequiredStepIds ?? []),
+          ...serverRequired,
+        ]);
+      };
       try {
-        response = await bindPlanWithScopedRegistry(response, this.pluginRegistry, () => ({
-          userId: target.userId,
-          workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
-          workspaceId: actor.workspaceId ?? null,
-          phase: 'planning',
-          actorId: target.userId,
-          conversationId,
-          signal,
-          isFeatureEnabled: (flag: string) =>
-            flag === 'jiraContext' || flag === 'jiraPlanningAllowed'
-              ? Boolean(conv?.jira_context)
-              : false,
-        }));
+        response = await bindPlanWithScopedRegistry(
+          response,
+          this.pluginRegistry,
+          () => ({
+            userId: target.userId,
+            workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
+            workspaceId: actor.workspaceId ?? null,
+            phase: 'planning',
+            actorId: target.userId,
+            conversationId,
+            signal,
+            isFeatureEnabled: (flag: string) =>
+              flag === 'jiraContext' || flag === 'jiraPlanningAllowed'
+                ? Boolean(conv?.jira_context)
+                : false,
+          }),
+          {
+            computeApprovalRequiredStepIds: (_tools, runtimeToolMap) =>
+              computeApprovalsForCatalog(response.kind === 'plan' ? response.steps : [], runtimeToolMap),
+          },
+        );
+        if (response.kind === 'plan') {
+          const stepPolicies = response.connections?.stepPolicies;
+          const externalReadApprovalIds = new Set(
+            response.steps
+              .filter(
+                (step) =>
+                  isExternalToolName(step.tool) &&
+                  stepPolicies?.[step.id]?.sideEffect === 'read' &&
+                  stepPolicies?.[step.id]?.requiresApproval === true,
+              )
+              .map((step) => step.id),
+          );
+          if (externalReadApprovalIds.size > 0) {
+            const unresolvedExternalReads = findUnresolvedExternalApprovalRefs(
+              response.steps,
+              externalReadApprovalIds,
+            );
+            if (unresolvedExternalReads.length > 0) {
+              response = {
+                kind: 'refusal',
+                reason:
+                  'Không thể xem trước bước đọc dịch vụ ngoài với tham số chưa xác định từ bước chưa chạy. Hãy tra cứu dữ liệu trước rồi xác nhận giá trị cụ thể.',
+              };
+            }
+          }
+        }
       } catch (err: any) {
         if (signal?.aborted) throw err;
         response = {
@@ -2435,40 +2555,7 @@ export class ChatService {
       labels = target.readLabels ?? resourceLabels(response, memory, userTexts, labelOptions);
     }
 
-    const resolvedTurnSources = new Set<SourceKind>(
-      sanitizeMetadataProvenance(target.turnProvenance) ?? ['unknown'],
-    );
-    if (target.slackContext || target.slackReadPlan || target.slackWritePlan) {
-      resolvedTurnSources.add('native');
-    }
-    if (response.kind === 'plan') {
-      if (response.steps.some((step) => !isExternalToolName(step.tool))) {
-        resolvedTurnSources.add('native');
-      } else if (response.steps.some((step) => isExternalToolName(step.tool))) {
-        resolvedTurnSources.add('external');
-      }
-      if (response.connections) {
-        const hasNonPluginConnectionKey = Object.keys(response.connections).some(
-          (k) => k !== 'bindings' && k !== 'stepPolicies',
-        );
-        const policyEntries = Object.values(response.connections.stepPolicies ?? {});
-        const bindingEntries = Object.values(response.connections.bindings ?? {});
-        const hasNonExternalPolicy = policyEntries.some((p) => p?.pluginId !== 'external');
-        const hasNonExternalBinding = bindingEntries.some((b) => b?.pluginId !== 'external');
-        if (hasNonPluginConnectionKey || hasNonExternalPolicy || hasNonExternalBinding) {
-          resolvedTurnSources.add('native');
-        }
-        if (
-          policyEntries.some((p) => p?.pluginId === 'external') ||
-          bindingEntries.some((b) => b?.pluginId === 'external')
-        ) {
-          resolvedTurnSources.add('external');
-        }
-      }
-    }
-    if (maskedMetadata) {
-      resolvedTurnSources.add('unknown');
-    }
+    const resolvedTurnSources = this.resolveTurnSourcesForPlan(target, response, maskedMetadata);
     const persistedTurnProvenance: SourceKind[] =
       sanitizeMetadataProvenance([...resolvedTurnSources]) ?? ['unknown'];
 
@@ -2820,6 +2907,8 @@ export class ChatService {
       (plannerResponse as any).sourceRefs = gatheredJiraSourceRefs;
     }
     const symbolProvenance = getTurnProvenance(plannerResponse);
+    const plannerApprovalRequiredStepIds =
+      plannerResponse.kind === 'plan' ? getPlanApprovalRequiredStepIds(plannerResponse) : undefined;
     const turnProvenance =
       plannerReportedProvenance ??
       symbolProvenance ??
@@ -2852,6 +2941,9 @@ export class ChatService {
         memoryState,
         memoryProvenance,
         turnProvenance,
+        ...(plannerApprovalRequiredStepIds
+          ? { approvalRequiredStepIds: plannerApprovalRequiredStepIds }
+          : {}),
         slackContext,
         memorySelectors,
       },
@@ -2940,6 +3032,8 @@ export class ChatService {
     signal.throwIfAborted();
     if (response.kind === 'schedule') throw new Error('A scheduled run must be planned, not scheduled again');
     const symbolProvenance = getTurnProvenance(response);
+    const plannerApprovalRequiredStepIds =
+      response.kind === 'plan' ? getPlanApprovalRequiredStepIds(response) : undefined;
     const turnProvenance =
       plannerReportedProvenance ??
       symbolProvenance ??
@@ -2964,6 +3058,9 @@ export class ChatService {
         memoryState,
         memoryProvenance,
         turnProvenance,
+        ...(plannerApprovalRequiredStepIds
+          ? { approvalRequiredStepIds: plannerApprovalRequiredStepIds }
+          : {}),
         slackContext,
         memorySelectors: slackContext ? memoryOutputSelectors(memoryState) : undefined,
       },

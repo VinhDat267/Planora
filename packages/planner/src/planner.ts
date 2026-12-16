@@ -16,6 +16,7 @@ import {
   type WorkItemReportChoice,
   type ToolDefinition,
   type PlannerResponse,
+  type PlanStep,
   type PluginRoutingMetadata,
   type ServiceDefinition,
   type GatherRule,
@@ -37,10 +38,12 @@ import { validateSchedule } from './schedule-validator.js';
 import { buildSystemPrompt } from './prompts/system-prompt.js';
 import {
   TurnProvenanceTracker,
+  attachPlanApprovalRequiredStepIds,
   attachTurnProvenance,
   canAutoRead,
   collectInitialTurnSources,
   isExternalToolName,
+  requiredApprovals,
   type ProvenanceTaggedMessage,
   type SourceKind,
 } from './provenance.js';
@@ -432,6 +435,38 @@ export class AIPlanner {
       return policy(verifiedTool) === true;
     }
     return true;
+  }
+
+  private computeApprovalRequiredStepIds(
+    rawOutput: string,
+    activeTools: readonly ToolDefinition[],
+    trackerSources: ReadonlySet<SourceKind>,
+    input: ProcessMessageInput,
+  ): ReadonlySet<string> | undefined {
+    let parsed: any;
+    try {
+      parsed = JSON.parse(rawOutput);
+    } catch {
+      return undefined;
+    }
+    if (!parsed || parsed.kind !== 'plan' || !Array.isArray(parsed.steps)) {
+      return undefined;
+    }
+    const validSteps = parsed.steps.filter(
+      (s: any): s is PlanStep =>
+        Boolean(
+          s &&
+            typeof s === 'object' &&
+            !Array.isArray(s) &&
+            typeof s.id === 'string' &&
+            typeof s.tool === 'string',
+        ),
+    );
+    const catalogMap = new Map<string, ToolDefinition>(activeTools.map((t) => [t.name, t]));
+    return requiredApprovals(validSteps, catalogMap, trackerSources, {
+      nativePluginIds: this.nativePluginIds,
+      isExternalReadAllowed: (tool) => this.isExternalToolAllowedForAutoRead(tool, input),
+    });
   }
 
   getReportEvidenceStore(): ReportArtifactStore {
@@ -1328,6 +1363,9 @@ export class AIPlanner {
         ? output
         : await this.bindReportEvidenceIfApplicable(output, input, successfulReads, groundingUserTexts, activeTools, tracker);
       const scopedGroundingState = filterHelperSnapshot(memory.getAll(), activeServices);
+      const approvalRequiredStepIds = answerOutput
+        ? undefined
+        : this.computeApprovalRequiredStepIds(boundOutput, activeTools, tracker.sources, input);
       const validation = answerOutput ? validateAnswer(output, { readAnswers: this.readAnswers,
         hasReadData: asksForPullRequests(userTexts)
           ? successfulReads.some((read) => read.tool === 'github.list_pull_requests' && read.error === undefined && read.result !== undefined)
@@ -1337,6 +1375,7 @@ export class AIPlanner {
         {
           ...(this.requireGroundedResources ? { grounding: { memory: groundingMemory(scopedGroundingState, scopedGroundingState.__observed), userTexts: groundingUserTexts } } : {}),
           reportEvidenceStore: this.reportEvidenceStore,
+          ...(approvalRequiredStepIds ? { approvalRequiredStepIds } : {}),
         });
       if (validation.valid) {
         if (validation.parsed.kind === 'answer') {
@@ -1346,7 +1385,11 @@ export class AIPlanner {
             input,
           );
         }
-        return this.finalizeTurnResponse(validation.parsed, tracker, input);
+        const finalResponse =
+          validation.parsed.kind === 'plan' && approvalRequiredStepIds
+            ? attachPlanApprovalRequiredStepIds(validation.parsed, approvalRequiredStepIds)
+            : validation.parsed;
+        return this.finalizeTurnResponse(finalResponse, tracker, input);
       }
       if (validation.code === 'READ_ONLY_PLAN') return this.finalizeTurnResponse(readOnlyQuestion(), tracker, input);
 
@@ -1454,9 +1497,26 @@ export class AIPlanner {
       tracker,
     );
 
-    const firstValidation = this.scheduleValidation(firstOutput, input) ?? validatePlan(firstOutput, activeTools, validationOptions);
+    const firstApprovalRequiredStepIds = this.computeApprovalRequiredStepIds(
+      firstOutput,
+      activeTools,
+      tracker.sources,
+      input,
+    );
+    const firstValidation =
+      this.scheduleValidation(firstOutput, input) ??
+      validatePlan(firstOutput, activeTools, {
+        ...validationOptions,
+        ...(firstApprovalRequiredStepIds
+          ? { approvalRequiredStepIds: firstApprovalRequiredStepIds }
+          : {}),
+      });
     if (firstValidation.valid) {
-      return this.finalizeTurnResponse(firstValidation.parsed, tracker, input);
+      const finalFirstResponse =
+        firstValidation.parsed.kind === 'plan' && firstApprovalRequiredStepIds
+          ? attachPlanApprovalRequiredStepIds(firstValidation.parsed, firstApprovalRequiredStepIds)
+          : firstValidation.parsed;
+      return this.finalizeTurnResponse(finalFirstResponse, tracker, input);
     }
     if (firstValidation.code === 'READ_ONLY_PLAN') return this.finalizeTurnResponse(readOnlyQuestion(), tracker, input);
     if (firstValidation.code === 'DEFERRED_CALENDAR_RECAP') return this.finalizeTurnResponse(calendarRecapQuestion(), tracker, input);
@@ -1487,9 +1547,26 @@ export class AIPlanner {
       tracker,
     );
 
-    const retryValidation = this.scheduleValidation(retryOutput, input) ?? validatePlan(retryOutput, activeTools, validationOptions);
+    const retryApprovalRequiredStepIds = this.computeApprovalRequiredStepIds(
+      retryOutput,
+      activeTools,
+      tracker.sources,
+      input,
+    );
+    const retryValidation =
+      this.scheduleValidation(retryOutput, input) ??
+      validatePlan(retryOutput, activeTools, {
+        ...validationOptions,
+        ...(retryApprovalRequiredStepIds
+          ? { approvalRequiredStepIds: retryApprovalRequiredStepIds }
+          : {}),
+      });
     if (retryValidation.valid) {
-      return this.finalizeTurnResponse(retryValidation.parsed, tracker, input);
+      const finalRetryResponse =
+        retryValidation.parsed.kind === 'plan' && retryApprovalRequiredStepIds
+          ? attachPlanApprovalRequiredStepIds(retryValidation.parsed, retryApprovalRequiredStepIds)
+          : retryValidation.parsed;
+      return this.finalizeTurnResponse(finalRetryResponse, tracker, input);
     }
     if (retryValidation.code === 'READ_ONLY_PLAN') return this.finalizeTurnResponse(readOnlyQuestion(), tracker, input);
     if (retryValidation.code === 'DEFERRED_CALENDAR_RECAP') return this.finalizeTurnResponse(calendarRecapQuestion(), tracker, input);

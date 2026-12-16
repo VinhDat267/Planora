@@ -9,7 +9,7 @@ import {
   type CanAutoReadOptions,
   type SourceKind,
 } from '@wap/tool-schemas';
-import type { PlannerResponse, ToolDefinition } from '@wap/tool-schemas';
+import type { PlanStep, PlannerResponse, ToolDefinition } from '@wap/tool-schemas';
 import type { ChatMessage } from './types.js';
 
 export {
@@ -25,6 +25,7 @@ export {
 };
 
 export const TURN_PROVENANCE_SYMBOL = Symbol('wap.turnProvenance');
+export const PLAN_APPROVAL_REQUIRED_STEP_IDS_SYMBOL = Symbol('wap.planApprovalRequiredStepIds');
 
 export interface ProvenanceTaggedMessage extends ChatMessage {
   provenance?: SourceKind[] | null;
@@ -33,6 +34,244 @@ export interface ProvenanceTaggedMessage extends ChatMessage {
 export interface ClassifyGatherBatchOptions extends CanAutoReadOptions {
   nativePluginIds?: ReadonlySet<string>;
   isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
+}
+
+export interface RequiredApprovalsOptions {
+  nativePluginIds?: ReadonlySet<string>;
+  externalReadPolicyAllowed?: boolean;
+  isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
+}
+
+export interface UnresolvedExternalRef {
+  stepId: string;
+  referencedStepId: string;
+  argPath: string;
+  kind: 'ref' | 'template';
+}
+
+interface ExtractedStepReference {
+  referencedStepId: string;
+  argPath: string;
+  kind: 'ref' | 'template';
+}
+
+function resolveExternalReadPolicyAllowed(
+  toolDef: ToolDefinition,
+  options?: RequiredApprovalsOptions | ClassifyGatherBatchOptions,
+): boolean | undefined {
+  if (!isExternalToolName(toolDef.name, toolDef.service)) {
+    return options?.externalReadPolicyAllowed;
+  }
+  if (options?.externalReadPolicyAllowed === false) {
+    return false;
+  }
+  if (options?.isExternalReadAllowed) {
+    return options.isExternalReadAllowed(toolDef) === true;
+  }
+  return options?.externalReadPolicyAllowed === true;
+}
+
+function parseReferencedStepId(expr: string): string {
+  const trimmed = expr.trim();
+  if (!trimmed) return '';
+  const dotIndex = trimmed.indexOf('.');
+  const head = dotIndex === -1 ? trimmed : trimmed.slice(0, dotIndex);
+  return head.replace(/\[.*$/, '').trim();
+}
+
+function collectStepReferences(
+  value: unknown,
+  currentPath: string,
+  out: ExtractedStepReference[],
+  depth = 0,
+): void {
+  if (depth > 40 || value === null || typeof value !== 'object') {
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      collectStepReferences(value[i], `${currentPath}[${i}]`, out, depth + 1);
+    }
+    return;
+  }
+  if (!isPlainRecord(value)) {
+    return;
+  }
+  if (Object.hasOwn(value, '$ref') && typeof value.$ref === 'string') {
+    const referencedStepId = parseReferencedStepId(value.$ref);
+    if (referencedStepId) {
+      out.push({ referencedStepId, argPath: currentPath, kind: 'ref' });
+    }
+  }
+  if (Object.hasOwn(value, '$template') && typeof value.$template === 'string') {
+    for (const match of value.$template.matchAll(/\$\{([^}]+)\}/g)) {
+      const referencedStepId = parseReferencedStepId(match[1] ?? '');
+      if (referencedStepId) {
+        out.push({ referencedStepId, argPath: currentPath, kind: 'template' });
+      }
+    }
+  }
+  for (const [key, child] of Object.entries(value)) {
+    if (key === '$ref' || key === '$template') continue;
+    collectStepReferences(child, `${currentPath}.${key}`, out, depth + 1);
+  }
+}
+
+function toCatalogMap(
+  catalog: ReadonlyMap<string, ToolDefinition> | readonly ToolDefinition[],
+): ReadonlyMap<string, ToolDefinition> {
+  return Array.isArray(catalog)
+    ? new Map<string, ToolDefinition>(catalog.map((t) => [t.name, t]))
+    : (catalog as ReadonlyMap<string, ToolDefinition>);
+}
+
+/**
+ * Computes which step IDs require explicit user approval (`sideEffect` remains unchanged),
+ * propagating source provenance transitively across both `dependsOn` and `$ref`/`$template`
+ * edges in cycle-safe fixed-point order and failing closed on missing tools or disallowed policies.
+ */
+export function requiredApprovals(
+  steps: readonly PlanStep[],
+  catalog: ReadonlyMap<string, ToolDefinition> | readonly ToolDefinition[],
+  contextSources: ReadonlySet<SourceKind> | Iterable<SourceKind>,
+  options?: RequiredApprovalsOptions,
+): ReadonlySet<string> {
+  if (!Array.isArray(steps) || steps.length === 0) {
+    return new Set<string>();
+  }
+  const catalogMap = toCatalogMap(catalog);
+  const baseSources = new Set<SourceKind>();
+  for (const kind of contextSources) {
+    if (VALID_SOURCE_KINDS.has(kind)) {
+      baseSources.add(kind);
+    }
+  }
+
+  const validSteps = steps.filter(
+    (step): step is PlanStep =>
+      Boolean(step && typeof step === 'object' && typeof step.id === 'string' && step.id.length > 0),
+  );
+  const stepMap = new Map<string, PlanStep>();
+  const depsByStep = new Map<string, Set<string>>();
+  const inputSourcesByStep = new Map<string, Set<SourceKind>>();
+  const ownSourceByStep = new Map<string, SourceKind>();
+
+  for (const step of validSteps) {
+    stepMap.set(step.id, step);
+    const deps = new Set<string>();
+    if (Array.isArray(step.dependsOn)) {
+      for (const dep of step.dependsOn) {
+        if (typeof dep === 'string' && dep.trim().length > 0) {
+          deps.add(dep.trim());
+        }
+      }
+    }
+    const refs: ExtractedStepReference[] = [];
+    collectStepReferences(step.args, 'args', refs);
+    for (const ref of refs) {
+      deps.add(ref.referencedStepId);
+    }
+    depsByStep.set(step.id, deps);
+    inputSourcesByStep.set(step.id, new Set<SourceKind>(baseSources));
+
+    const toolDef = typeof step.tool === 'string' ? catalogMap.get(step.tool) : undefined;
+    ownSourceByStep.set(
+      step.id,
+      toolDef ? classifyToolSourceKind(toolDef, options?.nativePluginIds) : 'unknown',
+    );
+  }
+
+  // Missing upstream step IDs fail closed with 'unknown' provenance.
+  for (const step of validSteps) {
+    const stepInputs = inputSourcesByStep.get(step.id)!;
+    for (const depId of depsByStep.get(step.id)!) {
+      if (!stepMap.has(depId)) {
+        stepInputs.add('unknown');
+      }
+    }
+  }
+
+  // Fixed-point propagation guarantees termination on cyclic dependencies and arbitrary step ordering.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const step of validSteps) {
+      const targetInputs = inputSourcesByStep.get(step.id)!;
+      for (const depId of depsByStep.get(step.id)!) {
+        if (!stepMap.has(depId)) continue;
+        const depOwn = ownSourceByStep.get(depId)!;
+        if (!targetInputs.has(depOwn)) {
+          targetInputs.add(depOwn);
+          changed = true;
+        }
+        for (const depSource of inputSourcesByStep.get(depId)!) {
+          if (!targetInputs.has(depSource)) {
+            targetInputs.add(depSource);
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+
+  const approvals = new Set<string>();
+  for (const step of validSteps) {
+    const toolDef = typeof step.tool === 'string' ? catalogMap.get(step.tool) : undefined;
+    if (!toolDef || toolDef.sideEffect !== 'read') {
+      approvals.add(step.id);
+      continue;
+    }
+    const externalReadPolicyAllowed = resolveExternalReadPolicyAllowed(toolDef, options);
+    const effectiveInputSources = inputSourcesByStep.get(step.id) ?? baseSources;
+    if (
+      !canAutoRead(toolDef, effectiveInputSources, {
+        nativePluginIds: options?.nativePluginIds,
+        externalReadPolicyAllowed,
+      })
+    ) {
+      approvals.add(step.id);
+    }
+  }
+  return approvals;
+}
+
+/**
+ * Finds `$ref` / `$template` references inside approval-required external steps
+ * that point to uncompleted or unknown step outputs so users only approve concrete args.
+ */
+export function findUnresolvedExternalApprovalRefs(
+  steps: readonly PlanStep[],
+  approvalRequiredStepIds: ReadonlySet<string>,
+  catalog?: ReadonlyMap<string, ToolDefinition> | readonly ToolDefinition[],
+  completedStepIds?: ReadonlySet<string>,
+): UnresolvedExternalRef[] {
+  if (!Array.isArray(steps) || steps.length === 0 || approvalRequiredStepIds.size === 0) {
+    return [];
+  }
+  const catalogMap = catalog ? toCatalogMap(catalog) : undefined;
+  const completed = completedStepIds ?? new Set<string>();
+  const unresolved: UnresolvedExternalRef[] = [];
+
+  for (const step of steps) {
+    if (!step || typeof step !== 'object' || typeof step.id !== 'string') continue;
+    if (!approvalRequiredStepIds.has(step.id)) continue;
+    const service = typeof step.tool === 'string' ? catalogMap?.get(step.tool)?.service : undefined;
+    if (typeof step.tool !== 'string' || !isExternalToolName(step.tool, service)) continue;
+
+    const refs: ExtractedStepReference[] = [];
+    collectStepReferences(step.args, 'args', refs);
+    for (const ref of refs) {
+      if (!completed.has(ref.referencedStepId)) {
+        unresolved.push({
+          stepId: step.id,
+          referencedStepId: ref.referencedStepId,
+          argPath: ref.argPath,
+          kind: ref.kind,
+        });
+      }
+    }
+  }
+  return unresolved;
 }
 
 export interface ClassifiedGatherCall {
@@ -93,13 +332,7 @@ export function classifyGatherBatch(
         ? 'external'
         : 'native';
     const externalReadPolicyAllowed = toolDef
-      ? isExternalToolName(toolDef.name, toolDef.service)
-        ? options?.externalReadPolicyAllowed === false
-          ? false
-          : options?.isExternalReadAllowed
-            ? options.isExternalReadAllowed(toolDef) === true
-            : options?.externalReadPolicyAllowed === true
-        : options?.externalReadPolicyAllowed
+      ? resolveExternalReadPolicyAllowed(toolDef, options)
       : false;
     const allowed = toolDef
       ? canAutoRead(toolDef, effectiveSources, {
@@ -332,4 +565,34 @@ export function getTurnProvenance(response: unknown): SourceKind[] | undefined {
   if (!response || typeof response !== 'object') return undefined;
   const raw = (response as Record<PropertyKey, unknown>)[TURN_PROVENANCE_SYMBOL];
   return sanitizeMetadataProvenance(raw) ?? undefined;
+}
+
+export function attachPlanApprovalRequiredStepIds<T extends PlannerResponse>(
+  response: T,
+  stepIds: Iterable<string>,
+): T {
+  const normalized = [...new Set(stepIds)].filter(
+    (id): id is string => typeof id === 'string' && id.trim().length > 0,
+  );
+  if (response && typeof response === 'object') {
+    Object.defineProperty(response, PLAN_APPROVAL_REQUIRED_STEP_IDS_SYMBOL, {
+      value: new Set<string>(normalized),
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return response;
+}
+
+export function getPlanApprovalRequiredStepIds(response: unknown): ReadonlySet<string> | undefined {
+  if (!response || typeof response !== 'object') return undefined;
+  const raw = (response as Record<PropertyKey, unknown>)[PLAN_APPROVAL_REQUIRED_STEP_IDS_SYMBOL];
+  if (raw instanceof Set) {
+    return new Set<string>([...raw].filter((v): v is string => typeof v === 'string'));
+  }
+  if (Array.isArray(raw)) {
+    return new Set<string>(raw.filter((v): v is string => typeof v === 'string'));
+  }
+  return undefined;
 }

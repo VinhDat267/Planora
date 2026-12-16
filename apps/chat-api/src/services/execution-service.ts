@@ -5,10 +5,12 @@ import type { WorkspaceRepo } from '../db/repositories/workspace-repo.js';
 import { StepRunner, ExecutionController, type AdapterExecutor, type StepState, type StepOutputs, type ExecuteStepOptions } from '@wap/executor';
 import {
   isMyJiraTool,
+  isPlainObject,
   JIRA_CAPABILITY_DISABLED_IN_G2A,
   JIRA_LEGACY_SHARED_DISABLED,
   type PlanStep,
   type PluginExecutionContext,
+  type PluginKind,
   type PluginRuntimeContext,
   type ToolDefinition,
   type WorkspaceMode,
@@ -19,7 +21,16 @@ import { readableRecoveryPlan, recoveryConflict, restoredProgress, validateRecov
 import { AdapterFactory, type AdapterContext } from './adapter-factory.js';
 import { validateJiraApprovalBinding } from './jira/jira-approval-guard.js';
 import { validateReportEvidenceBinding } from './report-evidence-guard.js';
-import { DEFERRED_CALENDAR_RECAP_ERROR, hasDeferredCalendarRecap, relevantGroundingUserTexts, type ReportArtifactStore, type ChatMessage } from '@wap/planner';
+import {
+  DEFERRED_CALENDAR_RECAP_ERROR,
+  hasDeferredCalendarRecap,
+  isExternalToolName,
+  relevantGroundingUserTexts,
+  sanitizeMetadataProvenance,
+  type ReportArtifactStore,
+  type ChatMessage,
+  type SourceKind,
+} from '@wap/planner';
 import type { PlanJiraGuard } from '../db/repositories/plan-repo.js';
 import { JiraStreamBuffer, JiraStreamBufferRevokedError } from '../sse/jira-stream-guard.js';
 import type { JiraLeaseManager } from './jira/jira-lease-manager.js';
@@ -31,8 +42,12 @@ import type { SlackReadRuntime } from './slack/slack-read-runtime.js';
 import type { SlackExecutionSnapshot } from '@wap/executor';
 import type { MergedPluginRuntime, PluginRegistry } from './plugins/registry.js';
 import {
+  buildExpectedApprovalMap,
+  mergeToolCatalogWithRuntime,
   planHasPluginBindingsOrExternalSteps,
   resolveAndValidateExecutionPlugins,
+  resolveNativePluginIds,
+  type ResolveExecutionPluginsOptions,
 } from './plugins/plan-binding.js';
 
 export interface ApproveResult {
@@ -70,6 +85,10 @@ export interface ExecutionServiceOptions {
   toolCatalog?: ReadonlyMap<string, ToolDefinition> | readonly ToolDefinition[];
   /** Optional PluginRegistry wired from composition root (preserved optional for existing tests). */
   pluginRegistry?: PluginRegistry;
+  /** Plugin IDs considered native for provenance classification (merged with non-external registered plugins). */
+  nativePluginIds?: ReadonlySet<string>;
+  /** Live policy hook checking whether an external read tool may run without approval on clean turns. */
+  isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
 }
 
 export class ExecutionService {
@@ -95,6 +114,8 @@ export class ExecutionService {
   private slackWrite?: SlackWriteRuntime;
   private toolCatalog?: ReadonlyMap<string, ToolDefinition>;
   private pluginRegistry?: PluginRegistry;
+  private nativePluginIds?: ReadonlySet<string>;
+  private isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
   private runtimeMode: 'sandbox' | 'live';
 
   constructor(options: ExecutionServiceOptions) {
@@ -119,6 +140,8 @@ export class ExecutionService {
         : (options.toolCatalog as ReadonlyMap<string, ToolDefinition>)
       : undefined;
     this.pluginRegistry = options.pluginRegistry;
+    this.nativePluginIds = options.nativePluginIds;
+    this.isExternalReadAllowed = options.isExternalReadAllowed;
   }
 
   private checkJiraG2APlanContainment(
@@ -214,20 +237,123 @@ export class ExecutionService {
     };
   }
 
+  private async resolvePlanTurnSources(
+    planJson: any,
+    planId?: string,
+    convId?: string,
+  ): Promise<ReadonlySet<SourceKind>> {
+    if (this.pool && planId && convId) {
+      try {
+        const { rows } = await this.pool.query<{ provenance: unknown }>(
+          `SELECT metadata->'provenance' AS provenance
+           FROM messages
+           WHERE conv_id = $1
+             AND role = 'assistant'
+             AND metadata->>'type' = 'plan'
+             AND metadata->>'planId' = $2
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [convId, planId],
+        );
+        const persisted = sanitizeMetadataProvenance(rows[0]?.provenance);
+        if (persisted) {
+          return new Set<SourceKind>(persisted);
+        }
+      } catch {
+        // Fall back conservatively to structural plan connections if plan message lookup is unavailable.
+      }
+    }
+
+    const fallbackSources = new Set<SourceKind>(['user']);
+    const planSteps: PlanStep[] = Array.isArray(planJson?.steps) ? planJson.steps : [];
+    for (const step of planSteps) {
+      if (!step || typeof step.tool !== 'string') continue;
+      if (isExternalToolName(step.tool)) {
+        fallbackSources.add('external');
+      } else {
+        fallbackSources.add('native');
+      }
+    }
+    const connections = isPlainObject(planJson?.connections) ? planJson.connections : undefined;
+    if (connections) {
+      const hasNonPluginConnectionKey = Object.keys(connections).some(
+        (k) => k !== 'bindings' && k !== 'stepPolicies',
+      );
+      const policyEntries = isPlainObject(connections.stepPolicies)
+        ? Object.values(connections.stepPolicies)
+        : [];
+      const bindingEntries = isPlainObject(connections.bindings)
+        ? Object.values(connections.bindings)
+        : [];
+      if (
+        hasNonPluginConnectionKey ||
+        policyEntries.some((p: any) => isPlainObject(p) && p.pluginId !== 'external') ||
+        bindingEntries.some((b: any) => isPlainObject(b) && b.pluginId !== 'external')
+      ) {
+        fallbackSources.add('native');
+      }
+      if (
+        policyEntries.some((p: any) => isPlainObject(p) && p.pluginId === 'external') ||
+        bindingEntries.some((b: any) => isPlainObject(b) && b.pluginId === 'external')
+      ) {
+        fallbackSources.add('external');
+      }
+    }
+    return fallbackSources;
+  }
+
+  private makeApprovalExpectationResolver(
+    steps: readonly PlanStep[],
+    turnSources: ReadonlySet<SourceKind>,
+  ): NonNullable<ResolveExecutionPluginsOptions['computeExpectedRequiresApprovalByStepId']> {
+    return (runtime, pluginKindById) =>
+      buildExpectedApprovalMap(
+        steps,
+        mergeToolCatalogWithRuntime(this.toolCatalog, runtime.toolMap),
+        turnSources,
+        {
+          nativePluginIds: resolveNativePluginIds(
+            this.nativePluginIds,
+            this.pluginRegistry,
+            pluginKindById,
+          ),
+          isExternalReadAllowed: this.isExternalReadAllowed,
+        },
+      );
+  }
+
   private async revalidatePlanPluginsForExecution(
     planJson: unknown,
     userId: string,
     conversation?: any,
     planId?: string,
-  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    convId?: string,
+    extraOptions?: Pick<
+      ResolveExecutionPluginsOptions,
+      'completedStepIds' | 'enforceAllStepArgsResolved'
+    >,
+  ): Promise<{ ok: true } | { ok: false; code?: string; reason: string }> {
     const connections = (planJson as any)?.connections;
+    const resolvedConvId = conversation?.id ?? convId ?? (planJson as any)?.convId;
+    const turnSources = await this.resolvePlanTurnSources(planJson, planId, resolvedConvId);
+    const steps: PlanStep[] = Array.isArray((planJson as any)?.steps)
+      ? (planJson as any).steps
+      : [];
     const result = await resolveAndValidateExecutionPlugins(
       this.pluginRegistry,
       planJson,
       () => this.pluginRuntimeContext(userId, 'execution', connections, conversation, planId),
+      undefined,
+      {
+        ...extraOptions,
+        computeExpectedRequiresApprovalByStepId: this.makeApprovalExpectationResolver(
+          steps,
+          turnSources,
+        ),
+      },
     );
     if (!result.ok) {
-      return { ok: false, reason: `${result.code}: ${result.reason}` };
+      return { ok: false, code: result.code, reason: `${result.code}: ${result.reason}` };
     }
     return { ok: true };
   }
@@ -368,8 +494,15 @@ export class ExecutionService {
         };
       }
     } else {
+      const hasApprovalRequiredPolicy =
+        isPlainObject(planJson?.connections?.stepPolicies) &&
+        Object.values(planJson.connections.stepPolicies).some(
+          (policy: any) => isPlainObject(policy) && policy.requiresApproval === true,
+        );
       const requiresPlanHash =
-        this.runtimeMode === 'live' || planHasPluginBindingsOrExternalSteps(planJson);
+        this.runtimeMode === 'live' ||
+        planHasPluginBindingsOrExternalSteps(planJson) ||
+        hasApprovalRequiredPolicy;
       if (requiresPlanHash) {
         return {
           success: false,
@@ -499,16 +632,28 @@ export class ExecutionService {
       }
     }
 
+    const existingStepRows =
+      typeof this.stepRepo?.listSteps === 'function'
+        ? await this.stepRepo.listSteps(planId, 'planning').catch(() => [])
+        : [];
+    const preCompletedStepIds = new Set<string>(
+      existingStepRows
+        .filter((r) => ['succeeded', 'completed', 'skipped'].includes(r.status))
+        .map((r) => r.step_id),
+    );
     const pluginCheck = await this.revalidatePlanPluginsForExecution(
       planJson,
       userId,
       planRow.conversation,
       planId,
+      planRow.conv_id,
+      { completedStepIds: preCompletedStepIds },
     );
     if (!pluginCheck.ok) {
       return {
         success: false,
         status: 409,
+        ...(pluginCheck.code ? { code: pluginCheck.code } : {}),
         error: pluginCheck.reason,
       };
     }
@@ -573,6 +718,7 @@ export class ExecutionService {
   private buildController(convId: string, planId: string, steps: PlanStep[], dbIds: Map<string, string>, context: AdapterContext, initialStates?: Record<string, StepState>, dispatch?: {userId: string; planHash: string}, conversation?: any) {
     const stepLeaseMap = context.stepLeaseMap ?? new Map<string, string>();
     context.stepLeaseMap = stepLeaseMap;
+    let cachedTurnSourcesPromise: Promise<ReadonlySet<SourceKind>> | null = null;
     const writePlan=dispatch&&isBoundSlackExecutableWritePlan({kind:'plan',thinking:'',summary:'',warnings:[],steps,connections:context.connections},dispatch.userId);
     const writeSnapshot:SlackExecutionSnapshot|undefined=writePlan&&dispatch?{planId,planHash:dispatch.planHash,userId:dispatch.userId,steps,bindings:context.connections!.myslack!}:undefined;
     const slackSnapshot:SlackExecutionSnapshot|undefined=!writePlan&&context.connections?.myslack&&dispatch?{planId,planHash:dispatch.planHash,userId:dispatch.userId,steps,bindings:context.connections.myslack,
@@ -588,6 +734,11 @@ export class ExecutionService {
           let resolvedRuntimeCtx: PluginRuntimeContext | undefined;
           let stepCatalog: ReadonlyMap<string, ToolDefinition> | undefined = this.toolCatalog;
 
+          const turnSources = await (cachedTurnSourcesPromise ??= this.resolvePlanTurnSources(
+            { steps, connections: context.connections },
+            planId,
+            convId,
+          ));
           const stepPluginCheck = await resolveAndValidateExecutionPlugins(
             this.pluginRegistry,
             { kind: 'plan', steps, connections: context.connections },
@@ -601,6 +752,14 @@ export class ExecutionService {
                 runOptions?.signal,
               ),
             step,
+            {
+              completedStepIds: new Set(outputs.keys()),
+              enforceAllStepArgsResolved: true,
+              computeExpectedRequiresApprovalByStepId: this.makeApprovalExpectationResolver(
+                steps,
+                turnSources,
+              ),
+            },
           );
           if (!stepPluginCheck.ok) {
             return {
@@ -816,18 +975,26 @@ export class ExecutionService {
         bindings: plan.plan_json.connections.myslack,
       });
     }
+    const existingRecoveryRows = await this.stepRepo.listSteps(plan.id, 'planning');
+    const recoveryCompletedStepIds = new Set<string>(
+      existingRecoveryRows
+        .filter((row) => ['succeeded', 'completed', 'skipped'].includes(row.status))
+        .map((row) => row.step_id),
+    );
     const pluginRecoveryCheck = await this.revalidatePlanPluginsForExecution(
       { ...rawPlanJson, steps, connections },
       userId,
       (plan as any).conversation,
       plan.id,
+      plan.conv_id,
+      { completedStepIds: recoveryCompletedStepIds },
     );
     if (!pluginRecoveryCheck.ok) {
       throw recoveryConflict(`Recovery denied: ${pluginRecoveryCheck.reason}`);
     }
     // Callers checked ownership with getOwnedPlan; claimRecovery checks it again in SQL.
     const context = this.executionContext(userId, connections, (plan as any).conversation);
-    const before = restoredProgress(steps, await this.stepRepo.listSteps(plan.id, 'planning'));
+    const before = restoredProgress(steps, existingRecoveryRows);
     validateRecoveryAction(plan.status, before.states, stepId, action);
     if (!await this.planRepo.claimRecovery(plan, userId, 'executing')) {
       throw recoveryConflict('Execution changed or recovery is already running');
@@ -857,18 +1024,50 @@ export class ExecutionService {
     try {
       if (this.stopRequests.has(planId)) return;
       const stepDbIdMap = new Map<string, string>();
+      const initialStates: Record<string, StepState> = Object.create(null);
       if (this.stepRepo) {
+        const existingRows =
+          typeof this.stepRepo.listSteps === 'function'
+            ? await this.stepRepo.listSteps(planId, 'planning')
+            : [];
+        const existingByStepId = new Map(existingRows.map((row) => [row.step_id, row]));
         for (const step of steps) {
-          const created = await this.stepRepo.createStep({
-            planId, stepId: step.id, tool: step.tool, argsJson: step.args || {}, requestedBy: userId,
-          });
-          stepDbIdMap.set(step.id, created.id);
+          const existing = existingByStepId.get(step.id);
+          if (existing) {
+            stepDbIdMap.set(step.id, existing.id);
+            if (
+              existing.status === 'succeeded' ||
+              existing.status === 'completed' ||
+              existing.status === 'skipped'
+            ) {
+              initialStates[step.id] = {
+                stepId: step.id,
+                status: existing.status === 'completed' ? 'succeeded' : existing.status,
+                output: existing.output_json,
+                error: existing.error_json,
+              };
+            }
+          } else {
+            const created = await this.stepRepo.createStep({
+              planId, stepId: step.id, tool: step.tool, argsJson: step.args || {}, requestedBy: userId,
+            });
+            stepDbIdMap.set(step.id, created.id);
+          }
         }
       }
 
       if (this.stopRequests.has(planId)) return;
 
-      const controller = this.buildController(convId, planId, steps, stepDbIdMap, context, undefined, planHash ? {userId, planHash} : undefined, conversation);
+      const controller = this.buildController(
+        convId,
+        planId,
+        steps,
+        stepDbIdMap,
+        context,
+        Object.keys(initialStates).length > 0 ? initialStates : undefined,
+        planHash ? { userId, planHash } : undefined,
+        conversation,
+      );
       this.activeControllers.set(planId, controller);
       const summary = await controller.runUntilPause();
       await this.planRepo.updatePlanStatus(planId, summary.status);
@@ -960,11 +1159,19 @@ export class ExecutionService {
     }
     validateRecoveryAction(status, controller.getAllStepStates(), stepId, action);
     if (reuseController) {
+      const states = controller.getAllStepStates();
+      const reuseCompletedStepIds = new Set<string>(
+        Object.values(states)
+          .filter((s) => s.status === 'succeeded' || s.status === 'skipped')
+          .map((s) => s.stepId),
+      );
       const pluginRecoveryCheck = await this.revalidatePlanPluginsForExecution(
         planJsonForCheck,
         userId,
         (planRow as any).conversation,
         planId,
+        planRow.conv_id,
+        { completedStepIds: reuseCompletedStepIds },
       );
       if (!pluginRecoveryCheck.ok) {
         throw recoveryConflict(`Recovery denied: ${pluginRecoveryCheck.reason}`);
