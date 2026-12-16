@@ -1,0 +1,655 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { DiscoveredTool, OpenApiToolOutputEnvelope } from '@wap/tool-schemas';
+import { StepError } from '../../src/base-adapter.js';
+import { type AddressPolicyConfig } from '../../src/http/address-policy.js';
+import { SafeHttpClient, type SafeHttpResponse } from '../../src/http/safe-http-client.js';
+import { compileOpenApi } from '../../src/external/openapi-compiler.js';
+import { OpenApiRestDriver } from '../../src/external/openapi-driver.js';
+// @ts-expect-error - plain ESM loopback fixture in scripts/ has no .d.mts declaration
+import { startFakeOpenApiServer as startFakeOpenApiServerRaw } from '../../../../scripts/fake-openapi-server.mjs';
+
+interface FakeOpenApiServerOptions {
+  port?: number;
+  basePath?: string;
+  timeoutDelayMs?: number;
+  requiredBearerToken?: string;
+  requiredApiKeyHeader?: { name: string; value: string };
+  requiredApiKeyQuery?: { name: string; value: string };
+  requiredBasicAuth?: { username: string; password: string };
+}
+
+interface FakeOpenApiServer {
+  port: number;
+  origin: string;
+  basePath: string;
+  baseUrl: URL;
+  stats: {
+    readCalls: number;
+    writeCalls: number;
+    locationRequests: number;
+    externalRefRequests: number;
+    callsByRoute: Record<string, number>;
+  };
+  url(path?: string): URL;
+  close(): Promise<void>;
+}
+
+const startFakeOpenApiServer = startFakeOpenApiServerRaw as (
+  options?: FakeOpenApiServerOptions,
+) => Promise<FakeOpenApiServer>;
+
+const SANDBOX_LOOPBACK_POLICY: AddressPolicyConfig = {
+  mode: 'sandbox',
+  allowedPorts: new Set<number>(),
+  allowSandboxLoopback: true,
+};
+
+function buildTestSpecYaml(options?: { withBearer?: boolean }): string {
+  return `
+openapi: 3.0.3
+info:
+  title: Fake OpenAPI Fixture
+  version: 1.0.0
+paths:
+  /items/{id}:
+    get:
+      operationId: getItem
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: filter
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: X-Trace-Id
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        200:
+          description: Found item
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  name:
+                    type: string
+                required:
+                  - id
+                  - name
+    delete:
+      operationId: deleteItem
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        204:
+          description: Deleted
+  /items:
+    post:
+      operationId: createItem
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                mode:
+                  type: string
+              required:
+                - name
+      responses:
+        201:
+          description: Created item
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  name:
+                    type: string
+                  created:
+                    type: boolean
+                required:
+                  - id
+                  - name
+                  - created
+  /jobs:
+    post:
+      operationId: startAsyncJob
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                jobKind:
+                  type: string
+                locationMode:
+                  type: string
+      responses:
+        202:
+          description: Accepted async job
+  /rate-limit:
+    post:
+      operationId: triggerRateLimit
+      responses:
+        200:
+          description: ok
+  /server-error:
+    post:
+      operationId: triggerServerError
+      responses:
+        200:
+          description: ok
+  /malformed:
+    post:
+      operationId: triggerMalformedJson
+      responses:
+        200:
+          description: ok
+  /timeout:
+    post:
+      operationId: triggerTimeout
+      responses:
+        200:
+          description: ok
+  /text:
+    get:
+      operationId: readText
+      parameters:
+        - name: large
+          in: query
+          schema:
+            type: string
+      responses:
+        200:
+          description: Plain text
+${options?.withBearer ? '# authenticated test spec' : ''}
+`;
+}
+
+describe('Task 3C: OpenApiRestDriver & Fake OpenAPI Fixture (M-02, M-03, R2-06)', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    while (cleanups.length > 0) {
+      await cleanups.pop()!();
+    }
+  });
+
+  async function setupDriver(serverOptions?: Parameters<typeof startFakeOpenApiServer>[0], clientOptions?: ConstructorParameters<typeof SafeHttpClient>[0]) {
+    const server: FakeOpenApiServer = await startFakeOpenApiServer({
+      basePath: '/api/v1',
+      ...serverOptions,
+    });
+    cleanups.push(() => server.close());
+
+    let connects = 0;
+    const client = new SafeHttpClient({
+      policy: SANDBOX_LOOPBACK_POLICY,
+      connectObserver: () => {
+        connects++;
+      },
+      ...clientOptions,
+    });
+    cleanups.push(() => client.close());
+
+    const compiled = compileOpenApi(buildTestSpecYaml(), {
+      slug: 'fixture',
+      baseUrl: server.baseUrl,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+    });
+
+    const driver = new OpenApiRestDriver({
+      httpClient: client,
+      credentialProvider: async () =>
+        serverOptions?.requiredBearerToken
+          ? {
+              authType: 'bearer',
+              authConfig: {},
+              secret: { accessToken: serverOptions.requiredBearerToken },
+            }
+          : { authType: 'none', authConfig: {}, secret: null },
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      compiledSpec: compiled,
+      baseUrl: server.baseUrl,
+    });
+
+    return {
+      server,
+      client,
+      compiled,
+      driver,
+      getConnects: () => connects,
+      toolByKey: (key: string): DiscoveredTool => {
+        const found = compiled.tools.find((t) => t.toolKey === key);
+        if (!found) throw new Error(`Missing tool ${key}`);
+        return found;
+      },
+    };
+  }
+
+  it('implements RFC 9110 200/201/202/204 sequence ["completed", "completed", "accepted_async", "completed"] without parsing JSON on 204/205 or following 202 Location', async () => {
+    const { server, driver, toolByKey } = await setupDriver();
+
+    const discovered = await driver.discover(AbortSignal.timeout(2000));
+    expect(discovered.truncated).toBe(false);
+    expect(discovered.tools.length).toBeGreaterThanOrEqual(4);
+
+    // 200 OK
+    const res200 = (await driver.invoke(
+      toolByKey('get_item'),
+      { id: 'item-1', filter: 'active', 'X-Trace-Id': 'trace-01' },
+      AbortSignal.timeout(2000),
+    )) as OpenApiToolOutputEnvelope;
+    expect(res200.statusCode).toBe(200);
+    expect(res200.deliveryState).toBe('completed');
+    expect(res200.data).toEqual({ id: 'item-1', name: 'Item item-1' });
+
+    // 201 Created
+    const res201 = (await driver.invoke(
+      toolByKey('create_item'),
+      { name: 'Widget' },
+      AbortSignal.timeout(2000),
+    )) as OpenApiToolOutputEnvelope;
+    expect(res201.statusCode).toBe(201);
+    expect(res201.deliveryState).toBe('completed');
+    expect(res201.data).toMatchObject({ name: 'Widget', created: true });
+
+    // 202 Accepted (R2-06): strips secret/userinfo/control-char hazards from Location, never polls/follows
+    const res202 = (await driver.invoke(
+      toolByKey('start_async_job'),
+      { jobKind: 'export', locationMode: 'with_secrets' },
+      AbortSignal.timeout(2000),
+    )) as OpenApiToolOutputEnvelope;
+    expect(res202.statusCode).toBe(202);
+    expect(res202.deliveryState).toBe('accepted_async');
+    expect(res202.data).toBeNull();
+    expect(res202.retryAfter).toBe('5');
+    expect(res202.location).toBeDefined();
+    expect(res202.location).not.toContain('secret-job-tok');
+    expect(res202.location).not.toContain('user:pass@');
+    expect(res202.location).toContain('/api/v1/jobs/job-42');
+    expect(server.stats.locationRequests).toBe(0);
+    expect(server.stats.writeCalls).toBe(2); // 1 POST /items + 1 POST /jobs (no retry, no poll)
+
+    // 204 No Content: live loopback returns empty body and completed null envelope
+    const res204 = (await driver.invoke(
+      toolByKey('delete_item'),
+      { id: 'item-1' },
+      AbortSignal.timeout(2000),
+    )) as OpenApiToolOutputEnvelope;
+    expect(res204).toEqual({
+      statusCode: 204,
+      deliveryState: 'completed',
+      data: null,
+    });
+
+    const states = [res200.deliveryState, res201.deliveryState, res202.deliveryState, res204.deliveryState];
+    expect(states).toEqual(['completed', 'completed', 'accepted_async', 'completed']);
+
+    // Also prove 204 & 205 never call JSON.parse even if SafeHttpResponse carries unparseable bytes
+    for (const status of [204, 205] as const) {
+      const stubClient = {
+        request: async (): Promise<SafeHttpResponse> => ({
+          status,
+          headers: new Headers({ 'Content-Type': 'application/json' }),
+          body: Buffer.from('{invalid-json-should-never-be-parsed', 'utf8'),
+        }),
+      } as unknown as SafeHttpClient;
+
+      const stubDriver = new OpenApiRestDriver({
+        httpClient: stubClient,
+        credentialProvider: async () => ({ authType: 'none', authConfig: {}, secret: null }),
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        baseUrl: server.baseUrl,
+      });
+
+      const parseSpy = vi.spyOn(JSON, 'parse');
+      const noContentRes = (await stubDriver.invoke(
+        toolByKey('delete_item'),
+        { id: 'item-9' },
+        AbortSignal.timeout(2000),
+      )) as OpenApiToolOutputEnvelope;
+      expect(noContentRes).toEqual({
+        statusCode: status,
+        deliveryState: 'completed',
+        data: null,
+      });
+      expect(parseSpy).not.toHaveBeenCalled();
+      parseSpy.mockRestore();
+    }
+  });
+
+  it('caps 200 text/plain and JSON responses at <= 16 KB', async () => {
+    const { driver, toolByKey } = await setupDriver();
+
+    const textRes = (await driver.invoke(
+      toolByKey('read_text'),
+      { large: '1' },
+      AbortSignal.timeout(2000),
+    )) as OpenApiToolOutputEnvelope;
+    expect(textRes.statusCode).toBe(200);
+    expect(textRes.deliveryState).toBe('completed');
+    expect(typeof textRes.data).toBe('string');
+    expect(Buffer.byteLength(textRes.data as string, 'utf8')).toBeLessThanOrEqual(16 * 1024);
+
+    // JSON response > 16 KB is bounded cleanly
+    const largeJsonRes = (await driver.invoke(
+      toolByKey('get_item'),
+      { id: 'large' },
+      AbortSignal.timeout(2000),
+    )) as OpenApiToolOutputEnvelope;
+    expect(largeJsonRes.statusCode).toBe(200);
+    expect(largeJsonRes.deliveryState).toBe('completed');
+    expect(Buffer.byteLength(JSON.stringify(largeJsonRes.data), 'utf8')).toBeLessThanOrEqual(16 * 1024);
+  });
+
+  it('supports static api_key (header/query) and basic auth without leaking credentials', async () => {
+    const apiKeySecret = 'ak-secret-openapi-777';
+    const basicPass = 'basic-pw-openapi-888';
+
+    const apiKeyServer = await startFakeOpenApiServer({
+      basePath: '/api',
+      requiredApiKeyHeader: { name: 'X-Service-Key', value: apiKeySecret },
+    });
+    cleanups.push(() => apiKeyServer.close());
+
+    const client = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => client.close());
+
+    const compiled = compileOpenApi(buildTestSpecYaml(), {
+      slug: 'ak_api',
+      baseUrl: apiKeyServer.baseUrl,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+    });
+
+    const apiKeyDriver = new OpenApiRestDriver({
+      httpClient: client,
+      credentialProvider: async () => ({
+        authType: 'api_key',
+        authConfig: { in: 'header', headerName: 'X-Service-Key' },
+        secret: { apiKey: apiKeySecret },
+      }),
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      compiledSpec: compiled,
+      baseUrl: apiKeyServer.baseUrl,
+    });
+
+    const getTool = compiled.tools.find((t) => t.toolKey === 'get_item')!;
+    const okRes = await apiKeyDriver.invoke(getTool, { id: 'item-1' }, AbortSignal.timeout(2000));
+    expect(okRes.statusCode).toBe(200);
+    expect(okRes.data).toEqual({ id: 'item-1', name: 'Item item-1' });
+
+    const queryAuthSecret = 'query-api-key-secret-555';
+    const queryServer = await startFakeOpenApiServer({
+      basePath: '/api',
+      requiredApiKeyQuery: { name: 'api_key', value: queryAuthSecret },
+    });
+    cleanups.push(() => queryServer.close());
+
+    const queryCompiled = compileOpenApi(buildTestSpecYaml(), {
+      slug: 'q_api',
+      baseUrl: queryServer.baseUrl,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+    });
+    const queryDriver = new OpenApiRestDriver({
+      httpClient: client,
+      credentialProvider: async () => ({
+        authType: 'api_key',
+        authConfig: { in: 'query', paramName: 'api_key' },
+        secret: { apiKey: queryAuthSecret },
+      }),
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      compiledSpec: queryCompiled,
+      baseUrl: queryServer.baseUrl,
+    });
+    const queryGetTool = queryCompiled.tools.find((t) => t.toolKey === 'get_item')!;
+    const queryOk = await queryDriver.invoke(
+      queryGetTool,
+      { id: 'item-2', filter: 'open' },
+      AbortSignal.timeout(2000),
+    );
+    expect(queryOk.statusCode).toBe(200);
+    expect(queryOk.data).toEqual({ id: 'item-2', name: 'Item item-2' });
+
+    const basicServer = await startFakeOpenApiServer({
+      basePath: '/api',
+      requiredBasicAuth: { username: 'svc', password: basicPass },
+    });
+    cleanups.push(() => basicServer.close());
+
+    const basicCompiled = compileOpenApi(buildTestSpecYaml(), {
+      slug: 'basic_api',
+      baseUrl: basicServer.baseUrl,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+    });
+    const basicDriver = new OpenApiRestDriver({
+      httpClient: client,
+      credentialProvider: async () => ({
+        authType: 'basic',
+        authConfig: {},
+        secret: { username: 'svc', password: 'wrong-password-secret' },
+      }),
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      compiledSpec: basicCompiled,
+      baseUrl: basicServer.baseUrl,
+    });
+
+    const basicGetTool = basicCompiled.tools.find((t) => t.toolKey === 'get_item')!;
+    let authErr: unknown;
+    try {
+      await basicDriver.invoke(basicGetTool, { id: 'item-1' }, AbortSignal.timeout(2000));
+    } catch (err) {
+      authErr = err;
+    }
+    expect(authErr).toBeInstanceOf(StepError);
+    expect((authErr as StepError).category).toBe('AUTH_ERROR');
+    expect((authErr as StepError).statusCode).toBe(401);
+    expect(JSON.stringify(authErr)).not.toContain('wrong-password-secret');
+  });
+
+  it('blocks path traversal (., .., /, \\, ?, #, %, control chars), baseUrl prefix escapes, and auth/header conflicts BEFORE socket connect', async () => {
+    const secret = 'bearer-secret-never-leak-999';
+    const { server, driver, getConnects, toolByKey } = await setupDriver({
+      requiredBearerToken: secret,
+    });
+
+    const getTool = toolByKey('get_item');
+    const maliciousPathValues = [
+      '.',
+      '..',
+      'a/b',
+      'a\\b',
+      'a?admin=1',
+      'a#frag',
+      '100%2e%2e',
+      '%2fadmin',
+      'bad\x00id',
+      'bad\r\nid',
+      'foo..bar',
+      '',
+    ];
+
+    for (const badId of maliciousPathValues) {
+      let caught: unknown;
+      try {
+        await driver.invoke(getTool, { id: badId }, AbortSignal.timeout(2000));
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught, `expected path param '${JSON.stringify(badId)}' to fail`).toBeInstanceOf(StepError);
+      const stepErr = caught as StepError;
+      expect(stepErr.category).toBe('VALIDATION');
+      expect(stepErr.retryable).toBe(false);
+      expect(stepErr.details?.requestSent).toBe(false);
+    }
+    expect(getConnects()).toBe(0);
+    expect(server.stats.readCalls).toBe(0);
+
+    // Tampered pathTemplate / baseUrl trying to escape /api/v1 prefix or origin must fail with requestSent: false
+    const escapedPathTool: DiscoveredTool = {
+      ...getTool,
+      transportSpec: {
+        ...getTool.transportSpec,
+        pathTemplate: '/../admin/{id}',
+      },
+    };
+    await expect(
+      driver.invoke(escapedPathTool, { id: 'item-1' }, AbortSignal.timeout(2000)),
+    ).rejects.toMatchObject({
+      category: 'VALIDATION',
+      retryable: false,
+      details: { requestSent: false },
+    });
+
+    const prefixConfusionTool: DiscoveredTool = {
+      ...getTool,
+      transportSpec: {
+        ...getTool.transportSpec,
+        baseUrl: `${server.origin}/api/v10`,
+        pathTemplate: '/items/{id}',
+      },
+    };
+    await expect(
+      driver.invoke(prefixConfusionTool, { id: 'item-1' }, AbortSignal.timeout(2000)),
+    ).rejects.toMatchObject({
+      category: 'VALIDATION',
+      retryable: false,
+      details: { requestSent: false },
+    });
+
+    // Tampered header parameter matching Authorization must be rejected before dispatch
+    const tamperedHeaderTool: DiscoveredTool = {
+      ...getTool,
+      definition: {
+        ...getTool.definition,
+        inputSchema: {
+          type: 'object',
+          properties: { id: { type: 'string' }, Authorization: { type: 'string' } },
+          required: ['id'],
+        },
+      },
+      transportSpec: {
+        ...getTool.transportSpec,
+        parameters: [
+          { name: 'id', in: 'path', required: true, argKey: 'id', schema: { type: 'string' } },
+          {
+            name: 'Authorization',
+            in: 'header',
+            required: false,
+            argKey: 'Authorization',
+            schema: { type: 'string' },
+          },
+        ],
+      },
+    };
+    let headerErr: unknown;
+    try {
+      await driver.invoke(
+        tamperedHeaderTool,
+        { id: 'item-1', Authorization: 'Bearer attacker' },
+        AbortSignal.timeout(2000),
+      );
+    } catch (err) {
+      headerErr = err;
+    }
+    expect(headerErr).toBeInstanceOf(StepError);
+    expect((headerErr as StepError).category).toBe('VALIDATION');
+    expect((headerErr as StepError).details?.requestSent).toBe(false);
+    expect(JSON.stringify(headerErr)).not.toContain(secret);
+    expect(getConnects()).toBe(0);
+  });
+
+  it('classifies 429, 5xx, timeout, malformed JSON, and response schema mismatch after write dispatch as UNKNOWN (requestSent: true, retryable: false) without leaking secrets', async () => {
+    const secret = 'write-bearer-secret-42';
+    const { server, driver, toolByKey } = await setupDriver(
+      { requiredBearerToken: secret, timeoutDelayMs: 600 },
+      { writeTimeoutMs: 120, readTimeoutMs: 120 },
+    );
+
+    const writeCases: Array<{ label: string; run: () => Promise<unknown> }> = [
+      {
+        label: '429 rate limit on write',
+        run: () => driver.invoke(toolByKey('trigger_rate_limit'), {}, AbortSignal.timeout(2000)),
+      },
+      {
+        label: '500 server error on write',
+        run: () => driver.invoke(toolByKey('trigger_server_error'), {}, AbortSignal.timeout(2000)),
+      },
+      {
+        label: 'timeout after write dispatch',
+        run: () => driver.invoke(toolByKey('trigger_timeout'), {}, AbortSignal.timeout(2000)),
+      },
+      {
+        label: 'malformed JSON after write dispatch',
+        run: () => driver.invoke(toolByKey('trigger_malformed_json'), {}, AbortSignal.timeout(2000)),
+      },
+      {
+        label: 'response schema mismatch after write dispatch',
+        run: () =>
+          driver.invoke(
+            toolByKey('create_item'),
+            { name: 'bad', mode: 'bad-schema' },
+            AbortSignal.timeout(2000),
+          ),
+      },
+    ];
+
+    for (const tc of writeCases) {
+      let caught: unknown;
+      try {
+        await tc.run();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught, `Expected '${tc.label}' to throw StepError`).toBeInstanceOf(StepError);
+      const stepErr = caught as StepError;
+      expect(stepErr.category, tc.label).toBe('UNKNOWN');
+      expect(stepErr.retryable, tc.label).toBe(false);
+      expect(stepErr.details?.requestSent, tc.label).toBe(true);
+      expect(stepErr.message).not.toContain(secret);
+      expect(JSON.stringify(stepErr)).not.toContain(secret);
+    }
+
+    // No automatic retries on write failures (exactly 5 requests sent)
+    expect(server.stats.writeCalls).toBe(5);
+
+    // Contrast read errors: 404 -> NOT_FOUND, 429 -> RATE_LIMIT, 500 -> SERVER_ERROR, bad schema -> VALIDATION
+    const getTool = toolByKey('get_item');
+    await expect(
+      driver.invoke(getTool, { id: 'missing' }, AbortSignal.timeout(2000)),
+    ).rejects.toMatchObject({ category: 'NOT_FOUND', details: { requestSent: true } });
+    await expect(
+      driver.invoke(getTool, { id: 'rate-limit' }, AbortSignal.timeout(2000)),
+    ).rejects.toMatchObject({ category: 'RATE_LIMIT', details: { requestSent: true } });
+    await expect(
+      driver.invoke(getTool, { id: 'server-error' }, AbortSignal.timeout(2000)),
+    ).rejects.toMatchObject({ category: 'SERVER_ERROR', details: { requestSent: true } });
+    await expect(
+      driver.invoke(getTool, { id: 'bad-schema' }, AbortSignal.timeout(2000)),
+    ).rejects.toMatchObject({ category: 'VALIDATION', details: { requestSent: true } });
+    await expect(
+      driver.invoke(getTool, { id: 'malformed' }, AbortSignal.timeout(2000)),
+    ).rejects.toMatchObject({ category: 'VALIDATION', details: { requestSent: true } });
+  });
+});
