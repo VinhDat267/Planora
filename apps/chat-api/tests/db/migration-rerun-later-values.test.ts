@@ -13,7 +13,7 @@ const REPO_NODE_MODULES = fileURLToPath(new URL('../../../../node_modules', impo
 const MIGRATE_DIR = fileURLToPath(new URL('../../../../db/v3', import.meta.url));
 const MIGRATE_SCRIPT = fileURLToPath(new URL('../../../../db/v3/migrate.mjs', import.meta.url));
 const DIGEST_KINDS = [
-  'sheets_digest', 'calendar_digest', 'github_digest', 'telegram_digest',
+  'digest', 'sheets_digest', 'calendar_digest', 'github_digest', 'telegram_digest',
   'slack_digest', 'trello_digest', 'notion_digest', 'myjira_digest',
 ];
 const CONNECT_MODES = [
@@ -73,6 +73,7 @@ describe.skipIf(!process.env.DATABASE_URL)('db/v3/migrate.mjs re-run with rows t
         }
 
         const sqlFiles = (await readdir(MIGRATE_DIR)).filter((name) => /^\d{4}_.*\.sql$/.test(name)).sort();
+        expect(sqlFiles).toHaveLength(54);
         expect(first.stdout.trim().split(/\r?\n/)).toEqual(sqlFiles.map((f) => `Applied ${f}`));
 
         const second = runMigrate(targetUrl.href);
@@ -87,8 +88,18 @@ describe.skipIf(!process.env.DATABASE_URL)('db/v3/migrate.mjs re-run with rows t
         expect(counts).toEqual({
           schedules: DIGEST_KINDS.length,
           oauth_states: CONNECT_MODES.length,
-          ledger: sqlFiles.length,
+          ledger: 54,
         });
+
+        const preservedKinds = (
+          await db.query<{ kind: string }>(`SELECT kind FROM schedules ORDER BY kind`)
+        ).rows.map((r) => r.kind);
+        expect(preservedKinds).toEqual([...DIGEST_KINDS].sort());
+
+        const preservedModes = (
+          await db.query<{ mode: string }>(`SELECT mode FROM oauth_states ORDER BY mode`)
+        ).rows.map((r) => r.mode);
+        expect(preservedModes).toEqual([...CONNECT_MODES].sort());
       } finally {
         await db.end();
       }
