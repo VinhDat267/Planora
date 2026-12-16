@@ -49,7 +49,7 @@ export function canAutoRead(
     return true;
   }
   return (
-    options?.externalReadPolicyAllowed !== false &&
+    options?.externalReadPolicyAllowed === true &&
     !sources.has('native') &&
     !sources.has('unknown')
   );

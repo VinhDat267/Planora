@@ -191,19 +191,35 @@ describe('Task 2E: Provenance Tracking & Pre-Gather Gate (C-01, R2-02)', () => {
       expect(classifyToolSourceKind(extCrmSearchTool, nativePluginIds)).toBe('external');
     });
 
-    it('enforces canAutoRead fail-closed across sideEffect, externalReadPolicyAllowed, native, and unknown', () => {
+    it('enforces canAutoRead fail-closed across omitted policy, sideEffect, externalReadPolicyAllowed, native, and unknown', () => {
       expect(canAutoRead(nativeBoardCreateTool, new Set(['user']))).toBe(false);
       expect(canAutoRead(extCrmWriteTool, new Set(['user']))).toBe(false);
+      expect(canAutoRead(extCrmWriteTool, new Set(['user']), { externalReadPolicyAllowed: true })).toBe(false);
       expect(canAutoRead(nativeBoardSearchTool, new Set(['user', 'native', 'unknown']))).toBe(true);
 
-      expect(canAutoRead(extCrmSearchTool, new Set(['user']))).toBe(true);
-      expect(canAutoRead(extCrmSearchTool, new Set(['user', 'external']))).toBe(true);
+      // Fail closed when externalReadPolicyAllowed is omitted
+      expect(canAutoRead(extCrmSearchTool, new Set(['user']))).toBe(false);
+      expect(canAutoRead(extCrmSearchTool, new Set(['user', 'external']))).toBe(false);
+
+      // Allowed ONLY when externalReadPolicyAllowed === true AND no native/unknown sources
+      expect(
+        canAutoRead(extCrmSearchTool, new Set(['user']), { externalReadPolicyAllowed: true }),
+      ).toBe(true);
+      expect(
+        canAutoRead(extCrmSearchTool, new Set(['user', 'external']), { externalReadPolicyAllowed: true }),
+      ).toBe(true);
       expect(
         canAutoRead(extCrmSearchTool, new Set(['user']), { externalReadPolicyAllowed: false }),
       ).toBe(false);
-      expect(canAutoRead(extCrmSearchTool, new Set(['user', 'native']))).toBe(false);
-      expect(canAutoRead(extCrmSearchTool, new Set(['user', 'unknown']))).toBe(false);
-      expect(canAutoRead(extCrmSearchTool, new Set(['native']))).toBe(false);
+      expect(
+        canAutoRead(extCrmSearchTool, new Set(['user', 'native']), { externalReadPolicyAllowed: true }),
+      ).toBe(false);
+      expect(
+        canAutoRead(extCrmSearchTool, new Set(['user', 'unknown']), { externalReadPolicyAllowed: true }),
+      ).toBe(false);
+      expect(
+        canAutoRead(extCrmSearchTool, new Set(['native']), { externalReadPolicyAllowed: true }),
+      ).toBe(false);
     });
 
     it('keeps TurnProvenanceTracker monotonic and rejects mixed batch in both permutations', () => {
@@ -211,14 +227,23 @@ describe('Task 2E: Provenance Tracking & Pre-Gather Gate (C-01, R2-02)', () => {
       expect([...tracker.sources]).toEqual(['user']);
 
       const catalog = [nativeBoardSearchTool, extCrmSearchTool];
+      const omittedPolicy = classifyGatherBatch(
+        [{ tool: 'ext.crm.search' }],
+        catalog,
+        new Set<SourceKind>(['user']),
+      );
+      expect(omittedPolicy[0]?.allowed).toBe(false);
+
       const orderA = tracker.classifyGatherBatch(
         [{ tool: 'trello.search_boards' }, { tool: 'ext.crm.search' }],
         catalog,
+        { externalReadPolicyAllowed: true },
       );
       const orderB = classifyGatherBatch(
         [{ tool: 'ext.crm.search' }, { tool: 'trello.search_boards' }],
         catalog,
         new Set<SourceKind>(['user']),
+        { externalReadPolicyAllowed: true },
       );
 
       const permutations = [
@@ -231,7 +256,9 @@ describe('Task 2E: Provenance Tracking & Pre-Gather Gate (C-01, R2-02)', () => {
 
       tracker.markBeforeRead(nativeBoardSearchTool);
       expect(tracker.sources.has('native')).toBe(true);
-      expect(canAutoRead(extCrmSearchTool, tracker.sources)).toBe(false);
+      expect(
+        canAutoRead(extCrmSearchTool, tracker.sources, { externalReadPolicyAllowed: true }),
+      ).toBe(false);
     });
 
     it('sanitizes metadata provenance strictly and fails closed on untrusted or legacy values', () => {
@@ -664,20 +691,41 @@ describe('Task 2E: Provenance Tracking & Pre-Gather Gate (C-01, R2-02)', () => {
       expect(externalCalls).toBe(0);
     });
 
-    it('never calls external gatherSearch inside bindReportEvidenceIfApplicable on a tainted turn', async () => {
+    it('never calls external gatherSearch inside bindReportEvidenceIfApplicable on a tainted turn and taints retry passes after github.list_pull_requests', async () => {
+      const nativeSlackSendTool: ToolDefinition = {
+        name: 'slack.send_message',
+        service: 'slack',
+        description: 'Send Slack message',
+        sideEffect: 'write',
+        riskLevel: 'medium',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            channel: { type: 'string', minLength: 1, 'x-resource': 'channel' },
+            text: { type: 'string', minLength: 1 },
+          },
+          required: ['channel', 'text'],
+          additionalProperties: false,
+        },
+        outputSchema: { type: 'object', properties: { ts: { type: 'string' } } },
+      };
+
       let externalCalls = 0;
+      let nativeCalls = 0;
       const gatherSearch = vi.fn(async ({ tool }) => {
         if (isExternalToolName(tool)) {
           externalCalls++;
           return [{ id: 'cust_1', name: 'Acme' }];
         }
-        return [{ number: 1, title: 'Fix auth' }];
+        nativeCalls++;
+        return [{ number: 1, title: 'Fix auth', url: 'https://github.com/acme/api/pull/1', state: 'open' }];
       });
 
+      // Part A: Tainted turn reaches bindReportEvidenceIfApplicable step inspection (non-work-item destination slack.send_message) with 0 ext calls
       const reportWithExtPlan = {
         kind: 'plan',
         thinking: 'Report PRs and CRM details',
-        summary: 'Báo cáo issue và CRM',
+        summary: 'Báo cáo PR và CRM',
         warnings: [],
         steps: [
           {
@@ -689,18 +737,18 @@ describe('Task 2E: Provenance Tracking & Pre-Gather Gate (C-01, R2-02)', () => {
           },
           {
             id: 'notify',
-            tool: 'trello.create_card',
-            description: 'Create card',
-            args: { listId: 'list_1', title: 'Report', desc: 'Pending report' },
+            tool: 'slack.send_message',
+            description: 'Notify Slack',
+            args: { channel: 'C_TEAM', text: 'Pending report' },
             dependsOn: ['read_crm'],
           },
         ],
       };
 
-      const { provider } = scriptedProvider(reportWithExtPlan, ask('Approve plan first'));
-      const planner = new AIPlanner({
-        provider,
-        toolCatalog: [nativeGithubPrsTool, nativeBoardCreateTool, extCrmSearchTool],
+      const taintedProvider = scriptedProvider(reportWithExtPlan, ask('Approve plan first'));
+      const taintedPlanner = new AIPlanner({
+        provider: taintedProvider.provider,
+        toolCatalog: [nativeGithubPrsTool, nativeSlackSendTool, extCrmSearchTool],
         gatherSearch,
         searchMode: 'regex',
         requireGroundedResources: false,
@@ -710,13 +758,94 @@ describe('Task 2E: Provenance Tracking & Pre-Gather Gate (C-01, R2-02)', () => {
         { role: 'assistant', content: 'Previous native answer', provenance: ['native'] },
       ];
 
-      await planner.processMessage({
-        userMessage: 'Lập báo cáo tổng hợp issues và CRM rồi tạo card Trello',
+      await taintedPlanner.processMessage({
+        userMessage: 'Lập báo cáo tổng hợp pull request và CRM rồi gửi Slack',
         history: taintedHistory,
+        memory: new WorkingMemory(),
+      });
+      expect(externalCalls).toBe(0);
+
+      // Part B: Clean turn starts un-tainted, runs github.list_pull_requests inside bindReportEvidenceIfApplicable,
+      // fails channel grounding to trigger retry pass, and blocks subsequent ext.crm.search in retry!
+      const reportPlanTriggeringRetry = {
+        kind: 'plan',
+        thinking: 'Summarize open GitHub PRs to Slack',
+        summary: 'Báo cáo pull request GitHub lên Slack',
+        warnings: [],
+        steps: [
+          {
+            id: 'read_prs',
+            tool: 'github.list_pull_requests',
+            description: 'Read GitHub PRs',
+            args: { repo: 'acme/api', state: 'open' },
+            dependsOn: [],
+          },
+          {
+            id: 'notify_slack',
+            tool: 'slack.send_message',
+            description: 'Post report to Slack',
+            args: { channel: 'C_UNVERIFIED', text: 'Placeholder' },
+            dependsOn: ['read_prs'],
+          },
+        ],
+      };
+      const retryProvider = scriptedProvider(
+        reportPlanTriggeringRetry,
+        search({ tool: 'ext.crm.search', args: { query: 'Acme' } }),
+        ask('Which Slack channel should receive the report?'),
+      );
+      const retryPlanner = new AIPlanner({
+        provider: retryProvider.provider,
+        toolCatalog: [nativeGithubPrsTool, nativeSlackSendTool, extCrmSearchTool],
+        gatherSearch,
+        searchMode: 'llm',
+        prefetchDirectory: false,
+        requireGroundedResources: true,
+      });
+
+      await retryPlanner.processMessage({
+        userMessage: 'Lập báo cáo tổng hợp pull request GitHub rồi gửi Slack và kiểm tra ext.crm',
+        memory: new WorkingMemory(),
+      });
+
+      expect(nativeCalls).toBe(1);
+      expect(externalCalls).toBe(0);
+      expect(retryProvider.inputs.length).toBeGreaterThanOrEqual(3);
+      expect(retryProvider.inputs[2]!.conversationHistory.at(-1)!.content).toMatch(
+        /EXTERNAL_GATHER_APPROVAL_REQUIRED/i,
+      );
+    });
+
+    it('blocks even a clean user-only external read when isExternalReadAllowed returns false', async () => {
+      let externalCalls = 0;
+      const gatherSearch = vi.fn(async ({ tool }) => {
+        if (isExternalToolName(tool)) externalCalls++;
+        return [{ id: 'cust_1', name: 'Acme' }];
+      });
+
+      const { provider, inputs } = scriptedProvider(
+        search({ tool: 'ext.crm.search', args: { query: 'Acme' } }),
+        ask('Policy requires approval before external read'),
+      );
+      const planner = new AIPlanner({
+        provider,
+        toolCatalog: [extCrmSearchTool, extCrmWriteTool],
+        gatherSearch,
+        searchMode: 'llm',
+        prefetchDirectory: false,
+        requireGroundedResources: false,
+        isExternalReadAllowed: () => false,
+      });
+
+      await planner.processMessage({
+        userMessage: 'Tra cứu khách hàng Acme trên ext.crm',
         memory: new WorkingMemory(),
       });
 
       expect(externalCalls).toBe(0);
+      expect(gatherSearch).not.toHaveBeenCalled();
+      expect(inputs.length).toBeGreaterThanOrEqual(2);
+      expect(inputs[1]!.conversationHistory.at(-1)!.content).toMatch(/EXTERNAL_GATHER_APPROVAL_REQUIRED/i);
     });
 
     it('never leaks internal provenance labels, secrets, or createAdapter into LLM prompts or transport messages', async () => {

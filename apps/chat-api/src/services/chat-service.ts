@@ -2444,9 +2444,26 @@ export class ChatService {
     if (response.kind === 'plan') {
       if (response.steps.some((step) => !isExternalToolName(step.tool))) {
         resolvedTurnSources.add('native');
+      } else if (response.steps.some((step) => isExternalToolName(step.tool))) {
+        resolvedTurnSources.add('external');
       }
-      if (response.connections && Object.keys(response.connections).length > 0) {
-        resolvedTurnSources.add('native');
+      if (response.connections) {
+        const hasNonPluginConnectionKey = Object.keys(response.connections).some(
+          (k) => k !== 'bindings' && k !== 'stepPolicies',
+        );
+        const policyEntries = Object.values(response.connections.stepPolicies ?? {});
+        const bindingEntries = Object.values(response.connections.bindings ?? {});
+        const hasNonExternalPolicy = policyEntries.some((p) => p?.pluginId !== 'external');
+        const hasNonExternalBinding = bindingEntries.some((b) => b?.pluginId !== 'external');
+        if (hasNonPluginConnectionKey || hasNonExternalPolicy || hasNonExternalBinding) {
+          resolvedTurnSources.add('native');
+        }
+        if (
+          policyEntries.some((p) => p?.pluginId === 'external') ||
+          bindingEntries.some((b) => b?.pluginId === 'external')
+        ) {
+          resolvedTurnSources.add('external');
+        }
       }
     }
     if (maskedMetadata) {

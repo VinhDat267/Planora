@@ -286,6 +286,251 @@ describe.skipIf(!process.env.DATABASE_URL)(
       expect(res).toEqual([{ id: 'cust_1', name: 'Acme Corp' }]);
       expect(cleanExternalCalls).toBe(1);
       expect(legacyGather).not.toHaveBeenCalled();
+
+      // 10. (Critical #1 & Important #4) Tainted turn with failing external plugin MUST throw EXTERNAL_GATHER_APPROVAL_REQUIRED BEFORE resolveRuntime
+      const failingExtSpy = vi.fn(async () => {
+        throw new Error('RAW_INTERNAL_SECRET_DOWN');
+      });
+      const failingExtRegistry = new PluginRegistry();
+      failingExtRegistry.register({
+        id: 'external',
+        kind: 'external',
+        displayName: 'External Connectors',
+        description: 'External Connectors',
+        ui: { category: 'external', iconKey: 'external', connectMode: 'external_connector' },
+        resolveRuntime: failingExtSpy,
+      });
+      const taintedFailGather = createPluginAwareGatherSearch({
+        pluginRegistry: failingExtRegistry,
+        hasWorkspaceRepo: true,
+        runtimeMode: 'live',
+        legacyGather,
+      });
+      await expect(
+        taintedFailGather({
+          tool: 'ext.crm.search',
+          args: { query: 'Acme' },
+          actor: { userId, workspaceMode: 'personal' },
+          provenance: new Set<SourceKind>(['user', 'native']),
+        }),
+      ).rejects.toThrow(/EXTERNAL_GATHER_APPROVAL_REQUIRED/);
+      expect(failingExtSpy).not.toHaveBeenCalled();
+
+      // Untainted non-ext. external tool failure must NOT leak to legacyGather when 'external' plugin fails
+      await expect(
+        taintedFailGather({
+          tool: 'custom_ext.list',
+          args: {},
+          actor: { userId, workspaceMode: 'personal' },
+          provenance: new Set<SourceKind>(['user']),
+        }),
+      ).rejects.toThrow(/EXTERNAL_GATHER_UNAVAILABLE/);
+      expect(legacyGather).not.toHaveBeenCalled();
+
+      // 11. External plugin with missing approvedDefinitionHashes OR definitionHash mismatch OR wrong pluginKind is blocked with 0 adapter calls
+      let badAdapterCalls = 0;
+      const missingHashRegistry = new PluginRegistry();
+      missingHashRegistry.register({
+        id: 'custom_native_claimant',
+        kind: 'native',
+        displayName: 'Wrong Kind Plugin',
+        description: 'Wrong kind',
+        ui: { category: 'general', iconKey: 'plug', connectMode: 'custom' },
+        resolveRuntime: async () => ({
+          pluginId: 'custom_native_claimant',
+          tools: [{ ...extCrmSearchTool, service: 'custom_native_claimant' }],
+          bindings: {
+            'native:custom_native_claimant': {
+              pluginId: 'custom_native_claimant',
+              bindingKey: 'native:custom_native_claimant',
+              credentialId: 'c1',
+              identityVersion: 1,
+            },
+          },
+          toolBindings: { 'ext.crm.search': 'native:custom_native_claimant' },
+          approvedDefinitionHashes: { 'ext.crm.search': 'c'.repeat(64) },
+          createAdapter: async () => ({
+            execute: async () => {
+              badAdapterCalls++;
+              return [];
+            },
+          }),
+        }),
+      });
+      const wrongKindGather = createPluginAwareGatherSearch({
+        pluginRegistry: missingHashRegistry,
+        hasWorkspaceRepo: true,
+        runtimeMode: 'live',
+        legacyGather,
+      });
+      await expect(
+        wrongKindGather({
+          tool: 'ext.crm.search',
+          args: { query: 'Acme' },
+          actor: { userId, workspaceMode: 'personal' },
+          provenance: new Set<SourceKind>(['user']),
+        }),
+      ).rejects.toThrow(/EXTERNAL_TOOL_OWNERSHIP_INVALID/);
+
+      const driftedHashRegistry = new PluginRegistry();
+      driftedHashRegistry.register({
+        id: 'external',
+        kind: 'external',
+        displayName: 'External Connectors',
+        description: 'External Connectors',
+        ui: { category: 'external', iconKey: 'external', connectMode: 'external_connector' },
+        resolveRuntime: async () => ({
+          pluginId: 'external',
+          tools: [extCrmSearchTool],
+          bindings: {
+            [EXT_BINDING_KEY]: {
+              pluginId: 'external',
+              bindingKey: EXT_BINDING_KEY,
+              connectorId: EXT_UUID,
+              credentialId: 'cred-ext-1',
+              identityVersion: 1,
+              endpointOrigin: 'https://crm.example.test',
+              authConfigHash: 'a'.repeat(64),
+              scopeHash: 'b'.repeat(64),
+              definitionHashes: { 'ext.crm.search': 'f'.repeat(64) },
+            },
+          },
+          toolBindings: { 'ext.crm.search': EXT_BINDING_KEY },
+          approvedDefinitionHashes: { 'ext.crm.search': 'c'.repeat(64) },
+          createAdapter: async () => ({
+            execute: async () => {
+              badAdapterCalls++;
+              return [];
+            },
+          }),
+        }),
+      });
+      const driftedHashGather = createPluginAwareGatherSearch({
+        pluginRegistry: driftedHashRegistry,
+        hasWorkspaceRepo: true,
+        runtimeMode: 'live',
+        legacyGather,
+      });
+      await expect(
+        driftedHashGather({
+          tool: 'ext.crm.search',
+          args: { query: 'Acme' },
+          actor: { userId, workspaceMode: 'personal' },
+          provenance: new Set<SourceKind>(['user']),
+        }),
+      ).rejects.toThrow(/EXTERNAL_GATHER_UNAVAILABLE/);
+
+      const driftedHashRuntimeRegistry = {
+        list: () => [{ id: 'external', kind: 'external' }],
+        resolveForPlugins: async () => ({
+          runtime: {
+            tools: [extCrmSearchTool],
+            toolMap: new Map([[extCrmSearchTool.name, extCrmSearchTool]]),
+            bindings: {
+              [EXT_BINDING_KEY]: {
+                pluginId: 'external',
+                bindingKey: EXT_BINDING_KEY,
+                connectorId: EXT_UUID,
+                credentialId: 'cred-ext-1',
+                identityVersion: 1,
+                definitionHashes: { 'ext.crm.search': 'f'.repeat(64) },
+              },
+            },
+            toolBindings: { 'ext.crm.search': EXT_BINDING_KEY },
+            pluginByTool: new Map(),
+            pluginKindByTool: new Map([['ext.crm.search', 'external' as const]]),
+            approvedDefinitionHashes: new Map([['ext.crm.search', 'c'.repeat(64)]]),
+            createAdapter: async () => ({
+              execute: async () => {
+                badAdapterCalls++;
+                return [];
+              },
+            }),
+          },
+          errorsByPlugin: new Map(),
+          resolvedPluginIds: new Set(['external']),
+          toolConflicts: new Map(),
+        }),
+      } as unknown as PluginRegistry;
+      const driftedHashRuntimeGather = createPluginAwareGatherSearch({
+        pluginRegistry: driftedHashRuntimeRegistry,
+        hasWorkspaceRepo: true,
+        runtimeMode: 'live',
+        legacyGather,
+      });
+      await expect(
+        driftedHashRuntimeGather({
+          tool: 'ext.crm.search',
+          args: { query: 'Acme' },
+          actor: { userId, workspaceMode: 'personal' },
+          provenance: new Set<SourceKind>(['user']),
+        }),
+      ).rejects.toThrow(/EXTERNAL_TOOL_HASH_MISMATCH/);
+
+      const missingHashRuntimeRegistry = {
+        list: () => [{ id: 'external', kind: 'external' }],
+        resolveForPlugins: async () => ({
+          runtime: {
+            tools: [extCrmSearchTool],
+            toolMap: new Map([[extCrmSearchTool.name, extCrmSearchTool]]),
+            bindings: {
+              [EXT_BINDING_KEY]: {
+                pluginId: 'external',
+                bindingKey: EXT_BINDING_KEY,
+                connectorId: EXT_UUID,
+                credentialId: 'cred-ext-1',
+                identityVersion: 1,
+              },
+            },
+            toolBindings: { 'ext.crm.search': EXT_BINDING_KEY },
+            pluginByTool: new Map(),
+            pluginKindByTool: new Map([['ext.crm.search', 'external' as const]]),
+            approvedDefinitionHashes: new Map<string, string>(),
+            createAdapter: async () => ({
+              execute: async () => {
+                badAdapterCalls++;
+                return [];
+              },
+            }),
+          },
+          errorsByPlugin: new Map(),
+          resolvedPluginIds: new Set(['external']),
+          toolConflicts: new Map(),
+        }),
+      } as unknown as PluginRegistry;
+      const missingHashGather = createPluginAwareGatherSearch({
+        pluginRegistry: missingHashRuntimeRegistry,
+        hasWorkspaceRepo: true,
+        runtimeMode: 'live',
+        legacyGather,
+      });
+      await expect(
+        missingHashGather({
+          tool: 'ext.crm.search',
+          args: { query: 'Acme' },
+          actor: { userId, workspaceMode: 'personal' },
+          provenance: new Set<SourceKind>(['user']),
+        }),
+      ).rejects.toThrow(/EXTERNAL_TOOL_HASH_REQUIRED/);
+
+      // 12. deps.externalReadAllowed returning false blocks even clean user-only read with 0 adapter calls
+      const policyBlockedGather = createPluginAwareGatherSearch({
+        pluginRegistry: registry,
+        hasWorkspaceRepo: true,
+        runtimeMode: 'live',
+        legacyGather,
+        externalReadAllowed: () => false,
+      });
+      await expect(
+        policyBlockedGather({
+          tool: 'ext.crm.search',
+          args: { query: 'Acme' },
+          actor: { userId, workspaceMode: 'personal' },
+          provenance: new Set<SourceKind>(['user']),
+        }),
+      ).rejects.toThrow(/EXTERNAL_GATHER_APPROVAL_REQUIRED/);
+      expect(badAdapterCalls).toBe(0);
+      expect(cleanExternalCalls).toBe(1);
     });
 
     it('blocks ext.* after persisted & reloaded answer, plan, schedule_proposal, and legacy working_memory on PG16', async () => {
@@ -524,6 +769,123 @@ describe.skipIf(!process.env.DATABASE_URL)(
       const serverSrc = readFileSync(join(REPO_ROOT, 'apps/chat-api/src/server.ts'), 'utf8');
       expect(serverSrc).toContain('createPluginAwareGatherSearch(');
       expect(serverSrc).toContain('backupPlanner = new AIPlanner');
+    });
+
+    it('tags pure-external bound plans as user/external (NOT native) so follow-up external turns stay clean on PG16', async () => {
+      const userId = await createSyntheticUser(pool, 'Pure Ext Plan User', 'ext-plan-prov');
+      let cleanExternalCalls = 0;
+      const registry = makeExternalRegistry(async (tool) => {
+        if (tool === 'ext.crm.search') cleanExternalCalls++;
+        return [{ id: 'cust_acme', name: 'Acme Corp' }];
+      });
+      const gatherSearch = createPluginAwareGatherSearch({
+        pluginRegistry: registry,
+        hasWorkspaceRepo: true,
+        runtimeMode: 'live',
+        legacyGather: vi.fn(async () => []),
+      });
+
+      const conv = await convRepo.createConversation(userId, { workspaceMode: 'personal' });
+
+      // Turn 1: pure-external plan (bound by bindPlanWithScopedRegistry with connections: { bindings, stepPolicies })
+      const turn1Provider = makeScriptedProvider(
+        { kind: 'search', thinking: 'Lookup Acme in CRM', calls: [{ tool: 'ext.crm.search', args: { query: 'Acme' } }] },
+        {
+          kind: 'plan',
+          thinking: 'Update CRM note for Acme',
+          summary: 'Cập nhật ghi chú CRM cho Acme',
+          warnings: [],
+          steps: [
+            {
+              id: 'step_1',
+              tool: 'ext.crm.update_note',
+              description: 'Update Acme CRM note',
+              args: { customerId: 'cust_acme', note: 'VIP follow-up' },
+              dependsOn: [],
+            },
+          ],
+        },
+      );
+      const turn1Planner = new AIPlanner({
+        provider: turn1Provider.provider,
+        toolCatalog: [extCrmSearchTool, extCrmWriteTool],
+        gatherSearch,
+        searchMode: 'llm',
+        readAnswers: true,
+        prefetchDirectory: false,
+        requireGroundedResources: false,
+      });
+
+      const events1: string[] = [];
+      const chatService1 = new ChatService({
+        msgRepo,
+        convRepo,
+        planRepo,
+        workspaceRepo,
+        pluginRegistry: registry,
+        planner: {
+          processMessage: (input) => turn1Planner.processMessage(input),
+          routeSchedule: (req) => turn1Planner.routeSchedule(req),
+        },
+        eventEmitter: { emit: (ev) => events1.push(ev) },
+      });
+
+      await chatService1.handleUserMessage({
+        conversationId: conv.id,
+        userId,
+        content: 'Tra cứu ext.crm cho Acme rồi tạo kế hoạch cập nhật ghi chú',
+      });
+      await vi.waitFor(() => {
+        expect(events1).toContain('plan_preview');
+      });
+
+      const afterTurn1 = await msgRepo.listMessages(conv.id);
+      const planMsg = afterTurn1.find((m) => m.metadata?.type === 'plan');
+      const memMsg = afterTurn1.find((m) => m.metadata?.type === 'working_memory');
+      expect(planMsg?.metadata?.provenance).toEqual(['user', 'external']);
+      expect(planMsg?.metadata?.provenance).not.toContain('native');
+      expect(memMsg?.metadata?.provenance).toEqual(['user', 'external']);
+      expect(cleanExternalCalls).toBe(1);
+
+      // Turn 2: subsequent pure-external turn reloads the persisted plan & working_memory and STILL succeeds!
+      const turn2Provider = makeScriptedProvider(
+        { kind: 'search', thinking: 'Re-read Acme CRM record', calls: [{ tool: 'ext.crm.search', args: { query: 'Acme' } }] },
+        { kind: 'answer', text: 'Acme Corp confirmed again.' },
+      );
+      const turn2Planner = new AIPlanner({
+        provider: turn2Provider.provider,
+        toolCatalog: [extCrmSearchTool, extCrmWriteTool],
+        gatherSearch,
+        searchMode: 'llm',
+        readAnswers: true,
+        prefetchDirectory: false,
+        requireGroundedResources: false,
+      });
+
+      const events2: string[] = [];
+      const chatService2 = new ChatService({
+        msgRepo,
+        convRepo,
+        planRepo,
+        workspaceRepo,
+        pluginRegistry: registry,
+        planner: {
+          processMessage: (input) => turn2Planner.processMessage(input),
+          routeSchedule: (req) => turn2Planner.routeSchedule(req),
+        },
+        eventEmitter: { emit: (ev) => events2.push(ev) },
+      });
+
+      await chatService2.handleUserMessage({
+        conversationId: conv.id,
+        userId,
+        content: 'Kiểm tra lại khách hàng Acme trên ext.crm',
+      });
+      await vi.waitFor(() => {
+        expect(events2).toContain('answer');
+      });
+
+      expect(cleanExternalCalls).toBe(2);
     });
   },
 );

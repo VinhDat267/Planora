@@ -39,7 +39,6 @@ import {
   TurnProvenanceTracker,
   attachTurnProvenance,
   canAutoRead,
-  classifyToolSourceKind,
   collectInitialTurnSources,
   isExternalToolName,
   type ProvenanceTaggedMessage,
@@ -100,6 +99,8 @@ export interface AIPlannerOptions {
   trustedReplacements?: RouteIntentOptions['trustedReplacements'];
   /** Registered non-external plugin IDs used to classify plugin tool provenance generically. */
   nativePluginIds?: ReadonlySet<string>;
+  /** Optional policy callback governing whether an external read tool may run during automatic Gather. */
+  isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
 }
 
 export interface GatherSearchRequest {
@@ -131,6 +132,8 @@ export interface ProcessMessageInput {
   initialSources?: Iterable<SourceKind>;
   /** Receives the final monotonic server-computed provenance set for this turn. */
   onTurnProvenance?: (sources: ReadonlySet<SourceKind>) => void;
+  /** Optional per-turn policy callback governing whether an external read tool may run during automatic Gather. */
+  isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
   memory: WorkingMemory;
   signal?: AbortSignal;
   onGatherEvent?: (event: GatherEvent) => void;
@@ -383,6 +386,7 @@ export class AIPlanner {
   private reportEvidenceStore: ReportArtifactStore;
   private routeOptions?: RouteIntentOptions;
   private nativePluginIds?: ReadonlySet<string>;
+  private isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
 
   constructor(options: AIPlannerOptions) {
     this.schedules = options.schedules ?? false;
@@ -400,6 +404,7 @@ export class AIPlanner {
     this.readAnswers = options.readAnswers ?? false;
     this.reportEvidenceStore = options.reportEvidenceStore ?? new ReportArtifactStore();
     this.nativePluginIds = options.nativePluginIds;
+    this.isExternalReadAllowed = options.isExternalReadAllowed;
     this.routeOptions =
       options.pluginRouting || options.trustedReplacements
         ? {
@@ -407,6 +412,26 @@ export class AIPlanner {
             ...(options.trustedReplacements ? { trustedReplacements: options.trustedReplacements } : {}),
           }
         : undefined;
+  }
+
+  private isExternalToolAllowedForAutoRead(
+    tool: Pick<ToolDefinition, 'name' | 'service' | 'sideEffect'>,
+    input?: ProcessMessageInput,
+  ): boolean {
+    if (!isExternalToolName(tool.name, tool.service)) {
+      return false;
+    }
+    const verifiedTool = this.toolCatalog.find(
+      (candidate) => candidate.name === tool.name && candidate.sideEffect === 'read',
+    );
+    if (!verifiedTool) {
+      return false;
+    }
+    const policy = input?.isExternalReadAllowed ?? this.isExternalReadAllowed;
+    if (policy) {
+      return policy(verifiedTool) === true;
+    }
+    return true;
   }
 
   getReportEvidenceStore(): ReportArtifactStore {
@@ -469,7 +494,7 @@ export class AIPlanner {
           options: WORK_ITEM_REPORT_CLARIFICATION_OPTIONS,
           originalRequest: groundingUserTexts[0] ?? input.userMessage,
         };
-        input.memory.setEntity(WORK_ITEM_REPORT_MEMORY_KEY, state);
+        input.memory.setEntity(WORK_ITEM_REPORT_MEMORY_KEY, state, ['user']);
         return JSON.stringify({
           kind: 'clarification',
           question: WORK_ITEM_REPORT_CLARIFICATION_QUESTION,
@@ -560,7 +585,12 @@ export class AIPlanner {
             service: isExternalToolName(readStep.tool) ? 'external' : (readStep.tool.split('.')[0] ?? ''),
             sideEffect: 'read',
           } as Pick<ToolDefinition, 'name' | 'service' | 'sideEffect'>);
-        if (!canAutoRead(readToolDef, tracker.sources, { nativePluginIds: this.nativePluginIds })) {
+        if (
+          !canAutoRead(readToolDef, tracker.sources, {
+            nativePluginIds: this.nativePluginIds,
+            externalReadPolicyAllowed: this.isExternalToolAllowedForAutoRead(readToolDef, input),
+          })
+        ) {
           return JSON.stringify({
             kind: 'clarification',
             question:
@@ -910,7 +940,10 @@ export class AIPlanner {
     const batchChecks = tracker.classifyGatherBatch(
       requests.map((r) => ({ tool: r.rule.tool })),
       this.toolCatalog,
-      { nativePluginIds: this.nativePluginIds },
+      {
+        nativePluginIds: this.nativePluginIds,
+        isExternalReadAllowed: (t) => this.isExternalToolAllowedForAutoRead(t, input),
+      },
     );
 
     for (const [reqIndex, request] of requests.entries()) {
@@ -923,7 +956,11 @@ export class AIPlanner {
       if (
         tool &&
         tool.sideEffect === 'read' &&
-        (!batchEntry?.allowed || !canAutoRead(tool, tracker.sources, { nativePluginIds: this.nativePluginIds }))
+        (!batchEntry?.allowed ||
+          !canAutoRead(tool, tracker.sources, {
+            nativePluginIds: this.nativePluginIds,
+            externalReadPolicyAllowed: this.isExternalToolAllowedForAutoRead(tool, input),
+          }))
       ) {
         return {
           kind: 'clarification',
@@ -989,6 +1026,7 @@ export class AIPlanner {
     const { signal } = input;
     const classifications = tracker.classifyGatherBatch(calls, activeTools, {
       nativePluginIds: this.nativePluginIds,
+      isExternalReadAllowed: (t) => this.isExternalToolAllowedForAutoRead(t, input),
     });
     // The calls of one request are independent, so they run in parallel.
     return Promise.all(calls.map(async (call, index): Promise<SearchOutcome> => {
@@ -999,7 +1037,13 @@ export class AIPlanner {
       if ('error' in prepared) return { tool: call.tool, args: call.args, error: prepared.error };
       const tool = activeTools.find((candidate) => candidate.name === call.tool)!;
       const classification = classifications[index];
-      if (!classification?.allowed || !canAutoRead(tool, classification.effectiveSources, { nativePluginIds: this.nativePluginIds })) {
+      if (
+        !classification?.allowed ||
+        !canAutoRead(tool, classification.effectiveSources, {
+          nativePluginIds: this.nativePluginIds,
+          externalReadPolicyAllowed: this.isExternalToolAllowedForAutoRead(tool, input),
+        })
+      ) {
         return {
           tool: call.tool,
           args: call.args,
@@ -1023,11 +1067,16 @@ export class AIPlanner {
     args: Record<string, unknown>,
     signal: AbortSignal | undefined,
     input: ProcessMessageInput,
-    stamp: Record<string, unknown> = {},
-    tracker?: TurnProvenanceTracker,
+    stamp: Record<string, unknown>,
+    tracker: TurnProvenanceTracker,
   ): Promise<SearchOutcome> {
     const { memory, onGatherEvent } = input;
-    if (tracker && !canAutoRead(tool, tracker.sources, { nativePluginIds: this.nativePluginIds })) {
+    if (
+      !canAutoRead(tool, tracker.sources, {
+        nativePluginIds: this.nativePluginIds,
+        externalReadPolicyAllowed: this.isExternalToolAllowedForAutoRead(tool, input),
+      })
+    ) {
       return {
         tool: tool.name,
         args,
@@ -1035,9 +1084,7 @@ export class AIPlanner {
       };
     }
     if (!this.gatherSearch) return { tool: tool.name, args, error: 'Search is unavailable in this session' };
-    const sourceKind = tracker
-      ? tracker.markBeforeRead(tool, this.nativePluginIds)
-      : classifyToolSourceKind(tool, this.nativePluginIds);
+    const sourceKind = tracker.markBeforeRead(tool, this.nativePluginIds);
     onGatherEvent?.({ tool: tool.name, status: 'started' });
     try {
       const raw = await this.gatherSearch({
@@ -1045,7 +1092,7 @@ export class AIPlanner {
         args,
         signal,
         actor: input.actor,
-        provenance: tracker ? tracker.sources : new Set<SourceKind>(['user', sourceKind]),
+        provenance: tracker.sources,
       });
       const outputSchema = tool.searchOutputSchema ?? tool.outputSchema;
       const list = searchEntities(raw, outputSchema);
@@ -1152,18 +1199,27 @@ export class AIPlanner {
       const batchClassifications = tracker.classifyGatherBatch(
         calls.map((c) => ({ tool: c.tool.name })),
         activeTools,
-        { nativePluginIds: this.nativePluginIds },
+        {
+          nativePluginIds: this.nativePluginIds,
+          isExternalReadAllowed: (t) => this.isExternalToolAllowedForAutoRead(t, input),
+        },
       );
       const allowedCalls = calls.filter((c, i) => {
         const entry = batchClassifications[i];
-        return Boolean(entry?.allowed && canAutoRead(c.tool, entry.effectiveSources, { nativePluginIds: this.nativePluginIds }));
+        return Boolean(
+          entry?.allowed &&
+            canAutoRead(c.tool, entry.effectiveSources, {
+              nativePluginIds: this.nativePluginIds,
+              externalReadPolicyAllowed: this.isExternalToolAllowedForAutoRead(c.tool, input),
+            }),
+        );
       });
       if (allowedCalls.length === 0) return Promise.resolve();
       for (const call of allowedCalls) {
         tracker.markBeforeRead(call.tool, this.nativePluginIds);
       }
       return Promise.race([Promise.all(allowedCalls.map(async (call) => {
-        const outcome = await this.lookup(call.tool, call.args, signal, input, call.stamp, tracker);
+        const outcome = await this.lookup(call.tool, call.args, signal, input, call.stamp ?? {}, tracker);
         if (!signal.aborted && outcome.result !== undefined && outcome.error === undefined) successful.add(call.tool.service);
         return outcome;
       })), expired]);

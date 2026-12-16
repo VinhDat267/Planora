@@ -32,6 +32,7 @@ export interface ProvenanceTaggedMessage extends ChatMessage {
 
 export interface ClassifyGatherBatchOptions extends CanAutoReadOptions {
   nativePluginIds?: ReadonlySet<string>;
+  isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
 }
 
 export interface ClassifiedGatherCall {
@@ -91,7 +92,21 @@ export function classifyGatherBatch(
       : isExternalToolName(call.tool)
         ? 'external'
         : 'native';
-    const allowed = toolDef ? canAutoRead(toolDef, effectiveSources, options) : false;
+    const externalReadPolicyAllowed = toolDef
+      ? isExternalToolName(toolDef.name, toolDef.service)
+        ? options?.externalReadPolicyAllowed === false
+          ? false
+          : options?.isExternalReadAllowed
+            ? options.isExternalReadAllowed(toolDef) === true
+            : options?.externalReadPolicyAllowed === true
+        : options?.externalReadPolicyAllowed
+      : false;
+    const allowed = toolDef
+      ? canAutoRead(toolDef, effectiveSources, {
+          nativePluginIds: options?.nativePluginIds,
+          externalReadPolicyAllowed,
+        })
+      : false;
     return {
       tool: call.tool,
       allowed,

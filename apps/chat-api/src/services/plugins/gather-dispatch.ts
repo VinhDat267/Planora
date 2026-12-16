@@ -119,34 +119,60 @@ async function executeGuardedExternalGather(
     );
   }
 
+  // Reject tainted turns BEFORE resolving external plugin runtimes so plugin errors never leak into LLM prompts.
+  if (provenanceSet.has('native') || provenanceSet.has('unknown')) {
+    throw new Error(
+      'EXTERNAL_GATHER_APPROVAL_REQUIRED: External Gather blocked because native or unknown context is present in this turn; emit a plan preview for approval.',
+    );
+  }
+
   const workspaceMode = actor.workspaceMode;
   const workspaceId = actor.workspaceId ?? null;
 
-  const resolution =
-    preResolved ??
-    (await registry.resolveForPlugins(
-      {
-        userId: actor.userId,
-        workspaceMode,
-        workspaceId,
-        runtimeMode: deps.runtimeMode,
-        phase: 'planning',
-        actorId: actor.userId,
-        signal,
-      },
-      { kinds: new Set<PluginKind>(['native', 'external']), faultIsolate: true },
-    ));
+  let resolution: ScopedPluginResolution;
+  if (preResolved) {
+    resolution = preResolved;
+  } else {
+    try {
+      resolution = await registry.resolveForPlugins(
+        {
+          userId: actor.userId,
+          workspaceMode,
+          workspaceId,
+          runtimeMode: deps.runtimeMode,
+          phase: 'planning',
+          actorId: actor.userId,
+          signal,
+        },
+        { kinds: new Set<PluginKind>(['native', 'external']), faultIsolate: true },
+      );
+    } catch (err) {
+      if (err instanceof ToolOwnershipConflictError) {
+        throw err;
+      }
+      throw new Error(
+        `EXTERNAL_GATHER_UNAVAILABLE: External connector runtime failed resolution for '${tool}'`,
+      );
+    }
+  }
 
   throwIfToolConflict(resolution, tool);
 
   const toolDef = resolution.runtime.toolMap.get(tool);
   if (!toolDef) {
-    const extErr = resolution.errorsByPlugin.get('external');
-    if (extErr) {
-      throw extErr;
+    if (resolution.errorsByPlugin.has('external')) {
+      throw new Error(
+        `EXTERNAL_GATHER_UNAVAILABLE: External connector runtime failed resolution for '${tool}'`,
+      );
     }
     throw new Error(
       `UNKNOWN_EXTERNAL_TOOL: External tool '${tool}' is not registered in runtime for this actor`,
+    );
+  }
+
+  if (resolution.runtime.pluginKindByTool.get(tool) !== 'external') {
+    throw new Error(
+      `EXTERNAL_TOOL_OWNERSHIP_INVALID: External tool '${tool}' is not owned by an external plugin`,
     );
   }
 
@@ -170,25 +196,36 @@ async function executeGuardedExternalGather(
   }
   const binding = resolution.runtime.bindings[bindingKey]!;
 
-  if (!canAutoRead(toolDef, provenanceSet, { externalReadPolicyAllowed: true })) {
+  const approvedDefinitionHash = resolution.runtime.approvedDefinitionHashes.get(tool);
+  if (typeof approvedDefinitionHash !== 'string' || approvedDefinitionHash.trim().length === 0) {
     throw new Error(
-      'EXTERNAL_GATHER_APPROVAL_REQUIRED: External Gather blocked because native or unknown context is present in this turn; emit a plan preview for approval.',
+      `EXTERNAL_TOOL_HASH_REQUIRED: External tool '${tool}' is missing an approved definition hash`,
+    );
+  }
+  if (
+    binding.definitionHashes &&
+    Object.hasOwn(binding.definitionHashes, tool) &&
+    binding.definitionHashes[tool] !== approvedDefinitionHash
+  ) {
+    throw new Error(
+      `EXTERNAL_TOOL_HASH_MISMATCH: External tool '${tool}' definition hash drifted from connector binding`,
     );
   }
 
-  if (deps.externalReadAllowed) {
-    const allowed = await deps.externalReadAllowed({
-      tool,
-      toolDef,
-      binding,
-      actor,
-      provenance: provenanceSet,
-    });
-    if (!allowed) {
-      throw new Error(
-        'EXTERNAL_GATHER_APPROVAL_REQUIRED: External connector read policy requires explicit plan approval.',
-      );
-    }
+  const externalReadPolicyAllowed = deps.externalReadAllowed
+    ? (await deps.externalReadAllowed({
+        tool,
+        toolDef,
+        binding,
+        actor,
+        provenance: provenanceSet,
+      })) === true
+    : toolDef.sideEffect === 'read' && Boolean(approvedDefinitionHash);
+
+  if (!canAutoRead(toolDef, provenanceSet, { externalReadPolicyAllowed })) {
+    throw new Error(
+      'EXTERNAL_GATHER_APPROVAL_REQUIRED: External connector read policy requires explicit plan approval.',
+    );
   }
 
   const execCtx: PluginExecutionContext = {
@@ -262,12 +299,6 @@ export function createPluginAwareGatherSearch(
           nativeRes.runtime.pluginKindByTool.get(tool) === 'external' ||
           isExternalToolName(tool, toolDef.service)
         ) {
-          // Enforce the strict external provenance & workspace gate on non-ext.-prefixed external tools too.
-          if (actor?.workspaceMode === 'legacy' || !actor?.workspaceMode) {
-            throw new Error(
-              'WORKSPACE_HEADER_REQUIRED: External Gather requires an explicit workspace mode',
-            );
-          }
           return executeGuardedExternalGather(request, deps, registry, nativeRes);
         }
         if (toolDef.sideEffect !== 'read') {
@@ -312,11 +343,15 @@ export function createPluginAwareGatherSearch(
           .filter((plugin) => resolvePluginKind(plugin) === 'legacy_bridge')
           .map((plugin) => plugin.id),
       );
-      if (
-        !isLegacyOwnedTool(tool, legacyBridgePluginIds) &&
-        nativeRes.errorsByPlugin.has(serviceName)
-      ) {
-        throw nativeRes.errorsByPlugin.get(serviceName)!;
+      if (!isLegacyOwnedTool(tool, legacyBridgePluginIds)) {
+        if (nativeRes.errorsByPlugin.has(serviceName)) {
+          throw nativeRes.errorsByPlugin.get(serviceName)!;
+        }
+        if (nativeRes.errorsByPlugin.has('external')) {
+          throw new Error(
+            `EXTERNAL_GATHER_UNAVAILABLE: External connector runtime failed while resolving '${tool}'`,
+          );
+        }
       }
     }
 
