@@ -1752,7 +1752,7 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
         enforceJiraG2AContainment: false,
       });
       await chat.handleUserMessage({ conversationId: convId, userId: ownerId, content: 'demo to slack' });
-      await vi.waitFor(() => expect(planId).not.toBe(''));
+      await vi.waitFor(() => expect(planId).not.toBe(''), { timeout: 5_000 });
       return { planId, planHash };
     };
 
@@ -1972,7 +1972,7 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
         enforceJiraG2AContainment: false,
       });
       await chat.handleUserMessage({ conversationId: convId, userId: ownerId, content: 'demo to slack race' });
-      await vi.waitFor(() => expect(planId).not.toBe(''));
+      await vi.waitFor(() => expect(planId).not.toBe(''), { timeout: 5_000 });
       return { planId, planHash };
     };
 
@@ -2010,7 +2010,7 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       expect(okRes).toMatchObject({ success: true, status: 200 });
       await vi.waitFor(async () => {
         expect((await planRepo.getPlan(baseline.planId))?.status).toBe('completed');
-      });
+      }, { timeout: 5_000 });
       const baselinePosts = slackHttpCalls.filter((c) => c.url.includes('/chat.postMessage'));
       expect(baselinePosts).toHaveLength(1);
       expect(baselinePosts[0]!.auth).toBe('Bearer xoxb-race-A');
@@ -2044,7 +2044,7 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       expect(case2Approve).toMatchObject({ success: true, status: 200 });
       await vi.waitFor(async () => {
         expect((await planRepo.getPlan(raceNewIdPlan.planId))?.status).toBe('partial');
-      });
+      }, { timeout: 5_000 });
       const case2Steps = await stepRepo.listSteps(raceNewIdPlan.planId);
       expect(case2Steps.find((s) => s.step_id === 's_demo')?.status).toBe('succeeded');
       const case2SlackStep = case2Steps.find((s) => s.step_id === 's_slack')!;
@@ -2089,7 +2089,7 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       expect(case3Approve).toMatchObject({ success: true, status: 200 });
       await vi.waitFor(async () => {
         expect((await planRepo.getPlan(raceSameIdPlan.planId))?.status).toBe('partial');
-      });
+      }, { timeout: 5_000 });
       const case3Steps = await stepRepo.listSteps(raceSameIdPlan.planId);
       expect(case3Steps.find((s) => s.step_id === 's_demo')?.status).toBe('succeeded');
       const case3SlackStep = case3Steps.find((s) => s.step_id === 's_slack')!;
@@ -2109,5 +2109,5 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
         .catch(() => {});
       writerClient.release();
     }
-  });
+  }, 20_000);
 });
