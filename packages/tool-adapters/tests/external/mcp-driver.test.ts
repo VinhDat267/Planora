@@ -4,7 +4,12 @@ import {
   createDiscoveredTool,
   type DiscoveredTool,
 } from '@wap/tool-schemas';
-import { SafeHttpClient, StepError, type AddressPolicyConfig } from '../../src/index.js';
+import {
+  GlobalRateLimiter,
+  SafeHttpClient,
+  StepError,
+  type AddressPolicyConfig,
+} from '../../src/index.js';
 import {
   McpSessionManager,
   computeMcpSessionScopeKey,
@@ -702,5 +707,113 @@ describe('Task 3B: McpStreamableHttpDriver, McpSessionManager & Bidirectional SS
       details: { requestSent: true, timedOut: true },
     });
     expect(faultServer.writeCalls).toBe(1);
+
+    // 7. Fix Round 1: failing -32601 reply (HTTP 500 and RATE_LIMIT retryable:true) during write SSE tools/call -> UNKNOWN, retryable: false, requestSent: true, writeCalls === 1
+    faultServer.resetTracking();
+    faultServer.setFault('create_contact', {
+      mode: 'sse',
+      once: true,
+      serverRequests: [{ id: 'srv-reply-500', method: 'sampling/createMessage', params: {} }],
+    });
+    faultServer.setFault('serverRequestReply', { httpStatus: 500, once: true });
+
+    let reply500Err: unknown;
+    try {
+      await faultDriver.invoke(writeTool, { email: 'reply500@example.com' }, AbortSignal.timeout(3000));
+    } catch (err) {
+      reply500Err = err;
+    }
+    expect(reply500Err).toBeInstanceOf(StepError);
+    expect((reply500Err as StepError).category).toBe('UNKNOWN');
+    expect((reply500Err as StepError).retryable).toBe(false);
+    expect((reply500Err as StepError).details?.requestSent).toBe(true);
+    expect(faultServer.writeCalls).toBe(1);
+
+    // 7b. RATE_LIMIT (which SafeHttpClient marks retryable: true for 'read') on -32601 reply during write SSE -> UNKNOWN, retryable: false, requestSent: true, writeCalls === 1
+    const rlLimiter = new GlobalRateLimiter({ maxRequests: 1, windowMs: 10_000 });
+    const rlHttpClient = new SafeHttpClient({
+      policy: SANDBOX_LOOPBACK_POLICY,
+      readTimeoutMs: 60,
+      writeTimeoutMs: 1000,
+      rateLimiter: rlLimiter,
+      rateLimitKey: 'mcp-rl-reply',
+    });
+    cleanups.push(() => rlHttpClient.close());
+    const rlSessionManager = new McpSessionManager();
+    cleanups.push(() => rlSessionManager.closeAll());
+    const rlSetupDriver = new McpStreamableHttpDriver({
+      slug: 'fault-mcp',
+      endpointUrl: faultServer.url('/mcp'),
+      connectorId: 'conn-fault-rl',
+      httpClient,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      credentialProvider: noneCredProvider(),
+      sessionManager: rlSessionManager,
+    });
+    // Establish cached session via non-limited driver, so rlDriver.invoke consumes the single slot on tools/call and -32601 reply hits RATE_LIMIT
+    await rlSetupDriver.discover(AbortSignal.timeout(3000));
+    const rlDriver = new McpStreamableHttpDriver({
+      slug: 'fault-mcp',
+      endpointUrl: faultServer.url('/mcp'),
+      connectorId: 'conn-fault-rl',
+      httpClient: rlHttpClient,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      credentialProvider: noneCredProvider(),
+      sessionManager: rlSessionManager,
+    });
+    faultServer.resetTracking();
+    faultServer.setFault('create_contact', {
+      mode: 'sse',
+      once: true,
+      serverRequests: [{ id: 'srv-reply-rl', method: 'roots/list', params: {} }],
+    });
+
+    let replyRlErr: unknown;
+    try {
+      await rlDriver.invoke(writeTool, { email: 'replyrl@example.com' }, AbortSignal.timeout(3000));
+    } catch (err) {
+      replyRlErr = err;
+    }
+    expect(replyRlErr).toBeInstanceOf(StepError);
+    expect((replyRlErr as StepError).category).toBe('UNKNOWN');
+    expect((replyRlErr as StepError).retryable).toBe(false);
+    expect((replyRlErr as StepError).details?.requestSent).toBe(true);
+    expect(faultServer.writeCalls).toBe(1);
+
+    // 8. Malformed post-dispatch Mcp-Session-Id header on write SSE tools/call never leaks VALIDATION requestSent:false
+    faultServer.resetTracking();
+    faultServer.setFault('create_contact', {
+      mode: 'sse',
+      once: true,
+      responseHeaders: { 'Mcp-Session-Id': 'bad\tsession' },
+    });
+    const malformedPostHdrOut = await faultDriver.invoke(
+      writeTool,
+      { email: 'posthdr@example.com' },
+      AbortSignal.timeout(3000),
+    );
+    expect(malformedPostHdrOut.isError).toBe(false);
+    expect(faultServer.writeCalls).toBe(1);
+
+    // Malformed Mcp-Session-Id during initialize still fails closed with VALIDATION & requestSent: false
+    const badInitServer = await startFakeMcpServer({ protocolVersion: '2025-06-18' });
+    cleanups.push(() => badInitServer.close());
+    badInitServer.setFault('initialize', {
+      responseHeaders: { 'Mcp-Session-Id': 'bad\tsession' },
+      once: true,
+    });
+    const badInitDriver = new McpStreamableHttpDriver({
+      slug: 'bad-init-hdr',
+      endpointUrl: badInitServer.url('/mcp'),
+      httpClient,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      credentialProvider: noneCredProvider(),
+    });
+    await expect(badInitDriver.discover(AbortSignal.timeout(3000))).rejects.toMatchObject({
+      category: 'VALIDATION',
+      code: 'MCP_INVALID_RESPONSE',
+      retryable: false,
+      details: { requestSent: false },
+    });
   });
 });

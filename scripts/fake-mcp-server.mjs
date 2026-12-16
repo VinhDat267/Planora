@@ -205,6 +205,7 @@ export async function startFakeMcpServer(options = {}) {
       'Cache-Control': 'no-cache',
       Connection: 'keep-alive',
       ...sessionHeaders,
+      ...(fault?.responseHeaders ?? {}),
     });
 
     const writeSseEvent = (dataObj, eventName = 'message') => {
@@ -390,7 +391,16 @@ export async function startFakeMcpServer(options = {}) {
       (Object.hasOwn(body, 'error') || Object.hasOwn(body, 'result'))
     ) {
       receivedJsonRpcResponses.push(body);
+      const replyFault = resolveFault('serverRequestReply');
       const pending = pendingServerRequests.get(String(body.id));
+      if (replyFault?.httpStatus) {
+        if (pending) {
+          pendingServerRequests.delete(String(body.id));
+          pending.reject(new Error(`Injected serverRequestReply HTTP ${replyFault.httpStatus}`));
+        }
+        sendJson(res, replyFault.httpStatus, { error: 'Rejected client JSON-RPC reply' });
+        return;
+      }
       if (pending) {
         pendingServerRequests.delete(String(body.id));
         pending.resolve(body);
@@ -431,7 +441,10 @@ export async function startFakeMcpServer(options = {}) {
         });
       }
 
-      const sessionHeaders = newSessionId ? { 'Mcp-Session-Id': newSessionId } : {};
+      const sessionHeaders = {
+        ...(newSessionId ? { 'Mcp-Session-Id': newSessionId } : {}),
+        ...(fault?.responseHeaders ?? {}),
+      };
       const initResult = {
         protocolVersion,
         capabilities,
@@ -614,7 +627,7 @@ export async function startFakeMcpServer(options = {}) {
         res,
         200,
         { jsonrpc: '2.0', id: outgoingId, result: callResult },
-        sessionHeaders,
+        { ...sessionHeaders, ...(fault?.responseHeaders ?? {}) },
         Boolean(fault?.gzip),
       );
       return;
@@ -630,8 +643,10 @@ export async function startFakeMcpServer(options = {}) {
 
   const server = createServer((req, res) => {
     handleRequest(req, res).catch((err) => {
-      if (!res.destroyed && !res.writableEnded) {
+      if (!res.headersSent) {
         sendJson(res, 500, { error: String(err?.message ?? err) });
+      } else if (!res.destroyed && !res.writableEnded) {
+        res.end();
       }
     });
   });

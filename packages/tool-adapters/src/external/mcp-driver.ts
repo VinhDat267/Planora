@@ -46,6 +46,7 @@ export const MCP_MAX_DISCOVERED_TOOLS = 60;
 
 const MAX_MCP_SCHEMA_DEPTH = 20;
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+const CONTROL_CHAR_GLOBAL_RE = /[\u0000-\u001F\u007F]/g;
 const INVALID_HEADER_VALUE_RE = /[^\t\x20-\xFF]/;
 
 const ALLOWED_SCHEMA_TYPES = new Set([
@@ -150,7 +151,7 @@ function sanitizeMcpErrorText(raw: unknown, maxBytes: number = 300): string {
       /\b(api[_-]?key|token|access_token|refresh_token|secret|password|passwd|pwd|authorization)\s*[:=]\s*[^\s,;]+/gi,
       '$1=[REDACTED]',
     )
-    .replace(CONTROL_CHAR_RE, ' ')
+    .replace(CONTROL_CHAR_GLOBAL_RE, ' ')
     .trim();
   return truncateUtf8Text(scrubbed, maxBytes, { suffix: '...' }).text;
 }
@@ -1386,6 +1387,36 @@ export class McpStreamableHttpDriver extends BaseExternalDriver implements Exter
     }
   }
 
+  private toPostDispatchStepError(err: unknown, effect: 'read' | 'write'): StepError {
+    if (err instanceof StepError) {
+      return new StepError({
+        message: sanitizeMcpErrorText(err.message),
+        category: effect === 'write' ? 'UNKNOWN' : err.category,
+        code: err.code ?? 'MCP_SERVER_REQUEST_REPLY_FAILED',
+        statusCode: err.statusCode,
+        retryable: false,
+        details: {
+          ...(isPlainObject(err.details) ? err.details : {}),
+          code: err.code ?? 'MCP_SERVER_REQUEST_REPLY_FAILED',
+          requestSent: true,
+          url: this.redactedEndpointUrl,
+        },
+      });
+    }
+    const rawMsg = err instanceof Error ? err.message : 'MCP post-dispatch failure';
+    return new StepError({
+      message: `MCP post-dispatch error for ${this.redactedEndpointUrl}: ${sanitizeMcpErrorText(rawMsg)}`,
+      category: effect === 'write' ? 'UNKNOWN' : 'SERVER_ERROR',
+      code: 'MCP_SERVER_REQUEST_REPLY_FAILED',
+      retryable: false,
+      details: {
+        code: 'MCP_SERVER_REQUEST_REPLY_FAILED',
+        requestSent: true,
+        url: this.redactedEndpointUrl,
+      },
+    });
+  }
+
   private async rejectServerInitiatedRequest(
     req: { id: string | number; method: string; params?: unknown },
     session: Pick<McpSessionEntry, 'protocolVersion' | 'sessionId'>,
@@ -1485,153 +1516,169 @@ export class McpStreamableHttpDriver extends BaseExternalDriver implements Exter
         rateLimitKey: this.rateLimitKey,
       },
       async (streamRes) => {
-        const responseSessionId = sanitizeOptionalSessionId(
-          streamRes.headers.get('mcp-session-id'),
-          this.redactedEndpointUrl,
-        );
+        try {
+          const responseSessionId =
+            options.rpcMethod === 'initialize'
+              ? sanitizeOptionalSessionId(
+                  streamRes.headers.get('mcp-session-id'),
+                  this.redactedEndpointUrl,
+                )
+              : null;
 
-        if (streamRes.status === 404) {
-          streamRes.abort();
-          return { kind: 'http_404', status: 404, responseSessionId };
-        }
-
-        if (streamRes.status === 202) {
-          streamRes.abort();
-          return { kind: 'unexpected_202', status: 202, responseSessionId };
-        }
-
-        if (streamRes.status < 200 || streamRes.status >= 300) {
-          streamRes.abort();
-          return { kind: 'http_error', status: streamRes.status, responseSessionId };
-        }
-
-        const rawContentType = streamRes.headers.get('content-type') ?? '';
-        const mediaType = rawContentType.split(';')[0]?.trim().toLowerCase() ?? '';
-
-        if (mediaType === 'application/json') {
-          const chunks: Buffer[] = [];
-          for await (const chunk of streamRes.chunks) {
-            chunks.push(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+          if (streamRes.status === 404) {
+            streamRes.abort();
+            return { kind: 'http_404', status: 404, responseSessionId };
           }
-          const rawText = Buffer.concat(chunks).toString('utf8');
-          let parsed: unknown;
-          try {
-            parsed = JSON.parse(rawText);
-          } catch {
-            return { kind: 'invalid_json', status: streamRes.status, responseSessionId };
-          }
-          if (!isPlainObject(parsed)) {
-            return { kind: 'invalid_json', status: streamRes.status, responseSessionId };
-          }
-          if (!Object.hasOwn(parsed, 'id') || parsed.id !== rpcId) {
-            return {
-              kind: 'id_mismatch',
-              status: streamRes.status,
-              receivedId: parsed.id,
-              expectedId: rpcId,
-              responseSessionId,
-            };
-          }
-          return {
-            kind: 'rpc_message',
-            status: streamRes.status,
-            message: parsed,
-            responseSessionId,
-          };
-        }
 
-        if (mediaType === 'text/event-stream') {
-          const parser = new SseEventParser();
+          if (streamRes.status === 202) {
+            streamRes.abort();
+            return { kind: 'unexpected_202', status: 202, responseSessionId };
+          }
 
-          const handleParsedMessage = async (
-            msg: unknown,
-          ): Promise<JsonRpcPostResult | null> => {
-            if (!isPlainObject(msg)) {
+          if (streamRes.status < 200 || streamRes.status >= 300) {
+            streamRes.abort();
+            return { kind: 'http_error', status: streamRes.status, responseSessionId };
+          }
+
+          const rawContentType = streamRes.headers.get('content-type') ?? '';
+          const mediaType = rawContentType.split(';')[0]?.trim().toLowerCase() ?? '';
+
+          if (mediaType === 'application/json') {
+            const chunks: Buffer[] = [];
+            for await (const chunk of streamRes.chunks) {
+              chunks.push(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+            }
+            const rawText = Buffer.concat(chunks).toString('utf8');
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(rawText);
+            } catch {
               return { kind: 'invalid_json', status: streamRes.status, responseSessionId };
             }
-
-            if (typeof msg.method === 'string') {
-              const hasId = Object.hasOwn(msg, 'id') && msg.id !== undefined && msg.id !== null;
-              if (hasId) {
-                if (typeof msg.id !== 'string' && typeof msg.id !== 'number') {
-                  return { kind: 'invalid_json', status: streamRes.status, responseSessionId };
-                }
-                if (options.onServerRequest) {
-                  await options.onServerRequest({
-                    id: msg.id,
-                    method: msg.method,
-                    params: msg.params,
-                  });
-                }
-              }
-              return null;
+            if (!isPlainObject(parsed)) {
+              return { kind: 'invalid_json', status: streamRes.status, responseSessionId };
             }
-
-            if (!Object.hasOwn(msg, 'id') || msg.id !== rpcId) {
+            if (!Object.hasOwn(parsed, 'id') || parsed.id !== rpcId) {
               return {
                 kind: 'id_mismatch',
                 status: streamRes.status,
-                receivedId: msg.id,
+                receivedId: parsed.id,
                 expectedId: rpcId,
                 responseSessionId,
               };
             }
-
             return {
               kind: 'rpc_message',
               status: streamRes.status,
-              message: msg,
+              message: parsed,
               responseSessionId,
             };
-          };
+          }
 
-          const processSseEvents = async (
-            events: Array<{ event: string; data: string }>,
-          ): Promise<JsonRpcPostResult | null> => {
-            for (const ev of events) {
-              if ((ev.event !== '' && ev.event !== 'message') || !ev.data.trim()) {
-                continue;
-              }
-              let parsed: unknown;
-              try {
-                parsed = JSON.parse(ev.data);
-              } catch {
+          if (mediaType === 'text/event-stream') {
+            const parser = new SseEventParser();
+
+            const handleParsedMessage = async (
+              msg: unknown,
+            ): Promise<JsonRpcPostResult | null> => {
+              if (!isPlainObject(msg)) {
                 return { kind: 'invalid_json', status: streamRes.status, responseSessionId };
               }
-              const items = Array.isArray(parsed) ? parsed : [parsed];
-              for (const item of items) {
-                const outcome = await handleParsedMessage(item);
-                if (outcome) {
-                  return outcome;
+
+              if (typeof msg.method === 'string') {
+                const hasId = Object.hasOwn(msg, 'id') && msg.id !== undefined && msg.id !== null;
+                if (hasId) {
+                  if (typeof msg.id !== 'string' && typeof msg.id !== 'number') {
+                    return { kind: 'invalid_json', status: streamRes.status, responseSessionId };
+                  }
+                  if (options.onServerRequest) {
+                    try {
+                      await options.onServerRequest({
+                        id: msg.id,
+                        method: msg.method,
+                        params: msg.params,
+                      });
+                    } catch (err) {
+                      streamRes.abort();
+                      throw this.toPostDispatchStepError(err, options.effect);
+                    }
+                  }
+                }
+                return null;
+              }
+
+              if (!Object.hasOwn(msg, 'id') || msg.id !== rpcId) {
+                return {
+                  kind: 'id_mismatch',
+                  status: streamRes.status,
+                  receivedId: msg.id,
+                  expectedId: rpcId,
+                  responseSessionId,
+                };
+              }
+
+              return {
+                kind: 'rpc_message',
+                status: streamRes.status,
+                message: msg,
+                responseSessionId,
+              };
+            };
+
+            const processSseEvents = async (
+              events: Array<{ event: string; data: string }>,
+            ): Promise<JsonRpcPostResult | null> => {
+              for (const ev of events) {
+                if ((ev.event !== '' && ev.event !== 'message') || !ev.data.trim()) {
+                  continue;
+                }
+                let parsed: unknown;
+                try {
+                  parsed = JSON.parse(ev.data);
+                } catch {
+                  return { kind: 'invalid_json', status: streamRes.status, responseSessionId };
+                }
+                const items = Array.isArray(parsed) ? parsed : [parsed];
+                for (const item of items) {
+                  const outcome = await handleParsedMessage(item);
+                  if (outcome) {
+                    return outcome;
+                  }
                 }
               }
+              return null;
+            };
+
+            for await (const chunk of streamRes.chunks) {
+              const outcome = await processSseEvents(parser.push(chunk));
+              if (outcome) {
+                streamRes.abort();
+                return outcome;
+              }
             }
-            return null;
+
+            const finalOutcome = await processSseEvents(parser.finish());
+            if (finalOutcome) {
+              return finalOutcome;
+            }
+
+            return { kind: 'missing_rpc_response', status: streamRes.status, responseSessionId };
+          }
+
+          streamRes.abort();
+          return {
+            kind: 'unsupported_content_type',
+            status: streamRes.status,
+            detail: mediaType,
+            responseSessionId,
           };
-
-          for await (const chunk of streamRes.chunks) {
-            const outcome = await processSseEvents(parser.push(chunk));
-            if (outcome) {
-              streamRes.abort();
-              return outcome;
-            }
+        } catch (err) {
+          streamRes.abort();
+          if (options.effect === 'write') {
+            throw this.toPostDispatchStepError(err, 'write');
           }
-
-          const finalOutcome = await processSseEvents(parser.finish());
-          if (finalOutcome) {
-            return finalOutcome;
-          }
-
-          return { kind: 'missing_rpc_response', status: streamRes.status, responseSessionId };
+          throw err;
         }
-
-        streamRes.abort();
-        return {
-          kind: 'unsupported_content_type',
-          status: streamRes.status,
-          detail: mediaType,
-          responseSessionId,
-        };
       },
     );
   }
