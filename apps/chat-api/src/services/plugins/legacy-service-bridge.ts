@@ -137,6 +137,8 @@ function buildResolvedPluginRuntime(
     ...(resolution.scopeHash ? { scopeHash: resolution.scopeHash } : {}),
     metadata: { source: 'legacy_bridge' },
   };
+  // Held strictly in server memory inside createAdapter's closure (NEVER serialized onto GenericConnectionBinding).
+  const expectedCredential = resolution.expectedCredential;
   const toolBindings: Record<string, string> = {};
   for (const tool of resolution.tools) {
     toolBindings[tool.name] = bindingKey;
@@ -174,6 +176,7 @@ function buildResolvedPluginRuntime(
           signal: execCtx.signal,
           bindingKey,
           binding: execCtx.binding ?? binding,
+          ...(expectedCredential ? { expectedCredential } : {}),
         };
         inner = await adapterResolver.adapterFactory.getAdapterForService(pluginId, adapterCtx);
       }

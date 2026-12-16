@@ -4,7 +4,12 @@ import { listSlackCandidateChannels } from '../slack/slack-candidate-channels.js
 
 export const SLACK_TRANSPORT: ServiceTransport = {
     id: 'slack',
-    createAdapter: (config, allowedScope) => new SlackAdapter({ credentials: config as unknown as SlackCredentials, allowedScope }),
+    createAdapter: (config, allowedScope, runtime) =>
+      new SlackAdapter({
+        credentials: config as unknown as SlackCredentials,
+        allowedScope,
+        ...(runtime?.fetchFn ? { fetchFn: runtime.fetchFn } : {}),
+      }),
     checkConnection: async (config, fetchFn, signal) => {
       const response = await fetchFn('https://slack.com/api/auth.test', {
         method: 'POST', headers: { Authorization: `Bearer ${config.botToken}` }, signal,

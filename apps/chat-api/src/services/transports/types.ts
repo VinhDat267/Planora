@@ -16,7 +16,11 @@ export type ScopeCandidateResult =
 
 export interface ServiceTransport {
   id: string;
-  createAdapter: (config: CredentialConfig, allowedScope: AllowedScope) => Adapter;
+  createAdapter: (
+    config: CredentialConfig,
+    allowedScope: AllowedScope,
+    runtime?: { fetchFn?: typeof fetch },
+  ) => Adapter;
   checkConnection: (config: CredentialConfig, fetchFn: typeof fetch, signal: AbortSignal) => Promise<boolean>;
   /** Optional read-only discovery used by Settings to pick scope entries. */
   listScopeCandidates?: (config: CredentialConfig, fetchFn: typeof fetch, signal: AbortSignal) => Promise<ScopeCandidateResult>;

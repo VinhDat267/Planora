@@ -165,6 +165,37 @@ export interface CatalogEntryResolution {
   identityVersion?: number;
   authConfigHash?: string;
   scopeHash?: string;
+  /** Server-memory snapshot of the validated DB credential row (NEVER serialize into plan_json). */
+  expectedCredential?: { id?: string; config: string };
+}
+
+/**
+ * Computes canonical non-reversible SHA-256 fingerprints of shared-service credentials and normalized scope.
+ * Shared between resolveSharedServiceCatalogEntry and AdapterFactory so runtime and preview match exactly.
+ */
+export function computeSharedCredentialFingerprint(
+  definition: ServiceDefinition,
+  decryptedConfig: Record<string, unknown>,
+  normalizedScope: AllowedScope,
+): { authConfigHash: string; scopeHash: string } {
+  const authPayload = Object.fromEntries(
+    definition.credentialFields
+      .map((field) => field.key)
+      .sort()
+      .map((key) => [key, String(decryptedConfig[key] ?? '')]),
+  );
+  const authConfigHash = createHash('sha256')
+    .update(JSON.stringify(authPayload))
+    .digest('hex');
+  const canonicalScope = Object.fromEntries(
+    Object.entries(normalizedScope)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => [k, Array.isArray(v) ? [...v].sort() : v]),
+  );
+  const scopeHash = createHash('sha256')
+    .update(JSON.stringify(canonicalScope))
+    .digest('hex');
+  return { authConfigHash, scopeHash };
 }
 
 /**
@@ -196,7 +227,7 @@ export async function resolveSharedServiceCatalogEntry(
   } else {
     record = await credentialRepo.getCredentials(definition.id);
   }
-  if (!record) return null;
+  if (!record || (record.status !== undefined && record.status !== 'active')) return null;
 
   try {
     const config = decryptCredentials(record.config, encryptionKey);
@@ -204,23 +235,11 @@ export async function resolveSharedServiceCatalogEntry(
     const normalizedScope = normalizeAllowedScope(definition, config.allowedScope);
     if (!normalizedScope) return null;
 
-    const authPayload = Object.fromEntries(
-      definition.credentialFields
-        .map((field) => field.key)
-        .sort()
-        .map((key) => [key, String((config as Record<string, unknown>)[key] ?? '')]),
+    const { authConfigHash, scopeHash } = computeSharedCredentialFingerprint(
+      definition,
+      config,
+      normalizedScope,
     );
-    const authConfigHash = createHash('sha256')
-      .update(JSON.stringify(authPayload))
-      .digest('hex');
-    const canonicalScope = Object.fromEntries(
-      Object.entries(normalizedScope)
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([k, v]) => [k, Array.isArray(v) ? [...v].sort() : v]),
-    );
-    const scopeHash = createHash('sha256')
-      .update(JSON.stringify(canonicalScope))
-      .digest('hex');
 
     const tools = getToolsForService(definition.id, {
       includeExtended: Boolean(scope?.includeExtended),
@@ -232,6 +251,10 @@ export async function resolveSharedServiceCatalogEntry(
       identityVersion: 1,
       authConfigHash,
       scopeHash,
+      expectedCredential: {
+        ...(typeof record.id === 'string' && record.id ? { id: record.id } : {}),
+        config: record.config,
+      },
     };
   } catch {
     // Corrupt or stale credentials do not authorize a service.

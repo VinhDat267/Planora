@@ -14,11 +14,13 @@ import {
   type IsolatedTestContext,
 } from '../helpers/jira-test-db.js';
 import { ConversationRepo } from '../../src/db/repositories/conversation-repo.js';
+import { CredentialRepo } from '../../src/db/repositories/credential-repo.js';
 import { PlanRepo } from '../../src/db/repositories/plan-repo.js';
 import { StepRepo } from '../../src/db/repositories/step-repo.js';
 import { WorkspaceRepo } from '../../src/db/repositories/workspace-repo.js';
 import { ChatService } from '../../src/services/chat-service.js';
 import { ExecutionService } from '../../src/services/execution-service.js';
+import { AdapterFactory, type AdapterContext } from '../../src/services/adapter-factory.js';
 import { reconcileInterruptedExecutions } from '../../src/services/startup-reconciliation.js';
 import { encryptCredentials } from '@wap/tool-adapters';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
@@ -1823,5 +1825,289 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     expect(scopeDriftedRes.status).toBe(409);
     expect(dispatches).toEqual([]);
     expect((await planRepo.getPlan(second.planId))?.status).toBe('pending');
+  });
+
+  it('P1-05 (PG16 two-connection TOCTOU): blocks cross-session credential swap and same-ID token mutation between revalidateStepBinding and AdapterFactory with 0 Slack HTTP calls', async () => {
+    const encKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const encA = encryptCredentials({ botToken: 'xoxb-race-A', allowedScope: { channels: ['C1'] } }, encKey);
+    const encB = encryptCredentials({ botToken: 'xoxb-race-B', allowedScope: { channels: ['C1'] } }, encKey);
+    const encA3 = encryptCredentials({ botToken: 'xoxb-race-A3', allowedScope: { channels: ['C1'] } }, encKey);
+    const encSameIdB = encryptCredentials(
+      { botToken: 'xoxb-race-same-id-B', allowedScope: { channels: ['C1'] } },
+      encKey,
+    );
+
+    const slackHttpCalls: Array<{ url: string; method: string; auth: string | null }> = [];
+    const serviceFetchFn: typeof fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const auth = new Headers(init?.headers).get('Authorization');
+      slackHttpCalls.push({ url, method, auth });
+      if (url.includes('/chat.postMessage')) {
+        return new Response(
+          JSON.stringify({ ok: true, ts: '1700000000.000100', channel: 'C1' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/chat.getPermalink')) {
+        return new Response(
+          JSON.stringify({ ok: true, permalink: 'https://test.slack.com/archives/C1/p1700000000000100' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+
+    const credRepo = new CredentialRepo(pool, encKey);
+    const origGetCredentials = credRepo.getCredentials.bind(credRepo);
+    let insideAdapterFactory = false;
+    let oneShotRaceHook: (() => Promise<void>) | undefined;
+
+    credRepo.getCredentials = async (service: string, wsId: string | null = null) => {
+      if (service === 'slack' && insideAdapterFactory && oneShotRaceHook) {
+        const hook = oneShotRaceHook;
+        oneShotRaceHook = undefined;
+        await hook();
+      }
+      return origGetCredentials(service, wsId);
+    };
+
+    const realAdapterFactory = new AdapterFactory({
+      credentialRepo: credRepo,
+      encryptionKey: encKey,
+      serviceFetchFn,
+    });
+    const adapterFactoryProxy = {
+      getAdapterForService: async (serviceName: string, context?: AdapterContext) => {
+        insideAdapterFactory = true;
+        try {
+          return await realAdapterFactory.getAdapterForService(serviceName, context);
+        } finally {
+          insideAdapterFactory = false;
+        }
+      },
+    };
+
+    const demoTool: ToolDefinition = {
+      name: 'demo.list_items',
+      service: 'demo',
+      description: 'List demo items',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, additionalProperties: true },
+      outputSchema: { type: 'object', properties: { items: { type: 'array' } }, additionalProperties: true },
+    };
+    const demoPlugin: ServicePlugin = {
+      id: 'demo',
+      kind: 'native',
+      displayName: 'Demo',
+      description: 'Demo',
+      ui: { category: 'work', iconKey: 'demo', connectMode: 'shared_credentials' },
+      resolveRuntime: async () => ({
+        pluginId: 'demo',
+        tools: [demoTool],
+        bindings: {
+          'native:demo': {
+            pluginId: 'demo',
+            bindingKey: 'native:demo',
+            credentialId: 'cred-demo-race',
+            identityVersion: 1,
+          },
+        },
+        toolBindings: { 'demo.list_items': 'native:demo' },
+        createAdapter: async () => ({
+          execute: async () => ({ items: [{ id: 'item-1', title: 'Item 1' }] }),
+        }),
+      }),
+    };
+
+    const registry = createPluginRegistry({
+      legacyBridgeDeps: {
+        credentialRepo: credRepo,
+        encryptionKey: encKey,
+        adapterFactory: adapterFactoryProxy,
+      },
+      extraPlugins: [demoPlugin],
+    });
+
+    const convId = randomUUID();
+    await pool.query(
+      `INSERT INTO conversations (id, user_id, status, workspace_id, workspace_mode)
+       VALUES ($1, $2, 'chatting', $3, 'organization')`,
+      [convId, ownerId, workspaceId],
+    );
+
+    const createMixedPlan = async () => {
+      let planId = '';
+      let planHash = '';
+      const chat = new ChatService({
+        pluginRegistry: registry,
+        msgRepo: {
+          createMessage: async (_c: string, role: string, content: string, metadata?: any) => {
+            if (metadata?.planId) planId = metadata.planId;
+            if (metadata?.planHash) planHash = metadata.planHash;
+            return { id: randomUUID(), role, content, metadata };
+          },
+          listMessages: async () => [],
+        } as any,
+        convRepo,
+        planRepo,
+        workspaceRepo,
+        planner: {
+          processMessage: async (): Promise<PlanResponse> => ({
+            kind: 'plan',
+            thinking: 'Read demo then send Slack',
+            summary: 'Read demo and notify Slack',
+            warnings: [],
+            steps: [
+              { id: 's_demo', tool: 'demo.list_items', description: 'List demo', args: { projectId: 'p1' }, dependsOn: [] },
+              { id: 's_slack', tool: 'slack.send_message', description: 'Notify Slack', args: { channel: 'C1', text: 'Done' }, dependsOn: ['s_demo'] },
+            ],
+          }),
+        } as any,
+        eventEmitter: { emit: () => {} },
+        enforceJiraG2AContainment: false,
+      });
+      await chat.handleUserMessage({ conversationId: convId, userId: ownerId, content: 'demo to slack race' });
+      await vi.waitFor(() => expect(planId).not.toBe(''));
+      return { planId, planHash };
+    };
+
+    const execService = new ExecutionService({
+      planRepo,
+      stepRepo,
+      convRepo,
+      workspaceRepo,
+      pool,
+      pluginRegistry: registry,
+      enforceReportGrounding: false,
+      adapterFactory: {
+        getAdapterForService: async () => {
+          throw new Error('Pinned legacy_bridge step must dispatch via bound LegacyServiceBridge');
+        },
+      },
+    });
+
+    const writerClient = await pool.connect();
+    try {
+      // Case 1 (Baseline): keep credential A -> completed, 1 Slack POST with Bearer xoxb-race-A
+      const credAId = randomUUID();
+      await writerClient.query(
+        'DELETE FROM service_credentials WHERE service = $1 AND user_id IS NULL AND workspace_id = $2',
+        ['slack', workspaceId],
+      );
+      await writerClient.query(
+        `INSERT INTO service_credentials (id, service, user_id, workspace_id, config, status)
+         VALUES ($1, 'slack', NULL, $2, $3, 'active')`,
+        [credAId, workspaceId, encA],
+      );
+
+      const baseline = await createMixedPlan();
+      const okRes = await execService.approveAndStart(baseline.planId, ownerId, { planHash: baseline.planHash });
+      expect(okRes).toMatchObject({ success: true, status: 200 });
+      await vi.waitFor(async () => {
+        expect((await planRepo.getPlan(baseline.planId))?.status).toBe('completed');
+      });
+      const baselinePosts = slackHttpCalls.filter((c) => c.url.includes('/chat.postMessage'));
+      expect(baselinePosts).toHaveLength(1);
+      expect(baselinePosts[0]!.auth).toBe('Bearer xoxb-race-A');
+
+      // Case 2 (New ID race): writerClient deletes credA and inserts credB right as AdapterFactory reads DB
+      slackHttpCalls.length = 0;
+      const raceNewIdPlan = await createMixedPlan();
+      const credBId = randomUUID();
+      oneShotRaceHook = async () => {
+        await writerClient.query('BEGIN');
+        try {
+          await writerClient.query(
+            'DELETE FROM service_credentials WHERE service = $1 AND user_id IS NULL AND workspace_id = $2',
+            ['slack', workspaceId],
+          );
+          await writerClient.query(
+            `INSERT INTO service_credentials (id, service, user_id, workspace_id, config, status)
+             VALUES ($1, 'slack', NULL, $2, $3, 'active')`,
+            [credBId, workspaceId, encB],
+          );
+          await writerClient.query('COMMIT');
+        } catch (err) {
+          await writerClient.query('ROLLBACK').catch(() => {});
+          throw err;
+        }
+      };
+
+      const case2Approve = await execService.approveAndStart(raceNewIdPlan.planId, ownerId, {
+        planHash: raceNewIdPlan.planHash,
+      });
+      expect(case2Approve).toMatchObject({ success: true, status: 200 });
+      await vi.waitFor(async () => {
+        expect((await planRepo.getPlan(raceNewIdPlan.planId))?.status).toBe('partial');
+      });
+      const case2Steps = await stepRepo.listSteps(raceNewIdPlan.planId);
+      expect(case2Steps.find((s) => s.step_id === 's_demo')?.status).toBe('succeeded');
+      const case2SlackStep = case2Steps.find((s) => s.step_id === 's_slack')!;
+      expect(case2SlackStep.status).toBe('failed');
+      expect(case2SlackStep.error_json).toMatchObject({
+        category: 'VALIDATION',
+        details: expect.objectContaining({ requestSent: false }),
+      });
+      expect(slackHttpCalls).toHaveLength(0);
+
+      // Case 3 (Same ID token mutation race with warmed cache): writerClient updates config in-place keeping same id
+      slackHttpCalls.length = 0;
+      const credA3Id = randomUUID();
+      await writerClient.query(
+        'DELETE FROM service_credentials WHERE service = $1 AND user_id IS NULL AND workspace_id = $2',
+        ['slack', workspaceId],
+      );
+      await writerClient.query(
+        `INSERT INTO service_credentials (id, service, user_id, workspace_id, config, status)
+         VALUES ($1, 'slack', NULL, $2, $3, 'active')`,
+        [credA3Id, workspaceId, encA3],
+      );
+
+      // Warm AdapterFactory cache with credA3Id
+      await realAdapterFactory.getAdapterForService('slack', {
+        workspaceMode: 'organization',
+        workspaceId,
+        phase: 'planning',
+      });
+
+      const raceSameIdPlan = await createMixedPlan();
+      oneShotRaceHook = async () => {
+        await writerClient.query(
+          'UPDATE service_credentials SET config = $1 WHERE id = $2',
+          [encSameIdB, credA3Id],
+        );
+      };
+
+      const case3Approve = await execService.approveAndStart(raceSameIdPlan.planId, ownerId, {
+        planHash: raceSameIdPlan.planHash,
+      });
+      expect(case3Approve).toMatchObject({ success: true, status: 200 });
+      await vi.waitFor(async () => {
+        expect((await planRepo.getPlan(raceSameIdPlan.planId))?.status).toBe('partial');
+      });
+      const case3Steps = await stepRepo.listSteps(raceSameIdPlan.planId);
+      expect(case3Steps.find((s) => s.step_id === 's_demo')?.status).toBe('succeeded');
+      const case3SlackStep = case3Steps.find((s) => s.step_id === 's_slack')!;
+      expect(case3SlackStep.status).toBe('failed');
+      expect(case3SlackStep.error_json).toMatchObject({
+        category: 'VALIDATION',
+        details: expect.objectContaining({ requestSent: false }),
+      });
+      expect(slackHttpCalls).toHaveLength(0);
+    } finally {
+      oneShotRaceHook = undefined;
+      await writerClient
+        .query('DELETE FROM service_credentials WHERE service = $1 AND user_id IS NULL AND workspace_id = $2', [
+          'slack',
+          workspaceId,
+        ])
+        .catch(() => {});
+      writerClient.release();
+    }
   });
 });
