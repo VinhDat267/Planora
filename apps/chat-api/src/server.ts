@@ -94,7 +94,10 @@ import { JiraPlanBinder } from './services/jira/jira-plan-binding.js';
 import { JiraLeaseManager } from './services/jira/jira-lease-manager.js';
 import { JiraDispatchGuard } from './services/jira/jira-dispatch-guard.js';
 import { createPluginRegistry, extractPluginRoutingMetadata } from './services/plugins/register.js';
-import { createPluginAwareGatherSearch } from './services/plugins/gather-dispatch.js';
+import {
+  createDefaultExternalReadPolicy,
+  createPluginAwareGatherSearch,
+} from './services/plugins/gather-dispatch.js';
 import type { PluginRegistry } from './services/plugins/registry.js';
 import {
   createBoundMySlackAdapter,
@@ -763,6 +766,9 @@ async function bootstrap() {
     actor?: { userId: string; workspaceId?: string | null; workspaceMode?: 'legacy' | 'personal' | 'organization'; jiraContext?: boolean };
   }) => {
     if (!gatherAdapterFactory) throw new Error('Gather adapter factory is not ready');
+    if (tool.startsWith('ext.')) {
+      throw new Error('GATHER_PROVENANCE_REQUIRED: External tools cannot execute via legacyGatherSearch');
+    }
     const serviceName = tool.split('.')[0]!;
     if ((serviceName === 'myjira' || serviceName === 'jira') && !sandboxKeepsSharedJira(process.env.SANDBOX_SCENARIO, env.RUNTIME_MODE)) {
       if (serviceName === 'jira' || !jiraAvailable || !env.JIRA_LLM_EGRESS_ENABLED ||
@@ -783,22 +789,19 @@ async function bootstrap() {
     });
     return adapter.execute(tool === 'gmail.search_threads' ? GMAIL_SEARCH_PAGE_TOOL : tool, args, { signal });
   };
+  const externalReadPolicy = createDefaultExternalReadPolicy({
+    pluginRegistry: () => pluginRegistry,
+  });
   const gatherSearch = createPluginAwareGatherSearch({
     pluginRegistry: () => pluginRegistry,
     hasWorkspaceRepo: Boolean(workspaceRepo),
     runtimeMode: env.RUNTIME_MODE,
     legacyGather: legacyGatherSearch,
+    externalReadAllowed: externalReadPolicy.externalReadAllowed,
   });
   // Sandbox providers return canned plans without reading working memory, so
   // resource grounding would reject every plan; live planning always enforces it.
   const reportEvidenceStore = new ReportArtifactStore();
-  const backupPlanner = new AIPlanner({
-    provider: backupMockProvider,
-    toolCatalog: ALL_TOOLS,
-    gatherSearch,
-    requireGroundedResources: false,
-    reportEvidenceStore,
-  });
 
   const slackConnectionRepo = pool ? new SlackConnectionRepo(pool) : undefined;
   const personalSlackReads = createPersonalSlackReadRuntime({
@@ -894,6 +897,23 @@ async function bootstrap() {
     },
   });
 
+  const nativePluginIds = new Set(
+    pluginRegistry
+      .list()
+      .filter((plugin) => (plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native')) !== 'external')
+      .map((plugin) => plugin.id),
+  );
+
+  const backupPlanner = new AIPlanner({
+    provider: backupMockProvider,
+    toolCatalog: ALL_TOOLS,
+    gatherSearch,
+    nativePluginIds,
+    isExternalReadAllowed: externalReadPolicy.isExternalReadAllowed,
+    requireGroundedResources: false,
+    reportEvidenceStore,
+  });
+
   // One planner per call: the member's own catalog decides which services are configured.
   const plannerFor = async (actor?: {
     userId: string;
@@ -951,6 +971,8 @@ async function bootstrap() {
     serviceRegistry: serviceRegistryForRuntime(gmailAvailable || isNineServiceSandbox, mycalendarAvailable, mysheetsAvailable, jiraPlanningAllowed, pluginRegistry),
     pluginRouting: extractPluginRoutingMetadata(pluginRegistry),
     trustedReplacements: pluginRegistry.getTrustedReplacements(),
+    nativePluginIds,
+    isExternalReadAllowed: externalReadPolicy.isExternalReadAllowed,
     gatherSearch,
     requireGroundedResources: env.RUNTIME_MODE === 'live',
     timeZone: env.APP_TIME_ZONE,
@@ -986,6 +1008,8 @@ async function bootstrap() {
 
   const chatService = new ChatService({
     pluginRegistry,
+    nativePluginIds,
+    isExternalReadAllowed: externalReadPolicy.isExternalReadAllowed,
     slackWrites:personalSlackWrites,
     slackReads:personalSlackReads?.proposals,
     msgRepo,
@@ -1338,6 +1362,8 @@ async function bootstrap() {
   const executionService = new ExecutionService({
     runtimeMode: env.RUNTIME_MODE,
     pluginRegistry,
+    nativePluginIds,
+    isExternalReadAllowed: externalReadPolicy.isExternalReadAllowed,
     slackRead:personalSlackReads?.execution,
     slackWrite:personalSlackWrites,
     planRepo,

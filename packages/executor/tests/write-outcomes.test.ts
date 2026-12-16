@@ -587,4 +587,108 @@ describe('0C write classification & unknown outcomes (@wap/executor)', () => {
     expect(ctrl.getStepState('s2')?.status).toBe('skipped');
     expect(ctrl.getStepState('s3')?.status).toBe('succeeded');
   });
+
+  it('P1-01 defense-in-depth: marks dispatched write with streamCancelled/redirectBlocked/RESPONSE_TOO_LARGE as unknown while keeping plain HTTP 400 VALIDATION failed', async () => {
+    for (const ambiguousErr of [
+      Object.assign(new Error('Response too large'), {
+        category: 'VALIDATION',
+        code: 'RESPONSE_TOO_LARGE',
+        details: { code: 'RESPONSE_TOO_LARGE', requestSent: true, streamCancelled: true },
+      }),
+      Object.assign(new Error('Redirect blocked after POST'), {
+        category: 'VALIDATION',
+        code: 'EGRESS_BLOCKED',
+        details: { code: 'EGRESS_BLOCKED', requestSent: true, redirectBlocked: true },
+      }),
+    ]) {
+      let calls = 0;
+      const runner = new StepRunner({
+        catalog: runtimeCatalog,
+        stepPolicies: {
+          w_ambiguous: {
+            toolName: 'ext.billing.refund',
+            sideEffect: 'write',
+            requiresApproval: true,
+            pluginId: 'external',
+            bindingKey: 'ext:11111111-1111-4111-8111-111111111111',
+          },
+        },
+        getBoundAdapter: () => ({
+          execute: async () => {
+            calls++;
+            throw ambiguousErr;
+          },
+        }),
+      });
+      const ctrl = new ExecutionController({
+        runner,
+        steps: [
+          {
+            id: 'w_ambiguous',
+            tool: 'ext.billing.refund',
+            description: 'Ambiguous write response',
+            args: { invoiceId: 'inv_10', amount: 15 },
+            dependsOn: [],
+          },
+        ],
+      });
+      const summary = await ctrl.runUntilPause();
+      expect([ctrl.getStepState('w_ambiguous')?.status, summary.status, calls]).toEqual([
+        'unknown',
+        'reconciliation_required',
+        1,
+      ]);
+      expect(ctrl.getStepState('w_ambiguous')?.error?.category).toBe('UNKNOWN');
+      await expect(ctrl.retryStep('w_ambiguous')).rejects.toThrow(/outcome is known/i);
+    }
+
+    // Contrast: explicit HTTP 400 VALIDATION rejection (no streamCancelled/redirectBlocked) remains 'failed' & retryable
+    let badReqCalls = 0;
+    const badReqRunner = new StepRunner({
+      catalog: runtimeCatalog,
+      stepPolicies: {
+        w_400: {
+          toolName: 'ext.billing.refund',
+          sideEffect: 'write',
+          requiresApproval: true,
+          pluginId: 'external',
+          bindingKey: 'ext:11111111-1111-4111-8111-111111111111',
+        },
+      },
+      getBoundAdapter: () => ({
+        execute: async () => {
+          badReqCalls++;
+          if (badReqCalls === 1) {
+            throw Object.assign(new Error('HTTP 400 invalid invoice'), {
+              category: 'VALIDATION',
+              statusCode: 400,
+              details: { requestSent: true },
+            });
+          }
+          return { refundId: 'ref_ok', status: 'refunded' };
+        },
+      }),
+    });
+    const badReqCtrl = new ExecutionController({
+      runner: badReqRunner,
+      steps: [
+        {
+          id: 'w_400',
+          tool: 'ext.billing.refund',
+          description: 'Rejected write',
+          args: { invoiceId: 'inv_11', amount: 15 },
+          dependsOn: [],
+        },
+      ],
+    });
+    const r1 = await badReqCtrl.runUntilPause();
+    expect([badReqCtrl.getStepState('w_400')?.status, r1.status, badReqCalls]).toEqual([
+      'failed',
+      'partial',
+      1,
+    ]);
+    const r2 = await badReqCtrl.retryStep('w_400');
+    expect(r2.status).toBe('completed');
+    expect(badReqCalls).toBe(2);
+  });
 });

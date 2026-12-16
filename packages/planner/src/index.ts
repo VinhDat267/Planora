@@ -8,6 +8,7 @@ export * from './schedules/next-occurrence.js';
 export * from './router.js';
 export * from './prompts/system-prompt.js';
 export * from './planner.js';
+export * from './provenance.js';
 export * from './search.js';
 export * from './recipients.js';
 export * from './prompts/tool-listing.js';

@@ -16,6 +16,11 @@ import {
   type ReportEvidence,
 } from '@wap/tool-schemas';
 import { normalizedRecipient, observedDrafts, observedThreads, observedWorkspaceRecipients, userEmailAddresses } from './recipients.js';
+import {
+  findUnresolvedExternalApprovalRefs,
+  INTERNAL_PROVENANCE_KEYS,
+  isExternalToolName,
+} from './provenance.js';
 import type { ReportArtifactStore } from './reports/artifacts.js';
 
 export interface ValidationSuccess {
@@ -34,7 +39,7 @@ export interface ValidationFailure {
   valid: false;
   layer: 'json' | 'schema' | 'semantic' | 'security' | 'grounding';
   error: string;
-  code?: 'READ_ONLY_PLAN' | 'DEFERRED_CALENDAR_RECAP';
+  code?: 'READ_ONLY_PLAN' | 'DEFERRED_CALENDAR_RECAP' | 'UNRESOLVED_EXTERNAL_APPROVAL_ARGS';
   ungrounded?: UngroundedArgument[];
 }
 
@@ -53,6 +58,10 @@ export interface ValidatePlanOptions {
   /** Only the dedicated personal Slack metadata proposal path may request approved read plans. */
   slackReadPlan?: boolean;
   reportEvidenceStore?: ReportArtifactStore;
+  /** Server-derived set of step IDs requiring approval (decoupled from sideEffect). */
+  approvalRequiredStepIds?: ReadonlySet<string>;
+  /** Completed step IDs whose outputs are already available prior to approval. */
+  completedStepIds?: ReadonlySet<string>;
 }
 
 export const INJECTION_PATTERNS = [
@@ -558,6 +567,16 @@ export function validatePlan(rawOutput: string, catalog: ToolDefinition[], optio
     };
   }
 
+  // Strip untrusted model-supplied provenance & server approval policy fields from any parsed response.
+  delete parsed.provenance;
+  delete parsed.requiresApproval;
+  delete parsed.approvalRequiredStepIds;
+  delete parsed.stepPolicies;
+  delete parsed.connections;
+  for (const internalKey of INTERNAL_PROVENANCE_KEYS) {
+    delete parsed[internalKey];
+  }
+
   if (kind === 'clarification') {
     if (!parsed.question || typeof parsed.question !== 'string' || !parsed.question.trim()) {
       return {
@@ -627,6 +646,10 @@ export function validatePlan(rawOutput: string, catalog: ToolDefinition[], optio
     if (!isObject(step)) {
       return { valid: false, layer: 'schema', error: `Step at index ${index} must be an object` };
     }
+    delete step.requiresApproval;
+    delete step.approvalRequiredStepIds;
+    delete step.stepPolicies;
+    delete step.connections;
     if (!Array.isArray(step.dependsOn) || step.dependsOn.some((dep) => typeof dep !== 'string')) {
       return { valid: false, layer: 'schema', error: `Step at index ${index} dependsOn must be an array of strings` };
     }
@@ -858,10 +881,39 @@ export function validatePlan(rawOutput: string, catalog: ToolDefinition[], optio
     }
   }
 
-  // A workflow must perform an action. Mixed read/write plans keep their existing contract.
-  if (!steps.some(step => catalogMap.get(step.tool)?.sideEffect === 'write') &&
-      !(options.slackReadPlan===true && steps.every(step=>isSlackReadTool(step.tool)))) {
+  // A workflow must perform an action or an approval-gated external step. Mixed read/write plans keep their existing contract.
+  const hasWriteStep = steps.some((step) => catalogMap.get(step.tool)?.sideEffect === 'write');
+  const isSlackReadAllowed =
+    options.slackReadPlan === true && steps.every((step) => isSlackReadTool(step.tool));
+  const hasApprovalRequiredExternalStep =
+    Boolean(options.approvalRequiredStepIds) &&
+    steps.some(
+      (step) =>
+        options.approvalRequiredStepIds!.has(step.id) &&
+        isExternalToolName(step.tool, catalogMap.get(step.tool)?.service),
+    );
+  if (!hasWriteStep && !isSlackReadAllowed && !hasApprovalRequiredExternalStep) {
     return { valid: false, layer: 'semantic', code: 'READ_ONLY_PLAN', error: 'Plan must contain at least one write step' };
+  }
+
+  if (options.approvalRequiredStepIds) {
+    const unresolvedRefs = findUnresolvedExternalApprovalRefs(
+      steps,
+      options.approvalRequiredStepIds,
+      catalogMap,
+      options.completedStepIds,
+    );
+    if (unresolvedRefs.length > 0) {
+      const details = unresolvedRefs
+        .map((ref) => `${ref.stepId}.${ref.argPath} (${ref.kind} -> '${ref.referencedStepId}')`)
+        .join(', ');
+      return {
+        valid: false,
+        layer: 'semantic',
+        code: 'UNRESOLVED_EXTERNAL_APPROVAL_ARGS',
+        error: `Approval-gated external steps must use concrete arguments in the preview and cannot reference uncompleted step outputs: ${details}. Gather or read prerequisite data first, then propose the external step with concrete values.`,
+      };
+    }
   }
 
   // Layer 5: Grounding — resource IDs must come from lookups, the user or earlier steps

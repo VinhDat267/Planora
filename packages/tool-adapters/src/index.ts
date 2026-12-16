@@ -42,3 +42,5 @@ export * from './jira/personal-jira-adapter.js';
 export * from './jira/personal-jira-http.js';
 export * from './gmail/token-provider.js';
 export * from './gmail/gmail-adapter.js';
+export * from './http/address-policy.js';
+export * from './http/safe-http-client.js';

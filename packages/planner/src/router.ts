@@ -57,7 +57,8 @@ const NON_SLACK_CHANNEL_NOTICE =
  */
 function routingText(message: string, services: ServiceDefinition[]): string {
   return message.split('\n').map(line => {
-    let current = line;
+    // Strip namespaced external tool identifiers (ext.<slug>...) so native fallback keywords like 'crm' never misfire.
+    let current = line.replace(/(?<![\p{L}\p{N}_])ext\.[a-z0-9_-]+(?:\.[a-z0-9_-]+)*/giu, ' ');
     const quotedContent = /(?<![\p{L}\p{N}_])(?:với\s+)?nội\s+dung(?:\s+là)?\s*:\s*(?:"[^"]+"|“[^”]+”)/iu.exec(current);
     if (quotedContent) {
       const prefix = current.slice(0, quotedContent.index);
@@ -88,6 +89,11 @@ export interface RoutedIntent {
   services: TargetService[];
   /** Registered services the request needs that this session has not configured. */
   unavailable: Array<{ id: string; name: string }>;
+}
+
+export interface DetailedRoutedIntent extends RoutedIntent {
+  matchedPrimary: boolean;
+  matchedFallbackKeywords: boolean;
 }
 
 export function classifyIntent(
@@ -325,6 +331,21 @@ export function routeIntent(
   services: ServiceDefinition[] = SERVICE_REGISTRY,
   options?: RouteIntentOptions,
 ): RoutedIntent {
+  const { services: routedServices, unavailable } = routeIntentDetailed(
+    message,
+    toolCatalog,
+    services,
+    options,
+  );
+  return { services: routedServices, unavailable };
+}
+
+export function routeIntentDetailed(
+  message: string,
+  toolCatalog: ToolDefinition[] = ALL_TOOLS,
+  services: ServiceDefinition[] = SERVICE_REGISTRY,
+  options?: RouteIntentOptions,
+): DetailedRoutedIntent {
   const {
     effectiveServices,
     trustedReplacements,
@@ -478,14 +499,21 @@ export function routeIntent(
   // fall back to another service's write tools.
   if (fallback.length > 0) {
     const unavailable = fallback.filter((service) => !available.has(service.id)).map(({ id, name }) => ({ id, name }));
-    return unavailable.length > 0 ? { services: [], unavailable } : { services: fallback.map((service) => service.id), unavailable: [] };
+    return unavailable.length > 0
+      ? { services: [], unavailable, matchedPrimary: matched.length > 0, matchedFallbackKeywords: matched.length === 0 }
+      : { services: fallback.map((service) => service.id), unavailable: [], matchedPrimary: matched.length > 0, matchedFallbackKeywords: matched.length === 0 };
   }
   const availableShared = applyTrustedReplacements(
     effectiveServices.filter((service) => service.connection !== 'personal' && available.has(service.id)),
     effectiveServices,
     trustedReplacements,
   ).filter((service) => service.connection !== 'personal' && available.has(service.id));
-  return { services: availableShared.map((service) => service.id), unavailable: [] };
+  return {
+    services: availableShared.map((service) => service.id),
+    unavailable: [],
+    matchedPrimary: false,
+    matchedFallbackKeywords: false,
+  };
 }
 
 /** "A", "A và B", "A, B và C": the refusal names every service the request still needs. */

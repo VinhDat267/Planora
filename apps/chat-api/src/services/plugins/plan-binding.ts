@@ -1,5 +1,17 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
+  ALL_TOOLS,
+  GMAIL_TOOLS,
+  GITHUB_OAUTH_TOOLS,
+  MYCALENDAR_TOOLS,
+  MYJIRA_TOOLS,
+  MYSHEETS_TOOLS,
+  MYSLACK_DECLARED_TOOLS,
+  NOTION_OAUTH_TOOLS,
+  SHEETS_EXTENDED_TOOLS,
+  SLACK_EXTENDED_TOOLS,
+  TELEGRAM_OAUTH_TOOLS,
+  TRELLO_OAUTH_TOOLS,
   isPlainObject,
   isUnsafeObjectKey,
   type GenericConnectionBinding,
@@ -11,6 +23,11 @@ import {
   type ServicePlugin,
   type ToolDefinition,
 } from '@wap/tool-schemas';
+import {
+  findUnresolvedExternalApprovalRefs,
+  requiredApprovals,
+  type SourceKind,
+} from '@wap/planner';
 import type { MergedPluginRuntime, PluginRegistry } from './registry.js';
 import {
   EXT_BINDING_KEY_PATTERN,
@@ -24,10 +41,101 @@ import {
   type TrustedReplacementRule,
 } from './tool-ownership.js';
 
+export {
+  createDefaultExternalReadPolicy,
+  defaultApprovedExternalReadAllowed,
+  type DefaultExternalReadPolicyContext,
+  type DefaultExternalReadPolicyOptions,
+  type ExternalReadPolicy,
+} from './gather-dispatch.js';
 export { isKnownLegacyTool };
+
+const STATIC_PLUGIN_TOOL_CATALOG = new Map<string, ToolDefinition>(
+  [
+    ...ALL_TOOLS,
+    ...GITHUB_OAUTH_TOOLS,
+    ...TRELLO_OAUTH_TOOLS,
+    ...TELEGRAM_OAUTH_TOOLS,
+    ...NOTION_OAUTH_TOOLS,
+    ...SLACK_EXTENDED_TOOLS,
+    ...SHEETS_EXTENDED_TOOLS,
+    ...GMAIL_TOOLS,
+    ...MYCALENDAR_TOOLS,
+    ...MYSHEETS_TOOLS,
+    ...MYJIRA_TOOLS,
+    ...MYSLACK_DECLARED_TOOLS,
+  ].map((t) => [t.name, t]),
+);
 
 function getPluginKind(plugin: ServicePlugin): PluginKind {
   return plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
+}
+
+export function mergeToolCatalogWithRuntime(
+  configuredCatalog?: ReadonlyMap<string, ToolDefinition> | readonly ToolDefinition[],
+  runtimeTools?: ReadonlyMap<string, ToolDefinition> | readonly ToolDefinition[],
+): Map<string, ToolDefinition> {
+  const merged = new Map<string, ToolDefinition>(STATIC_PLUGIN_TOOL_CATALOG);
+  const append = (catalog?: ReadonlyMap<string, ToolDefinition> | readonly ToolDefinition[]) => {
+    if (!catalog) return;
+    if (catalog instanceof Map) {
+      for (const [name, def] of catalog) merged.set(name, def);
+    } else if (Array.isArray(catalog)) {
+      for (const def of catalog) merged.set(def.name, def);
+    }
+  };
+  append(configuredCatalog);
+  append(runtimeTools);
+  return merged;
+}
+
+export function resolveNativePluginIds(
+  explicitNativePluginIds?: ReadonlySet<string>,
+  registry?: PluginRegistry,
+  pluginKindById?: ReadonlyMap<string, PluginKind>,
+): ReadonlySet<string> | undefined {
+  if (!explicitNativePluginIds && !registry && (!pluginKindById || pluginKindById.size === 0)) {
+    return undefined;
+  }
+  const merged = new Set<string>(explicitNativePluginIds ?? []);
+  if (registry) {
+    for (const plugin of registry.list()) {
+      if (getPluginKind(plugin) !== 'external') {
+        merged.add(plugin.id);
+      }
+    }
+  }
+  if (pluginKindById) {
+    for (const [id, kind] of pluginKindById) {
+      if (kind !== 'external') {
+        merged.add(id);
+      }
+    }
+  }
+  return merged;
+}
+
+export function buildExpectedApprovalMap(
+  steps: readonly PlanStep[],
+  catalog: ReadonlyMap<string, ToolDefinition>,
+  turnSources: ReadonlySet<SourceKind>,
+  options?: {
+    nativePluginIds?: ReadonlySet<string>;
+    isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
+  },
+): Map<string, boolean> {
+  const required = requiredApprovals(steps, catalog, turnSources, {
+    nativePluginIds: options?.nativePluginIds,
+    isExternalReadAllowed: (tool) =>
+      options?.isExternalReadAllowed ? options.isExternalReadAllowed(tool) === true : false,
+  });
+  const map = new Map<string, boolean>();
+  for (const step of steps) {
+    if (step && typeof step.id === 'string') {
+      map.set(step.id, required.has(step.id));
+    }
+  }
+  return map;
 }
 
 function hasNonLegacyPluginForToolPrefix(
@@ -140,31 +248,114 @@ export interface RevalidateBindingOptions {
   trustedReplacements?: ReadonlyArray<TrustedReplacementRule>;
   legacyBridgePluginIds?: ReadonlySet<string>;
   pluginKindById?: ReadonlyMap<string, PluginKind>;
+  /** Server-derived approval requirement for the target step being validated. */
+  expectedRequiresApproval?: boolean;
+  /** Per-step map of server-derived approval requirements. */
+  expectedRequiresApprovalByStepId?: ReadonlyMap<string, boolean> | Record<string, boolean>;
+  /** Completed step IDs available before execution or dispatch. */
+  completedStepIds?: ReadonlySet<string>;
+  /** Require $ref/$template resolution even for external write steps (pre-dispatch). */
+  enforceAllStepArgsResolved?: boolean;
+}
+
+export interface ScopedPlanBindOptions {
+  /** Server-derived set of step IDs requiring approval (decoupled from sideEffect). */
+  approvalRequiredStepIds?: ReadonlySet<string>;
+  /** Optional callback overriding per-step approval classification. */
+  requiresApprovalForStep?: (
+    step: PlanStep,
+    tool: ToolDefinition,
+    kind: PluginKind,
+  ) => boolean;
+  /** Optional resolver computed after plugin tools are loaded into runtime. */
+  computeApprovalRequiredStepIds?: (
+    tools: readonly ToolDefinition[],
+    toolMap: ReadonlyMap<string, ToolDefinition>,
+    runtime?: MergedPluginRuntime,
+  ) => ReadonlySet<string>;
+}
+
+export interface ResolveExecutionPluginsOptions extends Pick<
+  RevalidateBindingOptions,
+  | 'expectedRequiresApproval'
+  | 'expectedRequiresApprovalByStepId'
+  | 'completedStepIds'
+  | 'enforceAllStepArgsResolved'
+> {
+  computeExpectedRequiresApprovalByStepId?: (
+    runtime: MergedPluginRuntime,
+    pluginKindById: ReadonlyMap<string, PluginKind>,
+  ) => ReadonlyMap<string, boolean> | Record<string, boolean>;
 }
 
 export type PlanBindingValidationResult =
   | { valid: true }
   | { valid: false; code: string; reason: string };
 
+const FORGED_PLAN_APPROVAL_KEYS = ['requiresApproval', 'approvalRequiredStepIds', 'stepPolicies'] as const;
+const FORGED_STEP_POLICY_KEYS = [
+  'requiresApproval',
+  'approvalRequiredStepIds',
+  'stepPolicies',
+  'connections',
+] as const;
+
 /**
- * Strips any model- or client-supplied `connections.bindings` and `connections.stepPolicies`
- * while preserving server-built native legacy `connections.*` fields.
+ * Strips any model- or client-supplied `connections.bindings`, `connections.stepPolicies`,
+ * and forged top-level or step-level approval policy fields while preserving server-built
+ * native legacy `connections.*` fields.
  */
 export function stripForgedPluginBindings(plan: PlanResponse): PlanResponse {
-  if (!plan.connections || typeof plan.connections !== 'object') {
+  const planObj = plan as unknown as Record<string, unknown>;
+  const hasTopLevelApproval = FORGED_PLAN_APPROVAL_KEYS.some((k) => Object.hasOwn(planObj, k));
+  const hasForgedSteps =
+    Array.isArray(plan.steps) &&
+    plan.steps.some(
+      (step) =>
+        isPlainObject(step) && FORGED_STEP_POLICY_KEYS.some((k) => Object.hasOwn(step, k)),
+    );
+
+  const hasConnectionsObj = Boolean(plan.connections && typeof plan.connections === 'object');
+  const hasBindings = hasConnectionsObj && Object.hasOwn(plan.connections!, 'bindings');
+  const hasStepPolicies = hasConnectionsObj && Object.hasOwn(plan.connections!, 'stepPolicies');
+
+  if (!hasTopLevelApproval && !hasForgedSteps && !hasBindings && !hasStepPolicies) {
     return plan;
   }
-  const hasBindings = Object.hasOwn(plan.connections, 'bindings');
-  const hasStepPolicies = Object.hasOwn(plan.connections, 'stepPolicies');
-  if (!hasBindings && !hasStepPolicies) {
-    return plan;
+
+  let nextConnections = plan.connections;
+  let dropConnections = false;
+  if (hasConnectionsObj && (hasBindings || hasStepPolicies)) {
+    const { bindings: _b, stepPolicies: _sp, ...legacyConnections } = plan.connections!;
+    if (Object.keys(legacyConnections).length === 0) {
+      dropConnections = true;
+      nextConnections = undefined;
+    } else {
+      nextConnections = legacyConnections;
+    }
   }
-  const { bindings: _b, stepPolicies: _sp, ...legacyConnections } = plan.connections;
-  const { connections: _c, ...rest } = plan;
-  if (Object.keys(legacyConnections).length === 0) {
-    return rest;
+
+  const nextPlan: Record<string, unknown> = { ...planObj };
+  for (const key of FORGED_PLAN_APPROVAL_KEYS) {
+    delete nextPlan[key];
   }
-  return { ...rest, connections: legacyConnections };
+  if (dropConnections) {
+    delete nextPlan.connections;
+  } else if (nextConnections !== undefined) {
+    nextPlan.connections = nextConnections;
+  }
+  if (hasForgedSteps) {
+    nextPlan.steps = plan.steps.map((step) => {
+      if (!isPlainObject(step)) return step;
+      if (!FORGED_STEP_POLICY_KEYS.some((k) => Object.hasOwn(step, k))) return step;
+      const cleanStep: Record<string, unknown> = { ...step };
+      for (const key of FORGED_STEP_POLICY_KEYS) {
+        delete cleanStep[key];
+      }
+      return cleanStep as unknown as PlanStep;
+    });
+  }
+  return nextPlan as unknown as PlanResponse;
 }
 
 /**
@@ -790,6 +981,44 @@ export function revalidateStepBinding(
     };
   }
 
+  let expectedApproval = options?.expectedRequiresApproval;
+  if (expectedApproval === undefined && options?.expectedRequiresApprovalByStepId) {
+    const map = options.expectedRequiresApprovalByStepId;
+    if (map instanceof Map) {
+      expectedApproval = map.get(step.id);
+    } else if (isPlainObject(map) && Object.hasOwn(map, step.id)) {
+      expectedApproval = Boolean((map as Record<string, boolean>)[step.id]);
+    }
+  }
+  if (expectedApproval === true && policy.requiresApproval !== true) {
+    return {
+      valid: false,
+      code: 'APPROVAL_POLICY_CHANGED',
+      reason: `Step '${step.id}' (${step.tool}) requires approval under live policy, but pinned stepPolicy had requiresApproval=${String(policy.requiresApproval)}`,
+    };
+  }
+
+  if (
+    effectiveExternal &&
+    policy.requiresApproval === true &&
+    (policy.sideEffect === 'read' || options?.enforceAllStepArgsResolved === true)
+  ) {
+    const unresolvedRefs = findUnresolvedExternalApprovalRefs(
+      [step],
+      new Set([step.id]),
+      runtime.toolMap,
+      options?.completedStepIds,
+    );
+    if (unresolvedRefs.length > 0) {
+      const first = unresolvedRefs[0]!;
+      return {
+        valid: false,
+        code: 'UNRESOLVED_EXTERNAL_APPROVAL_ARGS',
+        reason: `External step '${step.id}' (${step.tool}) requires concrete resolved arguments before dispatch (${first.argPath} references uncompleted '${first.referencedStepId}')`,
+      };
+    }
+  }
+
   return { valid: true };
 }
 
@@ -960,6 +1189,7 @@ export async function bindPlanWithScopedRegistry(
   plan: PlanResponse,
   registry: PluginRegistry | undefined,
   buildCtx: () => PluginRuntimeContext,
+  options?: ScopedPlanBindOptions,
 ): Promise<PlanResponse> {
   const stripped = stripForgedPluginBindings(plan);
   const hasExtStep = stripped.steps.some(
@@ -1109,10 +1339,34 @@ export async function bindPlanWithScopedRegistry(
     }
   }
 
+  const computedApprovalIds = options?.computeApprovalRequiredStepIds
+    ? options.computeApprovalRequiredStepIds(
+        combinedRuntime.tools,
+        combinedRuntime.toolMap,
+        combinedRuntime,
+      )
+    : undefined;
+  const mergedApprovalIds =
+    computedApprovalIds || options?.approvalRequiredStepIds
+      ? new Set<string>([
+          ...(options?.approvalRequiredStepIds ?? []),
+          ...(computedApprovalIds ?? []),
+        ])
+      : undefined;
+
   return bindPlanToRuntime(stripped, combinedRuntime, {
     trustedReplacements: registry.getTrustedReplacements(),
     legacyBridgePluginIds,
     bindAllPluginSteps: true,
+    ...(mergedApprovalIds ? { approvalRequiredStepIds: mergedApprovalIds } : {}),
+    ...(options?.requiresApprovalForStep
+      ? { requiresApprovalForStep: options.requiresApprovalForStep }
+      : mergedApprovalIds
+        ? {
+            requiresApprovalForStep: (step, toolDef) =>
+              toolDef.sideEffect !== 'read' || mergedApprovalIds.has(step.id),
+          }
+        : {}),
   });
 }
 
@@ -1168,6 +1422,7 @@ export async function resolveAndValidateExecutionPlugins(
   planJson: unknown,
   buildCtx: () => PluginRuntimeContext,
   targetStep?: PlanStep,
+  options?: ResolveExecutionPluginsOptions,
 ): Promise<ExecutionPluginCheckResult> {
   if (!isPlainObject(planJson)) {
     return { ok: false, code: 'INVALID_PLAN', reason: 'Plan payload must be an object' };
@@ -1455,10 +1710,25 @@ export async function resolveAndValidateExecutionPlugins(
       legacyBridgePluginIds.add(plugin.id);
     }
   }
+  const expectedRequiresApprovalByStepId = options?.computeExpectedRequiresApprovalByStepId
+    ? options.computeExpectedRequiresApprovalByStepId(runtime, pluginKindById)
+    : options?.expectedRequiresApprovalByStepId;
   const revalidateOptions: RevalidateBindingOptions = {
     trustedReplacements: registry.getTrustedReplacements(),
     legacyBridgePluginIds,
     pluginKindById,
+    ...(options?.expectedRequiresApproval !== undefined
+      ? { expectedRequiresApproval: options.expectedRequiresApproval }
+      : {}),
+    ...(expectedRequiresApprovalByStepId !== undefined
+      ? { expectedRequiresApprovalByStepId }
+      : {}),
+    ...(options?.completedStepIds !== undefined
+      ? { completedStepIds: options.completedStepIds }
+      : {}),
+    ...(options?.enforceAllStepArgsResolved !== undefined
+      ? { enforceAllStepArgsResolved: options.enforceAllStepArgsResolved }
+      : {}),
   };
 
   const check = targetStep
