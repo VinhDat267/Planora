@@ -584,7 +584,7 @@ export async function applyPending(client, directory, options = {}) {
         if (latestBaseline !== null && !baselineSet.has(file) && file <= latestBaseline) {
           throw createCodedError(
             'MIGRATION_OUT_OF_ORDER',
-            `untracked migration "${file}" sorts before latest applied migration "${latestTracked}"`,
+            `non-baseline migration "${file}" sorts at or before baseline "${latestBaseline}"`,
             { filename: file, latestTracked, latestBaseline },
           );
         }

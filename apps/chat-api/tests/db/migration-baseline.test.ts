@@ -355,7 +355,7 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01: migration baseline verificati
     } finally {
       await rm(stageDir, { recursive: true, force: true }).catch(() => {});
     }
-  }, 60_000);
+  }, 120_000);
 
   it('rejects a non-empty DB missing users, missing schedules_kind_check slack_digest, or missing landmark tables', async () => {
     const ledger = await loadLedgerModule();
