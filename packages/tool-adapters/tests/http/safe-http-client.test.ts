@@ -851,6 +851,116 @@ describe('Task 2C: SafeHttpClient & Address Policy (SSRF / DNS Rebinding)', () =
       });
     });
 
+    it('P1-01: classifies post-dispatch write response cap, encoding, and redirect failures as UNKNOWN (never VALIDATION)', async () => {
+      const TWO_MB = 2 * 1024 * 1024;
+      let targetHits = 0;
+      const server = await startLoopbackServer((req, res) => {
+        if (req.url === '/write-cl') {
+          res.writeHead(200, { 'Content-Length': String(TWO_MB + 1) });
+          res.end(Buffer.alloc(16));
+          return;
+        }
+        if (req.url === '/write-chunked') {
+          res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+          const chunk = Buffer.alloc(128 * 1024, 0x77);
+          let sent = 0;
+          const pump = () => {
+            if (res.destroyed || res.writableEnded) return;
+            sent += chunk.length;
+            res.write(chunk);
+            if (sent >= 3 * 1024 * 1024) {
+              res.end();
+              return;
+            }
+            setImmediate(pump);
+          };
+          setImmediate(pump);
+          return;
+        }
+        if (req.url === '/write-gzip-bomb') {
+          const compressed = zlib.gzipSync(Buffer.alloc(3 * 1024 * 1024, 0x58));
+          res.writeHead(200, {
+            'Content-Encoding': 'gzip',
+            'Content-Length': String(compressed.length),
+          });
+          res.end(compressed);
+          return;
+        }
+        if (req.url === '/write-stacked-enc') {
+          res.writeHead(200, { 'Content-Encoding': 'gzip, gzip' });
+          res.end(Buffer.from('ok'));
+          return;
+        }
+        if (req.url === '/write-unsupported-enc') {
+          res.writeHead(200, { 'Content-Encoding': 'zstd' });
+          res.end(Buffer.from('ok'));
+          return;
+        }
+        if (req.url === '/write-redirect-303') {
+          res.writeHead(303, { Location: `http://127.0.0.1:${server.port}/never-hit` });
+          res.end();
+          return;
+        }
+        if (req.url === '/never-hit') {
+          targetHits++;
+          res.writeHead(200);
+          res.end('nope');
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      cleanupServers.push(server.close);
+
+      const client = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanupClients.push(client);
+
+      for (const path of ['/write-cl', '/write-chunked', '/write-gzip-bomb']) {
+        await expect(
+          client.request(
+            server.url(path),
+            { method: 'POST', body: '{"op":"charge"}', signal: AbortSignal.timeout(5000) },
+            'write'
+          )
+        ).rejects.toMatchObject({
+          category: 'UNKNOWN',
+          code: 'RESPONSE_TOO_LARGE',
+          retryable: false,
+          details: { code: 'RESPONSE_TOO_LARGE', requestSent: true, streamCancelled: true },
+        });
+      }
+
+      for (const path of ['/write-stacked-enc', '/write-unsupported-enc']) {
+        await expect(
+          client.request(
+            server.url(path),
+            { method: 'POST', body: '{"op":"charge"}', signal: AbortSignal.timeout(2000) },
+            'write'
+          )
+        ).rejects.toMatchObject({
+          category: 'UNKNOWN',
+          code: 'UNSUPPORTED_CONTENT_ENCODING',
+          retryable: false,
+          details: { code: 'UNSUPPORTED_CONTENT_ENCODING', requestSent: true, streamCancelled: true },
+        });
+      }
+
+      await expect(
+        client.request(
+          server.url('/write-redirect-303'),
+          { method: 'POST', body: '{"op":"charge"}', signal: AbortSignal.timeout(2000) },
+          'write'
+        )
+      ).rejects.toMatchObject({
+        category: 'UNKNOWN',
+        code: 'EGRESS_BLOCKED',
+        statusCode: 303,
+        retryable: false,
+        details: { code: 'EGRESS_BLOCKED', requestSent: true, redirectBlocked: true, streamCancelled: true },
+      });
+      expect(targetHits).toBe(0);
+    });
+
     it('enforces required AbortSignal, real mid-flight abort, timeouts, rate limiter, Host guard, and secret redaction', async () => {
       let slowSocketClosed = false;
       const server = await startLoopbackServer((req, res) => {

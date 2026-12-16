@@ -416,10 +416,20 @@ export class StepRunner {
       const durationMs = Date.now() - startTime;
       const category = classifyErrorCategory(err, Boolean(timeoutSignal?.aborted));
 
-      // Write safety: Network/Server failures or partial compound writes on write tools result in 'unknown' status
+      // Write safety: Network/Server failures, partial compound writes, or ambiguous post-dispatch
+      // response failures (truncated/oversized stream, blocked redirect) on write tools result in 'unknown'.
+      const postDispatchResponseAmbiguous =
+        err?.details?.requestSent === true &&
+        (err?.details?.streamCancelled === true ||
+          err?.details?.redirectBlocked === true ||
+          err?.details?.outcomeUnknown === true ||
+          err?.code === 'RESPONSE_TOO_LARGE' ||
+          err?.details?.code === 'RESPONSE_TOO_LARGE');
+
       const status =
         isWrite &&
         (err?.details?.partialWrite === true ||
+          postDispatchResponseAmbiguous ||
           (err?.details?.requestSent !== false &&
             (category === 'NETWORK' || category === 'SERVER_ERROR' || category === 'UNKNOWN')))
           ? 'unknown'

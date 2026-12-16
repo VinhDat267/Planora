@@ -139,7 +139,11 @@ function toWebHeaders(raw: Record<string, string | string[] | undefined>): Heade
 
 type SupportedContentEncoding = 'none' | 'gzip' | 'deflate' | 'br';
 
-function parseContentEncoding(rawHeader: string | null, redactedUrl: string): SupportedContentEncoding {
+function parseContentEncoding(
+  rawHeader: string | null,
+  redactedUrl: string,
+  effect: 'read' | 'write',
+): SupportedContentEncoding {
   if (!rawHeader || !rawHeader.trim()) {
     return 'none';
   }
@@ -149,12 +153,19 @@ function parseContentEncoding(rawHeader: string | null, redactedUrl: string): Su
     .filter((part) => part.length > 0);
 
   if (tokens.length === 0) return 'none';
+  const category = effect === 'write' ? 'UNKNOWN' : 'VALIDATION';
   if (tokens.length > 1) {
     throw new StepError({
       message: `Stacked Content-Encoding is rejected for ${redactedUrl}`,
-      category: 'VALIDATION',
+      category,
+      code: 'UNSUPPORTED_CONTENT_ENCODING',
       retryable: false,
-      details: { requestSent: true, streamCancelled: true, url: redactedUrl },
+      details: {
+        code: 'UNSUPPORTED_CONTENT_ENCODING',
+        requestSent: true,
+        streamCancelled: true,
+        url: redactedUrl,
+      },
     });
   }
 
@@ -166,9 +177,15 @@ function parseContentEncoding(rawHeader: string | null, redactedUrl: string): Su
 
   throw new StepError({
     message: `Unsupported Content-Encoding '${enc}' for ${redactedUrl}`,
-    category: 'VALIDATION',
+    category,
+    code: 'UNSUPPORTED_CONTENT_ENCODING',
     retryable: false,
-    details: { requestSent: true, streamCancelled: true, url: redactedUrl },
+    details: {
+      code: 'UNSUPPORTED_CONTENT_ENCODING',
+      requestSent: true,
+      streamCancelled: true,
+      url: redactedUrl,
+    },
   });
 }
 
@@ -229,7 +246,8 @@ function readBoundedResponseBody(
   encoding: SupportedContentEncoding,
   maxBytes: number,
   signal: AbortSignal,
-  redactedUrl: string
+  redactedUrl: string,
+  effect: 'read' | 'write',
 ): Promise<Uint8Array> {
   return new Promise<Uint8Array>((resolve, reject) => {
     let settled = false;
@@ -260,7 +278,7 @@ function readBoundedResponseBody(
     const createTooLargeError = (kind: 'wire' | 'decompressed', observedBytes: number) =>
       new StepError({
         message: `Response body exceeded ${maxBytes} byte limit (${kind}) for ${redactedUrl}`,
-        category: 'VALIDATION',
+        category: effect === 'write' ? 'UNKNOWN' : 'VALIDATION',
         code: 'RESPONSE_TOO_LARGE',
         retryable: false,
         details: {
@@ -707,6 +725,8 @@ export class SafeHttpClient {
       const responseHeaders = toWebHeaders(response.headers);
       const status = response.statusCode;
 
+      const postDispatchFailureCategory = effect === 'write' ? 'UNKNOWN' : 'VALIDATION';
+
       if (
         REDIRECT_STATUS_CODES.has(status) ||
         (status >= 300 && status < 400 && responseHeaders.has('location'))
@@ -714,7 +734,7 @@ export class SafeHttpClient {
         destroyStreamSafely(response.body);
         throw new StepError({
           message: `HTTP redirect (${status}) blocked for ${redactedUrl}`,
-          category: 'VALIDATION',
+          category: postDispatchFailureCategory,
           code: 'EGRESS_BLOCKED',
           statusCode: status,
           retryable: false,
@@ -744,7 +764,7 @@ export class SafeHttpClient {
           destroyStreamSafely(response.body);
           throw new StepError({
             message: `Declared Content-Length ${declaredLength} exceeds ${this.maxResponseBytes} bytes for ${redactedUrl}`,
-            category: 'VALIDATION',
+            category: postDispatchFailureCategory,
             code: 'RESPONSE_TOO_LARGE',
             statusCode: status,
             retryable: false,
@@ -762,7 +782,7 @@ export class SafeHttpClient {
 
       let encoding: SupportedContentEncoding;
       try {
-        encoding = parseContentEncoding(responseHeaders.get('content-encoding'), redactedUrl);
+        encoding = parseContentEncoding(responseHeaders.get('content-encoding'), redactedUrl, effect);
       } catch (err) {
         destroyStreamSafely(response.body);
         throw err;
@@ -773,7 +793,8 @@ export class SafeHttpClient {
         encoding,
         this.maxResponseBytes,
         combinedSignal,
-        redactedUrl
+        redactedUrl,
+        effect,
       );
 
       return {
@@ -790,7 +811,7 @@ export class SafeHttpClient {
       if (errCode === 'UND_ERR_RES_EXCEEDED_MAX_SIZE') {
         throw new StepError({
           message: `Response body exceeded ${this.maxResponseBytes} byte limit for ${redactedUrl}`,
-          category: 'VALIDATION',
+          category: effect === 'write' ? 'UNKNOWN' : 'VALIDATION',
           code: 'RESPONSE_TOO_LARGE',
           retryable: false,
           details: {
