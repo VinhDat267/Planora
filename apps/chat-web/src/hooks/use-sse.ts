@@ -120,8 +120,15 @@ export function handleSSEEvent(
       const planObj = data.plan || data;
       const planId = data.planId || planObj.id;
       if (planId && (store.executionSnapshot?.plan.id === planId || store.settledPlanIds[planId])) break;
+      const planHash =
+        typeof data.planHash === 'string' && data.planHash.trim()
+          ? data.planHash
+          : typeof planObj.planHash === 'string' && planObj.planHash.trim()
+            ? planObj.planHash
+            : undefined;
       store.setActivePlan({
         id: planId,
+        ...(planHash ? { planHash } : {}),
         summary: planObj.summary,
         thinking: planObj.thinking,
         steps: Array.isArray(planObj.steps) ? planObj.steps : [],
@@ -129,7 +136,7 @@ export function handleSSEEvent(
         resourceLabels: data.resourceLabels ?? planObj.resourceLabels,
         connections: planObj.connections,
       });
-      if (planId && !store.messages.some(message=>message.metadata?.type==='plan' && message.metadata.planId===planId)) store.addMessage({id:`plan-display:${planId}`,role:'assistant',content:`Kế hoạch “${planObj.summary || 'Công việc'}” sẵn sàng`,metadata:{type:'plan',planId,plan:{id:planId,summary:planObj.summary || 'Công việc',steps:Array.isArray(planObj.steps)?planObj.steps:[]}}});
+      if (planId && !store.messages.some(message=>message.metadata?.type==='plan' && message.metadata.planId===planId)) store.addMessage({id:`plan-display:${planId}`,role:'assistant',content:`Kế hoạch “${planObj.summary || 'Công việc'}” sẵn sàng`,metadata:{type:'plan',planId,...(planHash?{planHash}:{}),plan:{id:planId,...(planHash?{planHash}:{}),summary:planObj.summary || 'Công việc',steps:Array.isArray(planObj.steps)?planObj.steps:[]}}});
       store.setPlanStatus('preview');
       store.setClarification(null);
       store.setGatherState((prev) =>

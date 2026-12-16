@@ -19,7 +19,7 @@ export function useSettings(user: User | null) {
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [results, setResults] = useState<Record<string, Feedback>>({});
-  const [busy, setBusy] = useState<Record<string, 'save' | 'test'>>({});
+  const [busy, setBusy] = useState<Record<string, 'save' | 'test' | 'disconnect'>>({});
   const [keyHelpOpen, setKeyHelpOpen] = useState(false);
   const epoch = useRef(0), read = useRef(0), pending = useRef(new Set<string>());
   const controllers = useRef(new Set<AbortController>());
@@ -36,7 +36,7 @@ export function useSettings(user: User | null) {
         !(s.id === 'calendar' && personalMyCalendar && (personalMyCalendar.connected || !s.configured)) &&
         !(s.id === 'sheets' && personalMySheets && (personalMySheets.connected || !s.configured)) &&
         !(s.id === 'telegram' && Array.isArray(s.credentialFields) && s.credentialFields.length === 0) &&
-        (s.connection !== 'personal' || (Array.isArray(s.credentialFields) && s.credentialFields.length > 0))
+        (Boolean(s.ui) || s.connection !== 'personal' || (Array.isArray(s.credentialFields) && s.credentialFields.length > 0))
     )
     .map(serviceView);
   const active = list.find(s => s.id === selected);
@@ -105,6 +105,11 @@ export function useSettings(user: User | null) {
   const saveServiceChanges = async () => {
     if (!active || !draft || !canEdit || pending.current.has(active.id)) return;
     const id = active.id, owner = epoch.current;
+    const hasKeyInputs = active.keyInputs.length > 0;
+    if (!hasKeyInputs && !active.configured) {
+      setErrors(e => ({ ...e, [id]: 'Dịch vụ này kết nối qua tài khoản; hãy kết nối trước khi lưu phạm vi.' }));
+      return;
+    }
     const credentials = Object.fromEntries(active.keyInputs.map(f => [f.key, draft.credentials[f.key] ?? '']));
     const scopes = [...draft.scopes];
     let error = '';
@@ -112,11 +117,13 @@ export function useSettings(user: User | null) {
     else if (active.scopePattern && scopes.some(s => !new RegExp(active.scopePattern!).test(s))) error = active.scopeError ?? 'Định dạng nơi được dùng không hợp lệ.';
     else { const invalid = active.keyInputs.find(field => field.pattern && credentials[field.key] && !new RegExp(field.pattern).test(credentials[field.key])); if (invalid) error = invalid.formatHint; }
     const changingKeys = Object.values(credentials).some(v => v !== '');
-    if (!error && (changingKeys || !active.configured) && Object.values(credentials).some(v => !v.trim())) error = 'Muốn đổi khoá, nhập lại đủ các ô khoá.';
+    if (!error && hasKeyInputs && (changingKeys || !active.configured) && Object.values(credentials).some(v => !v.trim())) error = 'Muốn đổi khoá, nhập lại đủ các ô khoá.';
     if (error) { setErrors(e => ({ ...e, [id]: error })); return; }
     clearFeedback(id); pending.current.add(id); setBusy(b => ({ ...b, [id]: 'save' }));
     try {
-      const data = changingKeys || !active.configured ? await apiClient.saveCredentials(id, credentials, scopes) : await apiClient.saveServiceScope(id, scopes);
+      const data = hasKeyInputs && (changingKeys || !active.configured)
+        ? await apiClient.saveCredentials(id, credentials, scopes)
+        : await apiClient.saveServiceScope(id, scopes);
       if (data?.success !== true) throw new Error(data?.error || data?.message || 'Không thể lưu cấu hình');
       if (owner !== epoch.current) return;
       // W3-00b: only this service and values still equal to the submission.
@@ -157,6 +164,24 @@ export function useSettings(user: User | null) {
       if (owner === epoch.current) { pending.current.delete(id); setBusy(b => { const next = { ...b }; delete next[id]; return next; }); }
     }
   };
+  const disconnectService = async () => {
+    if (!active || !canEdit || pending.current.has(active.id)) return;
+    const id = active.id, owner = epoch.current;
+    clearFeedback(id); pending.current.add(id); setBusy(b => ({ ...b, [id]: 'disconnect' }));
+    try {
+      const data = await apiClient.disconnectService(id);
+      if (data?.success !== true) throw new Error((data as any)?.error || 'Không thể ngắt kết nối');
+      if (owner !== epoch.current) return;
+      setDrafts(current => { const next = { ...current }; delete next[id]; return next; });
+      setServices(current => current.map(s => s.id === id ? { ...s, configured: false, connected: false, connectionStatus: 'unconfigured', lastCheckedAt: null, allowedScope: [] } : s));
+      setResults(r => ({ ...r, [id]: { kind: 'saved', message: 'Đã ngắt kết nối dịch vụ.', time: '' } }));
+      await refresh();
+    } catch (error) {
+      if (owner === epoch.current) setErrors(e => ({ ...e, [id]: userErrorMessage(error) }));
+    } finally {
+      if (owner === epoch.current) { pending.current.delete(id); setBusy(b => { const next = { ...b }; delete next[id]; return next; }); }
+    }
+  };
   return { slackOAuthEnabled, list, personal, personalMyCalendar, personalMySheets, active, draft, selected, loading, loadError, refresh, canEdit, errors, results, busy, keyHelpOpen,
     actions: { openServiceDrawer, closeServiceDrawer, toggleKeyHelp: () => setKeyHelpOpen(o => !o), addNewScopeItem,
       removeScopeItem: (index: number) => { if (active && canEdit) updateDraft(active.id, d => ({ ...d, scopes: d.scopes.filter((_, i) => i !== index) })); },
@@ -164,6 +189,6 @@ export function useSettings(user: User | null) {
       onScopeInputChanged: (value: string) => { if (active && canEdit) { updateDraft(active.id, d => ({ ...d, newScope: value })); setErrors(e => ({ ...e, [active.id]: '' })); } },
       /** Toggle one picked resource (e.g. a Slack channel chosen from the picker) in the draft scope. */
       toggleScopeValue: (value: string) => { if (active && canEdit && value) updateDraft(active.id, d => ({ ...d, scopes: d.scopes.includes(value) ? d.scopes.filter(s => s !== value) : [...d.scopes, value] })); },
-      saveServiceChanges, runTestConnection,
+      saveServiceChanges, runTestConnection, disconnectService,
     } };
 }

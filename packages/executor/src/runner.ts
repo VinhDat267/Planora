@@ -1,4 +1,4 @@
-import type { JSONSchema, PlanStep, ToolDefinition } from '@wap/tool-schemas';
+import type { JSONSchema, PinnedStepPolicy, PlanStep, ToolDefinition } from '@wap/tool-schemas';
 import { ALL_TOOLS, GITHUB_OAUTH_TOOLS, TRELLO_OAUTH_TOOLS, TELEGRAM_OAUTH_TOOLS, NOTION_OAUTH_TOOLS, SLACK_EXTENDED_TOOLS, SHEETS_EXTENDED_TOOLS, GMAIL_TOOLS, MYCALENDAR_TOOLS, MYSHEETS_TOOLS, MYJIRA_TOOLS, MYSLACK_DECLARED_TOOLS, SLACK_PROPOSAL_WORKFLOW_TOOLS, isPlainObject, isSlackReadTool, validateSchemaValue } from '@wap/tool-schemas';
 import { coerceStringParams, resolveArgs } from './resolver.js';
 import { executeSlackRead } from './slack/read-guard.js';
@@ -84,6 +84,21 @@ function preDispatchValidationError(message: string): Error {
   });
 }
 
+function canAssignDetailsProperty(err: object): boolean {
+  let current: object | null = err;
+  while (current !== null) {
+    const desc = Object.getOwnPropertyDescriptor(current, 'details');
+    if (desc) {
+      if ('get' in desc || 'set' in desc) {
+        return typeof desc.set === 'function';
+      }
+      return desc.writable === true;
+    }
+    current = Object.getPrototypeOf(current);
+  }
+  return Object.isExtensible(err);
+}
+
 function throwIfAbortedPreDispatch(signal: AbortSignal): void {
   if (!signal.aborted) return;
   throw Object.assign(new Error('Execution aborted before dispatch'), {
@@ -165,7 +180,72 @@ export class StepRunner {
     let timeoutSignal: AbortSignal | undefined;
 
     try {
-      isWrite = classifyEffect(step.tool, this.catalog) === 'write';
+      if (options?.timeoutMs !== undefined) {
+        if (
+          typeof options.timeoutMs !== 'number' ||
+          !Number.isFinite(options.timeoutMs) ||
+          options.timeoutMs <= 0
+        ) {
+          throw preDispatchValidationError(
+            `Invalid timeoutMs '${String(options.timeoutMs)}': must be a finite positive number`,
+          );
+        }
+      }
+
+      const stepPolicies = this.options.stepPolicies;
+      const hasPinnedPolicy = Boolean(stepPolicies && Object.hasOwn(stepPolicies, step.id));
+      const isExternalTool = step.tool.startsWith('ext.');
+      let pinnedPolicy: PinnedStepPolicy | undefined;
+
+      if (hasPinnedPolicy || isExternalTool) {
+        pinnedPolicy =
+          stepPolicies && Object.hasOwn(stepPolicies, step.id)
+            ? stepPolicies[step.id]
+            : undefined;
+        if (!pinnedPolicy || typeof pinnedPolicy !== 'object') {
+          throw preDispatchValidationError(
+            `Step '${step.id}' (${step.tool}) is missing a pinned stepPolicy`,
+          );
+        }
+        if (pinnedPolicy.toolName !== step.tool) {
+          throw preDispatchValidationError(
+            `Step '${step.id}' tool '${step.tool}' does not match pinned stepPolicy toolName '${String(pinnedPolicy.toolName)}'`,
+          );
+        }
+        if (typeof pinnedPolicy.bindingKey !== 'string' || !pinnedPolicy.bindingKey.trim()) {
+          throw preDispatchValidationError(
+            `Step '${step.id}' (${step.tool}) is missing a valid pinned bindingKey`,
+          );
+        }
+        if (pinnedPolicy.sideEffect !== 'read' && pinnedPolicy.sideEffect !== 'write') {
+          throw preDispatchValidationError(
+            `Step '${step.id}' (${step.tool}) has invalid pinned sideEffect '${String(pinnedPolicy.sideEffect)}'`,
+          );
+        }
+        const catalogTool = this.catalog.get(step.tool);
+        if (
+          !catalogTool ||
+          (catalogTool.sideEffect !== 'read' && catalogTool.sideEffect !== 'write')
+        ) {
+          throw preDispatchValidationError(
+            `Tool '${step.tool}' is missing a registered sideEffect policy in runtime catalog`,
+          );
+        }
+        if (catalogTool.sideEffect !== pinnedPolicy.sideEffect) {
+          throw preDispatchValidationError(
+            `Step '${step.id}' (${step.tool}) pinned sideEffect '${pinnedPolicy.sideEffect}' mismatches runtime catalog sideEffect '${catalogTool.sideEffect}'`,
+          );
+        }
+        if (typeof this.options.getBoundAdapter !== 'function') {
+          throw preDispatchValidationError(
+            `Step '${step.id}' (${step.tool}) requires getBoundAdapter for bound dispatch`,
+          );
+        }
+        isWrite = pinnedPolicy.sideEffect === 'write';
+      } else {
+        isWrite = classifyEffect(step.tool, this.catalog) === 'write';
+      }
+
       const defaultTimeoutMs = isWrite ? 30000 : 15000;
       const timeoutMs = options?.timeoutMs ?? defaultTimeoutMs;
 
@@ -188,6 +268,9 @@ export class StepRunner {
         return {stepId:step.id,status:'success',output,error:null,durationMs:Date.now()-startTime};
       }
       if (step.tool.startsWith('myslack.')) {
+        if (typeof this.options.getAdapter !== 'function') {
+          throw preDispatchValidationError('MySlack adapter provider is unavailable');
+        }
         const output = await executeSlackRead({step,outputs:stepOutputs,snapshot:this.options.slackSnapshot,guard:this.options.slackDispatchGuard,getAdapter:this.options.getAdapter,signal:combinedSignal});
         return {stepId:step.id,status:'success',output,error:null,durationMs:Date.now()-startTime};
       }
@@ -240,31 +323,75 @@ export class StepRunner {
         }
       }
 
-      // 2. Extract service name (e.g. 'trello' from 'trello.create_card')
+      // 2. Resolve adapter either through pinned stepPolicy bindingKey or legacy prefix routing
       throwIfAbortedPreDispatch(combinedSignal);
-      const dotIndex = step.tool.indexOf('.');
-      const serviceName = dotIndex === -1 ? step.tool : step.tool.slice(0, dotIndex);
-      const adapter = await Promise.resolve()
-        .then(() => this.options.getAdapter(serviceName))
-        .then((resolved) => {
-          if (!resolved || typeof (resolved as any).execute !== 'function') {
-            throw new Error(`Tool adapter for service '${serviceName}' is not available or missing execute() method`);
-          }
-          return resolved;
-        })
-        .catch((preDispatchErr: any) => {
-          const details =
-            preDispatchErr?.details && typeof preDispatchErr.details === 'object'
-              ? { ...preDispatchErr.details, requestSent: false }
-              : { requestSent: false };
-          if (preDispatchErr && typeof preDispatchErr === 'object') {
+      const wrapPreDispatchError = (preDispatchErr: any): never => {
+        const details =
+          preDispatchErr?.details && typeof preDispatchErr.details === 'object'
+            ? { ...preDispatchErr.details, requestSent: false }
+            : { requestSent: false };
+        if (preDispatchErr && typeof preDispatchErr === 'object') {
+          if (canAssignDetailsProperty(preDispatchErr)) {
             preDispatchErr.details = details;
             throw preDispatchErr;
           }
-          const wrapped: any = new Error(String(preDispatchErr));
-          wrapped.details = details;
-          throw wrapped;
-        });
+          const message =
+            typeof preDispatchErr.message === 'string' && preDispatchErr.message.length > 0
+              ? preDispatchErr.message
+              : String(preDispatchErr);
+          const cloned: any = new Error(message);
+          if (preDispatchErr.name !== undefined) cloned.name = preDispatchErr.name;
+          if (preDispatchErr.category !== undefined) cloned.category = preDispatchErr.category;
+          if (preDispatchErr.code !== undefined) cloned.code = preDispatchErr.code;
+          if (preDispatchErr.status !== undefined) cloned.status = preDispatchErr.status;
+          if (preDispatchErr.statusCode !== undefined) cloned.statusCode = preDispatchErr.statusCode;
+          if (typeof preDispatchErr.stack === 'string') cloned.stack = preDispatchErr.stack;
+          cloned.details = details;
+          throw cloned;
+        }
+        const wrapped: any = new Error(String(preDispatchErr));
+        wrapped.details = details;
+        throw wrapped;
+      };
+
+      const adapter = pinnedPolicy
+        ? await Promise.resolve()
+            .then(() =>
+              this.options.getBoundAdapter!({
+                toolName: step.tool,
+                bindingKey: pinnedPolicy.bindingKey,
+                stepId: step.id,
+              }),
+            )
+            .then((resolved) => {
+              if (!resolved || typeof (resolved as any).execute !== 'function') {
+                throw new Error(
+                  `Bound tool adapter for '${step.tool}' (${pinnedPolicy.bindingKey}) is not available or missing execute() method`,
+                );
+              }
+              return resolved;
+            })
+            .catch(wrapPreDispatchError)
+        : await (async () => {
+            const dotIndex = step.tool.indexOf('.');
+            const serviceName = dotIndex === -1 ? step.tool : step.tool.slice(0, dotIndex);
+            if (typeof this.options.getAdapter !== 'function') {
+              throw preDispatchValidationError(
+                `Tool adapter provider 'getAdapter' is not configured for service '${serviceName}'`,
+              );
+            }
+            return Promise.resolve()
+              .then(() => this.options.getAdapter!(serviceName))
+              .then((resolved) => {
+                if (!resolved || typeof (resolved as any).execute !== 'function') {
+                  throw new Error(
+                    `Tool adapter for service '${serviceName}' is not available or missing execute() method`,
+                  );
+                }
+                return resolved;
+              })
+              .catch(wrapPreDispatchError);
+          })();
 
       // 3. Execute adapter tool with combined signal
       throwIfAbortedPreDispatch(combinedSignal);

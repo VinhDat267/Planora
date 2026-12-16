@@ -19,6 +19,7 @@ import {
   normalizeTelegramChatId,
   TELEGRAM_CHAT_ID_PATTERN,
   type AllowedScope,
+  type GenericConnectionBinding,
   type JiraDigestSourceBinding,
   type PlanConnections,
   type SheetsAppendLeaseStore,
@@ -28,7 +29,13 @@ import {
   type JiraSourceRef,
 } from '@wap/tool-schemas';
 import { classifyEffect, type AdapterExecutor } from '@wap/executor';
-import { getRegisteredService, isServiceAccountService } from './registered-services.js';
+import {
+  computeSharedCredentialFingerprint,
+  getRegisteredService,
+  hasValidCredentials,
+  isServiceAccountService,
+  normalizeAllowedScope,
+} from './registered-services.js';
 import { PostgresSheetsAppendLeaseStore } from './sheets/sheets-append-lease-store.js';
 
 const MYJIRA_TOOL_CATALOG: ReadonlyMap<string, ToolDefinition> = new Map(
@@ -58,7 +65,7 @@ export interface AdapterContext {
   /** Approved Jira identity for a scheduled, project-scoped read. */
   jiraDigestBinding?: JiraDigestSourceBinding;
   /** Exact shared credential already checked by the caller, including its encrypted configuration. */
-  expectedCredential?: { id: string; config: string };
+  expectedCredential?: { id?: string; config: string };
   actorId?: string;
   conversationId?: string;
   planId?: string;
@@ -67,6 +74,10 @@ export interface AdapterContext {
   repo?: string;
   /** The run's abort signal: personal OAuth lookups during adapter construction stop with the run. */
   signal?: AbortSignal;
+  /** Optional plugin binding key supplied when dispatched via generic plugin binding. */
+  bindingKey?: string;
+  /** Optional pinned plugin connection binding for traceability and guards. */
+  binding?: GenericConnectionBinding;
 }
 
 export interface AdapterFactoryOptions {
@@ -155,7 +166,10 @@ export class AdapterFactory {
   private credentialRepo: CredentialRepo;
   private encryptionKey: string;
   private adapterCache = new Map<string, any>();
-  private adapterCacheMeta = new Map<string, { id?: string; config: string }>();
+  private adapterCacheMeta = new Map<
+    string,
+    { id?: string; config: string; authConfigHash?: string; scopeHash?: string }
+  >();
   private personalCache = new Map<string, { credentialId: string; adapter: AdapterExecutor; scopeKey?: string }>();
 
   constructor(private options: AdapterFactoryOptions) {
@@ -269,7 +283,8 @@ export class AdapterFactory {
     }
 
     const expectedCredential = context?.expectedCredential;
-    if (context?.phase !== 'execution' && !expectedCredential) {
+    const pinnedBinding = context?.binding;
+    if (context?.phase !== 'execution' && !expectedCredential && !pinnedBinding) {
       const cached = this.adapterCache.get(cacheKey);
       if (cached) return cached;
     }
@@ -291,12 +306,35 @@ export class AdapterFactory {
       this.adapterCacheMeta.delete(cacheKey);
       throw new Error(`No credentials configured for service '${serviceName}'`);
     }
-    if (expectedCredential && (record.id !== expectedCredential.id || record.config !== expectedCredential.config)) {
+    if (
+      expectedCredential &&
+      ((expectedCredential.id !== undefined && record.id !== expectedCredential.id) ||
+        record.config !== expectedCredential.config)
+    ) {
+      this.adapterCache.delete(cacheKey);
+      this.adapterCacheMeta.delete(cacheKey);
       throw new StepError({
         category: 'VALIDATION',
-        message: 'Kết nối hoặc phạm vi tài nguyên đã thay đổi.',
+        message: 'Kết nối hoặc phạm vi tài nguyên đã thay đổi; vui lòng xem trước và phê duyệt lại kế hoạch.',
         retryable: false,
-        details: { requestSent: false },
+        details: { requestSent: false, code: 'CREDENTIAL_CHANGED' },
+      });
+    }
+    if (
+      typeof pinnedBinding?.credentialId === 'string' &&
+      pinnedBinding.credentialId.length > 0 &&
+      pinnedBinding.credentialId !== `shared:${serviceName}` &&
+      typeof record.id === 'string' &&
+      record.id.length > 0 &&
+      record.id !== pinnedBinding.credentialId
+    ) {
+      this.adapterCache.delete(cacheKey);
+      this.adapterCacheMeta.delete(cacheKey);
+      throw new StepError({
+        category: 'VALIDATION',
+        message: 'Kết nối hoặc phạm vi tài nguyên đã thay đổi; vui lòng xem trước và phê duyệt lại kế hoạch.',
+        retryable: false,
+        details: { requestSent: false, code: 'CREDENTIAL_CHANGED' },
       });
     }
 
@@ -304,7 +342,31 @@ export class AdapterFactory {
     if (cached) {
       const cachedMeta = this.adapterCacheMeta.get(cacheKey);
       if (cachedMeta && cachedMeta.id === record.id && cachedMeta.config === record.config) {
-        return cached;
+        const requiresBindingHashes = Boolean(
+          pinnedBinding &&
+            (pinnedBinding.authConfigHash !== undefined || pinnedBinding.scopeHash !== undefined),
+        );
+        if (!requiresBindingHashes) {
+          return cached;
+        }
+        if (cachedMeta.authConfigHash !== undefined && cachedMeta.scopeHash !== undefined) {
+          if (
+            (pinnedBinding!.authConfigHash !== undefined &&
+              cachedMeta.authConfigHash !== pinnedBinding!.authConfigHash) ||
+            (pinnedBinding!.scopeHash !== undefined &&
+              cachedMeta.scopeHash !== pinnedBinding!.scopeHash)
+          ) {
+            this.adapterCache.delete(cacheKey);
+            this.adapterCacheMeta.delete(cacheKey);
+            throw new StepError({
+              category: 'VALIDATION',
+              message: 'Kết nối hoặc phạm vi tài nguyên đã thay đổi; vui lòng xem trước và phê duyệt lại kế hoạch.',
+              retryable: false,
+              details: { requestSent: false, code: 'CREDENTIAL_CHANGED' },
+            });
+          }
+          return cached;
+        }
       }
     }
 
@@ -319,22 +381,62 @@ export class AdapterFactory {
         `Stored credentials for service '${serviceName}' cannot be decrypted; please reconfigure the service.`,
       );
     }
-    const allowedScope: AllowedScope = (decrypted.allowedScope || {}) as AllowedScope;
-    const entries = allowedScope[registration.definition.scopeKey];
-    if (!Array.isArray(entries) || entries.length === 0) {
+    const normalizedScope = normalizeAllowedScope(registration.definition, decrypted.allowedScope);
+    if (!normalizedScope) {
       throw new Error(`Allowed scope is required for service '${serviceName}'`);
     }
 
-    if (!registration.definition.credentialFields.every(({ key }) => typeof decrypted[key] === 'string' && String(decrypted[key]).trim())) {
+    if (!hasValidCredentials(registration.definition.credentialFields, decrypted)) {
       throw new Error(`Credentials are incomplete for service '${serviceName}'`);
     }
+
+    const { authConfigHash, scopeHash } = computeSharedCredentialFingerprint(
+      registration.definition,
+      decrypted,
+      normalizedScope,
+    );
+    if (pinnedBinding) {
+      if (
+        pinnedBinding.authConfigHash !== undefined &&
+        authConfigHash !== pinnedBinding.authConfigHash
+      ) {
+        this.adapterCache.delete(cacheKey);
+        this.adapterCacheMeta.delete(cacheKey);
+        throw new StepError({
+          category: 'VALIDATION',
+          message: 'Cấu hình xác thực của kết nối đã thay đổi; vui lòng xem trước và phê duyệt lại kế hoạch.',
+          retryable: false,
+          details: { requestSent: false, code: 'AUTH_CONFIG_CHANGED' },
+        });
+      }
+      if (pinnedBinding.scopeHash !== undefined && scopeHash !== pinnedBinding.scopeHash) {
+        this.adapterCache.delete(cacheKey);
+        this.adapterCacheMeta.delete(cacheKey);
+        throw new StepError({
+          category: 'VALIDATION',
+          message: 'Phạm vi tài nguyên được phép của kết nối đã thay đổi; vui lòng xem trước và phê duyệt lại kế hoạch.',
+          retryable: false,
+          details: { requestSent: false, code: 'SCOPE_CHANGED' },
+        });
+      }
+    }
+
     const adapterConfig = this.options.sheetsAppendLeaseStore
       ? { ...decrypted, appendLeaseStore: this.options.sheetsAppendLeaseStore }
       : decrypted;
-    const adapter = registration.transport.createAdapter(adapterConfig, allowedScope);
+    const adapter = registration.transport.createAdapter(
+      adapterConfig,
+      normalizedScope,
+      this.options.serviceFetchFn ? { fetchFn: this.options.serviceFetchFn } : undefined,
+    );
 
     this.adapterCache.set(cacheKey, adapter);
-    this.adapterCacheMeta.set(cacheKey, { id: record.id, config: record.config });
+    this.adapterCacheMeta.set(cacheKey, {
+      id: record.id,
+      config: record.config,
+      authConfigHash,
+      scopeHash,
+    });
     return adapter;
   }
 

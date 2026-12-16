@@ -553,6 +553,7 @@ test.describe('JIRA-09A: Jira UI Foundation Browser Tests', () => {
     const activePlanPayload = {
       id: planId,
       status: 'pending',
+      planHash: 'a'.repeat(64),
       summary: 'Tạo issue trên dự án ATI',
       steps: [planStep],
       resourceLabels: {

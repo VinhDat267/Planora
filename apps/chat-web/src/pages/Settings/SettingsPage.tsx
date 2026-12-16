@@ -12,6 +12,7 @@ import { PersonalMyCalendar } from './PersonalMyCalendar';
 import { PersonalMySheets } from './PersonalMySheets';
 import { PersonalSlack } from './PersonalSlack';
 import { ScopeCandidatePicker } from './ScopeCandidatePicker';
+import { PluginConnection } from './PluginConnection';
 import { TrelloConnection } from './TrelloConnection';
 import { GitHubConnection } from './GitHubConnection';
 import { NotionConnection } from './NotionConnection';
@@ -46,6 +47,34 @@ function StatusBadge({ service }: { service: Service }) {
   if (service.statusType === 'ok') return <span className="ps-status ps-status-connected">{`Kết nối tốt${timeStr}`}</span>;
   if (service.statusType === 'failed') return <span className="ps-status ps-status-error">{`Không kết nối được${timeStr}`}</span>;
   return null;
+}
+
+function matchesPluginCategory(
+  service: Service,
+  filter: 'all' | 'google' | 'work' | 'messaging',
+): boolean {
+  if (filter === 'all' || !service.ui) return true;
+  const cat = service.ui.category.toLowerCase();
+  if (cat === filter) return true;
+  if (filter === 'google') {
+    return (
+      cat === 'email' ||
+      cat === 'spreadsheets' ||
+      cat === 'scheduling' ||
+      cat === 'google_workspace'
+    );
+  }
+  if (filter === 'work') {
+    return (
+      cat === 'project_management' ||
+      cat === 'developer_tools' ||
+      cat === 'knowledge_base' ||
+      cat === 'productivity' ||
+      cat === 'crm'
+    );
+  }
+  if (filter === 'messaging') return cat === 'chat';
+  return false;
 }
 
 // renderServiceRowHtml.
@@ -132,7 +161,8 @@ export function SettingsPage({ user, navigate, onLogout }: SettingsPageProps) {
     };
   }, [active?.id]);
   const drawer = active ? { service: active } : null, badge = active;
-  const configured = list.filter(s => s.configured), unconfigured = list.filter(s => !s.configured), okCount = configured.filter(s => s.statusType === 'ok').length;
+  const visibleList = list.filter(s => matchesPluginCategory(s, categoryFilter));
+  const configured = visibleList.filter(s => s.configured), unconfigured = visibleList.filter(s => !s.configured), okCount = configured.filter(s => s.statusType === 'ok').length;
   const hasCatalogue = list.length > 0;
   const isMemberDrawer = !canEdit, scopeLabel = active?.scopeLabel;
   const scope = draft ? { items: draft.scopes, isMember: isMemberDrawer, scopeLabel: scopeLabel ?? 'tài nguyên' } : null;
@@ -229,7 +259,7 @@ export function SettingsPage({ user, navigate, onLogout }: SettingsPageProps) {
               <p className="ps-note mt-0.5">Khoá truy cập dùng chung cho cả không gian; quản trị viên thêm và kiểm tra.</p>
             </div>
             <span id="summary-connected-count" className="text-sm font-medium text-[#1a0e08] dark:text-white tabular-nums">
-              {`${configured.length}/${list.length} đã thiết lập · ${okCount} kết nối tốt`}
+              {`${configured.length}/${visibleList.length} đã thiết lập · ${okCount} kết nối tốt`}
             </span>
           </div>
           {/* Nhóm 1: Đã thiết lập */}
@@ -250,7 +280,7 @@ export function SettingsPage({ user, navigate, onLogout }: SettingsPageProps) {
             </h3>
             <div id="list-unconnected-services" className="ps-cardgrid" role="list">
               {unconfigured.length === 0
-                ? <div role="listitem" className="ps-panel p-5 ps-note">{`Tất cả ${list.length} dịch vụ đều đã được thiết lập.`}</div>
+                ? <div role="listitem" className="ps-panel p-5 ps-note">{`Tất cả ${visibleList.length} dịch vụ đều đã được thiết lập.`}</div>
                 : unconfigured.map(s => <div key={s.id} role="listitem"><ServiceRow service={s} onOpen={actions.openServiceDrawer} /></div>)}
             </div>
           </section>
@@ -327,6 +357,27 @@ export function SettingsPage({ user, navigate, onLogout }: SettingsPageProps) {
             </div>
             {/* Thân ngăn chi tiết (Cuộn dọc) */}
             <div className="flex-1 overflow-y-auto px-5 sm:px-6 py-6 v3-space-y-8" id="drawer-body">
+              {drawer.service.ui ? (
+                <PluginConnection
+                  service={drawer.service}
+                  manifest={drawer.service.ui}
+                  canEdit={canEdit}
+                  draft={draft}
+                  busy={busy[drawer.service.id]}
+                  error={errors[drawer.service.id]}
+                  result={results[drawer.service.id]}
+                  onKeyInputChanged={actions.onKeyInputChanged}
+                  onScopeInputChanged={actions.onScopeInputChanged}
+                  onAddScope={actions.addNewScopeItem}
+                  onRemoveScope={actions.removeScopeItem}
+                  onToggleScopeValue={actions.toggleScopeValue}
+                  onSave={actions.saveServiceChanges}
+                  onTest={actions.runTestConnection}
+                  onDisconnect={actions.disconnectService}
+                  refresh={refresh}
+                />
+              ) : (
+                <>
               {/* PHẦN 1: KHOÁ TRUY CẬP */}
               <section aria-labelledby="section-keys-title" className="v3-space-y-4">
                 <div className="flex items-center justify-between gap-2 border-b border-[#E8E0D6] pb-2">
@@ -529,6 +580,8 @@ export function SettingsPage({ user, navigate, onLogout }: SettingsPageProps) {
                   </div>
                 </div>
               </section>
+                </>
+              )}
             </div>
           </div>
         </div>

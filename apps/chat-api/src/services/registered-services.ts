@@ -1,6 +1,32 @@
+import { createHash } from 'node:crypto';
 import { decryptCredentials } from '@wap/tool-adapters';
 import { hasGoogleCredentialOrigin } from './gmail/credential-origin.js';
-import { ALL_TOOLS, GITHUB_OAUTH_TOOLS, GITHUB_TOOLS, GMAIL_TOOLS, MYCALENDAR_TOOLS, MYJIRA_TOOLS, MYSHEETS_TOOLS, NOTION_TOOLS, NOTION_OAUTH_TOOLS, TELEGRAM_TOOLS, TELEGRAM_OAUTH_TOOLS, TRELLO_TOOLS, TRELLO_OAUTH_TOOLS, SERVICE_REGISTRY, type AllowedScope, type ServiceDefinition, type ToolDefinition } from '@wap/tool-schemas';
+import { ToolOwnershipConflictError } from './plugins/tool-ownership.js';
+import {
+  ALL_TOOLS,
+  GITHUB_OAUTH_TOOLS,
+  GITHUB_TOOLS,
+  GMAIL_TOOLS,
+  MYCALENDAR_TOOLS,
+  MYJIRA_TOOLS,
+  MYSHEETS_TOOLS,
+  NOTION_TOOLS,
+  NOTION_OAUTH_TOOLS,
+  TELEGRAM_TOOLS,
+  TELEGRAM_OAUTH_TOOLS,
+  TRELLO_TOOLS,
+  TRELLO_OAUTH_TOOLS,
+  SERVICE_REGISTRY,
+  getToolsForService,
+  isServiceAccountDefinition,
+  type AllowedScope,
+  type PluginKind,
+  type PluginRuntimeContext,
+  type ServiceDefinition,
+  type ServicePlugin,
+  type ToolDefinition,
+} from '@wap/tool-schemas';
+import type { PluginRegistry } from './plugins/registry.js';
 import type { CredentialRepo } from '../db/repositories/credential-repo.js';
 import type { NotionConnectionRepo } from '../db/repositories/notion-connection-repo.js';
 import { createNotionConnectionLookup } from './notion/connection-reference.js';
@@ -45,24 +71,72 @@ export const SERVICE_TRANSPORTS: Record<string, ServiceTransport> = Object.fromE
   [TRELLO_TRANSPORT, SLACK_TRANSPORT, GITHUB_TRANSPORT, SHEETS_TRANSPORT, CALENDAR_TRANSPORT, NOTION_TRANSPORT, TELEGRAM_TRANSPORT, JIRA_TRANSPORT].map(transport => [transport.id, transport]),
 );
 
-export function getRegisteredServices(): ServiceDefinition[] {
-  return SERVICE_REGISTRY.filter(service => SERVICE_TRANSPORTS[service.id]);
+export interface GetRegisteredServicesOptions {
+  pluginRegistry?: PluginRegistry;
+}
+
+export function pluginToServiceDefinition(plugin: ServicePlugin): ServiceDefinition {
+  const scopes =
+    plugin.auth && 'scopes' in plugin.auth && Array.isArray(plugin.auth.scopes)
+      ? plugin.auth.scopes
+      : [];
+  const scopeKey =
+    plugin.auth && 'scopeKey' in plugin.auth && typeof plugin.auth.scopeKey === 'string' && plugin.auth.scopeKey
+      ? plugin.auth.scopeKey
+      : 'resources';
+  const scopeLabel =
+    plugin.auth && 'scopeLabel' in plugin.auth && typeof plugin.auth.scopeLabel === 'string' && plugin.auth.scopeLabel
+      ? plugin.auth.scopeLabel
+      : 'Resource ID';
+  const scopePattern =
+    plugin.auth && 'scopePattern' in plugin.auth ? plugin.auth.scopePattern : undefined;
+  const credentialFields =
+    plugin.auth && 'credentialFields' in plugin.auth && Array.isArray(plugin.auth.credentialFields)
+      ? plugin.auth.credentialFields
+      : [];
+
+  return {
+    id: plugin.id,
+    name: plugin.displayName,
+    description: plugin.description,
+    connection: plugin.ui.connectMode === 'oauth2' ? 'personal' : 'shared',
+    scopes,
+    scopeKey,
+    scopeLabel,
+    ...(scopePattern ? { scopePattern } : {}),
+    credentialFields,
+    intentKeywords: plugin.routing?.keywords?.length ? [...plugin.routing.keywords] : [plugin.id],
+    ...(plugin.routing?.intentPatterns ? { intentPatterns: plugin.routing.intentPatterns } : {}),
+    ...(plugin.routing?.fallbackKeywords ? { fallbackIntentKeywords: plugin.routing.fallbackKeywords } : {}),
+  };
+}
+
+export function getRegisteredServices(options?: GetRegisteredServicesOptions): ServiceDefinition[] {
+  const base = SERVICE_REGISTRY.filter((service) => SERVICE_TRANSPORTS[service.id]);
+  if (!options?.pluginRegistry) {
+    return base;
+  }
+  const seenIds = new Set(base.map((service) => service.id));
+  const extra: ServiceDefinition[] = [];
+  for (const plugin of options.pluginRegistry.list()) {
+    const kind = plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
+    if (kind === 'legacy_bridge' || kind === 'external' || seenIds.has(plugin.id)) {
+      continue;
+    }
+    seenIds.add(plugin.id);
+    extra.push(pluginToServiceDefinition(plugin));
+  }
+  return extra.length > 0 ? [...base, ...extra] : base;
 }
 
 export function getRegisteredService(id: string) {
-  const definition = getRegisteredServices().find(service => service.id === id);
+  const definition = getRegisteredServices().find((service) => service.id === id);
   return definition ? { definition, transport: SERVICE_TRANSPORTS[id]! } : undefined;
 }
 
 export function isServiceAccountService(definitionOrId: ServiceDefinition | string): boolean {
   const def = typeof definitionOrId === 'string' ? getRegisteredService(definitionOrId)?.definition : definitionOrId;
-  if (def) {
-    return def.credentialFields.some(field => field.key === 'privateKey');
-  }
-  return (
-    typeof definitionOrId === 'string' &&
-    (definitionOrId === 'google-calendar' || definitionOrId === 'google-sheets')
-  );
+  return isServiceAccountDefinition(def ?? definitionOrId);
 }
 
 export function normalizeAllowedScope(definition: ServiceDefinition, value: unknown): AllowedScope | null {
@@ -85,206 +159,259 @@ export function hasValidCredentials(fields: readonly { key: string; pattern?: st
   );
 }
 
-/** Only scoped, configured services may be described to the live planner. */
-export async function getConfiguredToolCatalog(
-  credentialRepo: CredentialRepo,
-  encryptionKey: string,
+export interface CatalogEntryResolution {
+  tools: ToolDefinition[];
+  credentialId: string;
+  identityVersion?: number;
+  authConfigHash?: string;
+  scopeHash?: string;
+  /** Server-memory snapshot of the validated DB credential row (NEVER serialize into plan_json). */
+  expectedCredential?: { id?: string; config: string };
+}
+
+/**
+ * Computes canonical non-reversible SHA-256 fingerprints of shared-service credentials and normalized scope.
+ * Shared between resolveSharedServiceCatalogEntry and AdapterFactory so runtime and preview match exactly.
+ */
+export function computeSharedCredentialFingerprint(
+  definition: ServiceDefinition,
+  decryptedConfig: Record<string, unknown>,
+  normalizedScope: AllowedScope,
+): { authConfigHash: string; scopeHash: string } {
+  const authPayload = Object.fromEntries(
+    definition.credentialFields
+      .map((field) => field.key)
+      .sort()
+      .map((key) => [key, String(decryptedConfig[key] ?? '')]),
+  );
+  const authConfigHash = createHash('sha256')
+    .update(JSON.stringify(authPayload))
+    .digest('hex');
+  const canonicalScope = Object.fromEntries(
+    Object.entries(normalizedScope)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => [k, Array.isArray(v) ? [...v].sort() : v]),
+  );
+  const scopeHash = createHash('sha256')
+    .update(JSON.stringify(canonicalScope))
+    .digest('hex');
+  return { authConfigHash, scopeHash };
+}
+
+/**
+ * Resolves a single shared/service-account SERVICE_REGISTRY entry for the requested workspace mode.
+ * Shared by getConfiguredToolCatalog and LegacyServiceBridge so parity stays exact.
+ */
+export async function resolveSharedServiceCatalogEntry(
+  definition: ServiceDefinition,
+  credentialRepo: CredentialRepo | undefined,
+  encryptionKey: string | undefined,
   scope?: {
     workspaceMode?: 'legacy' | 'personal' | 'organization';
     workspaceId?: string | null;
     userId?: string;
-    myjiraEnabled?: boolean;
-  }
-) {
-  const available = new Set<string>();
+    includeExtended?: boolean;
+  },
+): Promise<CatalogEntryResolution | null> {
+  if (!credentialRepo || encryptionKey === undefined) return null;
   const mode = scope?.workspaceMode ?? 'legacy';
-  for (const definition of getRegisteredServices()) {
-    if (definition.id === 'trello' || definition.id === 'github' || definition.id === 'telegram') continue;
-    if (definition.id === 'jira') continue;
-    if (mode === 'personal' && isServiceAccountService(definition)) continue;
-    let record;
-    if (mode === 'personal') {
-      if (!scope?.userId) continue;
-      record = await credentialRepo.getPersonalCredentials(definition.id, scope.userId);
-    } else if (mode === 'organization') {
-      if (!scope?.workspaceId) continue;
-      record = await credentialRepo.getCredentials(definition.id, scope.workspaceId);
-    } else {
-      record = await credentialRepo.getCredentials(definition.id);
-    }
-    if (!record) continue;
-    try {
-      const config = decryptCredentials(record.config, encryptionKey);
-      if (!hasValidCredentials(definition.credentialFields, config)) continue;
-      if (!normalizeAllowedScope(definition, config.allowedScope)) continue;
-      available.add(definition.id);
-    } catch {
-      // Corrupt or stale credentials do not authorize a service.
-      console.warn(
-        `[registered-services] Cannot decrypt stored credentials for '${definition.id}'; skipping service.`,
-      );
-    }
+  if (mode === 'personal' && isServiceAccountService(definition)) return null;
+
+  let record: any;
+  if (mode === 'personal') {
+    if (!scope?.userId) return null;
+    record = await credentialRepo.getPersonalCredentials(definition.id, scope.userId);
+  } else if (mode === 'organization') {
+    if (!scope?.workspaceId) return null;
+    record = await credentialRepo.getCredentials(definition.id, scope.workspaceId);
+  } else {
+    record = await credentialRepo.getCredentials(definition.id);
   }
-  return ALL_TOOLS.filter((tool) => available.has(tool.service));
+  if (!record || (record.status !== undefined && record.status !== 'active')) return null;
+
+  try {
+    const config = decryptCredentials(record.config, encryptionKey);
+    if (!hasValidCredentials(definition.credentialFields, config)) return null;
+    const normalizedScope = normalizeAllowedScope(definition, config.allowedScope);
+    if (!normalizedScope) return null;
+
+    const { authConfigHash, scopeHash } = computeSharedCredentialFingerprint(
+      definition,
+      config,
+      normalizedScope,
+    );
+
+    const tools = getToolsForService(definition.id, {
+      includeExtended: Boolean(scope?.includeExtended),
+    });
+    const resolvedTools = tools.length > 0 ? tools : ALL_TOOLS.filter((t) => t.service === definition.id);
+    return {
+      tools: resolvedTools,
+      credentialId: typeof record.id === 'string' && record.id ? record.id : `shared:${definition.id}`,
+      identityVersion: 1,
+      authConfigHash,
+      scopeHash,
+      expectedCredential: {
+        ...(typeof record.id === 'string' && record.id ? { id: record.id } : {}),
+        config: record.config,
+      },
+    };
+  } catch {
+    // Corrupt or stale credentials do not authorize a service.
+    console.warn(
+      `[registered-services] Cannot decrypt stored credentials for '${definition.id}'; skipping service.`,
+    );
+    return null;
+  }
 }
 
-/**
- * The catalog one caller may plan with: the shared services exactly as
- * getConfiguredToolCatalog, plus Gmail only when Gmail is enabled and this
- * caller has an active connection of their own, plus MyCalendar only when
- * MyCalendar is enabled and this caller has selected at least 1 calendar.
- */
-export async function getToolCatalogFor(
-  credentialRepo: CredentialRepo,
-  encryptionKey: string,
+export async function resolveGmailCatalogEntry(
+  credentialRepo: CredentialRepo | undefined,
+  encryptionKey: string | undefined,
+  options: { userId?: string; gmailEnabled?: boolean; gmailOAuthClientId?: string },
+): Promise<CatalogEntryResolution | null> {
+  if (!options.userId || !options.gmailEnabled || !credentialRepo) return null;
+  const gmail = await credentialRepo.getPersonalCredentials('gmail', options.userId);
+  if (!gmail || gmail.status !== 'active') return null;
+  try {
+    if (typeof gmail.config === 'string' && encryptionKey) {
+      decryptCredentials(gmail.config, encryptionKey);
+    }
+    if (
+      options.gmailOAuthClientId &&
+      (!encryptionKey ||
+        !hasGoogleCredentialOrigin(gmail.config, encryptionKey, options.gmailOAuthClientId))
+    ) {
+      console.warn(
+        '[registered-services] Gmail credential OAuth clientId mismatch; skipping service.',
+      );
+      return null;
+    }
+    return {
+      tools: [...GMAIL_TOOLS],
+      credentialId: typeof gmail.id === 'string' && gmail.id ? gmail.id : 'gmail',
+      identityVersion: 1,
+    };
+  } catch {
+    // stale or unreadable connection does not add tools
+    console.warn(
+      "[registered-services] Cannot decrypt stored credentials for 'gmail'; skipping service.",
+    );
+    return null;
+  }
+}
+
+export async function resolveMyCalendarCatalogEntry(
+  credentialRepo: CredentialRepo | undefined,
+  encryptionKey: string | undefined,
+  options: { userId?: string; mycalendarEnabled?: boolean; mycalendarOAuthClientId?: string },
+): Promise<CatalogEntryResolution | null> {
+  if (!options.userId || !options.mycalendarEnabled || !credentialRepo || encryptionKey === undefined) {
+    return null;
+  }
+  const mycal = await credentialRepo.getPersonalCredentials('mycalendar', options.userId);
+  if (!mycal || mycal.status !== 'active') return null;
+  try {
+    const config = decryptCredentials(mycal.config, encryptionKey);
+    if (
+      options.mycalendarOAuthClientId &&
+      (!encryptionKey ||
+        !hasGoogleCredentialOrigin(mycal.config, encryptionKey, options.mycalendarOAuthClientId))
+    ) {
+      console.warn(
+        '[registered-services] MyCalendar credential OAuth clientId mismatch; skipping service.',
+      );
+      return null;
+    }
+    const calendars: string[] = Array.isArray(config.allowedScope?.calendars)
+      ? config.allowedScope.calendars
+      : Array.isArray(config.selectedCalendars)
+        ? config.selectedCalendars.map((c: any) => c.id)
+        : [];
+    if (calendars.length === 0) return null;
+    return {
+      tools: [...MYCALENDAR_TOOLS],
+      credentialId: typeof mycal.id === 'string' && mycal.id ? mycal.id : 'mycalendar',
+      identityVersion: 1,
+    };
+  } catch {
+    // stale or unreadable connection does not add tools
+    console.warn(
+      "[registered-services] Cannot decrypt stored credentials for 'mycalendar'; skipping service.",
+    );
+    return null;
+  }
+}
+
+export async function resolveMySheetsCatalogEntry(
+  credentialRepo: CredentialRepo | undefined,
+  encryptionKey: string | undefined,
+  options: {
+    userId?: string;
+    mysheetsEnabled?: boolean;
+    mysheetsOAuthClientId?: string;
+    enableMySheetsDriveWriteTools?: boolean;
+  },
+): Promise<CatalogEntryResolution | null> {
+  if (!options.userId || !options.mysheetsEnabled || !credentialRepo || encryptionKey === undefined) {
+    return null;
+  }
+  const mysheets = await credentialRepo.getPersonalCredentials('mysheets', options.userId);
+  if (!mysheets || mysheets.status !== 'active') return null;
+  try {
+    const config = decryptCredentials(mysheets.config, encryptionKey);
+    if (
+      options.mysheetsOAuthClientId &&
+      (!encryptionKey ||
+        !hasGoogleCredentialOrigin(mysheets.config, encryptionKey, options.mysheetsOAuthClientId))
+    ) {
+      console.warn(
+        '[registered-services] MySheets credential OAuth clientId mismatch; skipping service.',
+      );
+      return null;
+    }
+    const spreadsheets: string[] = Array.isArray(config.allowedScope?.spreadsheets)
+      ? config.allowedScope.spreadsheets
+      : Array.isArray(config.selectedSpreadsheets)
+        ? config.selectedSpreadsheets.map((s: any) => s.id)
+        : [];
+    const driveWriteEnabled =
+      typeof options.enableMySheetsDriveWriteTools === 'boolean'
+        ? options.enableMySheetsDriveWriteTools
+        : process.env.ENABLE_MYSHEETS_DRIVE_WRITE_TOOLS === 'true' ||
+          process.env.ENABLE_MYSHEETS_DRIVE_WRITE_TOOLS === 'on';
+    const allowedMySheetsTools = MYSHEETS_TOOLS.filter(
+      (tool) => driveWriteEnabled || !MYSHEETS_DRIVE_WRITE_TOOLS.has(tool.name),
+    );
+    const driveTools = allowedMySheetsTools.filter((tool) => MYSHEETS_DRIVE_TOOLS.has(tool.name));
+    return {
+      tools: spreadsheets.length > 0 ? allowedMySheetsTools : driveTools,
+      credentialId: typeof mysheets.id === 'string' && mysheets.id ? mysheets.id : 'mysheets',
+      identityVersion: 1,
+    };
+  } catch {
+    // stale or unreadable connection does not add tools
+    console.warn(
+      "[registered-services] Cannot decrypt stored credentials for 'mysheets'; skipping service.",
+    );
+    return null;
+  }
+}
+
+export async function resolveTrelloCatalogEntry(
+  credentialRepo: CredentialRepo | undefined,
+  encryptionKey: string | undefined,
   options: {
     userId?: string;
     workspaceMode?: 'legacy' | 'personal' | 'organization';
     workspaceId?: string | null;
-    gmailEnabled: boolean;
-    gmailOAuthClientId?: string;
-    mycalendarEnabled?: boolean;
-    mycalendarOAuthClientId?: string;
-    mycalendarConnection?: (userId: string) => Promise<any>;
-    mysheetsEnabled?: boolean;
-    mysheetsOAuthClientId?: string;
-    /** Server-owned kill-switch for the 4 MySheets Drive/Docs write tools (defaults to false). */
-    enableMySheetsDriveWriteTools?: boolean;
-    trelloEnabled?: boolean;
     trelloTeamRepo?: any;
     trelloOAuthClient?: any;
     trelloTokens?: any;
     trelloConnection?: (userId: string, scopeId?: string) => Promise<any>;
-    githubEnabled?: boolean;
-    githubTeamRepo?: any;
-    githubOAuthClient?: any;
-    githubTokens?: any;
-    githubConnection?: (userId: string, scopeId?: string) => Promise<any>;
-    telegramEnabled?: boolean;
-    telegramConnection?: (userId: string) => Promise<any>;
-    notionEnabled?: boolean;
-    notionConnectionRepo?: Pick<NotionConnectionRepo, 'getActive'>;
-    notionConnection?: (userId: string) => Promise<any>;
-    myjiraEnabled?: boolean;
-    jiraWorkspaceRepo?: {
-      getCapabilities: (workspaceId: string, userId: string) => Promise<{ sites?: unknown[] } | null>;
-    };
-    myjiraConnection?: (userId: string, workspaceId?: string | null) => Promise<any>;
   },
-): Promise<ToolDefinition[]> {
-  let catalog = (
-    await getConfiguredToolCatalog(credentialRepo, encryptionKey, {
-      workspaceMode: options.workspaceMode,
-      workspaceId: options.workspaceId,
-      userId: options.userId,
-      myjiraEnabled: options.myjiraEnabled,
-    })
-  ).filter(
-    (tool) =>
-      tool.service !== 'trello' &&
-      tool.service !== 'github' &&
-      tool.service !== 'telegram' &&
-      tool.service !== 'jira'
-  );
-  if (!options.userId) return catalog;
-  if (options.gmailEnabled) {
-    const gmail = await credentialRepo.getPersonalCredentials('gmail', options.userId);
-    if (gmail && gmail.status === 'active') {
-      try {
-        if (typeof gmail.config === 'string' && encryptionKey) {
-          decryptCredentials(gmail.config, encryptionKey);
-        }
-        if (
-          options.gmailOAuthClientId &&
-          (!encryptionKey ||
-            !hasGoogleCredentialOrigin(gmail.config, encryptionKey, options.gmailOAuthClientId))
-        ) {
-          console.warn(
-            "[registered-services] Gmail credential OAuth clientId mismatch; skipping service.",
-          );
-        } else {
-          catalog = [...catalog, ...GMAIL_TOOLS];
-        }
-      } catch {
-        // stale or unreadable connection does not add tools
-        console.warn(
-          "[registered-services] Cannot decrypt stored credentials for 'gmail'; skipping service.",
-        );
-      }
-    }
-  }
-  if (options.mycalendarEnabled) {
-    const mycal = await credentialRepo.getPersonalCredentials('mycalendar', options.userId);
-    if (mycal && mycal.status === 'active') {
-      try {
-        const config = decryptCredentials(mycal.config, encryptionKey);
-        if (
-          options.mycalendarOAuthClientId &&
-          (!encryptionKey ||
-            !hasGoogleCredentialOrigin(mycal.config, encryptionKey, options.mycalendarOAuthClientId))
-        ) {
-          console.warn(
-            "[registered-services] MyCalendar credential OAuth clientId mismatch; skipping service.",
-          );
-        } else {
-          const calendars: string[] = Array.isArray(config.allowedScope?.calendars)
-            ? config.allowedScope.calendars
-            : Array.isArray(config.selectedCalendars)
-              ? config.selectedCalendars.map((c: any) => c.id)
-              : [];
-          if (calendars.length > 0) {
-            catalog = [...catalog, ...MYCALENDAR_TOOLS];
-          }
-        }
-      } catch {
-        // stale or unreadable connection does not add tools
-        console.warn(
-          "[registered-services] Cannot decrypt stored credentials for 'mycalendar'; skipping service.",
-        );
-      }
-    }
-  }
-  if (options.mysheetsEnabled) {
-    const mysheets = await credentialRepo.getPersonalCredentials('mysheets', options.userId);
-    if (mysheets && mysheets.status === 'active') {
-      try {
-        const config = decryptCredentials(mysheets.config, encryptionKey);
-        if (
-          options.mysheetsOAuthClientId &&
-          (!encryptionKey ||
-            !hasGoogleCredentialOrigin(mysheets.config, encryptionKey, options.mysheetsOAuthClientId))
-        ) {
-          console.warn(
-            "[registered-services] MySheets credential OAuth clientId mismatch; skipping service.",
-          );
-        } else {
-          const spreadsheets: string[] = Array.isArray(config.allowedScope?.spreadsheets)
-            ? config.allowedScope.spreadsheets
-            : Array.isArray(config.selectedSpreadsheets)
-              ? config.selectedSpreadsheets.map((s: any) => s.id)
-              : [];
-          const driveWriteEnabled =
-            typeof options.enableMySheetsDriveWriteTools === 'boolean'
-              ? options.enableMySheetsDriveWriteTools
-              : process.env.ENABLE_MYSHEETS_DRIVE_WRITE_TOOLS === 'true' ||
-                process.env.ENABLE_MYSHEETS_DRIVE_WRITE_TOOLS === 'on';
-          const allowedMySheetsTools = MYSHEETS_TOOLS.filter(
-            (tool) => driveWriteEnabled || !MYSHEETS_DRIVE_WRITE_TOOLS.has(tool.name),
-          );
-          const driveTools = allowedMySheetsTools.filter((tool) => MYSHEETS_DRIVE_TOOLS.has(tool.name));
-          catalog = [
-            ...catalog,
-            ...(spreadsheets.length > 0 ? allowedMySheetsTools : driveTools),
-          ];
-        }
-      } catch {
-        // stale or unreadable connection does not add tools
-        console.warn(
-          "[registered-services] Cannot decrypt stored credentials for 'mysheets'; skipping service.",
-        );
-      }
-    }
-  }
+): Promise<CatalogEntryResolution | null> {
+  if (!options.userId) return null;
   const trelloScopeId =
     options.workspaceMode === 'organization' && options.workspaceId
       ? options.workspaceId
@@ -297,12 +424,21 @@ export async function getToolCatalogFor(
         ? await options.trelloConnection(options.userId, trelloScopeId)
         : await options.trelloConnection(options.userId);
       if (trello?.status === 'connected' && trello.connection?.boardIds?.length > 0) {
-        catalog = [...catalog, ...TRELLO_TOOLS, ...TRELLO_OAUTH_TOOLS];
+        return {
+          tools: [...TRELLO_TOOLS, ...TRELLO_OAUTH_TOOLS],
+          credentialId:
+            typeof trello.connection?.credentialId === 'string' && trello.connection.credentialId
+              ? trello.connection.credentialId
+              : 'trello',
+          identityVersion: 1,
+        };
       }
     } catch {
       // ignore
     }
-  } else if (options.trelloTeamRepo && options.trelloOAuthClient && options.trelloTokens) {
+    return null;
+  }
+  if (options.trelloTeamRepo && options.trelloOAuthClient && options.trelloTokens && credentialRepo && encryptionKey !== undefined) {
     const cred = await credentialRepo.getPersonalCredentials('trello', options.userId);
     if (cred && cred.status === 'active') {
       try {
@@ -317,10 +453,14 @@ export async function getToolCatalogFor(
             const callerBoards = await options.trelloOAuthClient.boards(
               accessToken,
               scope.workspaceId,
-              AbortSignal.timeout(10_000)
+              AbortSignal.timeout(10_000),
             );
             if (scope.boards.some((b: any) => callerBoards.some((cb: any) => cb.id === b.boardId && cb.member === true))) {
-              catalog = [...catalog, ...TRELLO_TOOLS, ...TRELLO_OAUTH_TOOLS];
+              return {
+                tools: [...TRELLO_TOOLS, ...TRELLO_OAUTH_TOOLS],
+                credentialId: typeof cred.id === 'string' && cred.id ? cred.id : 'trello',
+                identityVersion: 1,
+              };
             }
           }
         }
@@ -329,6 +469,23 @@ export async function getToolCatalogFor(
       }
     }
   }
+  return null;
+}
+
+export async function resolveGitHubCatalogEntry(
+  credentialRepo: CredentialRepo | undefined,
+  encryptionKey: string | undefined,
+  options: {
+    userId?: string;
+    workspaceMode?: 'legacy' | 'personal' | 'organization';
+    workspaceId?: string | null;
+    githubTeamRepo?: any;
+    githubOAuthClient?: any;
+    githubTokens?: any;
+    githubConnection?: (userId: string, scopeId?: string) => Promise<any>;
+  },
+): Promise<CatalogEntryResolution | null> {
+  if (!options.userId) return null;
   const githubScopeId =
     options.workspaceMode === 'organization'
       ? options.workspaceId ?? undefined
@@ -343,12 +500,21 @@ export async function getToolCatalogFor(
           ? null
           : await options.githubConnection(options.userId);
       if (github?.status === 'connected' && github.connection?.repos?.length > 0) {
-        catalog = [...catalog, ...GITHUB_TOOLS, ...GITHUB_OAUTH_TOOLS];
+        return {
+          tools: [...GITHUB_TOOLS, ...GITHUB_OAUTH_TOOLS],
+          credentialId:
+            typeof github.connection?.credentialId === 'string' && github.connection.credentialId
+              ? github.connection.credentialId
+              : 'github',
+          identityVersion: 1,
+        };
       }
     } catch {
       // ignore
     }
-  } else if (options.githubTeamRepo && options.githubOAuthClient && options.githubTokens) {
+    return null;
+  }
+  if (options.githubTeamRepo && options.githubOAuthClient && options.githubTokens && credentialRepo && encryptionKey !== undefined) {
     const cred = await credentialRepo.getPersonalCredentials('github', options.userId);
     if (cred && cred.status === 'active') {
       try {
@@ -372,7 +538,7 @@ export async function getToolCatalogFor(
             const callerRepos = await fetchRepos.call(
               options.githubOAuthClient,
               accessToken,
-              AbortSignal.timeout(10_000)
+              AbortSignal.timeout(10_000),
             );
             if (
               teamRepos.some((r: any) =>
@@ -380,11 +546,15 @@ export async function getToolCatalogFor(
                   (cr: any) =>
                     (String(cr.fullName || '').toLowerCase() === String(r.fullName || '').toLowerCase() ||
                       String(cr.id) === String(r.repoId ?? r.id)) &&
-                    cr.member !== false
-                )
+                    cr.member !== false,
+                ),
               )
             ) {
-              catalog = [...catalog, ...GITHUB_TOOLS, ...GITHUB_OAUTH_TOOLS];
+              return {
+                tools: [...GITHUB_TOOLS, ...GITHUB_OAUTH_TOOLS],
+                credentialId: typeof cred.id === 'string' && cred.id ? cred.id : 'github',
+                identityVersion: 1,
+              };
             }
           }
         }
@@ -393,16 +563,38 @@ export async function getToolCatalogFor(
       }
     }
   }
+  return null;
+}
+
+export async function resolveTelegramCatalogEntry(
+  credentialRepo: CredentialRepo | undefined,
+  encryptionKey: string | undefined,
+  options: {
+    userId?: string;
+    telegramEnabled?: boolean;
+    telegramConnection?: (userId: string) => Promise<any>;
+  },
+): Promise<CatalogEntryResolution | null> {
+  if (!options.userId) return null;
   if (options.telegramConnection) {
     try {
       const tg = await options.telegramConnection(options.userId);
       if (tg?.status === 'connected' && tg.connection?.chatIds?.length > 0) {
-        catalog = [...catalog, ...TELEGRAM_TOOLS, ...TELEGRAM_OAUTH_TOOLS];
+        return {
+          tools: [...TELEGRAM_TOOLS, ...TELEGRAM_OAUTH_TOOLS],
+          credentialId:
+            typeof tg.connection?.credentialId === 'string' && tg.connection.credentialId
+              ? tg.connection.credentialId
+              : 'telegram',
+          identityVersion: 1,
+        };
       }
     } catch {
       // ignore
     }
-  } else if (options.telegramEnabled !== false) {
+    return null;
+  }
+  if (options.telegramEnabled !== false && credentialRepo && encryptionKey !== undefined) {
     const cred = await credentialRepo.getPersonalCredentials('telegram', options.userId);
     if (cred && cred.status === 'active') {
       try {
@@ -413,59 +605,271 @@ export async function getToolCatalogFor(
             ? config.allowedScope.chats
             : [];
         if (chats.length > 0) {
-          catalog = [...catalog, ...TELEGRAM_TOOLS];
+          return {
+            tools: [...TELEGRAM_TOOLS],
+            credentialId: typeof cred.id === 'string' && cred.id ? cred.id : 'telegram',
+            identityVersion: 1,
+          };
         }
       } catch {
         // stale or unreadable connection does not add tools
       }
     }
   }
+  return null;
+}
+
+export async function resolveNotionPersonalCatalogEntry(options: {
+  userId?: string;
+  workspaceMode?: 'legacy' | 'personal' | 'organization';
+  notionEnabled?: boolean;
+  notionConnectionRepo?: Pick<NotionConnectionRepo, 'getActive'>;
+  notionConnection?: (userId: string) => Promise<any>;
+}): Promise<CatalogEntryResolution | null> {
+  if (!options.userId || options.notionEnabled === false || options.workspaceMode === 'organization') {
+    return null;
+  }
   const notionLookup =
-    options.workspaceMode !== 'organization'
-      ? (options.notionConnection ??
-        (options.notionConnectionRepo
-          ? createNotionConnectionLookup({ repo: options.notionConnectionRepo })
-          : undefined))
-      : undefined;
-  if (notionLookup) {
+    options.notionConnection ??
+    (options.notionConnectionRepo
+      ? createNotionConnectionLookup({ repo: options.notionConnectionRepo })
+      : undefined);
+  if (!notionLookup) return null;
+  try {
+    const notion = await notionLookup(options.userId);
+    if (notion?.status === 'connected' && notion.connection?.databaseIds?.length > 0) {
+      return {
+        tools: [...NOTION_TOOLS, ...NOTION_OAUTH_TOOLS],
+        credentialId:
+          typeof notion.connection?.credentialId === 'string' && notion.connection.credentialId
+            ? notion.connection.credentialId
+            : 'notion',
+        identityVersion:
+          typeof notion.connection?.identityVersion === 'number'
+            ? notion.connection.identityVersion
+            : 1,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export async function resolveMyJiraCatalogEntry(options: {
+  userId?: string;
+  workspaceId?: string | null;
+  workspaceMode?: 'legacy' | 'personal' | 'organization';
+  myjiraEnabled?: boolean;
+  jiraWorkspaceRepo?: {
+    getCapabilities: (workspaceId: string, userId: string) => Promise<{ sites?: unknown[] } | null>;
+  };
+  myjiraConnection?: (userId: string, workspaceId?: string | null) => Promise<any>;
+}): Promise<CatalogEntryResolution | null> {
+  if (!options.userId || !options.myjiraEnabled) return null;
+  if (options.workspaceMode !== 'organization' || !options.workspaceId) return null;
+  if (options.myjiraConnection) {
     try {
-      const notion = await notionLookup(options.userId);
-      if (notion?.status === 'connected' && notion.connection?.databaseIds?.length > 0) {
-        catalog = [...catalog.filter((t) => t.service !== 'notion'), ...NOTION_TOOLS, ...NOTION_OAUTH_TOOLS];
+      const myjira = await options.myjiraConnection(options.userId, options.workspaceId);
+      const isConnected =
+        myjira?.status === 'connected' ||
+        myjira?.connectionState === 'connected' ||
+        myjira?.connected === true;
+      const sites = myjira?.sites;
+      const projects = myjira?.projects;
+      const hasSitesOrProjects =
+        (Array.isArray(sites) && sites.length > 0) ||
+        (Array.isArray(projects) && projects.length > 0);
+      if (isConnected && hasSitesOrProjects) {
+        return {
+          tools: [...MYJIRA_TOOLS],
+          credentialId:
+            typeof myjira?.grantId === 'string' && myjira.grantId
+              ? myjira.grantId
+              : typeof myjira?.credentialId === 'string' && myjira.credentialId
+                ? myjira.credentialId
+                : 'myjira',
+          identityVersion: 1,
+        };
       }
     } catch {
       // ignore
     }
+    return null;
   }
-  if (options.myjiraEnabled) {
-    if (options.myjiraConnection) {
-      try {
-        const myjira = await options.myjiraConnection(options.userId, options.workspaceId);
-        const isConnected =
-          myjira?.status === 'connected' ||
-          myjira?.connectionState === 'connected' ||
-          myjira?.connected === true;
-        const sites = myjira?.sites;
-        const projects = myjira?.projects;
-        const hasSitesOrProjects =
-          (Array.isArray(sites) && sites.length > 0) ||
-          (Array.isArray(projects) && projects.length > 0);
-        if (isConnected && hasSitesOrProjects) {
-          catalog = [...catalog, ...MYJIRA_TOOLS];
-        }
-      } catch {
-        // ignore
+  if (options.jiraWorkspaceRepo && options.workspaceId) {
+    try {
+      const caps = await options.jiraWorkspaceRepo.getCapabilities(options.workspaceId, options.userId);
+      if (caps && Array.isArray(caps.sites) && caps.sites.length > 0) {
+        return {
+          tools: [...MYJIRA_TOOLS],
+          credentialId: `myjira:${options.workspaceId}`,
+          identityVersion: 1,
+        };
       }
-    } else if (options.jiraWorkspaceRepo && options.workspaceId) {
-      try {
-        const caps = await options.jiraWorkspaceRepo.getCapabilities(options.workspaceId, options.userId);
-        if (caps && Array.isArray(caps.sites) && caps.sites.length > 0) {
-          catalog = [...catalog, ...MYJIRA_TOOLS];
+    } catch {
+      // stale or unauthorized workspace does not add tools
+    }
+  }
+  return null;
+}
+
+/** Only scoped, configured services may be described to the live planner. */
+export async function getConfiguredToolCatalog(
+  credentialRepo: CredentialRepo,
+  encryptionKey: string,
+  scope?: {
+    workspaceMode?: 'legacy' | 'personal' | 'organization';
+    workspaceId?: string | null;
+    userId?: string;
+    myjiraEnabled?: boolean;
+  }
+) {
+  const available = new Set<string>();
+  for (const definition of getRegisteredServices()) {
+    if (definition.id === 'trello' || definition.id === 'github' || definition.id === 'telegram') continue;
+    if (definition.id === 'jira') continue;
+    const resolved = await resolveSharedServiceCatalogEntry(definition, credentialRepo, encryptionKey, scope);
+    if (resolved) {
+      available.add(definition.id);
+    }
+  }
+  return ALL_TOOLS.filter((tool) => available.has(tool.service));
+}
+
+export interface ToolCatalogOptions {
+  userId?: string;
+  workspaceMode?: 'legacy' | 'personal' | 'organization';
+  workspaceId?: string | null;
+  runtimeMode?: 'sandbox' | 'live';
+  phase?: 'catalog' | 'planning' | 'execution';
+  signal?: AbortSignal;
+  gmailEnabled: boolean;
+  gmailOAuthClientId?: string;
+  mycalendarEnabled?: boolean;
+  mycalendarOAuthClientId?: string;
+  mycalendarConnection?: (userId: string) => Promise<any>;
+  mysheetsEnabled?: boolean;
+  mysheetsOAuthClientId?: string;
+  /** Server-owned kill-switch for the 4 MySheets Drive/Docs write tools (defaults to false). */
+  enableMySheetsDriveWriteTools?: boolean;
+  trelloEnabled?: boolean;
+  trelloTeamRepo?: any;
+  trelloOAuthClient?: any;
+  trelloTokens?: any;
+  trelloConnection?: (userId: string, scopeId?: string) => Promise<any>;
+  githubEnabled?: boolean;
+  githubTeamRepo?: any;
+  githubOAuthClient?: any;
+  githubTokens?: any;
+  githubConnection?: (userId: string, scopeId?: string) => Promise<any>;
+  telegramEnabled?: boolean;
+  telegramConnection?: (userId: string) => Promise<any>;
+  notionEnabled?: boolean;
+  notionConnectionRepo?: Pick<NotionConnectionRepo, 'getActive'>;
+  notionConnection?: (userId: string) => Promise<any>;
+  myjiraEnabled?: boolean;
+  jiraWorkspaceRepo?: {
+    getCapabilities: (workspaceId: string, userId: string) => Promise<{ sites?: unknown[] } | null>;
+  };
+  myjiraConnection?: (userId: string, workspaceId?: string | null) => Promise<any>;
+  /** Optional PluginRegistry used to merge active non-legacy plugin tools cleanly without affecting legacy output. */
+  pluginRegistry?: PluginRegistry;
+}
+
+/**
+ * The catalog one caller may plan with: the shared services exactly as
+ * getConfiguredToolCatalog, plus Gmail only when Gmail is enabled and this
+ * caller has an active connection of their own, plus MyCalendar only when
+ * MyCalendar is enabled and this caller has selected at least 1 calendar.
+ */
+export async function getToolCatalogFor(
+  credentialRepo: CredentialRepo,
+  encryptionKey: string,
+  options: ToolCatalogOptions,
+): Promise<ToolDefinition[]> {
+  let catalog = (
+    await getConfiguredToolCatalog(credentialRepo, encryptionKey, {
+      workspaceMode: options.workspaceMode,
+      workspaceId: options.workspaceId,
+      userId: options.userId,
+      myjiraEnabled: options.myjiraEnabled,
+    })
+  ).filter(
+    (tool) =>
+      tool.service !== 'trello' &&
+      tool.service !== 'github' &&
+      tool.service !== 'telegram' &&
+      tool.service !== 'jira'
+  );
+  if (options.userId) {
+    const gmail = await resolveGmailCatalogEntry(credentialRepo, encryptionKey, options);
+    if (gmail) catalog = [...catalog, ...gmail.tools];
+
+    const mycal = await resolveMyCalendarCatalogEntry(credentialRepo, encryptionKey, options);
+    if (mycal) catalog = [...catalog, ...mycal.tools];
+
+    const mysheets = await resolveMySheetsCatalogEntry(credentialRepo, encryptionKey, options);
+    if (mysheets) catalog = [...catalog, ...mysheets.tools];
+
+    const trello = await resolveTrelloCatalogEntry(credentialRepo, encryptionKey, options);
+    if (trello) catalog = [...catalog, ...trello.tools];
+
+    const github = await resolveGitHubCatalogEntry(credentialRepo, encryptionKey, options);
+    if (github) catalog = [...catalog, ...github.tools];
+
+    const telegram = await resolveTelegramCatalogEntry(credentialRepo, encryptionKey, options);
+    if (telegram) catalog = [...catalog, ...telegram.tools];
+
+    const notion = await resolveNotionPersonalCatalogEntry(options);
+    if (notion) {
+      catalog = [...catalog.filter((t) => t.service !== 'notion'), ...notion.tools];
+    }
+
+    const myjira = await resolveMyJiraCatalogEntry(options);
+    if (myjira) catalog = [...catalog, ...myjira.tools];
+  }
+
+  if (options.pluginRegistry) {
+    const hasNonLegacy = options.pluginRegistry.list().some((plugin) => {
+      const kind = plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
+      return kind !== 'legacy_bridge';
+    });
+    if (hasNonLegacy) {
+      const runtimeCtx: PluginRuntimeContext = {
+        userId: options.userId,
+        workspaceMode: options.workspaceMode ?? 'legacy',
+        workspaceId: options.workspaceId ?? null,
+        runtimeMode: options.runtimeMode,
+        phase: options.phase ?? 'catalog',
+        signal: options.signal,
+      };
+      const resolvedExtra = await options.pluginRegistry.resolveForPlugins(runtimeCtx, {
+        kinds: new Set<PluginKind>(['native', 'external']),
+        faultIsolate: true,
+      });
+      for (const [toolName, claimants] of resolvedExtra.toolConflicts) {
+        console.warn(
+          `[registered-services] Skipping contested tool '${toolName}' claimed by multiple plugins (${claimants.join(', ')}).`,
+        );
+      }
+      for (const [pluginId, err] of resolvedExtra.errorsByPlugin) {
+        if (resolvedExtra.resolvedPluginIds.has(pluginId) && err instanceof ToolOwnershipConflictError) {
+          continue;
         }
-      } catch {
-        // stale or unauthorized workspace does not add tools
+        console.warn(
+          `[registered-services] Skipping unavailable plugin '${pluginId}' during catalog resolution.`,
+        );
+      }
+      const seenTools = new Set(catalog.map((tool) => tool.name));
+      for (const tool of resolvedExtra.runtime.tools) {
+        if (!seenTools.has(tool.name)) {
+          catalog = [...catalog, tool];
+          seenTools.add(tool.name);
+        }
       }
     }
   }
+
   return catalog;
 }

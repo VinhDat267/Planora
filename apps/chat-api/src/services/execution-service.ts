@@ -8,9 +8,12 @@ import {
   JIRA_CAPABILITY_DISABLED_IN_G2A,
   JIRA_LEGACY_SHARED_DISABLED,
   type PlanStep,
+  type PluginExecutionContext,
+  type PluginRuntimeContext,
   type ToolDefinition,
+  type WorkspaceMode,
 } from '@wap/tool-schemas';
-import { createHash } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { readableRecoveryPlan, recoveryConflict, restoredProgress, validateRecoveryAction, verifiedRecoveryPlan, verifiedRecoverySteps } from './execution-recovery.js';
 import { AdapterFactory, type AdapterContext } from './adapter-factory.js';
@@ -26,15 +29,22 @@ import type {SlackWriteRuntime} from './slack/slack-write-runtime.js';
 import {isBoundSlackWritePlan,isBoundSlackExecutableWritePlan} from './slack/slack-write-plan.js';
 import type { SlackReadRuntime } from './slack/slack-read-runtime.js';
 import type { SlackExecutionSnapshot } from '@wap/executor';
+import type { MergedPluginRuntime, PluginRegistry } from './plugins/registry.js';
+import {
+  planHasPluginBindingsOrExternalSteps,
+  resolveAndValidateExecutionPlugins,
+} from './plugins/plan-binding.js';
 
 export interface ApproveResult {
   success: boolean;
   status: number;
   error?: string;
+  code?: string;
   planId?: string;
 }
 
 export interface ExecutionServiceOptions {
+  runtimeMode?: 'sandbox' | 'live';
   slackRead?: SlackReadRuntime;
   slackWrite?: SlackWriteRuntime;
   planRepo: PlanRepo;
@@ -58,6 +68,8 @@ export interface ExecutionServiceOptions {
   enforceReportGrounding?: boolean;
   enforceJiraG2AContainment?: boolean;
   toolCatalog?: ReadonlyMap<string, ToolDefinition> | readonly ToolDefinition[];
+  /** Optional PluginRegistry wired from composition root (preserved optional for existing tests). */
+  pluginRegistry?: PluginRegistry;
 }
 
 export class ExecutionService {
@@ -82,8 +94,11 @@ export class ExecutionService {
   private slackRead?: SlackReadRuntime;
   private slackWrite?: SlackWriteRuntime;
   private toolCatalog?: ReadonlyMap<string, ToolDefinition>;
+  private pluginRegistry?: PluginRegistry;
+  private runtimeMode: 'sandbox' | 'live';
 
   constructor(options: ExecutionServiceOptions) {
+    this.runtimeMode = options.runtimeMode ?? 'sandbox';
     this.slackRead=options.slackRead;this.slackWrite=options.slackWrite;
     this.planRepo = options.planRepo;
     this.stepRepo = options.stepRepo;
@@ -99,10 +114,11 @@ export class ExecutionService {
     this.enforceJiraG2AContainment =
       options.enforceJiraG2AContainment ?? (options.adapterFactory instanceof AdapterFactory);
     this.toolCatalog = options.toolCatalog
-      ? typeof (options.toolCatalog as ReadonlyMap<string, ToolDefinition>).get === 'function'
-        ? (options.toolCatalog as ReadonlyMap<string, ToolDefinition>)
-        : new Map((options.toolCatalog as readonly ToolDefinition[]).map((tool) => [tool.name, tool]))
+      ? Array.isArray(options.toolCatalog)
+        ? new Map((options.toolCatalog as readonly ToolDefinition[]).map((tool) => [tool.name, tool]))
+        : (options.toolCatalog as ReadonlyMap<string, ToolDefinition>)
       : undefined;
+    this.pluginRegistry = options.pluginRegistry;
   }
 
   private checkJiraG2APlanContainment(
@@ -162,6 +178,103 @@ export class ExecutionService {
     };
   }
 
+  private pluginRuntimeContext(
+    ownerId: string,
+    phase: 'planning' | 'execution',
+    connections?: AdapterContext['connections'],
+    conversation?: any,
+    planId?: string,
+    signal?: AbortSignal,
+  ): PluginRuntimeContext {
+    let workspaceMode: WorkspaceMode;
+    if (conversation?.workspace_mode && conversation.workspace_mode !== 'legacy') {
+      workspaceMode = conversation.workspace_mode;
+    } else if (connections?.myjira) {
+      workspaceMode = 'organization';
+    } else {
+      workspaceMode = this.workspaceRepo ? 'personal' : 'legacy';
+    }
+    const workspaceId =
+      workspaceMode === 'organization'
+        ? (conversation?.workspace_id ?? connections?.myjira?.workspaceId ?? null)
+        : null;
+    return {
+      userId: ownerId,
+      workspaceMode,
+      workspaceId,
+      phase,
+      actorId: ownerId,
+      conversationId: conversation?.id,
+      planId,
+      signal,
+      isFeatureEnabled: (flag: string) =>
+        flag === 'jiraContext' || flag === 'jiraPlanningAllowed'
+          ? Boolean(conversation?.jira_context)
+          : false,
+    };
+  }
+
+  private async revalidatePlanPluginsForExecution(
+    planJson: unknown,
+    userId: string,
+    conversation?: any,
+    planId?: string,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const connections = (planJson as any)?.connections;
+    const result = await resolveAndValidateExecutionPlugins(
+      this.pluginRegistry,
+      planJson,
+      () => this.pluginRuntimeContext(userId, 'execution', connections, conversation, planId),
+    );
+    if (!result.ok) {
+      return { ok: false, reason: `${result.code}: ${result.reason}` };
+    }
+    return { ok: true };
+  }
+
+  private wrapWithSourceDispatchGuard(
+    adapter: AdapterExecutor,
+    planId: string,
+    step: PlanStep,
+    dispatch: { userId: string; planHash: string } | undefined,
+    scope: { workspaceMode?: string; workspaceId?: string | null },
+  ): AdapterExecutor {
+    const source = this.sourceSnapshots.get(planId);
+    if (!source && !(dispatch && typeof this.planRepo.assertSourceDispatchAllowed === 'function')) {
+      return adapter;
+    }
+    return {
+      execute: async (tool: string, args: any, options?: Parameters<AdapterExecutor['execute']>[2]) => {
+        const detached = structuredClone(args);
+        const freeze = (value: any): any => {
+          if (value && typeof value === 'object') {
+            Object.values(value).forEach(freeze);
+            Object.freeze(value);
+          }
+          return value;
+        };
+        freeze(detached);
+        if (source && (/^(myslack|slack)\./.test(tool) || step.tool !== tool)) {
+          throw Object.assign(new Error('SLACK_DISPATCH_BINDING_REQUIRED'), {
+            category: 'AUTH_ERROR',
+            details: { requestSent: false },
+          });
+        }
+        await this.planRepo.assertSourceDispatchAllowed(
+          planId,
+          source?.userId ?? dispatch!.userId,
+          source?.hash ?? dispatch!.planHash,
+          step.id,
+          tool,
+          options?.signal,
+          scope,
+        );
+        options?.signal?.throwIfAborted();
+        return adapter.execute(tool, detached, options);
+      },
+    };
+  }
+
   private async markExecutionFailed(planId: string, convId: string, err: unknown): Promise<void> {
     this.executionOutcomes.set(planId, { status: 'failed' });
     try {
@@ -205,7 +318,11 @@ export class ExecutionService {
     return { ...plan, conversation };
   }
 
-  async approveAndStart(planId: string, userId: string): Promise<ApproveResult> {
+  async approveAndStart(
+    planId: string,
+    userId: string,
+    options?: { planHash?: string },
+  ): Promise<ApproveResult> {
     let planRow;
     try {
       planRow = await this.getOwnedPlan(planId, userId);
@@ -225,6 +342,45 @@ export class ExecutionService {
     let planJson: any;
     try {
       planJson = typeof planRow.plan_json === 'string' ? JSON.parse(planRow.plan_json) : planRow.plan_json;
+    } catch {
+      return { success: false, status: 409, error: 'Plan integrity check failed' };
+    }
+
+    // End-to-end planHash verification (Task 1D) before integrity/guard checks
+    const suppliedHash = options?.planHash;
+    if (suppliedHash !== undefined) {
+      const isValidFormat = typeof suppliedHash === 'string' && /^[0-9a-f]{64}$/.test(suppliedHash);
+      const storedHash = typeof planRow.plan_hash === 'string' ? planRow.plan_hash : '';
+      const isStoredValid = /^[0-9a-f]{64}$/.test(storedHash);
+      const suppliedBuf = isValidFormat ? Buffer.from(suppliedHash, 'utf8') : null;
+      const storedBuf = isStoredValid ? Buffer.from(storedHash, 'utf8') : null;
+      if (
+        !suppliedBuf ||
+        !storedBuf ||
+        suppliedBuf.length !== storedBuf.length ||
+        !timingSafeEqual(suppliedBuf, storedBuf)
+      ) {
+        return {
+          success: false,
+          status: 409,
+          code: 'PLAN_HASH_MISMATCH',
+          error: 'PLAN_HASH_MISMATCH',
+        };
+      }
+    } else {
+      const requiresPlanHash =
+        this.runtimeMode === 'live' || planHasPluginBindingsOrExternalSteps(planJson);
+      if (requiresPlanHash) {
+        return {
+          success: false,
+          status: 400,
+          code: 'PLAN_HASH_REQUIRED',
+          error: 'PLAN_HASH_REQUIRED',
+        };
+      }
+    }
+
+    try {
       const planText = planRow.plan_text || JSON.stringify(planJson);
       const actualHash = createHash('sha256').update(planText).digest('hex');
       if (actualHash !== planRow.plan_hash || !isDeepStrictEqual(JSON.parse(planText), planJson)) {
@@ -343,8 +499,23 @@ export class ExecutionService {
       }
     }
 
-    // 1. Optimistic Locking: only succeeds if current status is 'pending' and not expired
-    const approved = await this.planRepo.approvePlan(planId, planRow.plan_hash, userId, jiraGuard);
+    const pluginCheck = await this.revalidatePlanPluginsForExecution(
+      planJson,
+      userId,
+      planRow.conversation,
+      planId,
+    );
+    if (!pluginCheck.ok) {
+      return {
+        success: false,
+        status: 409,
+        error: pluginCheck.reason,
+      };
+    }
+
+    // 1. Optimistic Locking: only succeeds if current status is 'pending', plan_hash matches, and not expired
+    const verifiedHash = suppliedHash ?? planRow.plan_hash;
+    const approved = await this.planRepo.approvePlan(planId, verifiedHash, userId, jiraGuard);
     if (!approved) {
       return {
         success: false,
@@ -378,7 +549,7 @@ export class ExecutionService {
         }
       }
 
-      const run = this.executePlan(convId, planId, steps, userId, context, planRow.plan_hash);
+      const run = this.executePlan(convId, planId, steps, userId, context, verifiedHash, planRow.conversation);
       this.activeRuns.set(planId, run);
       this.queuedStarts.delete(planId);
       run.catch((err) => {
@@ -399,7 +570,7 @@ export class ExecutionService {
     };
   }
 
-  private buildController(convId: string, planId: string, steps: PlanStep[], dbIds: Map<string, string>, context: AdapterContext, initialStates?: Record<string, StepState>, dispatch?: {userId: string; planHash: string}) {
+  private buildController(convId: string, planId: string, steps: PlanStep[], dbIds: Map<string, string>, context: AdapterContext, initialStates?: Record<string, StepState>, dispatch?: {userId: string; planHash: string}, conversation?: any) {
     const stepLeaseMap = context.stepLeaseMap ?? new Map<string, string>();
     context.stepLeaseMap = stepLeaseMap;
     const writePlan=dispatch&&isBoundSlackExecutableWritePlan({kind:'plan',thinking:'',summary:'',warnings:[],steps,connections:context.connections},dispatch.userId);
@@ -408,22 +579,119 @@ export class ExecutionService {
       outputOrigins:Object.fromEntries(Object.entries(initialStates??{}).filter(([,s])=>s.status==='succeeded').map(([id])=>[id,'persisted' as const]))}:undefined;
     return new ExecutionController({
       // The executor keeps its interface; who runs and which connection was previewed travel in this closure.
-      runner: {executeStep:async(step:PlanStep,outputs:StepOutputs,runOptions?:ExecuteStepOptions)=>new StepRunner({ slackWrite:writeSnapshot&&this.slackWrite?(step,signal)=>this.slackWrite!.execute(writeSnapshot,step,signal):undefined,slackSnapshot,slackDispatchGuard:slackSnapshot&&this.slackRead?this.slackRead.guard(slackSnapshot):undefined,catalog:this.toolCatalog,getAdapter: async serviceName => {
-        if(serviceName==='myslack'){
-          if(!this.slackRead||!slackSnapshot)throw new Error('SLACK_READ_UNAVAILABLE');
-          return this.slackRead.adapter(slackSnapshot.userId);
-        }
-        const stepContext = typeof (step as any).repo === 'string' ? { ...context, repo: (step as any).repo } : context;
-        const adapter=await this.adapterFactory.getAdapterForService(serviceName,stepContext),source=this.sourceSnapshots.get(planId);
-        if(!source && !(dispatch && typeof this.planRepo.assertSourceDispatchAllowed === 'function'))return adapter;
-        return {execute:async(tool:string,args:any,options?:Parameters<AdapterExecutor['execute']>[2])=>{
-          const detached=structuredClone(args);
-          const freeze=(value:any):any=>{if(value&&typeof value==='object'){Object.values(value).forEach(freeze);Object.freeze(value);}return value;};freeze(detached);
-          if(source && (/^(myslack|slack)\./.test(tool)||step.tool!==tool))throw Object.assign(new Error('SLACK_DISPATCH_BINDING_REQUIRED'),{category:'AUTH_ERROR',details:{requestSent:false}});
-          await this.planRepo.assertSourceDispatchAllowed(planId,source?.userId ?? dispatch!.userId,source?.hash ?? dispatch!.planHash,step.id,tool,options?.signal,{workspaceMode:stepContext.workspaceMode,workspaceId:stepContext.workspaceId ?? null});
-          options?.signal?.throwIfAborted();return adapter.execute(tool,detached,options);
-        }};
-      } }).executeStep(step,outputs,runOptions)},
+      runner: {
+        executeStep: async (step: PlanStep, outputs: StepOutputs, runOptions?: ExecuteStepOptions) => {
+          const stepStartTime = Date.now();
+          const stepPolicies = context.connections?.stepPolicies;
+
+          let resolvedRuntime: MergedPluginRuntime | undefined;
+          let resolvedRuntimeCtx: PluginRuntimeContext | undefined;
+          let stepCatalog: ReadonlyMap<string, ToolDefinition> | undefined = this.toolCatalog;
+
+          const stepPluginCheck = await resolveAndValidateExecutionPlugins(
+            this.pluginRegistry,
+            { kind: 'plan', steps, connections: context.connections },
+            () =>
+              this.pluginRuntimeContext(
+                context.userId ?? dispatch?.userId ?? '',
+                'execution',
+                context.connections,
+                conversation,
+                planId,
+                runOptions?.signal,
+              ),
+            step,
+          );
+          if (!stepPluginCheck.ok) {
+            return {
+              stepId: step.id,
+              status: 'failed',
+              output: null,
+              error: {
+                category: stepPluginCheck.isAbort ? 'NETWORK' : 'AUTH_ERROR',
+                message: `${stepPluginCheck.code}: ${stepPluginCheck.reason}`,
+                details: { requestSent: false, code: stepPluginCheck.code },
+              },
+              durationMs: Date.now() - stepStartTime,
+            };
+          }
+          if (!stepPluginCheck.skipped && stepPluginCheck.runtime) {
+            resolvedRuntime = stepPluginCheck.runtime;
+            resolvedRuntimeCtx = stepPluginCheck.runtimeCtx;
+            const merged = new Map<string, ToolDefinition>(this.toolCatalog ?? []);
+            for (const [name, def] of resolvedRuntime.toolMap) {
+              merged.set(name, def);
+            }
+            stepCatalog = merged;
+          }
+
+          return new StepRunner({
+            slackWrite: writeSnapshot && this.slackWrite ? (s, signal) => this.slackWrite!.execute(writeSnapshot, s, signal) : undefined,
+            slackSnapshot,
+            slackDispatchGuard: slackSnapshot && this.slackRead ? this.slackRead.guard(slackSnapshot) : undefined,
+            catalog: stepCatalog,
+            stepPolicies,
+            getBoundAdapter: resolvedRuntime
+              ? async ({ toolName, bindingKey, stepId }) => {
+                  if (stepId !== step.id || toolName !== step.tool) {
+                    throw Object.assign(new Error('BOUND_ADAPTER_TARGET_MISMATCH'), {
+                      category: 'AUTH_ERROR',
+                      details: { requestSent: false },
+                    });
+                  }
+                  const pinnedPolicy =
+                    stepPolicies && Object.hasOwn(stepPolicies, step.id)
+                      ? stepPolicies[step.id]
+                      : undefined;
+                  if (!pinnedPolicy || pinnedPolicy.bindingKey !== bindingKey) {
+                    throw Object.assign(new Error('PINNED_BINDING_KEY_MISMATCH'), {
+                      category: 'AUTH_ERROR',
+                      details: { requestSent: false },
+                    });
+                  }
+                  const pinnedBinding =
+                    context.connections?.bindings &&
+                    Object.hasOwn(context.connections.bindings, bindingKey)
+                      ? context.connections.bindings[bindingKey]
+                      : undefined;
+                  const execCtx: PluginExecutionContext = {
+                    userId: context.userId,
+                    workspaceMode: resolvedRuntimeCtx?.workspaceMode ?? context.workspaceMode ?? 'legacy',
+                    workspaceId: resolvedRuntimeCtx?.workspaceId ?? context.workspaceId ?? null,
+                    phase: 'execution',
+                    actorId: context.userId,
+                    conversationId: convId,
+                    planId,
+                    stepId: step.id,
+                    repo: typeof (step as any).repo === 'string' ? (step as any).repo : context.repo,
+                    stepLeaseMap: context.stepLeaseMap,
+                    binding: pinnedBinding,
+                    stepPolicy: pinnedPolicy,
+                    connections: context.connections,
+                    signal: runOptions?.signal,
+                  };
+                  const adapter = await resolvedRuntime!.createAdapter(bindingKey, execCtx);
+                  return this.wrapWithSourceDispatchGuard(adapter, planId, step, dispatch, {
+                    workspaceMode: context.workspaceMode,
+                    workspaceId: context.workspaceId ?? null,
+                  });
+                }
+              : undefined,
+            getAdapter: async (serviceName) => {
+              if (serviceName === 'myslack') {
+                if (!this.slackRead || !slackSnapshot) throw new Error('SLACK_READ_UNAVAILABLE');
+                return this.slackRead.adapter(slackSnapshot.userId);
+              }
+              const stepContext = typeof (step as any).repo === 'string' ? { ...context, repo: (step as any).repo } : context;
+              const adapter = await this.adapterFactory.getAdapterForService(serviceName, stepContext);
+              return this.wrapWithSourceDispatchGuard(adapter, planId, step, dispatch, {
+                workspaceMode: stepContext.workspaceMode,
+                workspaceId: stepContext.workspaceId ?? null,
+              });
+            },
+          }).executeStep(step, outputs, runOptions);
+        },
+      },
       steps, initialStates,
       onStepUpdate: async (stepId, state) => {
         const dbId = dbIds.get(stepId);
@@ -548,6 +816,15 @@ export class ExecutionService {
         bindings: plan.plan_json.connections.myslack,
       });
     }
+    const pluginRecoveryCheck = await this.revalidatePlanPluginsForExecution(
+      { ...rawPlanJson, steps, connections },
+      userId,
+      (plan as any).conversation,
+      plan.id,
+    );
+    if (!pluginRecoveryCheck.ok) {
+      throw recoveryConflict(`Recovery denied: ${pluginRecoveryCheck.reason}`);
+    }
     // Callers checked ownership with getOwnedPlan; claimRecovery checks it again in SQL.
     const context = this.executionContext(userId, connections, (plan as any).conversation);
     const before = restoredProgress(steps, await this.stepRepo.listSteps(plan.id, 'planning'));
@@ -559,7 +836,7 @@ export class ExecutionService {
       // Read progress after the CAS: a stale request must not replay an earlier snapshot.
       const saved = restoredProgress(steps, await this.stepRepo.listSteps(plan.id,'planning'));
       validateRecoveryAction(plan.status, saved.states, stepId, action);
-      const controller = this.buildController(plan.conv_id, plan.id, steps, saved.dbIds, context, saved.states, {userId, planHash: plan.plan_hash});
+      const controller = this.buildController(plan.conv_id, plan.id, steps, saved.dbIds, context, saved.states, {userId, planHash: plan.plan_hash}, (plan as any).conversation);
       this.activeControllers.set(plan.id, controller);
       return controller;
     } catch (error) {
@@ -575,6 +852,7 @@ export class ExecutionService {
     userId: string,
     context: AdapterContext,
     planHash?: string,
+    conversation?: any,
   ): Promise<void> {
     try {
       if (this.stopRequests.has(planId)) return;
@@ -590,7 +868,7 @@ export class ExecutionService {
 
       if (this.stopRequests.has(planId)) return;
 
-      const controller = this.buildController(convId, planId, steps, stepDbIdMap, context, undefined, planHash ? {userId, planHash} : undefined);
+      const controller = this.buildController(convId, planId, steps, stepDbIdMap, context, undefined, planHash ? {userId, planHash} : undefined, conversation);
       this.activeControllers.set(planId, controller);
       const summary = await controller.runUntilPause();
       await this.planRepo.updatePlanStatus(planId, summary.status);
@@ -682,6 +960,15 @@ export class ExecutionService {
     }
     validateRecoveryAction(status, controller.getAllStepStates(), stepId, action);
     if (reuseController) {
+      const pluginRecoveryCheck = await this.revalidatePlanPluginsForExecution(
+        planJsonForCheck,
+        userId,
+        (planRow as any).conversation,
+        planId,
+      );
+      if (!pluginRecoveryCheck.ok) {
+        throw recoveryConflict(`Recovery denied: ${pluginRecoveryCheck.reason}`);
+      }
       if (planRow.plan_json?.connections?.myslack) {
         const runtime = isBoundSlackExecutableWritePlan(planRow.plan_json, userId) ? this.slackWrite : this.slackRead;
         if (!runtime) throw recoveryConflict('SLACK_READ_UNAVAILABLE');

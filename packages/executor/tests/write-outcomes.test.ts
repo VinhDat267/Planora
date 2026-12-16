@@ -63,24 +63,35 @@ describe('0C write classification & unknown outcomes (@wap/executor)', () => {
     let observedSignalAborted = false;
     let receivedCatalog: ReadonlyMap<string, ToolDefinition> | undefined;
 
+    const boundAdapter = () => ({
+      execute: async (_tool: string, _args: unknown, options?: { catalog?: ReadonlyMap<string, ToolDefinition>; signal?: AbortSignal }) => {
+        calls++;
+        receivedCatalog = options?.catalog;
+        return new Promise((_resolve, reject) => {
+          options?.signal?.addEventListener(
+            'abort',
+            () => {
+              observedSignalAborted = Boolean(options.signal?.aborted);
+              reject(options.signal?.reason ?? new Error('Request timed out'));
+            },
+            { once: true },
+          );
+        });
+      },
+    });
     const runner = new StepRunner({
       catalog: runtimeCatalog,
-      getAdapter: () => ({
-        execute: async (_tool, _args, options) => {
-          calls++;
-          receivedCatalog = options?.catalog;
-          return new Promise((_resolve, reject) => {
-            options?.signal?.addEventListener(
-              'abort',
-              () => {
-                observedSignalAborted = Boolean(options.signal?.aborted);
-                reject(options.signal?.reason ?? new Error('Request timed out'));
-              },
-              { once: true },
-            );
-          });
+      stepPolicies: {
+        refund_step: {
+          toolName: 'ext.billing.refund',
+          sideEffect: 'write',
+          requiresApproval: true,
+          pluginId: 'external',
+          bindingKey: 'ext:11111111-1111-4111-8111-111111111111',
         },
-      }),
+      },
+      getBoundAdapter: boundAdapter,
+      getAdapter: boundAdapter,
     });
 
     const steps: PlanStep[] = [
@@ -152,7 +163,16 @@ describe('0C write classification & unknown outcomes (@wap/executor)', () => {
     let calls = 0;
     const runner = new StepRunner({
       catalog: runtimeCatalog,
-      getAdapter: () => ({
+      stepPolicies: {
+        bad_refund_amount: {
+          toolName: 'ext.billing.refund',
+          sideEffect: 'write',
+          requiresApproval: true,
+          pluginId: 'external',
+          bindingKey: 'ext:11111111-1111-4111-8111-111111111111',
+        },
+      },
+      getBoundAdapter: () => ({
         execute: async () => {
           calls++;
           return { ok: true };
@@ -198,7 +218,16 @@ describe('0C write classification & unknown outcomes (@wap/executor)', () => {
     const abortCtrl = new AbortController();
     const inflightRunner = new StepRunner({
       catalog: runtimeCatalog,
-      getAdapter: () => ({
+      stepPolicies: {
+        w_abort: {
+          toolName: 'ext.billing.refund',
+          sideEffect: 'write',
+          requiresApproval: true,
+          pluginId: 'external',
+          bindingKey: 'ext:11111111-1111-4111-8111-111111111111',
+        },
+      },
+      getBoundAdapter: () => ({
         execute: async (_tool, _args, opts) => {
           inflightCalls++;
           abortCtrl.abort();
@@ -240,7 +269,16 @@ describe('0C write classification & unknown outcomes (@wap/executor)', () => {
     preAborted.abort();
     const preAbortRunner = new StepRunner({
       catalog: runtimeCatalog,
-      getAdapter: () => ({
+      stepPolicies: {
+        w_preabort: {
+          toolName: 'ext.billing.refund',
+          sideEffect: 'write',
+          requiresApproval: true,
+          pluginId: 'external',
+          bindingKey: 'ext:11111111-1111-4111-8111-111111111111',
+        },
+      },
+      getBoundAdapter: () => ({
         execute: async () => {
           preAbortCalls++;
           return { refundId: 'r1', status: 'ok' };
@@ -270,7 +308,16 @@ describe('0C write classification & unknown outcomes (@wap/executor)', () => {
       let errCalls = 0;
       const errRunner = new StepRunner({
         catalog: runtimeCatalog,
-        getAdapter: () => ({
+        stepPolicies: {
+          w_5xx: {
+            toolName: 'ext.billing.refund',
+            sideEffect: 'write',
+            requiresApproval: true,
+            pluginId: 'external',
+            bindingKey: 'ext:11111111-1111-4111-8111-111111111111',
+          },
+        },
+        getBoundAdapter: () => ({
           execute: async () => {
             errCalls++;
             throw httpErr;
@@ -302,7 +349,16 @@ describe('0C write classification & unknown outcomes (@wap/executor)', () => {
     let partialCalls = 0;
     const partialRunner = new StepRunner({
       catalog: runtimeCatalog,
-      getAdapter: () => ({
+      stepPolicies: {
+        w_partial: {
+          toolName: 'ext.billing.refund',
+          sideEffect: 'write',
+          requiresApproval: true,
+          pluginId: 'external',
+          bindingKey: 'ext:11111111-1111-4111-8111-111111111111',
+        },
+      },
+      getBoundAdapter: () => ({
         execute: async () => {
           partialCalls++;
           throw Object.assign(new Error('Second sub-write aborted'), {
@@ -335,7 +391,16 @@ describe('0C write classification & unknown outcomes (@wap/executor)', () => {
     let unsentCalls = 0;
     const unsentRunner = new StepRunner({
       catalog: runtimeCatalog,
-      getAdapter: () => ({
+      stepPolicies: {
+        w_unsent: {
+          toolName: 'ext.billing.refund',
+          sideEffect: 'write',
+          requiresApproval: true,
+          pluginId: 'external',
+          bindingKey: 'ext:11111111-1111-4111-8111-111111111111',
+        },
+      },
+      getBoundAdapter: () => ({
         execute: async () => {
           unsentCalls++;
           if (unsentCalls === 1) {
@@ -374,7 +439,16 @@ describe('0C write classification & unknown outcomes (@wap/executor)', () => {
     let readCalls = 0;
     const readRunner = new StepRunner({
       catalog: runtimeCatalog,
-      getAdapter: () => ({
+      stepPolicies: {
+        r_ext: {
+          toolName: 'ext.billing.lookup',
+          sideEffect: 'read',
+          requiresApproval: false,
+          pluginId: 'external',
+          bindingKey: 'ext:11111111-1111-4111-8111-111111111111',
+        },
+      },
+      getBoundAdapter: () => ({
         execute: async (_tool, _args, opts) => {
           readCalls++;
           if (readCalls === 1) {
@@ -417,6 +491,15 @@ describe('0C write classification & unknown outcomes (@wap/executor)', () => {
     const executedTools: string[] = [];
     const runner = new StepRunner({
       catalog: runtimeCatalog,
+      stepPolicies: {
+        s1: {
+          toolName: 'ext.billing.lookup',
+          sideEffect: 'read',
+          requiresApproval: false,
+          pluginId: 'external',
+          bindingKey: 'ext:11111111-1111-4111-8111-111111111111',
+        },
+      },
       slackWrite: async (_step, signal) => {
         executedTools.push('myslack.chat_postMessage');
         await new Promise<void>((resolve) =>
@@ -427,10 +510,16 @@ describe('0C write classification & unknown outcomes (@wap/executor)', () => {
           details: { requestSent: true },
         });
       },
-      getAdapter: () => ({
+      getBoundAdapter: () => ({
         execute: async (tool) => {
           executedTools.push(tool);
           if (tool === 'ext.billing.lookup') return { invoiceId: 'inv_9', amount: 99 };
+          return { ok: true };
+        },
+      }),
+      getAdapter: () => ({
+        execute: async (tool) => {
+          executedTools.push(tool);
           return { ok: true };
         },
       }),

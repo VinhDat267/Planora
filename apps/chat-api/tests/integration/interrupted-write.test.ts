@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
 import type pg from 'pg';
-import type { PlanResponse, PlanStep, ToolDefinition } from '@wap/tool-schemas';
+import type { AdapterExecutor, PlanResponse, PlanStep, ToolDefinition } from '@wap/tool-schemas';
 import { MYJIRA_TOOLS } from '@wap/tool-schemas';
 import { StepRunner } from '@wap/executor';
 import {
@@ -15,6 +15,8 @@ import { StepRepo } from '../../src/db/repositories/step-repo.js';
 import { ExecutionService } from '../../src/services/execution-service.js';
 import { reconcileInterruptedExecutions } from '../../src/services/startup-reconciliation.js';
 import { AdapterFactory } from '../../src/services/adapter-factory.js';
+import { PluginRegistry } from '../../src/services/plugins/registry.js';
+import { bindPlanToRuntime } from '../../src/services/plugins/plan-binding.js';
 
 const refundTool: ToolDefinition = {
   name: 'ext.billing.refund',
@@ -41,6 +43,46 @@ const refundTool: ToolDefinition = {
 };
 
 const runtimeCatalog = new Map<string, ToolDefinition>([[refundTool.name, refundTool]]);
+const EXT_BILLING_KEY = 'ext:11111111-1111-4111-8111-111111111111';
+
+function createBillingPluginRegistry(
+  executeFn?: AdapterExecutor['execute'],
+): PluginRegistry {
+  const registry = new PluginRegistry();
+  registry.register({
+    id: 'external',
+    kind: 'external',
+    displayName: 'External Billing',
+    description: 'External billing test plugin',
+    ui: { category: 'external', iconKey: 'external', connectMode: 'external_connector' },
+    resolveRuntime: async () => ({
+      pluginId: 'external',
+      tools: [refundTool],
+      bindings: {
+        [EXT_BILLING_KEY]: {
+          pluginId: 'external',
+          bindingKey: EXT_BILLING_KEY,
+          connectorId: '11111111-1111-4111-8111-111111111111',
+          credentialId: 'cred-billing-1',
+          identityVersion: 1,
+          endpointOrigin: 'https://billing.example.test',
+          authConfigHash: 'a'.repeat(64),
+          scopeHash: 'b'.repeat(64),
+        },
+      },
+      toolBindings: {
+        'ext.billing.refund': EXT_BILLING_KEY,
+      },
+      approvedDefinitionHashes: {
+        'ext.billing.refund': 'c'.repeat(64),
+      },
+      createAdapter: async () => ({
+        execute: executeFn ?? (async () => ({ ok: true })),
+      }),
+    }),
+  });
+  return registry;
+}
 
 describe('0C interrupted write durability on real PostgreSQL', () => {
   let ctx: IsolatedTestContext;
@@ -64,15 +106,23 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
     await ctx.cleanup();
   });
 
-  async function seedPendingPlan(steps: PlanStep[]) {
+  async function seedPendingPlan(steps: PlanStep[], registry?: PluginRegistry) {
     const conv = await convRepo.createConversation(userId);
-    const planJson: PlanResponse = {
+    let planJson: PlanResponse = {
       kind: 'plan',
       thinking: 'Execute billing refund workflow',
       summary: 'Process refund and notify channel',
       warnings: [],
       steps,
     };
+    if (registry) {
+      const runtime = await registry.resolve({
+        userId,
+        workspaceMode: 'legacy',
+        phase: 'planning',
+      });
+      planJson = bindPlanToRuntime(planJson, runtime);
+    }
     const planText = JSON.stringify(planJson);
     const planHash = createHash('sha256').update(planText).digest('hex');
     const plan = await planRepo.createPlan({
@@ -110,29 +160,31 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
       },
     ];
 
-    const { plan } = await seedPendingPlan(steps);
-
     const dispatched: string[] = [];
     let refundCalls = 0;
     let wrapperForwardedCatalog: ReadonlyMap<string, ToolDefinition> | undefined;
+    const pluginRegistry1 = createBillingPluginRegistry(async (tool, _args, opts) => {
+      dispatched.push(tool);
+      refundCalls++;
+      wrapperForwardedCatalog = opts?.catalog;
+      throw Object.assign(new Error('Upstream HTTP 500'), { status: 500 });
+    });
+    const { plan } = await seedPendingPlan(steps, pluginRegistry1);
+
     const service1 = new ExecutionService({
       planRepo,
       stepRepo,
       convRepo,
       pool,
       toolCatalog: runtimeCatalog,
+      pluginRegistry: pluginRegistry1,
       enforceReportGrounding: false,
       adapterFactory: {
         getAdapterForService: async () => ({
-          execute: async (tool: string, _args: unknown, opts?: { catalog?: ReadonlyMap<string, ToolDefinition> }) => {
+          execute: async (tool: string) => {
             dispatched.push(tool);
             if (tool === 'trello.search_boards') {
               return [{ id: 'inv_42', name: 'Billing' }];
-            }
-            if (tool === 'ext.billing.refund') {
-              refundCalls++;
-              wrapperForwardedCatalog = opts?.catalog;
-              throw Object.assign(new Error('Upstream HTTP 500'), { status: 500 });
             }
             return { ts: '1.1', channel: 'C123' };
           },
@@ -140,7 +192,7 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
       },
     });
 
-    const approved = await service1.approveAndStart(plan.id, userId);
+    const approved = await service1.approveAndStart(plan.id, userId, { planHash: plan.plan_hash });
     expect(approved.success).toBe(true);
 
     await vi.waitFor(async () => {
@@ -178,12 +230,17 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
     });
     expect((await planRepo.getPlan(plan.id))?.status).toBe('reconciliation_required');
 
+    const pluginRegistry2 = createBillingPluginRegistry(async (tool) => {
+      dispatched.push(`after:${tool}`);
+      return { ok: true };
+    });
     const service2 = new ExecutionService({
       planRepo,
       stepRepo,
       convRepo,
       pool,
       toolCatalog: runtimeCatalog,
+      pluginRegistry: pluginRegistry2,
       enforceReportGrounding: false,
       adapterFactory: {
         getAdapterForService: async () => ({
@@ -243,7 +300,8 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
         dependsOn: ['step_2'],
       },
     ];
-    const { plan } = await seedPendingPlan(steps);
+    const registry = createBillingPluginRegistry();
+    const { plan } = await seedPendingPlan(steps, registry);
     expect(await planRepo.approvePlan(plan.id, plan.plan_hash, userId)).toBe(true);
     await planRepo.updatePlanStatus(plan.id, 'executing');
 
@@ -289,6 +347,7 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
       convRepo,
       pool,
       toolCatalog: runtimeCatalog,
+      pluginRegistry: registry,
       enforceReportGrounding: false,
       adapterFactory: {
         getAdapterForService: async () => ({
@@ -313,6 +372,9 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
 
   it('single-click stop() stops an idle reconciliation_required plan and aborts in-flight writes safely via AbortSignal', async () => {
     // 1. Idle reconciliation_required after HTTP 503 -> single-click stop() -> stopped, step remains unknown
+    const idleRegistry = createBillingPluginRegistry(async () => {
+      throw Object.assign(new Error('503'), { status: 503 });
+    });
     const { plan: idlePlan } = await seedPendingPlan([
       {
         id: 'w1',
@@ -321,13 +383,14 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
         args: { invoiceId: 'inv_idle', amount: 15 },
         dependsOn: [],
       },
-    ]);
+    ], idleRegistry);
     const idleService = new ExecutionService({
       planRepo,
       stepRepo,
       convRepo,
       pool,
       toolCatalog: runtimeCatalog,
+      pluginRegistry: idleRegistry,
       enforceReportGrounding: false,
       adapterFactory: {
         getAdapterForService: async () => ({
@@ -337,7 +400,7 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
         }),
       },
     });
-    await idleService.approveAndStart(idlePlan.id, userId);
+    await idleService.approveAndStart(idlePlan.id, userId, { planHash: idlePlan.plan_hash });
     await vi.waitFor(async () => {
       expect(idleService.getExecutionStatus(idlePlan.id)?.status).toBe('reconciliation_required');
       expect((await planRepo.getPlan(idlePlan.id))?.status).toBe('reconciliation_required');
@@ -349,6 +412,17 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
     expect((await stepRepo.listSteps(idlePlan.id))[0]?.status).toBe('unknown');
 
     // 2. In-flight abort via stop() -> reconciliation_required first, then single-click stop() -> stopped
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const inflightRegistry = createBillingPluginRegistry(async (_tool, _args, opts) => {
+      entered();
+      await new Promise<void>((resolve) =>
+        opts?.signal?.addEventListener('abort', () => resolve(), { once: true }),
+      );
+      throw new Error('aborted during in-flight write');
+    });
     const { plan: inflightPlan } = await seedPendingPlan([
       {
         id: 'w_flight',
@@ -357,31 +431,22 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
         args: { invoiceId: 'inv_flight', amount: 20 },
         dependsOn: [],
       },
-    ]);
-    let entered!: () => void;
-    const started = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
+    ], inflightRegistry);
     const inflightService = new ExecutionService({
       planRepo,
       stepRepo,
       convRepo,
       pool,
       toolCatalog: runtimeCatalog,
+      pluginRegistry: inflightRegistry,
       enforceReportGrounding: false,
       adapterFactory: {
         getAdapterForService: async () => ({
-          execute: async (_tool: string, _args: unknown, opts?: { signal?: AbortSignal }) => {
-            entered();
-            await new Promise<void>((resolve) =>
-              opts?.signal?.addEventListener('abort', () => resolve(), { once: true }),
-            );
-            throw new Error('aborted during in-flight write');
-          },
+          execute: async () => ({}),
         }),
       },
     });
-    await inflightService.approveAndStart(inflightPlan.id, userId);
+    await inflightService.approveAndStart(inflightPlan.id, userId, { planHash: inflightPlan.plan_hash });
     await started;
     const stopInflight = await inflightService.stop(inflightPlan.id, userId);
     expect(stopInflight).toMatchObject({ status: 'reconciliation_required', pausedStepId: 'w_flight' });
@@ -396,10 +461,19 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
   });
 
   it('rejects missing-policy external tool pre-dispatch in ExecutionService with zero adapter calls and uses metadata timeout in AdapterFactory', async () => {
-    const { plan } = await seedPendingPlan([
+    const { plan: missingExtPlan } = await seedPendingPlan([
       {
         id: 'missing_ext',
         tool: 'ext.unknown.op',
+        description: 'Missing policy external tool',
+        args: { anything: true },
+        dependsOn: [],
+      },
+    ]);
+    const { plan } = await seedPendingPlan([
+      {
+        id: 'missing_custom',
+        tool: 'custom.unknown_op',
         description: 'Missing policy tool',
         args: { anything: true },
         dependsOn: [],
@@ -412,6 +486,7 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
       convRepo,
       pool,
       toolCatalog: runtimeCatalog,
+      pluginRegistry: createBillingPluginRegistry(),
       enforceReportGrounding: false,
       adapterFactory: {
         getAdapterForService: async () => ({
@@ -422,6 +497,12 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
         }),
       },
     });
+
+    const extApproveRes = await service.approveAndStart(missingExtPlan.id, userId, {
+      planHash: missingExtPlan.plan_hash,
+    });
+    expect(extApproveRes).toMatchObject({ success: false, status: 409 });
+    expect(adapterCalls).toBe(0);
 
     await service.approveAndStart(plan.id, userId);
     await vi.waitFor(async () => {

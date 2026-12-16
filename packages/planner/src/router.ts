@@ -1,6 +1,40 @@
-import { ALL_TOOLS, SERVICE_REGISTRY, type ServiceDefinition, type ToolDefinition } from '@wap/tool-schemas';
+import {
+  ALL_TOOLS,
+  SERVICE_REGISTRY,
+  type PluginRoutingMetadata,
+  type ServiceDefinition,
+  type ToolDefinition,
+} from '@wap/tool-schemas';
 
 export type TargetService = string;
+
+export interface TrustedReplacementRule {
+  pluginId: string;
+  replacesPluginId: string;
+}
+
+export type TrustedReplacementsAllowlist =
+  | ReadonlyArray<TrustedReplacementRule>
+  | ReadonlyMap<string, string | ReadonlySet<string>>
+  | Readonly<Record<string, string | readonly string[]>>;
+
+export interface RouteIntentOptions {
+  pluginRouting?: readonly PluginRoutingMetadata[];
+  trustedReplacements?: TrustedReplacementsAllowlist;
+}
+
+const VALID_PLUGIN_ID = /^[a-z][a-z0-9_-]{0,63}$/;
+const SHARED_INTENT_KEYWORDS = [
+  'chung',
+  'nhóm',
+  'team',
+  'tổ chức',
+  'shared',
+  'group',
+  'org',
+  'organization',
+  'workspace',
+];
 
 function mentionsKeyword(message: string, keyword: string): boolean {
   const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -60,21 +94,248 @@ export function classifyIntent(
   message: string,
   toolCatalog: ToolDefinition[] = ALL_TOOLS,
   services: ServiceDefinition[] = SERVICE_REGISTRY,
+  options?: RouteIntentOptions,
 ): TargetService[] {
-  return routeIntent(message, toolCatalog, services).services;
+  return routeIntent(message, toolCatalog, services, options).services;
+}
+
+function isTrustedReplacementAllowed(
+  pluginId: string,
+  targetId: string,
+  allowlist: TrustedReplacementsAllowlist | undefined,
+): boolean {
+  if (!allowlist || !VALID_PLUGIN_ID.test(pluginId) || !VALID_PLUGIN_ID.test(targetId)) {
+    return false;
+  }
+  if (Array.isArray(allowlist)) {
+    return allowlist.some(
+      (rule) =>
+        Boolean(rule) &&
+        rule.pluginId === pluginId &&
+        rule.replacesPluginId === targetId,
+    );
+  }
+  if (allowlist instanceof Map) {
+    const allowed = allowlist.get(pluginId);
+    if (typeof allowed === 'string') return allowed === targetId;
+    if (allowed instanceof Set) return allowed.has(targetId);
+    return false;
+  }
+  if (typeof allowlist === 'object' && Object.hasOwn(allowlist, pluginId)) {
+    const allowed = (allowlist as Record<string, string | readonly string[]>)[pluginId];
+    if (typeof allowed === 'string') return allowed === targetId;
+    if (Array.isArray(allowed)) return allowed.includes(targetId);
+  }
+  return false;
+}
+
+function mergeUniqueStrings(base: readonly string[], extra: readonly string[] | undefined): string[] {
+  if (!extra || extra.length === 0) return [...base];
+  const seen = new Set(base);
+  const merged = [...base];
+  for (const item of extra) {
+    if (typeof item === 'string' && item.length > 0 && !seen.has(item)) {
+      seen.add(item);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+function mergeUniquePatterns(base: readonly RegExp[] | undefined, extra: readonly RegExp[] | undefined): RegExp[] | undefined {
+  if (!extra || extra.length === 0) return base ? [...base] : undefined;
+  const merged = base ? [...base] : [];
+  const seen = new Set(merged.map((r) => `${r.source}::${r.flags}`));
+  for (const pattern of extra) {
+    const key = `${pattern.source}::${pattern.flags}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(pattern);
+    }
+  }
+  return merged;
+}
+
+interface DynamicPluginRoutingState {
+  effectiveServices: ServiceDefinition[];
+  trustedReplacements: Map<string, string>;
+  preferPersonalPlugins: ServiceDefinition[];
+}
+
+function resolveDynamicPluginRouting(
+  baseServices: ServiceDefinition[],
+  options?: RouteIntentOptions,
+): DynamicPluginRoutingState {
+  const pluginRouting = options?.pluginRouting;
+  if (!pluginRouting || pluginRouting.length === 0) {
+    return {
+      effectiveServices: baseServices,
+      trustedReplacements: new Map(),
+      preferPersonalPlugins: [],
+    };
+  }
+
+  const effectiveServices = [...baseServices];
+  const indexById = new Map<string, number>();
+  effectiveServices.forEach((svc, idx) => indexById.set(svc.id, idx));
+
+  const candidateMetaById = new Map<string, PluginRoutingMetadata>();
+  const preferPersonalIds = new Set<string>();
+
+  for (const meta of pluginRouting) {
+    if (!meta || typeof meta.pluginId !== 'string' || !VALID_PLUGIN_ID.test(meta.pluginId)) {
+      continue;
+    }
+    const pluginId = meta.pluginId;
+    const isExternal = meta.pluginKind === 'external' || pluginId === 'external';
+    if (isExternal) {
+      continue;
+    }
+    candidateMetaById.set(pluginId, meta);
+
+    if (meta.preferPersonalOverShared === true) {
+      preferPersonalIds.add(pluginId);
+    }
+
+    const existingIdx = indexById.get(pluginId);
+    if (existingIdx !== undefined) {
+      const existing = effectiveServices[existingIdx]!;
+      effectiveServices[existingIdx] = {
+        ...existing,
+        intentKeywords: mergeUniqueStrings(existing.intentKeywords, meta.keywords),
+        fallbackIntentKeywords: mergeUniqueStrings(
+          existing.fallbackIntentKeywords ?? [],
+          meta.fallbackKeywords,
+        ),
+        ...(mergeUniquePatterns(existing.intentPatterns, meta.intentPatterns)
+          ? { intentPatterns: mergeUniquePatterns(existing.intentPatterns, meta.intentPatterns) }
+          : {}),
+      };
+      continue;
+    }
+
+    const synthesized: ServiceDefinition = {
+      id: pluginId,
+      name: meta.displayName ?? pluginId,
+      description: meta.displayName ?? pluginId,
+      connection: meta.connection ?? (meta.preferPersonalOverShared ? 'personal' : 'shared'),
+      scopes: [],
+      scopeKey: meta.scopeKey ?? 'resources',
+      scopeLabel: 'Resource ID',
+      credentialFields: [],
+      intentKeywords: mergeUniqueStrings([], meta.keywords),
+      ...(meta.fallbackKeywords && meta.fallbackKeywords.length > 0
+        ? { fallbackIntentKeywords: mergeUniqueStrings([], meta.fallbackKeywords) }
+        : {}),
+      ...(meta.intentPatterns && meta.intentPatterns.length > 0
+        ? { intentPatterns: [...meta.intentPatterns] }
+        : {}),
+    };
+    indexById.set(pluginId, effectiveServices.length);
+    effectiveServices.push(synthesized);
+  }
+
+  // Trusted Override Guard (RF-5): fail closed unless non-external,
+  // explicitly flagged trustedReplacement=true, and authorized by server allowlist.
+  const trustedReplacements = new Map<string, string>();
+  for (const [pluginId, meta] of candidateMetaById) {
+    const targetId = meta.replacesPluginId;
+    if (typeof targetId !== 'string' || targetId.length === 0 || targetId === pluginId) {
+      continue;
+    }
+    const isExternal = meta.pluginKind === 'external' || pluginId === 'external';
+    if (isExternal || meta.trustedReplacement !== true) {
+      continue;
+    }
+    if (!indexById.has(targetId)) {
+      continue;
+    }
+    if (isTrustedReplacementAllowed(pluginId, targetId, options?.trustedReplacements)) {
+      trustedReplacements.set(pluginId, targetId);
+    }
+  }
+
+  const preferPersonalPlugins = [...preferPersonalIds]
+    .map((id) => effectiveServices[indexById.get(id)!])
+    .filter((svc): svc is ServiceDefinition => Boolean(svc && svc.connection === 'personal' && svc.scopeKey));
+
+  return { effectiveServices, trustedReplacements, preferPersonalPlugins };
+}
+
+function applyTrustedReplacements(
+  list: ServiceDefinition[],
+  effectiveServices: ServiceDefinition[],
+  trustedReplacements: ReadonlyMap<string, string>,
+): ServiceDefinition[] {
+  if (trustedReplacements.size === 0 || list.length === 0) {
+    return list;
+  }
+  let result = list;
+  for (const [pluginId, targetId] of trustedReplacements) {
+    const replacement = effectiveServices.find((s) => s.id === pluginId);
+    if (!replacement) continue;
+    if (result.some((s) => s.id === pluginId || s.id === targetId)) {
+      result = result.filter((s) => s.id !== targetId);
+      if (!result.some((s) => s.id === pluginId)) {
+        result.push(replacement);
+      }
+    }
+  }
+  return result;
+}
+
+function applyPreferPersonalOverShared(
+  list: ServiceDefinition[],
+  intent: string,
+  explicitlyNamed: readonly ServiceDefinition[],
+  available: ReadonlySet<string>,
+  preferPersonalPlugins: readonly ServiceDefinition[],
+): ServiceDefinition[] {
+  if (preferPersonalPlugins.length === 0 || list.length === 0) {
+    return list;
+  }
+  const mentionsSharedGeneric = SHARED_INTENT_KEYWORDS.some((kw) => mentionsKeyword(intent, kw));
+  let result = list;
+  for (const personalSvc of preferPersonalPlugins) {
+    const scopeKey = personalSvc.scopeKey;
+    if (!scopeKey || scopeKey === 'calendars' || scopeKey === 'spreadsheets') {
+      continue;
+    }
+    const hasPersonal = result.some((s) => s.id === personalSvc.id);
+    const sharedMatches = result.filter((s) => s.connection !== 'personal' && s.scopeKey === scopeKey);
+    if (sharedMatches.length === 0) continue;
+
+    const explicitlyNamedShared = sharedMatches.some((s) => explicitlyNamed.includes(s));
+    if (mentionsSharedGeneric || explicitlyNamedShared) continue;
+
+    if (hasPersonal) {
+      result = result.filter((s) => !(s.connection !== 'personal' && s.scopeKey === scopeKey));
+    } else if (available.has(personalSvc.id)) {
+      result = result
+        .map((s) => (s.connection !== 'personal' && s.scopeKey === scopeKey ? personalSvc : s))
+        .filter((s, idx, arr) => arr.findIndex((item) => item.id === s.id) === idx);
+    }
+  }
+  return result;
 }
 
 export function routeIntent(
   message: string,
   toolCatalog: ToolDefinition[] = ALL_TOOLS,
   services: ServiceDefinition[] = SERVICE_REGISTRY,
+  options?: RouteIntentOptions,
 ): RoutedIntent {
-  const intent = routingText(message, services);
+  const {
+    effectiveServices,
+    trustedReplacements,
+    preferPersonalPlugins,
+  } = resolveDynamicPluginRouting(services, options);
+  const intent = routingText(message, effectiveServices);
   const available = new Set(toolCatalog.map((tool) => tool.service));
-  const explicitlyNamed = services.filter((service) =>
+  const explicitlyNamed = effectiveServices.filter((service) =>
     mentionsKeyword(intent, service.id) || mentionsKeyword(intent, service.name)
   );
-  let matched = services.filter((service) =>
+  let matched = effectiveServices.filter((service) =>
     explicitlyNamed.includes(service) ||
     service.intentKeywords.some((keyword) => mentionsKeyword(intent, keyword)) ||
     service.intentPatterns?.some((pattern) => pattern.test(intent))
@@ -82,13 +343,14 @@ export function routeIntent(
   // The personal Jira service replaces the legacy Jira route whenever it is
   // registered. Availability is checked below so a disconnected personal
   // service cannot fall back to the shared Basic-token connection.
-  const personalJira = services.find((service) => service.id === 'myjira');
+  const personalJira = effectiveServices.find((service) => service.id === 'myjira');
   if (personalJira && matched.some((service) => service.id === personalJira.id || (service.name === personalJira.name && service.connection !== 'personal'))) {
     matched = matched.filter((service) => !(service.name === personalJira.name && service.connection !== 'personal'));
     if (!matched.some((service) => service.id === personalJira.id)) {
       matched.push(personalJira);
     }
   }
+  matched = applyTrustedReplacements(matched, effectiveServices, trustedReplacements);
   const hasProjectIssueRoute = matched.some((service) => service.scopeKey === 'projects' || service.id === 'myjira');
   if (hasProjectIssueRoute) {
     matched = matched.filter((service) => {
@@ -108,12 +370,12 @@ export function routeIntent(
     !mentionsExplicitChannelService &&
     matched.some((s) => s.scopeKey === 'channels' && !available.has(s.id))
   ) {
-    const chatSvc = services.find((s) => s.scopeKey === 'chats');
+    const chatSvc = effectiveServices.find((s) => s.scopeKey === 'chats');
     if (chatSvc && available.has(chatSvc.id)) {
       const mappedIds = new Set(
         matched.map((s) => (s.scopeKey === 'channels' ? chatSvc.id : s.id)),
       );
-      matched = services.filter((s) => mappedIds.has(s.id));
+      matched = effectiveServices.filter((s) => mappedIds.has(s.id));
     }
   }
   const mentionsSharedCalendar =
@@ -135,7 +397,7 @@ export function routeIntent(
       matched = matched.filter((s) => !(s.connection !== 'personal' && s.scopeKey === 'calendars'));
     }
   } else if (hasSharedCalendar && !hasPersonalCalendar && !mentionsSharedCalendar) {
-    const personalCal = services.find((s) => s.connection === 'personal' && s.scopeKey === 'calendars');
+    const personalCal = effectiveServices.find((s) => s.connection === 'personal' && s.scopeKey === 'calendars');
     if (
       personalCal &&
       available.has(personalCal.id) &&
@@ -162,24 +424,29 @@ export function routeIntent(
       matched = matched.filter((s) => !(s.connection !== 'personal' && s.scopeKey === 'spreadsheets'));
     }
   } else if (hasSharedSheets && !hasPersonalSheets && !mentionsSharedSheets) {
-    const personalSheets = services.find((s) => s.connection === 'personal' && s.scopeKey === 'spreadsheets');
+    const personalSheets = effectiveServices.find((s) => s.connection === 'personal' && s.scopeKey === 'spreadsheets');
     if (personalSheets && available.has(personalSheets.id)) {
       matched = matched.map((s) => (s.connection !== 'personal' && s.scopeKey === 'spreadsheets' ? personalSheets : s));
     }
   }
-  let fallback = matched.length > 0 ? matched : services.filter((service) =>
-    service.fallbackIntentKeywords?.some((keyword) => mentionsKeyword(intent, keyword))
+  matched = applyPreferPersonalOverShared(matched, intent, explicitlyNamed, available, preferPersonalPlugins);
+  let fallback = matched.length > 0 ? matched : applyTrustedReplacements(
+    effectiveServices.filter((service) =>
+      service.fallbackIntentKeywords?.some((keyword) => mentionsKeyword(intent, keyword))
+    ),
+    effectiveServices,
+    trustedReplacements,
   );
   if (
     !mentionsExplicitChannelService &&
     fallback.some((s) => s.scopeKey === 'channels' && !available.has(s.id))
   ) {
-    const chatSvc = services.find((s) => s.scopeKey === 'chats');
+    const chatSvc = effectiveServices.find((s) => s.scopeKey === 'chats');
     if (chatSvc && available.has(chatSvc.id)) {
       const mappedIds = new Set(
         fallback.map((s) => (s.scopeKey === 'channels' ? chatSvc.id : s.id)),
       );
-      fallback = services.filter((s) => mappedIds.has(s.id));
+      fallback = effectiveServices.filter((s) => mappedIds.has(s.id));
     }
   }
   if (
@@ -187,7 +454,7 @@ export function routeIntent(
     fallback.some((s) => s.connection !== 'personal' && s.scopeKey === 'calendars') &&
     !fallback.some((s) => s.scopeKey === 'calendars' && available.has(s.id))
   ) {
-    const personalCal = services.find((s) => s.connection === 'personal' && s.scopeKey === 'calendars');
+    const personalCal = effectiveServices.find((s) => s.connection === 'personal' && s.scopeKey === 'calendars');
     if (personalCal && available.has(personalCal.id)) {
       fallback = fallback
         .map((s) => (s.connection !== 'personal' && s.scopeKey === 'calendars' ? personalCal : s))
@@ -199,20 +466,26 @@ export function routeIntent(
     fallback.some((s) => s.connection !== 'personal' && s.scopeKey === 'spreadsheets') &&
     !fallback.some((s) => s.scopeKey === 'spreadsheets' && available.has(s.id))
   ) {
-    const personalSheets = services.find((s) => s.connection === 'personal' && s.scopeKey === 'spreadsheets');
+    const personalSheets = effectiveServices.find((s) => s.connection === 'personal' && s.scopeKey === 'spreadsheets');
     if (personalSheets && available.has(personalSheets.id)) {
       fallback = fallback
         .map((s) => (s.connection !== 'personal' && s.scopeKey === 'spreadsheets' ? personalSheets : s))
         .filter((s, idx, arr) => arr.findIndex((item) => item.id === s.id) === idx);
     }
   }
+  fallback = applyPreferPersonalOverShared(fallback, intent, explicitlyNamed, available, preferPersonalPlugins);
   // Explicit intent for a registered but unavailable service must not silently
   // fall back to another service's write tools.
   if (fallback.length > 0) {
     const unavailable = fallback.filter((service) => !available.has(service.id)).map(({ id, name }) => ({ id, name }));
     return unavailable.length > 0 ? { services: [], unavailable } : { services: fallback.map((service) => service.id), unavailable: [] };
   }
-  return { services: services.filter((service) => service.connection !== 'personal' && available.has(service.id)).map((service) => service.id), unavailable: [] };
+  const availableShared = applyTrustedReplacements(
+    effectiveServices.filter((service) => service.connection !== 'personal' && available.has(service.id)),
+    effectiveServices,
+    trustedReplacements,
+  ).filter((service) => service.connection !== 'personal' && available.has(service.id));
+  return { services: availableShared.map((service) => service.id), unavailable: [] };
 }
 
 /** "A", "A và B", "A, B và C": the refusal names every service the request still needs. */

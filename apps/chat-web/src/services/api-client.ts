@@ -1095,9 +1095,10 @@ export class ApiClient {
     }
   }
 
-  async approvePlan(planId: string): Promise<any> {
-    return this.request<any>(`/api/plans/${planId}/approve`, {
+  async approvePlan(planId: string, planHash?: string): Promise<any> {
+    return this.request<any>(`/api/plans/${encodeURIComponent(planId)}/approve`, {
       method: 'POST',
+      ...(planHash !== undefined ? { body: JSON.stringify({ planHash }) } : {}),
     });
   }
 
@@ -1197,9 +1198,15 @@ export class ApiClient {
     credentials: Record<string, string>,
     scope: string[]
   ): Promise<any> {
-    return this.request<any>(`/api/services/${service}/credentials`, {
+    return this.request<any>(`/api/services/${encodeURIComponent(service)}/credentials`, {
       method: 'POST',
       body: JSON.stringify({ credentials, allowedScope: scope }),
+    });
+  }
+
+  async disconnectService(service: string): Promise<{ success: true; message: string }> {
+    return this.request<{ success: true; message: string }>(`/api/services/${encodeURIComponent(service)}`, {
+      method: 'DELETE',
     });
   }
 }

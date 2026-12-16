@@ -50,7 +50,7 @@ import {
 } from './schedules/sheets-digest-candidate.js';
 import { isSheetsDigestEmitV2Enabled } from '../config/schedules-runtime.js';
 import { sandboxKeepsSharedJira } from '../config/gmail-tools-runtime.js';
-import { isWriteTool, resolveRef } from '@wap/executor';
+import { resolveRef } from '@wap/executor';
 import type { SlackWriteRuntime } from './slack/slack-write-runtime.js';
 import type { SlackReadProposalService } from './slack/slack-read-proposals.js';
 import {
@@ -67,6 +67,11 @@ import { JiraPlanBinder, JiraBindingError, createSourceRefsFromConnection } from
 import type { JiraHistorySanitizer } from './jira/jira-history-sanitizer.js';
 import type { JiraPolicyService } from './jira/jira-policy-service.js';
 import { validateJiraApprovalBinding } from './jira/jira-approval-guard.js';
+import type { PluginRegistry } from './plugins/registry.js';
+import {
+  bindPlanWithScopedRegistry,
+  stripForgedPluginBindings,
+} from './plugins/plan-binding.js';
 
 /** Drop server-owned fields from model plans and history sent back to the model. */
 const PERSONAL_NOTION_TOOL_NAMES = new Set(NOTION_OAUTH_TOOLS.map((tool) => tool.name));
@@ -257,6 +262,8 @@ export interface ChatServiceOptions {
   /** Bounds each MySheets discovery used to validate an append target, including ordinary chat. Default: 10 seconds. */
   mysheetsLookupTimeoutMs?: number;
   reportEvidenceStore?: ReportArtifactStore;
+  /** Optional PluginRegistry wired from composition root (preserved optional for existing tests). */
+  pluginRegistry?: PluginRegistry;
 }
 
 type Correlation = { replyToMessageId?: string; requestId?: string };
@@ -297,6 +304,7 @@ export class ChatService {
   private reportEvidenceStore?: ReportArtifactStore;
   private slackReads?: SlackReadProposalService;
   private slackWrites?: SlackWriteRuntime;
+  private pluginRegistry?: PluginRegistry;
 
   constructor(options: ChatServiceOptions) {
     this.slackReads=options.slackReads;this.slackWrites=options.slackWrites;
@@ -326,6 +334,7 @@ export class ChatService {
     this.planner = options.planner;
     this.eventEmitter = options.eventEmitter;
     this.schedules = options.schedules;
+    this.pluginRegistry = options.pluginRegistry;
   }
 
   async handleUserMessage(input: HandleUserMessageInput): Promise<IngestionResult> {
@@ -2351,13 +2360,37 @@ export class ChatService {
         };
       }
     }
+    if (response.kind === 'plan') {
+      response = stripForgedPluginBindings(response);
+      try {
+        response = await bindPlanWithScopedRegistry(response, this.pluginRegistry, () => ({
+          userId: target.userId,
+          workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
+          workspaceId: actor.workspaceId ?? null,
+          phase: 'planning',
+          actorId: target.userId,
+          conversationId,
+          signal,
+          isFeatureEnabled: (flag: string) =>
+            flag === 'jiraContext' || flag === 'jiraPlanningAllowed'
+              ? Boolean(conv?.jira_context)
+              : false,
+        }));
+      } catch (err: any) {
+        if (signal?.aborted) throw err;
+        response = {
+          kind: 'refusal',
+          reason: `Không thể ràng buộc kết nối plugin cho kế hoạch: ${err?.message || 'Lỗi xác thực kết nối'}`,
+        };
+      }
+    }
     let proposal: ScheduleProposalMetadata | null = null;
     if (response.kind === 'schedule') {
       const prepared = await this.prepareProposal(response, actor, target.schedule ?? null, userTexts, conv);
       if ('type' in prepared) proposal = prepared; else response = prepared;
     }
     const emit = (event: string, payload: Record<string, unknown>) => this.eventEmitter.emit(event, { conversationId, ...payload, ...correlation });
-    let planId: string | null = null, messageId = '', labels: Record<string, string> = {};
+    let planId: string | null = null, planHash: string | undefined, messageId = '', labels: Record<string, string> = {};
     if (response.kind === 'plan') {
       const labelOptions =
         trelloTeamBoards || githubTeamRepos || telegramChats || notionDatabases
@@ -2387,7 +2420,7 @@ export class ChatService {
         return { planId: null };
       }
       if (response.kind === 'plan') {
-        const planHash = createHash('sha256')
+        planHash = createHash('sha256')
           .update(JSON.stringify(response))
           .digest('hex');
         planId = `plan_${Date.now()}`;
@@ -2401,13 +2434,25 @@ export class ChatService {
             expiresAt,
             resourceLabels: labels,
           };
-          planId = (target.slackWritePlan ? await this.planRepo.createSlackWritePlan(data,target.userId) : target.slackReadPlan ? await this.planRepo.createSlackReadPlan(data,target.userId) : target.slackContext ? await this.planRepo.createSlackPlan(data,{segments:target.slackContext.segments},client,signal) :
-            client ? await this.planRepo.createPlan(data, client) : await this.planRepo.createPlan(data)).id;
+          const savedPlan = target.slackWritePlan
+            ? await this.planRepo.createSlackWritePlan(data, target.userId)
+            : target.slackReadPlan
+              ? await this.planRepo.createSlackReadPlan(data, target.userId)
+              : target.slackContext
+                ? await this.planRepo.createSlackPlan(data, { segments: target.slackContext.segments }, client, signal)
+                : client
+                  ? await this.planRepo.createPlan(data, client)
+                  : await this.planRepo.createPlan(data);
+          planId = savedPlan.id;
+          if (typeof savedPlan.plan_hash === 'string' && savedPlan.plan_hash.length > 0) {
+            planHash = savedPlan.plan_hash;
+          }
         }
         const sourceRefs = (response as any).sourceRefs;
         await save('assistant', `Kế hoạch: ${response.summary}`, {
           type: 'plan',
           planId,
+          ...(planHash ? { planHash } : {}),
           plan: target.slackReadPlan || target.slackWritePlan ? withoutConnections(response) : response,
           resourceLabels: labels,
           ...(sourceRefs ? { sourceRefs } : {}),
@@ -2448,6 +2493,7 @@ export class ChatService {
       if (response.kind === 'plan') {
         emit('plan_preview', {
           planId,
+          ...(planHash ? { planHash } : {}),
           plan: response,
           resourceLabels: labels,
           ...((response as any).sourceRefs ? { sourceRefs: (response as any).sourceRefs } : {}),
