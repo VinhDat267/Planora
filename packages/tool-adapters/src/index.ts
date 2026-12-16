@@ -44,3 +44,5 @@ export * from './gmail/token-provider.js';
 export * from './gmail/gmail-adapter.js';
 export * from './http/address-policy.js';
 export * from './http/safe-http-client.js';
+export * from './external/auth.js';
+export * from './external/driver.js';

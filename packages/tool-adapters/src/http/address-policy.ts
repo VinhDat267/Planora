@@ -20,6 +20,91 @@ const STRICT_DECIMAL_OCTET_RE = /^(?:0|[1-9]\d{0,2})$/;
 const HEX_GROUP_RE = /^[0-9a-fA-F]{1,4}$/;
 
 /**
+ * Case-insensitive query parameter names forbidden on external connector URLs (P2-03).
+ */
+export const SECRET_QUERY_PARAM_NAMES: ReadonlySet<string> = new Set([
+  'key',
+  'apikey',
+  'api_key',
+  'api-key',
+  'token',
+  'access_token',
+  'auth',
+  'secret',
+  'password',
+  'passwd',
+  'pwd',
+  'signature',
+  'sig',
+  'bearer',
+  'client_secret',
+]);
+
+/**
+ * Fails closed (`CONNECTOR_URL_SECRET_FORBIDDEN`) if a connector URL carries secret-bearing
+ * query parameter names or, when `forbidAnyQuery` is true (OpenAPI baseUrl), any query params.
+ * Never includes raw query strings or parameter values in error messages or details.
+ */
+export function assertNoSecretQueryParams(
+  url: URL,
+  options?: { forbidAnyQuery?: boolean },
+): void {
+  if (!(url instanceof URL)) {
+    throw new StepError({
+      message: 'Connector URL must be a valid URL instance',
+      category: 'VALIDATION',
+      code: 'CONNECTOR_URL_SECRET_FORBIDDEN',
+      retryable: false,
+      details: {
+        requestSent: false,
+        code: 'CONNECTOR_URL_SECRET_FORBIDDEN',
+        param: '',
+      },
+    });
+  }
+
+  const redactedUrl = redactUrlForLog(url);
+  let firstParam: string | null = null;
+
+  for (const rawKey of url.searchParams.keys()) {
+    if (firstParam === null) {
+      firstParam = rawKey;
+    }
+    const normalized = rawKey.trim().toLowerCase();
+    if (SECRET_QUERY_PARAM_NAMES.has(normalized)) {
+      throw new StepError({
+        message: `Secret-bearing query parameter '${rawKey}' is forbidden in connector URL ${redactedUrl}`,
+        category: 'VALIDATION',
+        code: 'CONNECTOR_URL_SECRET_FORBIDDEN',
+        retryable: false,
+        details: {
+          requestSent: false,
+          code: 'CONNECTOR_URL_SECRET_FORBIDDEN',
+          param: rawKey,
+          url: redactedUrl,
+        },
+      });
+    }
+  }
+
+  if (options?.forbidAnyQuery && (firstParam !== null || url.search.length > 0)) {
+    const offendingParam = firstParam ?? '';
+    throw new StepError({
+      message: `Query parameters are forbidden in connector base URL ${redactedUrl}`,
+      category: 'VALIDATION',
+      code: 'CONNECTOR_URL_SECRET_FORBIDDEN',
+      retryable: false,
+      details: {
+        requestSent: false,
+        code: 'CONNECTOR_URL_SECRET_FORBIDDEN',
+        param: offendingParam,
+        url: redactedUrl,
+      },
+    });
+  }
+}
+
+/**
  * Parses `AddressPolicyConfig` from environment variables using fail-closed defaults.
  */
 export function parseAddressPolicyFromEnv(
