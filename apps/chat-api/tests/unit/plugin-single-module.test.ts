@@ -12,6 +12,7 @@ import { generateTokens } from '../../src/auth/jwt.js';
 import { runtimeToolCatalog, serviceRegistryForRuntime } from '../../src/config/gmail-tools-runtime.js';
 import { ExecutionService } from '../../src/services/execution-service.js';
 import { bindPlanToRuntime } from '../../src/services/plugins/plan-binding.js';
+import { createPluginAwareGatherSearch } from '../../src/services/plugins/gather-dispatch.js';
 import { createPluginRegistry, extractPluginRoutingMetadata } from '../../src/services/plugins/register.js';
 import { createDemoPlugin, encryptDemoConfig } from './fixtures/demo-plugin.js';
 
@@ -483,5 +484,147 @@ describe('Task 1E Phase 1 Exit Gate: Single-Module Plugin Registration End-to-En
     const enc = encryptDemoConfig('demo-k', ['proj-alpha'], ENCRYPTION_KEY);
     expect(enc).toMatch(/^v1:/);
     expect(enc).not.toContain('demo-k');
+  });
+
+  it('P2-02: routes native plugin read tools through plugin adapter in Gather while blocking native writes, external ext.* tools, and isolating unrelated throwing plugins', async () => {
+    const demoExecCalls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    const extExecSpy = vi.fn(async () => ({ items: ['should-not-run'] }));
+    const legacyGather = vi.fn(async ({ tool }: { tool: string }) => ({ legacyTool: tool }));
+
+    const credRepo: any = {
+      getCredentials: vi.fn(async () => null),
+      getPersonalCredentials: vi.fn(async (service: string, uid: string) =>
+        service === 'demo' && uid === 'user-gather'
+          ? {
+              id: 'cred-demo-personal',
+              service: 'demo',
+              config: encryptDemoConfig('demo-secret', ['proj-alpha'], ENCRYPTION_KEY),
+              status: 'active',
+            }
+          : null,
+      ),
+    };
+
+    const demoPlugin = createDemoPlugin({
+      credentialRepo: credRepo,
+      encryptionKey: ENCRYPTION_KEY,
+      onExecute: async (tool, args) => {
+        demoExecCalls.push({ tool, args });
+        return { items: [{ id: 'item-1', name: 'Alpha item' }] };
+      },
+    });
+    const brokenNativePlugin = {
+      ...createDemoPlugin(),
+      id: 'broken_native',
+      resolveRuntime: async () => {
+        throw new Error('broken_native backend down');
+      },
+    };
+    const extUuid = '11111111-1111-4111-8111-111111111111';
+    const externalPlugin = {
+      id: 'external',
+      kind: 'external' as const,
+      displayName: 'External',
+      description: 'External',
+      ui: { category: 'external', iconKey: 'external', connectMode: 'external_connector' as const },
+      resolveRuntime: async () => ({
+        pluginId: 'external',
+        tools: [
+          {
+            name: 'ext.crm.search',
+            service: 'external',
+            description: 'Search external CRM',
+            sideEffect: 'read' as const,
+            riskLevel: 'low' as const,
+            inputSchema: { type: 'object', properties: {}, additionalProperties: true },
+            outputSchema: { type: 'object', properties: {}, additionalProperties: true },
+          },
+        ],
+        bindings: {
+          [`ext:${extUuid}`]: {
+            pluginId: 'external',
+            bindingKey: `ext:${extUuid}`,
+            connectorId: extUuid,
+            credentialId: 'cred-ext',
+            identityVersion: 1,
+          },
+        },
+        toolBindings: { 'ext.crm.search': `ext:${extUuid}` },
+        approvedDefinitionHashes: { 'ext.crm.search': 'a'.repeat(64) },
+        createAdapter: async () => ({ execute: extExecSpy }),
+      }),
+    };
+
+    const pluginRegistry = createPluginRegistry({
+      legacyBridgeDeps: { credentialRepo: credRepo, encryptionKey: ENCRYPTION_KEY },
+      extraPlugins: [demoPlugin, brokenNativePlugin, externalPlugin],
+    });
+
+    const catalog = await runtimeToolCatalog('live', credRepo, ENCRYPTION_KEY, {
+      userId: 'user-gather',
+      workspaceMode: 'personal',
+      gmailEnabled: false,
+      pluginRegistry,
+    });
+    expect(catalog.some((t) => t.name === 'demo.list_items')).toBe(true);
+
+    const gatherSearch = createPluginAwareGatherSearch({
+      pluginRegistry,
+      hasWorkspaceRepo: true,
+      runtimeMode: 'live',
+      legacyGather,
+    });
+
+    // 1. Native read tool (demo.list_items) executes through demo's plugin adapter even with workspaceMode='legacy' normalized -> 'personal'
+    const readOut = await gatherSearch({
+      tool: 'demo.list_items',
+      args: { projectId: 'proj-alpha' },
+      actor: { userId: 'user-gather', workspaceMode: 'legacy' },
+    });
+    expect(readOut).toEqual({ items: [{ id: 'item-1', name: 'Alpha item' }] });
+    expect(demoExecCalls).toEqual([{ tool: 'demo.list_items', args: { projectId: 'proj-alpha' } }]);
+    expect(legacyGather).not.toHaveBeenCalled();
+
+    // 2. Native write tool (demo.dispatch_item) is rejected with 0 adapter calls
+    await expect(
+      gatherSearch({
+        tool: 'demo.dispatch_item',
+        args: { projectId: 'proj-alpha', title: 'Should fail' },
+        actor: { userId: 'user-gather', workspaceMode: 'personal' },
+      }),
+    ).rejects.toThrow(/read|write|gather/i);
+    expect(demoExecCalls).toHaveLength(1);
+
+    // 3. External read tool (ext.crm.search) is unconditionally blocked in Gather
+    await expect(
+      gatherSearch({
+        tool: 'ext.crm.search',
+        args: { q: 'acme' },
+        actor: { userId: 'user-gather', workspaceMode: 'personal' },
+      }),
+    ).rejects.toThrow(/EXTERNAL_GATHER_DISABLED/);
+    expect(extExecSpy).not.toHaveBeenCalled();
+
+    // 4. Legacy tools still delegate to legacyGather even though broken_native throws
+    const legacyOut = await gatherSearch({
+      tool: 'slack.search_channels',
+      args: { query: 'general' },
+      actor: { userId: 'user-gather', workspaceMode: 'personal' },
+    });
+    expect(legacyOut).toEqual({ legacyTool: 'slack.search_channels' });
+    expect(legacyGather).toHaveBeenCalledTimes(1);
+
+    // 5. Tool belonging to throwing native plugin surfaces that plugin's error clearly
+    await expect(
+      gatherSearch({
+        tool: 'broken_native.list',
+        args: {},
+        actor: { userId: 'user-gather', workspaceMode: 'personal' },
+      }),
+    ).rejects.toThrow(/broken_native backend down/);
+
+    // 6. server.ts wires createPluginAwareGatherSearch
+    const serverSrc = readFileSync(join(REPO_ROOT, 'apps/chat-api/src/server.ts'), 'utf8');
+    expect(serverSrc).toContain('createPluginAwareGatherSearch(');
   });
 });

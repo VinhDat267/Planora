@@ -76,6 +76,7 @@ describe('Task 1C: StepRunner bound dispatch & pinned stepPolicies', () => {
         riskLevel: 'low',
         pluginId: 'external',
         bindingKey: KEY_A,
+        approvedDefinitionHash: 'c'.repeat(64),
       },
       step_refund: {
         toolName: 'ext.billing.refund',
@@ -84,6 +85,7 @@ describe('Task 1C: StepRunner bound dispatch & pinned stepPolicies', () => {
         riskLevel: 'high',
         pluginId: 'external',
         bindingKey: KEY_B,
+        approvedDefinitionHash: 'd'.repeat(64),
       },
     };
 
@@ -147,6 +149,7 @@ describe('Task 1C: StepRunner bound dispatch & pinned stepPolicies', () => {
         riskLevel: 'low',
         pluginId: 'external',
         bindingKey: KEY_A,
+        approvedDefinitionHash: 'c'.repeat(64),
       },
       write_unflagged: {
         toolName: 'ext.billing.refund',
@@ -155,6 +158,7 @@ describe('Task 1C: StepRunner bound dispatch & pinned stepPolicies', () => {
         riskLevel: 'high',
         pluginId: 'external',
         bindingKey: KEY_B,
+        approvedDefinitionHash: 'd'.repeat(64),
       },
     };
 
@@ -320,6 +324,7 @@ describe('Task 1C: StepRunner bound dispatch & pinned stepPolicies', () => {
           requiresApproval: true,
           pluginId: 'external',
           bindingKey: KEY_B,
+          approvedDefinitionHash: 'd'.repeat(64),
         },
       },
       getAdapter: legacyGetAdapter,
@@ -352,6 +357,7 @@ describe('Task 1C: StepRunner bound dispatch & pinned stepPolicies', () => {
           requiresApproval: true,
           pluginId: 'external',
           bindingKey: KEY_B,
+          approvedDefinitionHash: 'd'.repeat(64),
         },
       },
       getBoundAdapter: async () => ({ execute: executeSpy }),
@@ -402,6 +408,7 @@ describe('Task 1C: StepRunner bound dispatch & pinned stepPolicies', () => {
           requiresApproval: true,
           pluginId: 'external',
           bindingKey: KEY_B,
+          approvedDefinitionHash: 'd'.repeat(64),
         },
       },
       getBoundAdapter: async () => {
@@ -437,6 +444,7 @@ describe('Task 1C: StepRunner bound dispatch & pinned stepPolicies', () => {
           requiresApproval: true,
           pluginId: 'external',
           bindingKey: KEY_B,
+          approvedDefinitionHash: 'd'.repeat(64),
         },
       },
       getAdapter: (serviceName) => ({
@@ -532,6 +540,7 @@ describe('Task 1C: StepRunner bound dispatch & pinned stepPolicies', () => {
           requiresApproval: true,
           pluginId: 'external',
           bindingKey: KEY_B,
+          approvedDefinitionHash: 'd'.repeat(64),
         },
       },
       getBoundAdapter: async () => {

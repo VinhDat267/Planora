@@ -1,18 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
-  ALL_TOOLS,
-  GITHUB_OAUTH_TOOLS,
-  GMAIL_TOOLS,
-  MYCALENDAR_TOOLS,
-  MYJIRA_TOOLS,
-  MYSHEETS_TOOLS,
-  MYSLACK_DECLARED_TOOLS,
-  NOTION_OAUTH_TOOLS,
-  SHEETS_EXTENDED_TOOLS,
-  SLACK_EXTENDED_TOOLS,
-  TELEGRAM_OAUTH_TOOLS,
-  TRELLO_OAUTH_TOOLS,
-  getToolDefinition,
   isPlainObject,
   isUnsafeObjectKey,
   type GenericConnectionBinding,
@@ -25,36 +12,18 @@ import {
   type ToolDefinition,
 } from '@wap/tool-schemas';
 import type { MergedPluginRuntime, PluginRegistry } from './registry.js';
+import {
+  EXT_BINDING_KEY_PATTERN,
+  ToolOwnershipConflictError,
+  assertNonLegacyToolOwnership,
+  extractExternalConnectorUuid,
+  getToolServicePrefix,
+  isKnownLegacyTool,
+  validateExternalBindingConsistency,
+  type TrustedReplacementRule,
+} from './tool-ownership.js';
 
-const KNOWN_LEGACY_TOOL_NAMES: ReadonlySet<string> = new Set(
-  [
-    ...ALL_TOOLS,
-    ...GITHUB_OAUTH_TOOLS,
-    ...TRELLO_OAUTH_TOOLS,
-    ...TELEGRAM_OAUTH_TOOLS,
-    ...NOTION_OAUTH_TOOLS,
-    ...SLACK_EXTENDED_TOOLS,
-    ...SHEETS_EXTENDED_TOOLS,
-    ...GMAIL_TOOLS,
-    ...MYCALENDAR_TOOLS,
-    ...MYSHEETS_TOOLS,
-    ...MYJIRA_TOOLS,
-    ...MYSLACK_DECLARED_TOOLS,
-  ].map((tool) => tool.name),
-);
-
-export function isKnownLegacyTool(toolName: string): boolean {
-  return (
-    typeof toolName === 'string' &&
-    toolName.length > 0 &&
-    (KNOWN_LEGACY_TOOL_NAMES.has(toolName) || Boolean(getToolDefinition(toolName)))
-  );
-}
-
-function getToolServicePrefix(toolName: string): string {
-  const dot = toolName.indexOf('.');
-  return dot === -1 ? toolName : toolName.slice(0, dot);
-}
+export { isKnownLegacyTool };
 
 function getPluginKind(plugin: ServicePlugin): PluginKind {
   return plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
@@ -139,9 +108,6 @@ function mergeDisjointRuntimes(
   };
 }
 
-const EXT_BINDING_KEY_PATTERN =
-  /^ext:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-
 export class PlanBindingError extends Error {
   readonly code: string;
 
@@ -163,6 +129,16 @@ export interface BindPlanToRuntimeOptions {
   ) => boolean;
   /** Force binding even when every step belongs to a legacy_bridge plugin. */
   bindAllPluginSteps?: boolean;
+  /** Server-authorized native replacement rules for legacy tool names. */
+  trustedReplacements?: ReadonlyArray<TrustedReplacementRule>;
+  /** Legacy bridge plugin IDs registered in the active PluginRegistry. */
+  legacyBridgePluginIds?: ReadonlySet<string>;
+}
+
+export interface RevalidateBindingOptions {
+  trustedReplacements?: ReadonlyArray<TrustedReplacementRule>;
+  legacyBridgePluginIds?: ReadonlySet<string>;
+  pluginKindById?: ReadonlyMap<string, PluginKind>;
 }
 
 export type PlanBindingValidationResult =
@@ -383,6 +359,40 @@ export function bindPlanToRuntime(
     }
 
     const kind: PluginKind = pluginKind ?? (isExternal ? 'external' : 'native');
+    try {
+      assertNonLegacyToolOwnership(
+        pluginId,
+        kind,
+        step.tool,
+        options?.trustedReplacements ?? [],
+        { legacyBridgePluginIds: options?.legacyBridgePluginIds },
+      );
+    } catch (err) {
+      if (err instanceof ToolOwnershipConflictError) {
+        throw new PlanBindingError('TOOL_OWNERSHIP_CONFLICT', err.message);
+      }
+      throw err;
+    }
+
+    const effectiveExternal =
+      isExternal || bindingKey.startsWith('ext:') || pluginId === 'external' || kind === 'external';
+    if (effectiveExternal) {
+      const expectedConnectorId = extractExternalConnectorUuid(bindingKey);
+      if (!expectedConnectorId) {
+        throw new PlanBindingError(
+          'INVALID_BINDING_KEY',
+          `BindingKey '${bindingKey}' is invalid for external plugin '${pluginId}'`,
+        );
+      }
+      const consistency = validateExternalBindingConsistency(
+        binding as unknown as Record<string, unknown>,
+        expectedConnectorId,
+      );
+      if (!consistency.ok) {
+        throw new PlanBindingError('CONNECTOR_UUID_MISMATCH', consistency.reason);
+      }
+    }
+
     let requiresApproval: boolean;
     if (options?.requiresApprovalForStep) {
       requiresApproval = Boolean(options.requiresApprovalForStep(step, toolDef, kind));
@@ -393,6 +403,15 @@ export function bindPlanToRuntime(
     }
 
     const approvedDefinitionHash = resolveDefinitionHash(step.tool, binding, runtime);
+    if (
+      effectiveExternal &&
+      (typeof approvedDefinitionHash !== 'string' || approvedDefinitionHash.length === 0)
+    ) {
+      throw new PlanBindingError(
+        'MISSING_DEFINITION_HASH',
+        `External tool '${step.tool}' for step '${step.id}' requires a non-empty approvedDefinitionHash`,
+      );
+    }
 
     if (!Object.hasOwn(bindings, bindingKey)) {
       bindings[bindingKey] = structuredClone(binding);
@@ -428,6 +447,7 @@ export function revalidateStepBinding(
   step: PlanStep,
   planJson: unknown,
   runtime: MergedPluginRuntime,
+  options?: RevalidateBindingOptions,
 ): PlanBindingValidationResult {
   if (
     !isPlainObject(step) ||
@@ -523,13 +543,40 @@ export function revalidateStepBinding(
       reason: `Step '${step.id}' is missing a valid pinned bindingKey`,
     };
   }
-  const effectiveExternal = isExternal || policy.pluginId === 'external' || runtimeKind === 'external';
-  if (!isValidBindingKeyForPlugin(bindingKey, policy.pluginId, effectiveExternal)) {
+  const effectiveExternal =
+    isExternal || bindingKey.startsWith('ext:') || policy.pluginId === 'external' || runtimeKind === 'external';
+  const keyValidationExternal =
+    runtimeKind !== undefined
+      ? runtimeKind === 'external'
+      : isExternal || bindingKey.startsWith('ext:') || policy.pluginId === 'external';
+  if (!isValidBindingKeyForPlugin(bindingKey, policy.pluginId, keyValidationExternal)) {
     return {
       valid: false,
       code: 'INVALID_BINDING_KEY',
       reason: `Pinned bindingKey '${bindingKey}' is invalid for plugin '${policy.pluginId}'`,
     };
+  }
+
+  if (isKnownLegacyTool(step.tool)) {
+    const claimedKind: PluginKind = effectiveExternal
+      ? 'external'
+      : (runtimeKind ??
+        options?.pluginKindById?.get(policy.pluginId) ??
+        (options?.legacyBridgePluginIds?.has(policy.pluginId) ? 'legacy_bridge' : 'native'));
+    try {
+      assertNonLegacyToolOwnership(
+        policy.pluginId,
+        claimedKind,
+        step.tool,
+        options?.trustedReplacements ?? [],
+        { legacyBridgePluginIds: options?.legacyBridgePluginIds },
+      );
+    } catch (err) {
+      if (err instanceof ToolOwnershipConflictError) {
+        return { valid: false, code: 'TOOL_OWNERSHIP_CONFLICT', reason: err.message };
+      }
+      throw err;
+    }
   }
 
   if (!rawBindings || !Object.hasOwn(rawBindings, bindingKey)) {
@@ -556,6 +603,38 @@ export function revalidateStepBinding(
     };
   }
 
+  const expectedConnectorId = effectiveExternal ? extractExternalConnectorUuid(bindingKey) : null;
+  if (effectiveExternal) {
+    if (!expectedConnectorId) {
+      return {
+        valid: false,
+        code: 'INVALID_BINDING_KEY',
+        reason: `Pinned bindingKey '${bindingKey}' is invalid for external step '${step.id}'`,
+      };
+    }
+    const pinnedConsistency = validateExternalBindingConsistency(pinnedBinding, expectedConnectorId);
+    if (!pinnedConsistency.ok) {
+      return {
+        valid: false,
+        code: 'CONNECTOR_UUID_MISMATCH',
+        reason: pinnedConsistency.reason,
+      };
+    }
+  }
+
+  const typedPinnedBinding = pinnedBinding as unknown as GenericConnectionBinding;
+  const pinnedDefHash =
+    typeof policy.approvedDefinitionHash === 'string' && policy.approvedDefinitionHash.length > 0
+      ? policy.approvedDefinitionHash
+      : resolveDefinitionHash(step.tool, typedPinnedBinding);
+  if (effectiveExternal && (typeof pinnedDefHash !== 'string' || pinnedDefHash.length === 0)) {
+    return {
+      valid: false,
+      code: 'MISSING_DEFINITION_HASH',
+      reason: `External step '${step.id}' (${step.tool}) is missing a non-empty pinned approvedDefinitionHash`,
+    };
+  }
+
   const liveTool = runtime.toolMap.get(step.tool);
   if (!liveTool) {
     return {
@@ -569,6 +648,13 @@ export function revalidateStepBinding(
       valid: false,
       code: 'SIDE_EFFECT_MISMATCH',
       reason: `Tool '${step.tool}' sideEffect changed from '${policy.sideEffect}' to '${liveTool.sideEffect}'`,
+    };
+  }
+  if ((liveTool.riskLevel ?? undefined) !== (policy.riskLevel ?? undefined)) {
+    return {
+      valid: false,
+      code: 'RISK_LEVEL_MISMATCH',
+      reason: `Tool '${step.tool}' riskLevel changed from '${String(policy.riskLevel)}' to '${String(liveTool.riskLevel)}'`,
     };
   }
 
@@ -667,13 +753,29 @@ export function revalidateStepBinding(
     };
   }
 
-  const typedPinnedBinding = pinnedBinding as unknown as GenericConnectionBinding;
+  if (effectiveExternal && expectedConnectorId) {
+    const liveConsistency = validateExternalBindingConsistency(
+      liveBinding as unknown as Record<string, unknown>,
+      expectedConnectorId,
+    );
+    if (!liveConsistency.ok) {
+      return {
+        valid: false,
+        code: 'CONNECTOR_UUID_MISMATCH',
+        reason: liveConsistency.reason,
+      };
+    }
+  }
+
   const typedLiveBinding = liveBinding as unknown as GenericConnectionBinding;
-  const pinnedDefHash =
-    typeof policy.approvedDefinitionHash === 'string' && policy.approvedDefinitionHash.length > 0
-      ? policy.approvedDefinitionHash
-      : resolveDefinitionHash(step.tool, typedPinnedBinding);
   const liveDefHash = resolveDefinitionHash(step.tool, typedLiveBinding, runtime);
+  if (effectiveExternal && (typeof liveDefHash !== 'string' || liveDefHash.length === 0)) {
+    return {
+      valid: false,
+      code: 'MISSING_DEFINITION_HASH',
+      reason: `External tool '${step.tool}' is missing a non-empty live approvedDefinitionHash`,
+    };
+  }
   if (pinnedDefHash !== liveDefHash) {
     return {
       valid: false,
@@ -692,6 +794,7 @@ export function revalidateStepBinding(
 export function revalidatePlanBindings(
   planJson: unknown,
   runtime: MergedPluginRuntime,
+  options?: RevalidateBindingOptions,
 ): PlanBindingValidationResult {
   if (!isPlainObject(planJson)) {
     return { valid: false, code: 'INVALID_PLAN', reason: 'Plan payload must be an object' };
@@ -744,7 +847,7 @@ export function revalidatePlanBindings(
   }
 
   for (const step of steps) {
-    const res = revalidateStepBinding(step, planJson, runtime);
+    const res = revalidateStepBinding(step, planJson, runtime, options);
     if (!res.valid) {
       return res;
     }
@@ -862,6 +965,14 @@ export async function bindPlanWithScopedRegistry(
       const err = findMatchingNonLegacyError(registry, nonLegacy.errorsByPlugin, toolName);
       throw err ?? new PlanBindingError('PLUGIN_RESOLVE_FAILED', `Plugin for '${toolName}' failed to resolve`);
     }
+    for (const err of nonLegacy.errorsByPlugin.values()) {
+      if (
+        err instanceof ToolOwnershipConflictError &&
+        (err.toolName === toolName || err.conflictingTools.has(toolName))
+      ) {
+        throw new PlanBindingError('TOOL_OWNERSHIP_CONFLICT', err.message);
+      }
+    }
     if (isKnownLegacyTool(toolName)) {
       continue;
     }
@@ -874,7 +985,17 @@ export async function bindPlanWithScopedRegistry(
     throw err ?? new PlanBindingError('MISSING_TOOL_BINDING', `Tool '${toolName}' is unavailable or unpinned`);
   }
 
-  return bindPlanToRuntime(stripped, nonLegacy.runtime);
+  const legacyBridgePluginIds = new Set<string>(
+    registry
+      .list()
+      .filter((plugin) => getPluginKind(plugin) === 'legacy_bridge')
+      .map((plugin) => plugin.id),
+  );
+
+  return bindPlanToRuntime(stripped, nonLegacy.runtime, {
+    trustedReplacements: registry.getTrustedReplacements(),
+    legacyBridgePluginIds,
+  });
 }
 
 export type ExecutionPluginCheckResult =
@@ -1024,7 +1145,12 @@ export async function resolveAndValidateExecutionPlugins(
     } catch (err: any) {
       return {
         ok: false,
-        code: err?.name === 'AbortError' ? 'ABORTED' : 'PLUGIN_RESOLVE_FAILED',
+        code:
+          err?.name === 'AbortError'
+            ? 'ABORTED'
+            : err instanceof ToolOwnershipConflictError
+              ? err.code
+              : 'PLUGIN_RESOLVE_FAILED',
         reason: err?.message || 'Failed to resolve plugin runtime',
         isAbort: err?.name === 'AbortError',
       };
@@ -1111,9 +1237,24 @@ export async function resolveAndValidateExecutionPlugins(
     runtime = (await registry.resolveForPlugins(runtimeCtx, { pluginIds: new Set() })).runtime;
   }
 
+  const legacyBridgePluginIds = new Set<string>();
+  const pluginKindById = new Map<string, PluginKind>();
+  for (const plugin of registry.list()) {
+    const kind = getPluginKind(plugin);
+    pluginKindById.set(plugin.id, kind);
+    if (kind === 'legacy_bridge') {
+      legacyBridgePluginIds.add(plugin.id);
+    }
+  }
+  const revalidateOptions: RevalidateBindingOptions = {
+    trustedReplacements: registry.getTrustedReplacements(),
+    legacyBridgePluginIds,
+    pluginKindById,
+  };
+
   const check = targetStep
-    ? revalidateStepBinding(targetStep, planJson, runtime)
-    : revalidatePlanBindings(planJson, runtime);
+    ? revalidateStepBinding(targetStep, planJson, runtime, revalidateOptions)
+    : revalidatePlanBindings(planJson, runtime, revalidateOptions);
   if (!check.valid) {
     return { ok: false, code: check.code, reason: check.reason };
   }

@@ -18,12 +18,13 @@ import {
   getToolsForService,
   isServiceAccountDefinition,
   type AllowedScope,
+  type PluginKind,
   type PluginRuntimeContext,
   type ServiceDefinition,
   type ServicePlugin,
   type ToolDefinition,
 } from '@wap/tool-schemas';
-import { PluginRegistry } from './plugins/registry.js';
+import type { PluginRegistry } from './plugins/registry.js';
 import type { CredentialRepo } from '../db/repositories/credential-repo.js';
 import type { NotionConnectionRepo } from '../db/repositories/notion-connection-repo.js';
 import { createNotionConnectionLookup } from './notion/connection-reference.js';
@@ -778,14 +779,11 @@ export async function getToolCatalogFor(
   }
 
   if (options.pluginRegistry) {
-    const nonLegacy = new PluginRegistry();
-    for (const plugin of options.pluginRegistry.list()) {
+    const hasNonLegacy = options.pluginRegistry.list().some((plugin) => {
       const kind = plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
-      if (kind !== 'legacy_bridge') {
-        nonLegacy.register(plugin);
-      }
-    }
-    if (nonLegacy.list().length > 0) {
+      return kind !== 'legacy_bridge';
+    });
+    if (hasNonLegacy) {
       const runtimeCtx: PluginRuntimeContext = {
         userId: options.userId,
         workspaceMode: options.workspaceMode ?? 'legacy',
@@ -794,9 +792,17 @@ export async function getToolCatalogFor(
         phase: options.phase ?? 'catalog',
         signal: options.signal,
       };
-      const resolvedExtra = await nonLegacy.resolve(runtimeCtx);
+      const resolvedExtra = await options.pluginRegistry.resolveForPlugins(runtimeCtx, {
+        kinds: new Set<PluginKind>(['native', 'external']),
+        faultIsolate: true,
+      });
+      for (const [pluginId] of resolvedExtra.errorsByPlugin) {
+        console.warn(
+          `[registered-services] Skipping unavailable plugin '${pluginId}' during catalog resolution.`,
+        );
+      }
       const seenTools = new Set(catalog.map((tool) => tool.name));
-      for (const tool of resolvedExtra.tools) {
+      for (const tool of resolvedExtra.runtime.tools) {
         if (!seenTools.has(tool.name)) {
           catalog = [...catalog, tool];
           seenTools.add(tool.name);

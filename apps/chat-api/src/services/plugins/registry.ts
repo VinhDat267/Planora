@@ -10,9 +10,15 @@ import {
   type ToolDefinition,
 } from '@wap/tool-schemas';
 
+import {
+  EXT_BINDING_KEY_PATTERN,
+  ToolOwnershipConflictError,
+  assertNonLegacyToolOwnership,
+  extractExternalConnectorUuid,
+  validateExternalBindingConsistency,
+} from './tool-ownership.js';
+
 const VALID_PLUGIN_ID = /^[a-z][a-z0-9_-]{0,63}$/;
-const EXT_BINDING_KEY_PATTERN =
-  /^ext:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const VALID_PLUGIN_KINDS = new Set<PluginKind>(['native', 'legacy_bridge', 'external']);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -207,6 +213,11 @@ export class PluginRegistry {
       resolvedEntries = entries;
     }
 
+    const legacyBridgePluginIds = new Set<string>(
+      [...this.plugins.values()]
+        .filter((plugin) => resolvePluginKind(plugin) === 'legacy_bridge')
+        .map((plugin) => plugin.id),
+    );
     const tools: ToolDefinition[] = [];
     const toolMap = new Map<string, ToolDefinition>();
     const bindings: Record<string, GenericConnectionBinding> = {};
@@ -248,6 +259,7 @@ export class PluginRegistry {
         throw new Error(`Plugin '${plugin.id}' runtime.toolBindings must be a plain object`);
       }
 
+      const pluginKind = resolvePluginKind(plugin);
       const stagedBindings: Array<[string, GenericConnectionBinding]> = [];
       const stagedBindingKeys = new Set<string>();
       for (const [bindingKey, binding] of Object.entries(runtime.bindings)) {
@@ -267,6 +279,33 @@ export class PluginRegistry {
             `Plugin '${plugin.id}' binding '${bindingKey}' has mismatched binding.pluginId '${String(binding.pluginId)}'`,
           );
         }
+        if (pluginKind === 'external') {
+          const expectedConnectorId = extractExternalConnectorUuid(bindingKey);
+          if (!expectedConnectorId) {
+            throw new Error(
+              `External plugin '${plugin.id}' bindingKey must match 'ext:<uuid>', got '${bindingKey}'`,
+            );
+          }
+          const consistency = validateExternalBindingConsistency(binding, expectedConnectorId);
+          if (!consistency.ok) {
+            throw new Error(`Plugin '${plugin.id}' ${consistency.reason}`);
+          }
+        }
+        if (binding.definitionHashes !== undefined) {
+          if (!isPlainObject(binding.definitionHashes)) {
+            throw new Error(
+              `Plugin '${plugin.id}' binding '${bindingKey}' definitionHashes must be a plain object`,
+            );
+          }
+          for (const [hashTool, hashVal] of Object.entries(binding.definitionHashes)) {
+            assertSafeKey(hashTool, 'binding.definitionHashes key');
+            if (typeof hashVal !== 'string' || hashVal.length === 0) {
+              throw new Error(
+                `Plugin '${plugin.id}' binding '${bindingKey}' definitionHashes['${hashTool}'] must be a non-empty string`,
+              );
+            }
+          }
+        }
         if (
           bindingOwners.has(bindingKey) ||
           Object.hasOwn(bindings, bindingKey) ||
@@ -279,10 +318,10 @@ export class PluginRegistry {
         stagedBindings.push([bindingKey, binding as unknown as GenericConnectionBinding]);
       }
 
-      const pluginKind = resolvePluginKind(plugin);
       const declaredToolsInPlugin = new Set<string>();
       const stagedTools: ToolDefinition[] = [];
       const stagedToolBindings: Array<[string, string]> = [];
+      const ownershipConflicts: string[] = [];
 
       for (const rawTool of runtime.tools) {
         if (!isObjectLike(rawTool) || typeof rawTool.name !== 'string') {
@@ -296,7 +335,21 @@ export class PluginRegistry {
             `Tool '${toolName}' from plugin '${plugin.id}' must declare explicit sideEffect ('read' | 'write')`,
           );
         }
-        if (declaredToolsInPlugin.has(toolName) || toolMap.has(toolName)) {
+        if (declaredToolsInPlugin.has(toolName)) {
+          throw new Error(`Duplicate tool.name '${toolName}'`);
+        }
+        try {
+          assertNonLegacyToolOwnership(plugin, pluginKind, toolName, this.trustedReplacements, {
+            legacyBridgePluginIds,
+          });
+        } catch (err) {
+          if (err instanceof ToolOwnershipConflictError) {
+            ownershipConflicts.push(toolName);
+          } else {
+            throw err;
+          }
+        }
+        if (ownershipConflicts.length === 0 && toolMap.has(toolName)) {
           throw new Error(`Duplicate tool.name '${toolName}'`);
         }
         if (!Object.hasOwn(runtime.toolBindings, toolName)) {
@@ -320,6 +373,15 @@ export class PluginRegistry {
         stagedToolBindings.push([toolName, targetBindingKey]);
       }
 
+      if (ownershipConflicts.length > 0) {
+        throw new ToolOwnershipConflictError(
+          ownershipConflicts[0]!,
+          plugin.id,
+          undefined,
+          ownershipConflicts,
+        );
+      }
+
       for (const [toolName, targetBindingKey] of Object.entries(runtime.toolBindings)) {
         assertSafeKey(toolName, 'toolBindings key');
         if (!declaredToolsInPlugin.has(toolName)) {
@@ -338,6 +400,7 @@ export class PluginRegistry {
       }
 
       const stagedHashes: Array<[string, string]> = [];
+      const runtimeHashMap = new Map<string, string>();
       if (runtime.approvedDefinitionHashes !== undefined) {
         if (!isPlainObject(runtime.approvedDefinitionHashes)) {
           throw new Error(
@@ -357,6 +420,45 @@ export class PluginRegistry {
             );
           }
           stagedHashes.push([toolName, hash]);
+          runtimeHashMap.set(toolName, hash);
+        }
+      }
+
+      if (pluginKind === 'external') {
+        for (const [toolName, targetBindingKey] of stagedToolBindings) {
+          const runtimeHash = runtimeHashMap.get(toolName);
+          const targetBinding = runtime.bindings[targetBindingKey] as unknown as Record<
+            string,
+            unknown
+          >;
+          const bindingHashes = isPlainObject(targetBinding?.definitionHashes)
+            ? (targetBinding.definitionHashes as Record<string, unknown>)
+            : undefined;
+          const bindingHash =
+            bindingHashes && Object.hasOwn(bindingHashes, toolName)
+              ? bindingHashes[toolName]
+              : undefined;
+          if (
+            runtimeHash !== undefined &&
+            typeof bindingHash === 'string' &&
+            bindingHash.length > 0 &&
+            runtimeHash !== bindingHash
+          ) {
+            throw new Error(
+              `Plugin '${plugin.id}' approvedDefinitionHashes['${toolName}'] mismatches binding.definitionHashes['${toolName}']`,
+            );
+          }
+          const effectiveHash =
+            runtimeHash ??
+            (typeof bindingHash === 'string' && bindingHash.length > 0 ? bindingHash : undefined);
+          if (!effectiveHash) {
+            throw new Error(
+              `External tool '${toolName}' from plugin '${plugin.id}' is missing a non-empty approvedDefinitionHash`,
+            );
+          }
+          if (!runtimeHashMap.has(toolName)) {
+            stagedHashes.push([toolName, effectiveHash]);
+          }
         }
       }
 

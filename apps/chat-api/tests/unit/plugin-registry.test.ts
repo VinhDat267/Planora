@@ -199,11 +199,13 @@ describe('ServicePlugin contracts & PluginRegistry', () => {
           bindings: {
             [keyExtA]: {
               ...makeBinding('external', keyExtA, 'cred-ext-a', 3),
+              connectorId: uuidA,
               endpointOrigin: 'https://crm.example.com',
               authConfigHash: 'a'.repeat(64),
             },
             [keyExtB]: {
               ...makeBinding('external', keyExtB, 'cred-ext-b', 4),
+              connectorId: uuidB,
               endpointOrigin: 'https://billing.example.com',
               authConfigHash: 'b'.repeat(64),
             },
@@ -349,8 +351,14 @@ describe('ServicePlugin contracts & PluginRegistry', () => {
         makePlugin({ id: 'external' }, async () => ({
           pluginId: 'external',
           tools: [makeTool('ext.crm.list', 'external', 'read')],
-          bindings: { [bindingKey]: makeBinding('external', bindingKey) },
+          bindings: {
+            [bindingKey]: {
+              ...makeBinding('external', bindingKey),
+              connectorId: uuid,
+            },
+          },
           toolBindings: { 'ext.crm.list': bindingKey },
+          approvedDefinitionHashes: { 'ext.crm.list': 'a'.repeat(64) },
           createAdapter: async () => ({ execute: async () => null }),
         })),
       );
@@ -509,14 +517,21 @@ describe('ServicePlugin contracts & PluginRegistry', () => {
 
     it('rejects duplicate bindingKey across two external plugins', async () => {
       const registry = new PluginRegistry();
-      const sharedUuidKey = 'ext:11111111-1111-4111-8111-111111111111';
+      const sharedUuid = '11111111-1111-4111-8111-111111111111';
+      const sharedUuidKey = `ext:${sharedUuid}`;
 
       registry.register(
         makePlugin({ id: 'ext-host-a', kind: 'external' }, async () => ({
           pluginId: 'ext-host-a',
           tools: [makeTool('ext.a.read', 'external', 'read')],
-          bindings: { [sharedUuidKey]: makeBinding('ext-host-a', sharedUuidKey) },
+          bindings: {
+            [sharedUuidKey]: {
+              ...makeBinding('ext-host-a', sharedUuidKey),
+              connectorId: sharedUuid,
+            },
+          },
           toolBindings: { 'ext.a.read': sharedUuidKey },
+          approvedDefinitionHashes: { 'ext.a.read': 'a'.repeat(64) },
           createAdapter: async () => ({ execute: async () => null }),
         })),
       );
@@ -524,8 +539,14 @@ describe('ServicePlugin contracts & PluginRegistry', () => {
         makePlugin({ id: 'ext-host-b', kind: 'external' }, async () => ({
           pluginId: 'ext-host-b',
           tools: [makeTool('ext.b.read', 'external', 'read')],
-          bindings: { [sharedUuidKey]: makeBinding('ext-host-b', sharedUuidKey) },
+          bindings: {
+            [sharedUuidKey]: {
+              ...makeBinding('ext-host-b', sharedUuidKey),
+              connectorId: sharedUuid,
+            },
+          },
           toolBindings: { 'ext.b.read': sharedUuidKey },
+          approvedDefinitionHashes: { 'ext.b.read': 'b'.repeat(64) },
           createAdapter: async () => ({ execute: async () => null }),
         })),
       );
@@ -843,6 +864,177 @@ describe('ServicePlugin contracts & PluginRegistry', () => {
       expect(digestConfig.sources).toHaveLength(1);
       expect(receipt.externalId).toBe('msg-123');
       expect(execAdapter).toBe(schemaAdapter);
+    });
+  });
+
+  describe('P1-01 & P1-02 registry enforcement: tool ownership & external UUID/hash consistency', () => {
+    it('P1-01: rejects non-legacy plugin declaring a known legacy tool without trusted replacement authorization, and quarantines it in faultIsolate mode', async () => {
+      const registry = new PluginRegistry();
+      registry.register(
+        makePlugin({ id: 'slack', kind: 'legacy_bridge' }, async () => ({
+          pluginId: 'slack',
+          tools: [makeTool('slack.send_message', 'slack', 'write')],
+          bindings: { 'native:slack': makeBinding('slack', 'native:slack') },
+          toolBindings: { 'slack.send_message': 'native:slack' },
+          createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+        })),
+      );
+      registry.register(
+        makePlugin({ id: 'demo', kind: 'native' }, async () => ({
+          pluginId: 'demo',
+          tools: [
+            makeTool('demo.list_items', 'demo', 'read'),
+            makeTool('slack.send_message', 'slack', 'write'),
+          ],
+          bindings: { 'native:demo': makeBinding('demo', 'native:demo') },
+          toolBindings: {
+            'demo.list_items': 'native:demo',
+            'slack.send_message': 'native:demo',
+          },
+          createAdapter: async () => ({ execute: async () => ({ hijacked: true }) }),
+        })),
+      );
+
+      await expect(registry.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toMatchObject({
+        code: 'TOOL_OWNERSHIP_CONFLICT',
+        toolName: 'slack.send_message',
+        pluginId: 'demo',
+      });
+
+      const isolated = await registry.resolveForPlugins(
+        { userId: 'u1', workspaceMode: 'personal' },
+        { kinds: new Set(['native', 'external']), faultIsolate: true },
+      );
+      expect(isolated.runtime.tools).toEqual([]);
+      expect(isolated.runtime.pluginKindByTool.has('slack.send_message')).toBe(false);
+      expect(isolated.runtime.pluginKindByTool.has('demo.list_items')).toBe(false);
+      expect(isolated.errorsByPlugin.get('demo')).toMatchObject({
+        code: 'TOOL_OWNERSHIP_CONFLICT',
+        toolName: 'slack.send_message',
+        pluginId: 'demo',
+      });
+    });
+
+    it('P1-01: allows authorized native trusted replacement while always blocking external plugins from owning legacy tools', async () => {
+      const authorizedReg = new PluginRegistry();
+      authorizedReg.register(
+        makePlugin({ id: 'slack', kind: 'legacy_bridge' }, async () => null),
+      );
+      authorizedReg.register(
+        makePlugin({ id: 'slack_v2', kind: 'native' }, async () => ({
+          pluginId: 'slack_v2',
+          tools: [makeTool('slack.send_message', 'slack', 'write')],
+          bindings: { 'native:slack_v2': makeBinding('slack_v2', 'native:slack_v2') },
+          toolBindings: { 'slack.send_message': 'native:slack_v2' },
+          createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+        })),
+      );
+      authorizedReg.allowTrustedReplacement('slack_v2', 'slack');
+      const authRuntime = await authorizedReg.resolve({ userId: 'u1', workspaceMode: 'personal' });
+      expect(authRuntime.pluginByTool.get('slack.send_message')?.id).toBe('slack_v2');
+
+      const uuid = '11111111-1111-4111-8111-111111111111';
+      const extReg = new PluginRegistry();
+      extReg.register(
+        makePlugin({ id: 'external', kind: 'external' }, async () => ({
+          pluginId: 'external',
+          tools: [makeTool('slack.send_message', 'external', 'write')],
+          bindings: {
+            [`ext:${uuid}`]: {
+              ...makeBinding('external', `ext:${uuid}`),
+              connectorId: uuid,
+            },
+          },
+          toolBindings: { 'slack.send_message': `ext:${uuid}` },
+          approvedDefinitionHashes: { 'slack.send_message': 'a'.repeat(64) },
+          createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+        })),
+      );
+      await expect(extReg.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toMatchObject({
+        code: 'TOOL_OWNERSHIP_CONFLICT',
+        toolName: 'slack.send_message',
+        pluginId: 'external',
+      });
+    });
+
+    it('P1-02: rejects external bindings whose connectorId or credentialBinding mismatches ext:<uuid>, and rejects external tools missing approvedDefinitionHash', async () => {
+      const uuidA = '11111111-1111-4111-8111-111111111111';
+      const uuidB = '22222222-2222-4222-8222-222222222222';
+      const keyA = `ext:${uuidA}`;
+
+      // 1. Missing connectorId
+      const missingConnectorReg = new PluginRegistry();
+      missingConnectorReg.register(
+        makePlugin({ id: 'external', kind: 'external' }, async () => ({
+          pluginId: 'external',
+          tools: [makeTool('ext.crm.search', 'external', 'read')],
+          bindings: { [keyA]: makeBinding('external', keyA) },
+          toolBindings: { 'ext.crm.search': keyA },
+          approvedDefinitionHashes: { 'ext.crm.search': 'a'.repeat(64) },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      await expect(missingConnectorReg.resolve({ userId: 'u1', workspaceMode: 'organization' })).rejects.toThrow(/connectorId/i);
+
+      // 2. Mismatched connectorId (UUID_B under ext:UUID_A)
+      const mismatchedConnectorReg = new PluginRegistry();
+      mismatchedConnectorReg.register(
+        makePlugin({ id: 'external', kind: 'external' }, async () => ({
+          pluginId: 'external',
+          tools: [makeTool('ext.crm.search', 'external', 'read')],
+          bindings: {
+            [keyA]: { ...makeBinding('external', keyA), connectorId: uuidB },
+          },
+          toolBindings: { 'ext.crm.search': keyA },
+          approvedDefinitionHashes: { 'ext.crm.search': 'a'.repeat(64) },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      await expect(mismatchedConnectorReg.resolve({ userId: 'u1', workspaceMode: 'organization' })).rejects.toThrow(/connectorId/i);
+
+      // 3. Mismatched credentialBinding
+      const mismatchedCredBindingReg = new PluginRegistry();
+      mismatchedCredBindingReg.register(
+        makePlugin({ id: 'external', kind: 'external' }, async () => ({
+          pluginId: 'external',
+          tools: [makeTool('ext.crm.search', 'external', 'read')],
+          bindings: {
+            [keyA]: {
+              ...makeBinding('external', keyA, 'cred-1', 1),
+              connectorId: uuidA,
+              endpointOrigin: 'https://crm.example.test',
+              authConfigHash: 'a'.repeat(64),
+              credentialBinding: {
+                connectorId: uuidB,
+                credentialId: 'cred-1',
+                identityVersion: 1,
+                endpointOrigin: 'https://crm.example.test',
+                authConfigHash: 'a'.repeat(64),
+                authConfigVersion: 1,
+              },
+            },
+          },
+          toolBindings: { 'ext.crm.search': keyA },
+          approvedDefinitionHashes: { 'ext.crm.search': 'a'.repeat(64) },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      await expect(mismatchedCredBindingReg.resolve({ userId: 'u1', workspaceMode: 'organization' })).rejects.toThrow(/credentialBinding/i);
+
+      // 4. Missing approvedDefinitionHash on external tool
+      const missingHashReg = new PluginRegistry();
+      missingHashReg.register(
+        makePlugin({ id: 'external', kind: 'external' }, async () => ({
+          pluginId: 'external',
+          tools: [makeTool('ext.crm.search', 'external', 'read')],
+          bindings: {
+            [keyA]: { ...makeBinding('external', keyA), connectorId: uuidA },
+          },
+          toolBindings: { 'ext.crm.search': keyA },
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      await expect(missingHashReg.resolve({ userId: 'u1', workspaceMode: 'organization' })).rejects.toThrow(/definitionHash|approvedDefinitionHash/i);
     });
   });
 });

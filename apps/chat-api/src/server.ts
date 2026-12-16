@@ -94,6 +94,8 @@ import { JiraPlanBinder } from './services/jira/jira-plan-binding.js';
 import { JiraLeaseManager } from './services/jira/jira-lease-manager.js';
 import { JiraDispatchGuard } from './services/jira/jira-dispatch-guard.js';
 import { createPluginRegistry, extractPluginRoutingMetadata } from './services/plugins/register.js';
+import { createPluginAwareGatherSearch } from './services/plugins/gather-dispatch.js';
+import type { PluginRegistry } from './services/plugins/registry.js';
 import {
   createBoundMySlackAdapter,
   wrapLlmProviderForLegacyBridge,
@@ -748,7 +750,8 @@ async function bootstrap() {
   const backupMockProvider = createBackupSandboxProvider();
 
   let gatherAdapterFactory: { getAdapterForService: (serviceName: string, context?: AdapterContext) => Promise<any> | any } | null = null;
-  const gatherSearch = async ({
+  let pluginRegistry: PluginRegistry | undefined;
+  const legacyGatherSearch = async ({
     tool,
     args,
     signal,
@@ -780,6 +783,12 @@ async function bootstrap() {
     });
     return adapter.execute(tool === 'gmail.search_threads' ? GMAIL_SEARCH_PAGE_TOOL : tool, args, { signal });
   };
+  const gatherSearch = createPluginAwareGatherSearch({
+    pluginRegistry: () => pluginRegistry,
+    hasWorkspaceRepo: Boolean(workspaceRepo),
+    runtimeMode: env.RUNTIME_MODE,
+    legacyGather: legacyGatherSearch,
+  });
   // Sandbox providers return canned plans without reading working memory, so
   // resource grounding would reject every plan; live planning always enforces it.
   const reportEvidenceStore = new ReportArtifactStore();
@@ -808,7 +817,7 @@ async function bootstrap() {
     plans: planRepo,
     env: process.env,
   });
-  const pluginRegistry = createPluginRegistry({
+  pluginRegistry = createPluginRegistry({
     legacyBridgeDeps: {
       credentialRepo: credRepo,
       encryptionKey: env.ENCRYPTION_KEY,
