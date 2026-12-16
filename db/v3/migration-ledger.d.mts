@@ -13,18 +13,48 @@ export interface BaselineConstraintSpec {
   constraintDef: string;
 }
 
+export interface BaselineIndexSpec {
+  schema?: string;
+  table: string;
+  index: string;
+}
+
+export interface BaselineTriggerSpec {
+  schema?: string;
+  table: string;
+  trigger: string;
+}
+
+export interface BaselineFunctionSpec {
+  schema?: string;
+  name: string;
+  identityArgs: string;
+}
+
+export interface BaselineRequiredConstraintSpec {
+  schema?: string;
+  table: string;
+  constraint: string;
+  requiredTokens: string[];
+}
+
 export interface BaselineManifest {
   version: string;
   postgresServerVersion?: string;
   files: BaselineFileEntry[];
   landmarkTables: string[];
+  tableColumns?: Record<string, string[]>;
   landmarkColumns?: Array<{ schema?: string; table: string; column: string }>;
-  schedulesKindCheck: {
-    schema: string;
+  landmarkIndexes?: BaselineIndexSpec[] | Record<string, string[]>;
+  landmarkTriggers?: BaselineTriggerSpec[];
+  landmarkFunctions?: BaselineFunctionSpec[];
+  schedulesKindCheck?: {
+    schema?: string;
     table: string;
     constraint: string;
     requiredTokens: string[];
   };
+  requiredConstraints?: BaselineRequiredConstraintSpec[];
   validatedConstraints: BaselineConstraintSpec[];
 }
 

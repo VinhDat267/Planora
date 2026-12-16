@@ -226,6 +226,15 @@ describe('migration-ledger pure helpers & baseline manifest', () => {
       for (const table of EXPECTED_LANDMARK_TABLES) {
         expect(manifest.landmarkTables).toContain(table);
       }
+      expect(manifest.landmarkTables).toContain('service_credentials');
+      expect(manifest.landmarkTables.length).toBe(75);
+      expect(Object.keys(manifest.tableColumns ?? {})).toHaveLength(75);
+      const totalColumns = Object.values(manifest.tableColumns ?? {}).reduce((sum, cols) => sum + cols.length, 0);
+      expect(totalColumns).toBe(790);
+      expect(manifest.landmarkIndexes?.length).toBe(109);
+      expect(manifest.landmarkTriggers?.length).toBe(13);
+      expect(manifest.landmarkFunctions?.length).toBe(15);
+      expect((manifest.requiredConstraints ?? []).length).toBeGreaterThanOrEqual(15);
 
       const checkKeys = manifest.validatedConstraints.map((c) => `${c.schema}.${c.table}.${c.constraint}`);
       expect(checkKeys).toContain('public.telegram_team_scope.telegram_team_scope_id_check');
@@ -868,4 +877,398 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01: migration baseline verificati
       await rm(stageDir, { recursive: true, force: true }).catch(() => {});
     }
   }, 60_000);
+
+  it('P1-01: rejects leave-one-out middle migrations (0021_jira_oauth_token, 0002_v3_invariants, 0012_mycalendar, 0008_account_google_email, 0035_sheets_gas_r2) and missing single column/trigger/function', async () => {
+    const { stageDir, baselineFiles } = await createStagedBaselineDir();
+    try {
+      const leaveOneOutCases: Array<{ skippedFile: string; expectedTokens: string[] }> = [
+        {
+          skippedFile: '0021_jira_oauth_token.sql',
+          expectedTokens: [
+            'jira_oauth_grants.status_reason',
+            'jira_oauth_grants.refresh_attempt_id',
+            'jira_oauth_grants.refresh_started_at',
+            'jira_grant_sites.scopes',
+            'idx_jira_oauth_grants_account',
+          ],
+        },
+        {
+          skippedFile: '0002_v3_invariants.sql',
+          expectedTokens: ['ux_plans_one_pending_per_conversation'],
+        },
+        {
+          skippedFile: '0012_mycalendar_personal_connections.sql',
+          expectedTokens: ['service_credentials_mycalendar_owner_check'],
+        },
+        {
+          // 0021_calendar_digest_delivery.sql's delivery_started_at is re-added by 0033, so 0008 tests true single-column leave-one-out
+          // while the dropped-column check below directly verifies schedule_runs.delivery_started_at enforcement.
+          skippedFile: '0008_account_google_email.sql',
+          expectedTokens: ['users.google_email'],
+        },
+        {
+          skippedFile: '0035_sheets_gas_r2_remediation.sql',
+          expectedTokens: [
+            'sheets_append_leases',
+            'trg_schedule_runs_capture_dispatched_config',
+            'capture_schedule_run_dispatched_config',
+          ],
+        },
+      ];
+
+      for (const testCase of leaveOneOutCases) {
+        await withEphemeralDb('mig_loo', async ({ dbUrl, db }) => {
+          const subset = baselineFiles.filter((f) => f !== testCase.skippedFile);
+          expect(subset).toHaveLength(52);
+          await applySqlRangeDirectly(db, subset);
+
+          const res = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+          expect(res.status, `expected failure when skipping ${testCase.skippedFile}`).not.toBe(0);
+          expect(res.stderr).toContain('MIGRATION_BASELINE_INCOMPLETE');
+          for (const token of testCase.expectedTokens) {
+            expect(res.stderr).toContain(token);
+          }
+
+          const ledgerCheck = await db.query<{ tbl: string | null }>(
+            `SELECT to_regclass('public.schema_migrations')::text AS tbl`,
+          );
+          expect(ledgerCheck.rows[0]?.tbl).toBeNull();
+        });
+      }
+
+      // Also verify dropping ONLY schedule_runs.delivery_started_at (0021_calendar_digest_delivery), 0035 trigger, or 0035 function fails closed
+      await withEphemeralDb('mig_drop_col', async ({ dbUrl, db }) => {
+        await applySqlRangeDirectly(db, baselineFiles);
+        await db.query(`ALTER TABLE schedule_runs DROP COLUMN delivery_started_at`);
+
+        const res = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+        expect(res.status).not.toBe(0);
+        expect(res.stderr).toContain('MIGRATION_BASELINE_INCOMPLETE');
+        expect(res.stderr).toContain('schedule_runs.delivery_started_at');
+
+        const ledgerCheck = await db.query<{ tbl: string | null }>(
+          `SELECT to_regclass('public.schema_migrations')::text AS tbl`,
+        );
+        expect(ledgerCheck.rows[0]?.tbl).toBeNull();
+      });
+      await withEphemeralDb('mig_drop_trig', async ({ dbUrl, db }) => {
+        await applySqlRangeDirectly(db, baselineFiles);
+        await db.query(`DROP TRIGGER trg_schedule_runs_capture_dispatched_config ON schedule_runs`);
+
+        const res = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+        expect(res.status).not.toBe(0);
+        expect(res.stderr).toContain('MIGRATION_BASELINE_INCOMPLETE');
+        expect(res.stderr).toContain('trg_schedule_runs_capture_dispatched_config');
+
+        const ledgerCheck = await db.query<{ tbl: string | null }>(
+          `SELECT to_regclass('public.schema_migrations')::text AS tbl`,
+        );
+        expect(ledgerCheck.rows[0]?.tbl).toBeNull();
+      });
+
+      await withEphemeralDb('mig_drop_fn', async ({ dbUrl, db }) => {
+        await applySqlRangeDirectly(db, baselineFiles);
+        await db.query(`
+          DROP TRIGGER trg_schedule_runs_capture_dispatched_config ON schedule_runs;
+          DROP FUNCTION capture_schedule_run_dispatched_config();
+        `);
+
+        const res = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+        expect(res.status).not.toBe(0);
+        expect(res.stderr).toContain('MIGRATION_BASELINE_INCOMPLETE');
+        expect(res.stderr).toContain('capture_schedule_run_dispatched_config');
+
+        const ledgerCheck = await db.query<{ tbl: string | null }>(
+          `SELECT to_regclass('public.schema_migrations')::text AS tbl`,
+        );
+        expect(ledgerCheck.rows[0]?.tbl).toBeNull();
+      });
+    } finally {
+      await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 120_000);
+
+  it('P1-02: fails closed on missing baseline files on fresh/empty-ledger DBs and rejects out-of-order pending migrations', async () => {
+    const ledger = await loadLedgerModule();
+
+    // 1. Fresh DB with staged dir missing 0038_slack_digest_schedule_kind.sql (even with 0042 present)
+    {
+      const { stageDir } = await createStagedBaselineDir();
+      try {
+        await copyFile(
+          join(MIGRATE_DIR, '0042_plugin_external_connectors.sql'),
+          join(stageDir, '0042_plugin_external_connectors.sql'),
+        );
+        await unlink(join(stageDir, '0038_slack_digest_schedule_kind.sql'));
+
+        await withEphemeralDb('mig_fresh_miss38', async ({ dbUrl, db }) => {
+          const res = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+          expect(res.status).not.toBe(0);
+          expect(res.stderr).toContain('MIGRATION_CHECKSUM_MISMATCH');
+          expect(res.stderr).toContain('0038_slack_digest_schedule_kind.sql');
+
+          const check = await db.query<{ users_tbl: string | null; ledger_tbl: string | null }>(
+            `SELECT to_regclass('public.users')::text AS users_tbl,
+                    to_regclass('public.schema_migrations')::text AS ledger_tbl`,
+          );
+          expect(check.rows[0]).toEqual({ users_tbl: null, ledger_tbl: null });
+        });
+
+        // 2. Empty DB with pre-existing empty schema_migrations table and missing 0038
+        await withEphemeralDb('mig_empty_ledger_miss38', async ({ dbUrl, db }) => {
+          await db.query(`
+            CREATE TABLE public.schema_migrations (
+              filename TEXT PRIMARY KEY,
+              sha256 TEXT NOT NULL,
+              applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            );
+          `);
+
+          const res = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+          expect(res.status).not.toBe(0);
+          expect(res.stderr).toContain('MIGRATION_CHECKSUM_MISMATCH');
+          expect(res.stderr).toContain('0038_slack_digest_schedule_kind.sql');
+
+          const check = await db.query<{ users_tbl: string | null; ledger_count: number }>(
+            `SELECT to_regclass('public.users')::text AS users_tbl,
+                    (SELECT count(*)::int FROM public.schema_migrations) AS ledger_count`,
+          );
+          expect(check.rows[0]).toEqual({ users_tbl: null, ledger_count: 0 });
+        });
+      } finally {
+        await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+
+    // 3. Fresh DB with non-baseline file sorting <= latestBaseline fails closed with MIGRATION_OUT_OF_ORDER
+    {
+      const { stageDir } = await createStagedBaselineDir();
+      try {
+        await writeFile(
+          join(stageDir, '0041_injected_before_baseline.sql'),
+          'CREATE TABLE should_not_exist_out_of_order (id INT);\n',
+          'utf8',
+        );
+        await withEphemeralDb('mig_fresh_ooo', async ({ dbUrl, db }) => {
+          const res = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+          expect(res.status).not.toBe(0);
+          expect(res.stderr).toContain('MIGRATION_OUT_OF_ORDER');
+          expect(res.stderr).toContain('0041_injected_before_baseline.sql');
+
+          const check = await db.query<{ users_tbl: string | null; ledger_tbl: string | null }>(
+            `SELECT to_regclass('public.users')::text AS users_tbl,
+                    to_regclass('public.schema_migrations')::text AS ledger_tbl`,
+          );
+          expect(check.rows[0]).toEqual({ users_tbl: null, ledger_tbl: null });
+        });
+      } finally {
+        await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+
+    // 4. Incremental DB that already has 0042 recorded (without 0038 in ledger) when 0038 is restored on disk
+    {
+      const { stageDir, baselineFiles } = await createStagedBaselineDir();
+      try {
+        await copyFile(
+          join(MIGRATE_DIR, '0042_plugin_external_connectors.sql'),
+          join(stageDir, '0042_plugin_external_connectors.sql'),
+        );
+
+        await withEphemeralDb('mig_inc_ooo38', async ({ dbUrl, db }) => {
+          const appliedWithout38 = [
+            ...baselineFiles.filter((f) => f !== '0038_slack_digest_schedule_kind.sql'),
+            '0042_plugin_external_connectors.sql',
+          ];
+          await applySqlRangeDirectly(db, appliedWithout38);
+          await db.query(`
+            CREATE TABLE public.schema_migrations (
+              filename TEXT PRIMARY KEY,
+              sha256 TEXT NOT NULL,
+              applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            );
+          `);
+          for (const filename of appliedWithout38) {
+            const raw = await readFile(join(stageDir, filename), 'utf8');
+            const sha256 = ledger.computeMigrationSha256(raw);
+            await db.query(`INSERT INTO public.schema_migrations (filename, sha256) VALUES ($1, $2)`, [
+              filename,
+              sha256,
+            ]);
+          }
+
+          const res = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+          expect(res.status).not.toBe(0);
+          expect(res.stderr).toContain('MIGRATION_OUT_OF_ORDER');
+          expect(res.stderr).toContain('0038_slack_digest_schedule_kind.sql');
+          expect(res.stderr).toContain('0042_plugin_external_connectors.sql');
+
+          const trackedRows = (
+            await db.query<{ filename: string }>(`SELECT filename FROM public.schema_migrations ORDER BY filename`)
+          ).rows.map((r) => r.filename);
+          expect(trackedRows).toHaveLength(53);
+          expect(trackedRows).not.toContain('0038_slack_digest_schedule_kind.sql');
+
+          // 0038 must NOT have run: schedules STILL accepts kind = 'digest'
+          const userId = (
+            await db.query<{ id: string }>(
+              `INSERT INTO users (email, name) VALUES ('ooo@example.test', 'OOO') RETURNING id`,
+            )
+          ).rows[0]!.id;
+          const convId = (
+            await db.query<{ id: string }>(
+              `INSERT INTO conversations (user_id) VALUES ($1) RETURNING id`,
+              [userId],
+            )
+          ).rows[0]!.id;
+          await db.query(
+            `INSERT INTO schedules (
+               user_id, conv_id, name, request, recurrence, services, status, kind,
+               digest_config, digest_config_hash, digest_approved_at
+             )
+             VALUES ($1, $2, 'Keep Digest', 'r', '{"type":"daily","time":"08:00"}'::jsonb,
+                     '{external}', 'paused', 'digest', '{}'::jsonb, $3, now())`,
+            [userId, convId, 'a'.repeat(64)],
+          );
+        });
+      } finally {
+        await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  }, 60_000);
+
+  it('P2-01: pins search_path strictly to resolved schema even when connection search_path includes multiple schemas (dualpath, public)', async () => {
+    const ledger = await loadLedgerModule();
+    const liveFiles = await getAllLiveSqlFiles();
+    const { stageDir, baselineFiles } = await createStagedBaselineDir();
+
+    try {
+      await withEphemeralDb('mig_dualpath', async ({ dbUrl, db }) => {
+        // Pre-populate public schema with 0001..0042 (public.service_credentials exists)
+        const pubInit = runMigrateSync(LIVE_MIGRATE_SCRIPT, dbUrl);
+        expect(pubInit.status, pubInit.stderr).toBe(0);
+
+        // Case A: Legacy bootstrap with dualpath missing dualpath.service_credentials under search_path=dualpath,public
+        await db.query(`CREATE SCHEMA dualpath`);
+        const caseAClient = await db.connect();
+        try {
+          await caseAClient.query('BEGIN');
+          await caseAClient.query(`SET LOCAL search_path TO dualpath`);
+          for (const file of baselineFiles) {
+            const raw = await readFile(join(MIGRATE_DIR, file), 'utf8');
+            await caseAClient.query(raw.replace(/^\s*(?:BEGIN|COMMIT)\s*;\s*$/gim, ''));
+          }
+          await caseAClient.query(`DROP TABLE dualpath.service_credentials`);
+          await caseAClient.query('COMMIT');
+        } catch (error) {
+          await caseAClient.query('ROLLBACK').catch(() => {});
+          throw error;
+        } finally {
+          caseAClient.release();
+        }
+
+        const dualUrl = new URL(dbUrl);
+        dualUrl.searchParams.set('options', '-c search_path=dualpath,public');
+        const caseARes = runMigrateSync(LIVE_MIGRATE_SCRIPT, dualUrl.href);
+        expect(caseARes.status).not.toBe(0);
+        expect(caseARes.stderr).toContain('MIGRATION_BASELINE_INCOMPLETE');
+        expect(caseARes.stderr).toContain('dualpath.service_credentials');
+
+        const caseACheck = (
+          await db.query<{ ledger_tbl: string | null; lease_tbl: string | null }>(
+            `SELECT to_regclass('dualpath.schema_migrations')::text AS ledger_tbl,
+                    to_regclass('dualpath.credential_refresh_leases')::text AS lease_tbl`,
+          )
+        ).rows[0]!;
+        expect(caseACheck).toEqual({ ledger_tbl: null, lease_tbl: null });
+
+        // Case B: Incremental DDL execution under search_path=dualpath_inc,public with missing dualpath_inc.service_credentials
+        await db.query(`CREATE SCHEMA dualpath_inc`);
+        const incInitUrl = new URL(dbUrl);
+        incInitUrl.searchParams.set('options', '-c search_path=dualpath_inc');
+        const incInit = runMigrateSync(join(stageDir, 'migrate.mjs'), incInitUrl.href);
+        expect(incInit.status, incInit.stderr).toBe(0);
+        await db.query(`DROP TABLE dualpath_inc.service_credentials`);
+
+        const dualIncUrl = new URL(dbUrl);
+        dualIncUrl.searchParams.set('options', '-c search_path=dualpath_inc,public');
+        const caseBRes = runMigrateSync(LIVE_MIGRATE_SCRIPT, dualIncUrl.href);
+        expect(caseBRes.status).not.toBe(0);
+
+        const caseBCheck = (
+          await db.query<{ ledger_count: number; lease_tbl: string | null; cross_fk_count: number }>(
+            `SELECT (SELECT count(*)::int FROM dualpath_inc.schema_migrations) AS ledger_count,
+                    to_regclass('dualpath_inc.credential_refresh_leases')::text AS lease_tbl,
+                    (SELECT count(*)::int
+                     FROM pg_constraint c
+                     JOIN pg_class src ON src.oid = c.conrelid
+                     JOIN pg_namespace nsrc ON nsrc.oid = src.relnamespace
+                     JOIN pg_class tgt ON tgt.oid = c.confrelid
+                     JOIN pg_namespace ntgt ON ntgt.oid = tgt.relnamespace
+                     WHERE c.contype = 'f' AND nsrc.nspname = 'dualpath_inc' AND ntgt.nspname <> 'dualpath_inc') AS cross_fk_count`,
+          )
+        ).rows[0]!;
+        expect(caseBCheck).toEqual({ ledger_count: 53, lease_tbl: null, cross_fk_count: 0 });
+
+        // Case C: Valid fresh dualpath with search_path=dualpath_valid,public + direct applyPending restores prevSearchPath
+        await db.query(`CREATE SCHEMA dualpath_valid`);
+        const dualValidUrl = new URL(dbUrl);
+        dualValidUrl.searchParams.set('options', '-c search_path=dualpath_valid,public');
+        const caseCRes = runMigrateSync(LIVE_MIGRATE_SCRIPT, dualValidUrl.href);
+        expect(caseCRes.status, caseCRes.stderr).toBe(0);
+        expect(caseCRes.stdout.trim().split(/\r?\n/)).toEqual(liveFiles.map((f) => `Applied ${f}`));
+
+        const fkStats = (
+          await db.query<{ total_fks: number; cross_fks: number }>(
+            `SELECT count(*)::int AS total_fks,
+                    count(*) FILTER (WHERE ntgt.nspname <> 'dualpath_valid')::int AS cross_fks
+             FROM pg_constraint c
+             JOIN pg_class src ON src.oid = c.conrelid
+             JOIN pg_namespace nsrc ON nsrc.oid = src.relnamespace
+             JOIN pg_class tgt ON tgt.oid = c.confrelid
+             JOIN pg_namespace ntgt ON ntgt.oid = tgt.relnamespace
+             WHERE c.contype = 'f' AND nsrc.nspname = 'dualpath_valid'`,
+          )
+        ).rows[0]!;
+        expect(fkStats.total_fks).toBeGreaterThan(0);
+        expect(fkStats.cross_fks).toBe(0);
+
+        // Direct applyPending without options.schema on connection with search_path=dualpath_direct,public restores search_path
+        await db.query(`CREATE SCHEMA dualpath_direct`);
+        const dualDirectUrl = new URL(dbUrl);
+        dualDirectUrl.searchParams.set('options', '-c search_path=dualpath_direct,public');
+        const directPool = new pg.Pool({ connectionString: dualDirectUrl.href, max: 1 });
+        directPool.on('error', () => {});
+        try {
+          const directClient = await directPool.connect();
+          try {
+            const beforeSp = (
+              await directClient.query<{ sp: string }>(`SELECT current_setting('search_path') AS sp`)
+            ).rows[0]!.sp;
+            expect(beforeSp).toContain('dualpath_direct');
+            expect(beforeSp).toContain('public');
+
+            await directClient.query('BEGIN');
+            const applyRes = await ledger.applyPending(directClient, MIGRATE_DIR);
+            expect(applyRes).toEqual({ mode: 'fresh', applied: liveFiles, bootstrapped: false });
+            await directClient.query('COMMIT');
+
+            const afterSp = (
+              await directClient.query<{ sp: string }>(`SELECT current_setting('search_path') AS sp`)
+            ).rows[0]!.sp;
+            expect(afterSp).toBe(beforeSp);
+          } catch (error) {
+            await directClient.query('ROLLBACK').catch(() => {});
+            throw error;
+          } finally {
+            directClient.release();
+          }
+        } finally {
+          await directPool.end();
+        }
+      });
+    } finally {
+      await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 120_000);
 });

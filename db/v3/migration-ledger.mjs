@@ -121,14 +121,7 @@ export async function loadBaselineManifest(directory) {
   return JSON.parse(bundledRaw);
 }
 
-/**
- * Verifies an untracked non-empty schema against the full 0041 landmark and constraint fingerprint.
- */
-export async function verifyBaseline(client, baselineManifest, options = {}) {
-  const manifest = baselineManifest ?? (await loadBaselineManifest());
-  const targetSchema = await resolveTargetSchema(client, options?.schema);
-  const mismatches = [];
-
+async function verifyLandmarkTablesAndColumns(client, manifest, targetSchema, mismatches) {
   const landmarkTables = Array.isArray(manifest.landmarkTables) ? manifest.landmarkTables : [];
   if (landmarkTables.length > 0) {
     const tablesRes = await client.query(
@@ -148,12 +141,29 @@ export async function verifyBaseline(client, baselineManifest, options = {}) {
     }
   }
 
+  const expectedColumns = new Map();
+  if (manifest.tableColumns && typeof manifest.tableColumns === 'object' && !Array.isArray(manifest.tableColumns)) {
+    for (const [table, columns] of Object.entries(manifest.tableColumns)) {
+      if (!Array.isArray(columns)) continue;
+      for (const column of columns) {
+        const key = `${targetSchema}.${table}.${column}`;
+        if (!expectedColumns.has(key)) {
+          expectedColumns.set(key, { effectiveSchema: targetSchema, table, column });
+        }
+      }
+    }
+  }
   const landmarkColumns = Array.isArray(manifest.landmarkColumns) ? manifest.landmarkColumns : [];
-  if (landmarkColumns.length > 0) {
-    const resolvedColumns = landmarkColumns.map((entry) => ({
-      ...entry,
-      effectiveSchema: resolveSpecSchema(entry.schema, targetSchema),
-    }));
+  for (const entry of landmarkColumns) {
+    const effectiveSchema = resolveSpecSchema(entry.schema, targetSchema);
+    const key = `${effectiveSchema}.${entry.table}.${entry.column}`;
+    if (!expectedColumns.has(key)) {
+      expectedColumns.set(key, { effectiveSchema, table: entry.table, column: entry.column });
+    }
+  }
+
+  if (expectedColumns.size > 0) {
+    const resolvedColumns = [...expectedColumns.values()];
     const columnSchemas = [...new Set(resolvedColumns.map((entry) => entry.effectiveSchema))];
     const columnTables = [...new Set(resolvedColumns.map((entry) => entry.table))];
     const colsRes = await client.query(
@@ -173,17 +183,165 @@ export async function verifyBaseline(client, baselineManifest, options = {}) {
     const presentColumns = new Set(
       colsRes.rows.map((row) => `${row.schema_name}.${row.table_name}.${row.column_name}`),
     );
-    for (const entry of resolvedColumns) {
-      if (!presentColumns.has(`${entry.effectiveSchema}.${entry.table}.${entry.column}`)) {
-        mismatches.push(`missing column ${entry.effectiveSchema}.${entry.table}.${entry.column}`);
+    for (const [key] of expectedColumns) {
+      if (!presentColumns.has(key)) {
+        mismatches.push(`missing column ${key}`);
       }
     }
   }
+}
 
-  const schedulesKindCheck = manifest.schedulesKindCheck;
-  const schedEffectiveSchema = schedulesKindCheck
-    ? resolveSpecSchema(schedulesKindCheck.schema, targetSchema)
+function normalizeLandmarkIndexes(rawIndexes) {
+  if (Array.isArray(rawIndexes)) {
+    return rawIndexes;
+  }
+  if (rawIndexes && typeof rawIndexes === 'object') {
+    const entries = [];
+    for (const [table, indexes] of Object.entries(rawIndexes)) {
+      if (!Array.isArray(indexes)) continue;
+      for (const index of indexes) {
+        entries.push({ table, index });
+      }
+    }
+    return entries;
+  }
+  return [];
+}
+
+async function verifyLandmarkIndexes(client, manifest, targetSchema, mismatches) {
+  const entries = normalizeLandmarkIndexes(manifest.landmarkIndexes);
+  if (entries.length === 0) return;
+
+  const resolved = entries.map((entry) => ({
+    ...entry,
+    effectiveSchema: resolveSpecSchema(entry.schema, targetSchema),
+  }));
+  const schemas = [...new Set(resolved.map((entry) => entry.effectiveSchema))];
+  const tables = [...new Set(resolved.map((entry) => entry.table))];
+  const idxRes = await client.query(
+    `SELECT n.nspname::text AS schema_name,
+            tc.relname::text AS table_name,
+            ic.relname::text AS index_name
+     FROM pg_index i
+     JOIN pg_class ic ON ic.oid = i.indexrelid
+     JOIN pg_class tc ON tc.oid = i.indrelid
+     JOIN pg_namespace n ON n.oid = tc.relnamespace
+     WHERE n.nspname = ANY($1::text[])
+       AND ic.relnamespace = n.oid
+       AND NOT i.indisprimary
+       AND i.indisvalid
+       AND ic.relname::text !~ '_pkey$'
+       AND tc.relname::text = ANY($2::text[])`,
+    [schemas, tables],
+  );
+  const presentIndexes = new Set(
+    idxRes.rows.map((row) => `${row.schema_name}.${row.table_name}.${row.index_name}`),
+  );
+  for (const entry of resolved) {
+    const key = `${entry.effectiveSchema}.${entry.table}.${entry.index}`;
+    if (!presentIndexes.has(key)) {
+      mismatches.push(`missing index ${key}`);
+    }
+  }
+}
+
+async function verifyLandmarkTriggers(client, manifest, targetSchema, mismatches) {
+  const entries = Array.isArray(manifest.landmarkTriggers) ? manifest.landmarkTriggers : [];
+  if (entries.length === 0) return;
+
+  const resolved = entries.map((entry) => ({
+    ...entry,
+    effectiveSchema: resolveSpecSchema(entry.schema, targetSchema),
+  }));
+  const schemas = [...new Set(resolved.map((entry) => entry.effectiveSchema))];
+  const tables = [...new Set(resolved.map((entry) => entry.table))];
+  const trigRes = await client.query(
+    `SELECT n.nspname::text AS schema_name,
+            c.relname::text AS table_name,
+            t.tgname::text AS trigger_name
+     FROM pg_trigger t
+     JOIN pg_class c ON c.oid = t.tgrelid
+     JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = ANY($1::text[])
+       AND NOT t.tgisinternal
+       AND c.relkind IN ('r', 'p')
+       AND c.relname::text = ANY($2::text[])`,
+    [schemas, tables],
+  );
+  const presentTriggers = new Set(
+    trigRes.rows.map((row) => `${row.schema_name}.${row.table_name}.${row.trigger_name}`),
+  );
+  for (const entry of resolved) {
+    const key = `${entry.effectiveSchema}.${entry.table}.${entry.trigger}`;
+    if (!presentTriggers.has(key)) {
+      mismatches.push(`missing trigger ${key}`);
+    }
+  }
+}
+
+async function verifyLandmarkFunctions(client, manifest, targetSchema, mismatches) {
+  const entries = Array.isArray(manifest.landmarkFunctions) ? manifest.landmarkFunctions : [];
+  if (entries.length === 0) return;
+
+  const resolved = entries.map((entry) => ({
+    ...entry,
+    effectiveSchema: resolveSpecSchema(entry.schema, targetSchema),
+  }));
+  const schemas = [...new Set(resolved.map((entry) => entry.effectiveSchema))];
+  const names = [...new Set(resolved.map((entry) => entry.name))];
+  const fnRes = await client.query(
+    `SELECT n.nspname::text AS schema_name,
+            p.proname::text AS function_name,
+            pg_get_function_identity_arguments(p.oid) AS identity_args
+     FROM pg_proc p
+     JOIN pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = ANY($1::text[])
+       AND p.proname::text = ANY($2::text[])`,
+    [schemas, names],
+  );
+  const presentFunctions = new Set(
+    fnRes.rows.map((row) => `${row.schema_name}.${row.function_name}(${row.identity_args})`),
+  );
+  for (const entry of resolved) {
+    const key = `${entry.effectiveSchema}.${entry.name}(${entry.identityArgs ?? ''})`;
+    if (!presentFunctions.has(key)) {
+      mismatches.push(`missing function ${key}`);
+    }
+  }
+}
+
+function checkConstraintTokens(spec, constraintsByKey, mismatches) {
+  const key = `${spec.effectiveSchema}.${spec.table}.${spec.constraint}`;
+  const found = constraintsByKey.get(key);
+  if (!found) {
+    mismatches.push(`missing constraint ${key}`);
+    return;
+  }
+  if (!found.convalidated) {
+    mismatches.push(`unvalidated constraint ${key}`);
+    return;
+  }
+  const normDef = normalizeConstraintDef(found.constraint_def);
+  for (const token of spec.requiredTokens ?? []) {
+    if (!normDef.includes(token)) {
+      mismatches.push(`constraint ${key} missing required token ${token}`);
+    }
+  }
+}
+
+async function verifyBaselineConstraints(client, manifest, targetSchema, mismatches) {
+  const schedulesKindCheck = manifest.schedulesKindCheck
+    ? {
+        ...manifest.schedulesKindCheck,
+        effectiveSchema: resolveSpecSchema(manifest.schedulesKindCheck.schema, targetSchema),
+      }
     : null;
+  const requiredConstraints = (
+    Array.isArray(manifest.requiredConstraints) ? manifest.requiredConstraints : []
+  ).map((spec) => ({
+    ...spec,
+    effectiveSchema: resolveSpecSchema(spec.schema, targetSchema),
+  }));
   const validatedConstraints = (
     Array.isArray(manifest.validatedConstraints) ? manifest.validatedConstraints : []
   ).map((spec) => ({
@@ -193,13 +351,15 @@ export async function verifyBaseline(client, baselineManifest, options = {}) {
 
   const constraintSchemas = [
     ...new Set([
-      ...(schedEffectiveSchema ? [schedEffectiveSchema] : []),
+      ...(schedulesKindCheck ? [schedulesKindCheck.effectiveSchema] : []),
+      ...requiredConstraints.map((spec) => spec.effectiveSchema),
       ...validatedConstraints.map((spec) => spec.effectiveSchema),
     ]),
   ];
   const constraintTables = [
     ...new Set([
       ...(schedulesKindCheck ? [schedulesKindCheck.table] : []),
+      ...requiredConstraints.map((spec) => spec.table),
       ...validatedConstraints.map((spec) => spec.table),
     ]),
   ];
@@ -225,24 +385,12 @@ export async function verifyBaseline(client, baselineManifest, options = {}) {
     }
   }
 
-  if (schedulesKindCheck && schedEffectiveSchema) {
-    const key = `${schedEffectiveSchema}.${schedulesKindCheck.table}.${schedulesKindCheck.constraint}`;
-    const found = constraintsByKey.get(key);
-    if (!found) {
-      mismatches.push(`missing constraint ${key}`);
-    } else {
-      if (!found.convalidated) {
-        mismatches.push(`unvalidated constraint ${key}`);
-      }
-      const normDef = normalizeConstraintDef(found.constraint_def);
-      for (const token of schedulesKindCheck.requiredTokens ?? []) {
-        if (!normDef.includes(token)) {
-          mismatches.push(`constraint ${key} missing required token ${token}`);
-        }
-      }
-    }
+  if (schedulesKindCheck) {
+    checkConstraintTokens(schedulesKindCheck, constraintsByKey, mismatches);
   }
-
+  for (const spec of requiredConstraints) {
+    checkConstraintTokens(spec, constraintsByKey, mismatches);
+  }
   for (const spec of validatedConstraints) {
     const key = `${spec.effectiveSchema}.${spec.table}.${spec.constraint}`;
     const found = constraintsByKey.get(key);
@@ -260,6 +408,21 @@ export async function verifyBaseline(client, baselineManifest, options = {}) {
       mismatches.push(`constraint definition mismatch on ${key}: got ${actualDef}`);
     }
   }
+}
+
+/**
+ * Verifies an untracked non-empty schema against the full 0041 landmark and constraint fingerprint.
+ */
+export async function verifyBaseline(client, baselineManifest, options = {}) {
+  const manifest = baselineManifest ?? (await loadBaselineManifest());
+  const targetSchema = await resolveTargetSchema(client, options?.schema);
+  const mismatches = [];
+
+  await verifyLandmarkTablesAndColumns(client, manifest, targetSchema, mismatches);
+  await verifyLandmarkIndexes(client, manifest, targetSchema, mismatches);
+  await verifyLandmarkTriggers(client, manifest, targetSchema, mismatches);
+  await verifyLandmarkFunctions(client, manifest, targetSchema, mismatches);
+  await verifyBaselineConstraints(client, manifest, targetSchema, mismatches);
 
   if (mismatches.length > 0) {
     throw createCodedError(
@@ -299,6 +462,39 @@ async function executeAndTrackFile(client, directory, filename, qualifiedLedger,
   onApplied?.(filename);
 }
 
+async function verifyBaselineFilesOnDisk(directory, filesSet, baselineEntries) {
+  for (const entry of baselineEntries) {
+    if (!filesSet.has(entry.filename)) {
+      throw createCodedError(
+        'MIGRATION_CHECKSUM_MISMATCH',
+        `baseline migration "${entry.filename}" is missing from disk`,
+        { filename: entry.filename },
+      );
+    }
+    const { sha256 } = await readDiskSql(directory, entry.filename, 'baseline');
+    if (sha256 !== entry.sha256) {
+      throw createCodedError(
+        'MIGRATION_CHECKSUM_MISMATCH',
+        `baseline checksum mismatch for "${entry.filename}" (expected ${entry.sha256}, got ${sha256})`,
+        { filename: entry.filename, expectedSha256: entry.sha256, actualSha256: sha256 },
+      );
+    }
+  }
+}
+
+function rejectNonBaselineAtOrBeforeBaseline(files, baselineSet, latestBaseline) {
+  if (latestBaseline === null) return;
+  for (const file of files) {
+    if (!baselineSet.has(file) && file <= latestBaseline) {
+      throw createCodedError(
+        'MIGRATION_OUT_OF_ORDER',
+        `untracked non-baseline migration "${file}" sorts at or before baseline "${latestBaseline}"`,
+        { filename: file, latestBaseline },
+      );
+    }
+  }
+}
+
 /**
  * Inspects schema_migrations / target schema relations and applies only unapplied migrations inside the caller's transaction.
  */
@@ -308,16 +504,20 @@ export async function applyPending(client, directory, options = {}) {
     .sort();
   const filesSet = new Set(files);
 
+  const manifest = options?.baselineManifest ?? (await loadBaselineManifest(directory));
+  const baselineEntries = Array.isArray(manifest?.files) ? manifest.files : [];
+  const baselineFilenames = baselineEntries.map((entry) => entry.filename).sort();
+  const baselineSet = new Set(baselineFilenames);
+  const latestBaseline =
+    baselineFilenames.length > 0 ? baselineFilenames[baselineFilenames.length - 1] : null;
+
   const targetSchema = await resolveTargetSchema(client, options?.schema);
   const quotedSchema = quoteIdent(targetSchema);
   const qualifiedLedger = `${quotedSchema}.schema_migrations`;
 
-  let prevSearchPath = null;
-  if (options?.schema !== undefined) {
-    const spRes = await client.query(`SELECT current_setting('search_path') AS search_path`);
-    prevSearchPath = spRes.rows[0]?.search_path ?? null;
-    await client.query("SELECT set_config('search_path', $1, false)", [quotedSchema]);
-  }
+  const spRes = await client.query(`SELECT current_setting('search_path') AS search_path`);
+  const prevSearchPath = spRes.rows[0]?.search_path ?? null;
+  await client.query("SELECT set_config('search_path', $1, false)", [quotedSchema]);
 
   try {
     const stateRes = await client.query(
@@ -345,39 +545,63 @@ export async function applyPending(client, directory, options = {}) {
     const { has_ledger: hasLedger, existing_relation_count: existingRelationCount } = stateRes.rows[0];
     const applied = [];
 
-    if (hasLedger) {
-      const trackedRes = await client.query(
-        `SELECT filename, sha256 FROM ${qualifiedLedger} ORDER BY filename`,
-      );
-      if (trackedRes.rows.length > 0 || existingRelationCount === 0) {
-        const trackedSet = new Set();
-        for (const row of trackedRes.rows) {
-          trackedSet.add(row.filename);
-          if (!filesSet.has(row.filename)) {
-            throw createCodedError(
-              'MIGRATION_CHECKSUM_MISMATCH',
-              `tracked migration "${row.filename}" is missing from disk`,
-              { filename: row.filename },
-            );
-          }
-          const { sha256 } = await readDiskSql(directory, row.filename, 'tracked');
-          if (sha256 !== row.sha256) {
-            throw createCodedError(
-              'MIGRATION_CHECKSUM_MISMATCH',
-              `checksum mismatch for "${row.filename}" (expected ${row.sha256}, got ${sha256})`,
-              { filename: row.filename, expectedSha256: row.sha256, actualSha256: sha256 },
-            );
-          }
-        }
+    const trackedRes = hasLedger
+      ? await client.query(`SELECT filename, sha256 FROM ${qualifiedLedger}`)
+      : { rows: [] };
 
-        for (const file of files) {
-          if (trackedSet.has(file)) continue;
-          await executeAndTrackFile(client, directory, file, qualifiedLedger, applied, options?.onApplied);
+    if (hasLedger && trackedRes.rows.length > 0) {
+      const trackedSet = new Set();
+      for (const row of trackedRes.rows) {
+        trackedSet.add(row.filename);
+        if (!filesSet.has(row.filename)) {
+          throw createCodedError(
+            'MIGRATION_CHECKSUM_MISMATCH',
+            `tracked migration "${row.filename}" is missing from disk`,
+            { filename: row.filename },
+          );
         }
-        return { mode: 'incremental', applied, bootstrapped: false };
+        const { sha256 } = await readDiskSql(directory, row.filename, 'tracked');
+        if (sha256 !== row.sha256) {
+          throw createCodedError(
+            'MIGRATION_CHECKSUM_MISMATCH',
+            `checksum mismatch for "${row.filename}" (expected ${row.sha256}, got ${sha256})`,
+            { filename: row.filename, expectedSha256: row.sha256, actualSha256: sha256 },
+          );
+        }
       }
-    } else if (existingRelationCount === 0) {
-      await client.query(buildCreateLedgerSql(qualifiedLedger));
+
+      const sortedTracked = [...trackedSet].sort();
+      const latestTracked = sortedTracked[sortedTracked.length - 1];
+      const pendingFiles = files.filter((file) => !trackedSet.has(file));
+      for (const file of pendingFiles) {
+        if (file < latestTracked) {
+          throw createCodedError(
+            'MIGRATION_OUT_OF_ORDER',
+            `untracked migration "${file}" sorts before latest applied migration "${latestTracked}"`,
+            { filename: file, latestTracked },
+          );
+        }
+        if (latestBaseline !== null && !baselineSet.has(file) && file <= latestBaseline) {
+          throw createCodedError(
+            'MIGRATION_OUT_OF_ORDER',
+            `untracked migration "${file}" sorts before latest applied migration "${latestTracked}"`,
+            { filename: file, latestTracked, latestBaseline },
+          );
+        }
+      }
+
+      for (const file of pendingFiles) {
+        await executeAndTrackFile(client, directory, file, qualifiedLedger, applied, options?.onApplied);
+      }
+      return { mode: 'incremental', applied, bootstrapped: false };
+    }
+
+    if (existingRelationCount === 0) {
+      await verifyBaselineFilesOnDisk(directory, filesSet, baselineEntries);
+      rejectNonBaselineAtOrBeforeBaseline(files, baselineSet, latestBaseline);
+      if (!hasLedger) {
+        await client.query(buildCreateLedgerSql(qualifiedLedger));
+      }
       for (const file of files) {
         await executeAndTrackFile(client, directory, file, qualifiedLedger, applied, options?.onApplied);
       }
@@ -386,27 +610,9 @@ export async function applyPending(client, directory, options = {}) {
 
     // Legacy non-empty DB without schema_migrations (or with an empty pre-created schema_migrations):
     // fail closed unless full 0041 baseline matches.
-    const manifest = options?.baselineManifest ?? (await loadBaselineManifest(directory));
     await verifyBaseline(client, manifest, { schema: targetSchema });
-
-    const baselineEntries = Array.isArray(manifest.files) ? manifest.files : [];
-    for (const entry of baselineEntries) {
-      if (!filesSet.has(entry.filename)) {
-        throw createCodedError(
-          'MIGRATION_CHECKSUM_MISMATCH',
-          `baseline migration "${entry.filename}" is missing from disk`,
-          { filename: entry.filename },
-        );
-      }
-      const { sha256 } = await readDiskSql(directory, entry.filename, 'baseline');
-      if (sha256 !== entry.sha256) {
-        throw createCodedError(
-          'MIGRATION_CHECKSUM_MISMATCH',
-          `baseline checksum mismatch for "${entry.filename}" (expected ${entry.sha256}, got ${sha256})`,
-          { filename: entry.filename, expectedSha256: entry.sha256, actualSha256: sha256 },
-        );
-      }
-    }
+    await verifyBaselineFilesOnDisk(directory, filesSet, baselineEntries);
+    rejectNonBaselineAtOrBeforeBaseline(files, baselineSet, latestBaseline);
 
     if (!hasLedger) {
       await client.query(buildCreateLedgerSql(qualifiedLedger));
@@ -420,7 +626,6 @@ export async function applyPending(client, directory, options = {}) {
       );
     }
 
-    const baselineSet = new Set(baselineEntries.map((entry) => entry.filename));
     for (const file of files) {
       if (baselineSet.has(file)) continue;
       await executeAndTrackFile(client, directory, file, qualifiedLedger, applied, options?.onApplied);
