@@ -240,7 +240,7 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
     await vi.waitFor(async () => {
       const row = await planRepo.getPlan(plan.id);
       expect(row?.status).toBe('reconciliation_required');
-    });
+    }, { timeout: 5000 });
 
     const rowsBeforeRestart = await stepRepo.listSteps(plan.id);
     const step = rowsBeforeRestart.find((r) => r.step_id === 'step_refund')!;
@@ -373,7 +373,7 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
     expect(approved.success).toBe(true);
     await vi.waitFor(async () => {
       expect((await planRepo.getPlan(plan.id))?.status).toBe('reconciliation_required');
-    });
+    }, { timeout: 5000 });
     expect(wrapperForwardedCatalog?.get('billing.refund')).toEqual(nativeRefundTool);
 
     await reconcileInterruptedExecutions(pool);

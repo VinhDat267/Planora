@@ -336,4 +336,93 @@ describe('execution ownership', () => {
     expect(service.getExecutionStatus('p')?.status).toBe('failed');
     expect(updatePlanStatus).toHaveBeenLastCalledWith('p', 'failed');
   });
+
+  it('maps direct ExecutionController stop-only errors on retry, skip, and continue to HTTP 409 (not 400)', async () => {
+    const controller = new ExecutionController({
+      runner: { executeStep: async () => ({ status: 'success', output: {} }) },
+      steps: [
+        { id: 's1', tool: 'ext.jobs.start', description: 'Async job', args: {}, dependsOn: [] },
+        { id: 's2', tool: 'slack.send_message', description: 'Slack', args: { channel: 'C1', text: 'Done' }, dependsOn: ['s1'] },
+      ],
+      initialStates: {
+        s1: {
+          stepId: 's1',
+          status: 'unknown',
+          error: {
+            category: 'UNKNOWN',
+            message: 'Accepted async',
+            details: { code: 'ACCEPTED_ASYNC', deliveryState: 'accepted_async', requestSent: true, statusCode: 202 },
+          },
+        },
+        s2: { stepId: 's2', status: 'pending' },
+      },
+    });
+
+    // Direct controller calls carry { status: 409, code: 'ACCEPTED_ASYNC' } and stop-only message
+    await expect(controller.retryStep('s1')).rejects.toMatchObject({ status: 409, code: 'ACCEPTED_ASYNC' });
+    await expect(controller.skipStepAndContinue('s1')).rejects.toMatchObject({ status: 409, code: 'ACCEPTED_ASYNC' });
+
+    // Simulate propagation via route where error has ONLY the ExecutionController message (no status/code fields)
+    const bareService = {
+      retryStep: vi.fn(async (_planId: string, stepId: string) => {
+        try {
+          return await controller.retryStep(stepId);
+        } catch (err: any) {
+          throw new Error(err.message);
+        }
+      }),
+      skipStep: vi.fn(async (_planId: string, stepId: string) => {
+        try {
+          return await controller.skipStepAndContinue(stepId);
+        } catch (err: any) {
+          throw new Error(err.message);
+        }
+      }),
+      continueExecution: vi.fn(async () => {
+        throw new Error(
+          "Cannot skip step 's1' because external or HTTP 202 Accepted unknown step can only be stopped",
+        );
+      }),
+    } as any;
+
+    const app = createApp({
+      jwtSecret: secret,
+      executionService: bareService,
+      planRepo: { getPlan: async () => ({ id: 'p1', conv_id: 'c1' }) } as any,
+      convRepo: { getConversation: async () => ({ id: 'c1', user_id: 'user-a' }) } as any,
+    });
+    const retryRes = await request(app)
+      .post('/api/executions/p1/steps/s1/retry')
+      .set('Authorization', `Bearer ${token}`);
+    expect(retryRes.status).toBe(409);
+
+    const skipRes = await request(app)
+      .post('/api/executions/p1/steps/s1/skip')
+      .set('Authorization', `Bearer ${token}`);
+    expect(skipRes.status).toBe(409);
+
+    const continueRes = await request(app)
+      .post('/api/executions/p1/continue')
+      .set('Authorization', `Bearer ${token}`);
+    expect(continueRes.status).toBe(409);
+
+    // Also verify external unknown phrasing (without ACCEPTED_ASYNC / 202 keywords) maps to 409
+    const extUnknownCtrl = new ExecutionController({
+      runner: { executeStep: async () => ({ status: 'success', output: {} }) },
+      steps: [
+        { id: 'e1', tool: 'ext.billing.refund', description: 'External', args: {}, dependsOn: [] },
+      ],
+      initialStates: {
+        e1: { stepId: 'e1', status: 'unknown', error: { category: 'UNKNOWN', message: 'crash restart' } },
+      },
+    });
+    bareService.retryStep.mockImplementationOnce(async () => extUnknownCtrl.retryStep('e1'));
+    bareService.skipStep.mockImplementationOnce(async () => extUnknownCtrl.skipStepAndContinue('e1'));
+    expect(
+      (await request(app).post('/api/executions/p1/steps/e1/retry').set('Authorization', `Bearer ${token}`)).status,
+    ).toBe(409);
+    expect(
+      (await request(app).post('/api/executions/p1/steps/e1/skip').set('Authorization', `Bearer ${token}`)).status,
+    ).toBe(409);
+  });
 });

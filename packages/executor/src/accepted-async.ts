@@ -62,6 +62,18 @@ export function isStopOnlyUnknownStep(step: {
   );
 }
 
+function mergeReceiptSource(input: unknown): Record<string, unknown> | null {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+    return null;
+  }
+  const obj = input as Record<string, unknown>;
+  const details =
+    obj.details !== null && typeof obj.details === 'object' && !Array.isArray(obj.details)
+      ? (obj.details as Record<string, unknown>)
+      : null;
+  return details ? { ...obj, ...details } : obj;
+}
+
 export function buildAcceptedAsyncReceiptDetails(
   output: unknown,
 ): AcceptedAsyncReceiptDetails & Record<string, unknown> {
@@ -71,35 +83,38 @@ export function buildAcceptedAsyncReceiptDetails(
     requestSent: true,
     statusCode: 202,
   };
-  if (!isPlainObject(output)) {
+  const src = mergeReceiptSource(output);
+  if (!src) {
     return details;
   }
-  if (typeof output.location === 'string' && output.location.trim().length > 0) {
-    details.location = truncateUtf8Text(output.location.trim(), MAX_LOCATION_BYTES).text;
+  if (typeof src.location === 'string' && src.location.trim().length > 0) {
+    details.location = truncateUtf8Text(src.location.trim(), MAX_LOCATION_BYTES).text;
   }
-  if (typeof output.retryAfter === 'string' && output.retryAfter.trim().length > 0) {
-    details.retryAfter = truncateUtf8Text(output.retryAfter.trim(), MAX_RETRY_AFTER_BYTES).text;
+  if (typeof src.retryAfter === 'string' && src.retryAfter.trim().length > 0) {
+    details.retryAfter = truncateUtf8Text(src.retryAfter.trim(), MAX_RETRY_AFTER_BYTES).text;
   }
-  if (typeof output.retryAfterSec === 'number' && Number.isFinite(output.retryAfterSec)) {
-    details.retryAfterSec = output.retryAfterSec;
+  if (typeof src.retryAfterSec === 'number' && Number.isFinite(src.retryAfterSec)) {
+    details.retryAfterSec = src.retryAfterSec;
   }
-  if (typeof output.jobId === 'string' && output.jobId.trim().length > 0) {
-    details.jobId = truncateUtf8Text(output.jobId.trim(), MAX_ID_BYTES).text;
+  if (typeof src.jobId === 'string' && src.jobId.trim().length > 0) {
+    details.jobId = truncateUtf8Text(src.jobId.trim(), MAX_ID_BYTES).text;
   }
-  if (typeof output.requestId === 'string' && output.requestId.trim().length > 0) {
-    details.requestId = truncateUtf8Text(output.requestId.trim(), MAX_ID_BYTES).text;
+  if (typeof src.requestId === 'string' && src.requestId.trim().length > 0) {
+    details.requestId = truncateUtf8Text(src.requestId.trim(), MAX_ID_BYTES).text;
   }
-  if (output.preview !== undefined) {
-    details.preview = truncateExternalProjection(output.preview, MAX_PREVIEW_BYTES).value;
+  if (src.preview !== undefined) {
+    details.preview = truncateExternalProjection(src.preview, MAX_PREVIEW_BYTES).value;
   }
   return details;
 }
 
-export function buildAcceptedAsyncError(output?: unknown): StepErrorDetail {
+export function buildAcceptedAsyncError(output?: unknown, customMessage?: string): StepErrorDetail {
   return {
     category: 'UNKNOWN',
     message:
-      'External request accepted asynchronously (HTTP 202 Accepted); outcome is unknown and requires reconciliation.',
+      typeof customMessage === 'string' && customMessage.trim().length > 0
+        ? customMessage
+        : 'External request accepted asynchronously (HTTP 202 Accepted); outcome is unknown and requires reconciliation.',
     retryable: false,
     details: buildAcceptedAsyncReceiptDetails(output),
   };

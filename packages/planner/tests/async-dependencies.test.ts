@@ -575,4 +575,130 @@ describe('Task 3D: terminalOnlyTools & async dependency validation (P1-05, R2-06
     expect(mcpGatherCalls).toBe(1);
     expect(mcpProvider.inputs).toHaveLength(2);
   });
+
+  it('halts planWithSearch cleanly on listDirectory REST 202 even when directory timeout / abort expires concurrently', async () => {
+    const listableExtTool: ToolDefinition = {
+      name: 'ext.jobs.list_jobs',
+      service: 'external',
+      description: 'List external jobs',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      listable: true,
+      discovers: 'job',
+      inputSchema: {
+        type: 'object',
+        properties: { query: { type: 'string' }, limit: { type: 'integer' } },
+        additionalProperties: false,
+      },
+      outputSchema: {
+        type: 'object',
+        properties: { items: { type: 'array', items: { type: 'object' } } },
+      },
+    };
+    const slowExternalListTool: ToolDefinition = {
+      name: 'ext.jobs.list_queues',
+      service: 'external',
+      description: 'List external queues',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      listable: true,
+      discovers: 'queue',
+      inputSchema: {
+        type: 'object',
+        properties: { query: { type: 'string' }, limit: { type: 'integer' } },
+        additionalProperties: false,
+      },
+      outputSchema: {
+        type: 'object',
+        properties: { items: { type: 'array', items: { type: 'object' } } },
+      },
+    };
+
+    // Scenario A: first listable tool returns 202 while second hangs until directory budget expires (expired wins Promise.race)
+    const providerA = scriptedProvider({
+      kind: 'plan',
+      thinking: 'Should never invoke LLM after listDirectory 202',
+      summary: 'Unreachable',
+      warnings: [],
+      steps: [],
+    });
+
+    const plannerA = new AIPlanner({
+      provider: providerA.provider,
+      toolCatalog: [listableExtTool, slowExternalListTool, extStartJobTool],
+      searchMode: 'llm',
+      prefetchDirectory: true,
+      directoryBudgetMs: 15,
+      requireGroundedResources: false,
+      isExternalReadAllowed: () => true,
+      gatherSearch: async (req) => {
+        if (req.tool === 'ext.jobs.list_jobs') {
+          return {
+            statusCode: 202,
+            deliveryState: 'accepted_async',
+            location: 'https://api.example.test/jobs/dir-202',
+            data: null,
+          };
+        }
+        await new Promise<void>((resolve) => {
+          if (req.signal?.aborted) resolve();
+          else req.signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return { items: [] };
+      },
+    });
+
+    const memoryA = new WorkingMemory();
+    const resA = await plannerA.processMessage({
+      userMessage: 'Fetch ext.jobs items and trigger ext.jobs export',
+      memory: memoryA,
+    });
+    expect(resA.kind).toBe('clarification');
+    if (resA.kind === 'clarification') {
+      expect(resA.context).toMatch(/ACCEPTED_ASYNC|202/);
+    }
+    expect(providerA.inputs).toHaveLength(0);
+    expect(memoryA.getEntity('__observed')).toBeUndefined();
+
+    // Scenario B: caller AbortController aborts synchronously right as gatherSearch returns HTTP 202
+    const abortCtrl = new AbortController();
+    const providerB = scriptedProvider({
+      kind: 'plan',
+      thinking: 'Unreachable',
+      summary: 'Unreachable',
+      warnings: [],
+      steps: [],
+    });
+    const plannerB = new AIPlanner({
+      provider: providerB.provider,
+      toolCatalog: [listableExtTool, extStartJobTool],
+      searchMode: 'llm',
+      prefetchDirectory: true,
+      directoryBudgetMs: 500,
+      requireGroundedResources: false,
+      isExternalReadAllowed: () => true,
+      gatherSearch: async () => {
+        abortCtrl.abort(new Error('Caller aborted mid-directory prefetch'));
+        return {
+          statusCode: 202,
+          deliveryState: 'accepted_async',
+          location: 'https://api.example.test/jobs/dir-abort-202',
+          data: null,
+        };
+      },
+    });
+
+    const memoryB = new WorkingMemory();
+    const resB = await plannerB.processMessage({
+      userMessage: 'Fetch ext.jobs items and trigger ext.jobs export',
+      memory: memoryB,
+      signal: abortCtrl.signal,
+    });
+    expect(resB.kind).toBe('clarification');
+    if (resB.kind === 'clarification') {
+      expect(resB.context).toMatch(/ACCEPTED_ASYNC|202/);
+    }
+    expect(providerB.inputs).toHaveLength(0);
+    expect(memoryB.getEntity('__observed')).toBeUndefined();
+  });
 });

@@ -9,6 +9,38 @@ import {
   ConversationAccessDeniedError,
 } from '../services/conversation-access.js';
 
+const STOP_ONLY_ERROR_PATTERN =
+  /stop-only|accepted asynchronously|HTTP 202 Accepted|can only be stopped/i;
+
+function isStopOnlyRecoveryError(err: any): boolean {
+  const msg = typeof err?.message === 'string' ? err.message : '';
+  return (
+    err?.status === 409 ||
+    err?.code === 'ACCEPTED_ASYNC' ||
+    err?.code === 'EXTERNAL_UNKNOWN_STOP_ONLY' ||
+    STOP_ONLY_ERROR_PATTERN.test(msg)
+  );
+}
+
+function handleStepRecoveryError(res: Response, err: any, fallbackMessage: string): void {
+  if (err instanceof ConversationAccessDeniedError) {
+    res.status(err.status).json({ error: err.message });
+    return;
+  }
+  const msg = err?.message || '';
+  if (isStopOnlyRecoveryError(err)) {
+    res.status(409).json({ error: msg, ...(err?.code ? { code: err.code } : {}) });
+  } else if (err?.status === 403 || msg.startsWith('Forbidden')) {
+    res.status(403).json({ error: msg });
+  } else if (msg.includes('not found') || msg.includes('No active')) {
+    res.status(404).json({ error: msg });
+  } else if (msg.startsWith('Cannot retry') || msg.startsWith('Cannot skip')) {
+    res.status(400).json({ error: msg });
+  } else {
+    res.status(500).json({ error: msg || fallbackMessage });
+  }
+}
+
 export interface ExecutionRoutesOptions {
   executionService: ExecutionService;
   pool?: pg.Pool;
@@ -68,6 +100,13 @@ export function createExecutionRoutes(options: ExecutionRoutesOptions): Router {
     } catch (error: any) {
       if (error instanceof ConversationAccessDeniedError) {
         res.status(error.status).json({ error: error.message });
+        return;
+      }
+      if (isStopOnlyRecoveryError(error)) {
+        res.status(409).json({
+          error: error?.message || 'Execution can only be stopped',
+          ...(error?.code ? { code: error.code } : {}),
+        });
         return;
       }
       res.status(error?.status || 500).json({
@@ -181,27 +220,7 @@ export function createExecutionRoutes(options: ExecutionRoutesOptions): Router {
         const result = await executionService.retryStep(planId as string, stepId as string, userId);
         res.status(200).json(result);
       } catch (err: any) {
-        if (err instanceof ConversationAccessDeniedError) {
-          res.status(err.status).json({ error: err.message });
-          return;
-        }
-        const msg = err?.message || '';
-        if (
-          err?.status === 409 ||
-          err?.code === 'ACCEPTED_ASYNC' ||
-          err?.code === 'EXTERNAL_UNKNOWN_STOP_ONLY' ||
-          /stop-only|accepted asynchronously/i.test(msg)
-        ) {
-          res.status(409).json({ error: msg, ...(err?.code ? { code: err.code } : {}) });
-        } else if (err?.status === 403 || msg.startsWith('Forbidden')) {
-          res.status(403).json({ error: msg });
-        } else if (msg.includes('not found') || msg.includes('No active')) {
-          res.status(404).json({ error: msg });
-        } else if (msg.startsWith('Cannot retry') || msg.startsWith('Cannot skip')) {
-          res.status(400).json({ error: msg });
-        } else {
-          res.status(500).json({ error: msg || 'Failed to retry step' });
-        }
+        handleStepRecoveryError(res, err, 'Failed to retry step');
       }
     }
   );
@@ -221,27 +240,7 @@ export function createExecutionRoutes(options: ExecutionRoutesOptions): Router {
         const result = await executionService.skipStep(planId as string, stepId as string, userId);
         res.status(200).json(result);
       } catch (err: any) {
-        if (err instanceof ConversationAccessDeniedError) {
-          res.status(err.status).json({ error: err.message });
-          return;
-        }
-        const msg = err?.message || '';
-        if (
-          err?.status === 409 ||
-          err?.code === 'ACCEPTED_ASYNC' ||
-          err?.code === 'EXTERNAL_UNKNOWN_STOP_ONLY' ||
-          /stop-only|accepted asynchronously/i.test(msg)
-        ) {
-          res.status(409).json({ error: msg, ...(err?.code ? { code: err.code } : {}) });
-        } else if (err?.status === 403 || msg.startsWith('Forbidden')) {
-          res.status(403).json({ error: msg });
-        } else if (msg.includes('not found') || msg.includes('No active')) {
-          res.status(404).json({ error: msg });
-        } else if (msg.startsWith('Cannot skip')) {
-          res.status(400).json({ error: msg });
-        } else {
-          res.status(500).json({ error: msg || 'Failed to skip step' });
-        }
+        handleStepRecoveryError(res, err, 'Failed to skip step');
       }
     }
   );

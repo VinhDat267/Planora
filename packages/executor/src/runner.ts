@@ -438,6 +438,18 @@ export class StepRunner {
       };
     } catch (err: any) {
       const durationMs = Date.now() - startTime;
+      if (isAcceptedAsync(err)) {
+        return {
+          stepId: step.id,
+          status: 'unknown',
+          output: null,
+          error: buildAcceptedAsyncError(
+            err,
+            typeof err?.message === 'string' ? err.message : undefined,
+          ),
+          durationMs,
+        };
+      }
       const category = classifyErrorCategory(err, Boolean(timeoutSignal?.aborted));
 
       // Write safety: Network/Server failures, partial compound writes, or ambiguous post-dispatch

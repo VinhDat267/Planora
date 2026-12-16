@@ -204,6 +204,21 @@ export class ExecutionController {
     }
   }
 
+  private buildStopOnlyActionError(
+    action: 'retry' | 'skip',
+    requestedStepId: string,
+    stopOnlyState: StepState,
+  ): Error & { status: number; code: string } {
+    const accepted202 = isAcceptedAsync(stopOnlyState.error);
+    const code = accepted202 ? 'ACCEPTED_ASYNC' : 'EXTERNAL_UNKNOWN_STOP_ONLY';
+    const targetKind = accepted202 ? 'an HTTP 202 Accepted step' : 'an external unknown step';
+    const message =
+      action === 'retry'
+        ? `Cannot retry step '${requestedStepId}' unless its outcome is known; ${targetKind} can only be stopped`
+        : `Cannot skip step '${requestedStepId}' because ${targetKind} can only be stopped`;
+    return Object.assign(new Error(message), { status: 409, code });
+  }
+
   async retryStep(stepId: string): Promise<ExecutionSummary> {
     if (this.stopped) throw new Error(`Cannot retry step '${stepId}' after execution was stopped`);
     const step = this.steps.find((s) => s.id === stepId);
@@ -212,16 +227,15 @@ export class ExecutionController {
     }
 
     const current = this.stepStates.get(stepId);
+    const stopOnly =
+      (current && isStopOnlyUnknownStep({ tool: step.tool, status: current.status, error: current.error })
+        ? { step, state: current }
+        : undefined) ?? this.findStopOnlyStep();
+    if (stopOnly) {
+      throw this.buildStopOnlyActionError('retry', stepId, stopOnly.state);
+    }
     if (current?.status !== 'failed') {
       throw new Error(`Cannot retry step '${stepId}' unless it failed and its outcome is known`);
-    }
-    if (
-      isStopOnlyUnknownStep({ tool: step.tool, status: current.status, error: current.error }) ||
-      this.findStopOnlyStep()
-    ) {
-      throw new Error(
-        `Cannot retry step '${stepId}' because an external or HTTP 202 Accepted step can only be stopped`,
-      );
     }
 
     await this.updateStepState(stepId, { status: 'pending', error: undefined });
@@ -236,16 +250,15 @@ export class ExecutionController {
     }
 
     const current = this.stepStates.get(stepId);
+    const stopOnly =
+      (current && isStopOnlyUnknownStep({ tool: step.tool, status: current.status, error: current.error })
+        ? { step, state: current }
+        : undefined) ?? this.findStopOnlyStep();
+    if (stopOnly) {
+      throw this.buildStopOnlyActionError('skip', stepId, stopOnly.state);
+    }
     if (current?.status !== 'failed' && current?.status !== 'unknown') {
       throw new Error(`Cannot skip step '${stepId}' unless it failed or has an unknown outcome`);
-    }
-    if (
-      isStopOnlyUnknownStep({ tool: step.tool, status: current.status, error: current.error }) ||
-      this.findStopOnlyStep()
-    ) {
-      throw new Error(
-        `Cannot skip step '${stepId}' because external or HTTP 202 Accepted unknown step can only be stopped`,
-      );
     }
 
     await this.updateStepState(stepId, { status: 'skipped' });

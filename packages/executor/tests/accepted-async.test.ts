@@ -510,4 +510,140 @@ describe('Task 3D: HTTP 202 Accepted handling & stop-only classification (@wap/e
     expect(nativeCtrl.getStepState('n1')?.status).toBe('skipped');
     expect(nativeCtrl.getStepState('n2')?.status).toBe('succeeded');
   });
+
+  it('converts thrown ACCEPTED_ASYNC errors from both read and write adapters into unknown stop-only step with preserved receipt', async () => {
+    const readTool: ToolDefinition = {
+      name: 'ext.jobs.poll',
+      service: 'external',
+      description: 'Read external job status',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      inputSchema: { type: 'object', properties: { id: { type: 'string' } }, additionalProperties: false },
+      outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    };
+    const writeTool: ToolDefinition = {
+      name: 'ext.jobs.dispatch',
+      service: 'external',
+      description: 'Dispatch external write job',
+      sideEffect: 'write',
+      riskLevel: 'high',
+      inputSchema: { type: 'object', properties: { id: { type: 'string' } }, additionalProperties: false },
+      outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    };
+    const catalog = new Map<string, ToolDefinition>([
+      [readTool.name, readTool],
+      [writeTool.name, writeTool],
+    ]);
+
+    // 1. Read adapter throws ACCEPTED_ASYNC via top-level fields (no error.details object)
+    const readRunner = new StepRunner({
+      catalog,
+      stepPolicies: {
+        r1: {
+          toolName: readTool.name,
+          sideEffect: 'read',
+          requiresApproval: true,
+          pluginId: 'external',
+          bindingKey: EXT_BINDING_KEY,
+        },
+      },
+      getBoundAdapter: async () => ({
+        execute: async () => {
+          throw Object.assign(new Error('External read returned HTTP 202 Accepted'), {
+            code: 'ACCEPTED_ASYNC',
+            statusCode: 202,
+            location: 'https://api.example.test/jobs/read-202',
+            jobId: 'read-202',
+            retryAfter: '10',
+            retryAfterSec: 10,
+            requestId: 'req-read-202',
+            preview: { phase: 'queued' },
+          });
+        },
+      }),
+    });
+
+    const readCtrl = new ExecutionController({
+      runner: readRunner,
+      steps: [
+        { id: 'r1', tool: readTool.name, description: 'Read job', args: { id: '1' }, dependsOn: [] },
+        { id: 'r2', tool: 'slack.send_message', description: 'Slack', args: { channel: 'C1', text: 'hi' }, dependsOn: ['r1'] },
+      ],
+    });
+    const readSummary = await readCtrl.runUntilPause();
+    expect(readSummary.status).toBe('reconciliation_required');
+    expect(readSummary.pausedAtStepId).toBe('r1');
+    expect(readCtrl.getOutputs().size).toBe(0);
+    expect(readCtrl.getStepState('r1')).toMatchObject({
+      status: 'unknown',
+      error: {
+        category: 'UNKNOWN',
+        retryable: false,
+        details: {
+          code: 'ACCEPTED_ASYNC',
+          deliveryState: 'accepted_async',
+          requestSent: true,
+          statusCode: 202,
+          location: 'https://api.example.test/jobs/read-202',
+          jobId: 'read-202',
+          retryAfter: '10',
+          retryAfterSec: 10,
+          requestId: 'req-read-202',
+          preview: { phase: 'queued' },
+        },
+      },
+    });
+    expect(readCtrl.getStepState('r2')?.status).toBe('pending');
+    await expect(readCtrl.retryStep('r1')).rejects.toMatchObject({ status: 409, code: 'ACCEPTED_ASYNC' });
+    await expect(readCtrl.skipStepAndContinue('r1')).rejects.toMatchObject({ status: 409, code: 'ACCEPTED_ASYNC' });
+
+    // 2. Write adapter throws with top-level deliveryState + nested details missing code/deliveryState
+    const writeRunner = new StepRunner({
+      catalog,
+      stepPolicies: {
+        w1: {
+          toolName: writeTool.name,
+          sideEffect: 'write',
+          requiresApproval: true,
+          pluginId: 'external',
+          bindingKey: EXT_BINDING_KEY,
+        },
+      },
+      getBoundAdapter: async () => ({
+        execute: async () => {
+          throw Object.assign(new Error('External write accepted async'), {
+            deliveryState: 'accepted_async',
+            details: {
+              location: 'https://api.example.test/jobs/write-202',
+              jobId: 'write-202',
+              requestId: 'req-write-202',
+            },
+          });
+        },
+      }),
+    });
+
+    const writeResult = await writeRunner.executeStep(
+      { id: 'w1', tool: writeTool.name, description: 'Dispatch', args: { id: '2' }, dependsOn: [] },
+      new Map(),
+    );
+    expect(writeResult).toMatchObject({
+      stepId: 'w1',
+      status: 'unknown',
+      output: null,
+      error: {
+        category: 'UNKNOWN',
+        retryable: false,
+        details: {
+          code: 'ACCEPTED_ASYNC',
+          deliveryState: 'accepted_async',
+          requestSent: true,
+          statusCode: 202,
+          location: 'https://api.example.test/jobs/write-202',
+          jobId: 'write-202',
+          requestId: 'req-write-202',
+        },
+      },
+    });
+  });
 });

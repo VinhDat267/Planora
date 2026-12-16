@@ -1420,16 +1420,33 @@ export class AIPlanner {
       for (const call of allowedCalls) {
         tracker.markBeforeRead(call.tool, this.nativePluginIds);
       }
-      return Promise.race([Promise.all(allowedCalls.map(async (call) => {
+      const batch = Promise.all(allowedCalls.map(async (call) => {
         const outcome = await this.lookup(call.tool, call.args, signal, input, call.stamp ?? {}, tracker, acceptedAsyncState);
         if (!signal.aborted && outcome.result !== undefined && outcome.error === undefined) successful.add(call.tool.service);
         return outcome;
-      })), expired]);
+      }));
+      // Prevent unhandled rejections if expired wins Promise.race before batch settles
+      batch.catch((err) => {
+        if ((err instanceof AcceptedAsyncGatherHaltError || isAcceptedAsyncGatherError(err)) && acceptedAsyncState) {
+          acceptedAsyncState.tripped = true;
+        }
+      });
+      return Promise.race([batch, expired]).then(async () => {
+        // Yield microtasks so an already-resolved 202 gatherSearch continuation can mark tripped
+        // even when AbortController.abort() settled `expired` earlier in the same turn.
+        if (signal.aborted && acceptedAsyncState && !acceptedAsyncState.tripped) {
+          await Promise.resolve();
+          await Promise.resolve();
+        }
+      });
     };
 
     try {
       await run(listable.filter((tool) => parentsOf(tool).length === 0)
         .map((tool) => ({ tool, args: { query: '', limit: MAX_RESULTS_PER_CALL } })));
+      if (acceptedAsyncState?.tripped) {
+        throw new AcceptedAsyncGatherHaltError();
+      }
       if (signal.aborted) return [...successful];
       const children = listable.flatMap((tool) => {
         const parents = parentsOf(tool);
@@ -1442,6 +1459,9 @@ export class AIPlanner {
         }));
       });
       await run(children.slice(0, MAX_DIRECTORY_CALLS));
+      if (acceptedAsyncState?.tripped) {
+        throw new AcceptedAsyncGatherHaltError();
+      }
     } finally {
       clearTimeout(timer);
       budget.abort();
@@ -1499,10 +1519,13 @@ export class AIPlanner {
           this.listDirectory(activeTools, input, tracker, acceptedAsyncState),
         );
       } catch (err) {
-        if (err instanceof AcceptedAsyncGatherHaltError || isAcceptedAsyncGatherError(err)) {
+        if (err instanceof AcceptedAsyncGatherHaltError || isAcceptedAsyncGatherError(err) || acceptedAsyncState.tripped) {
           return this.finalizeTurnResponse(acceptedAsyncGatherClarification(), tracker, input);
         }
         throw err;
+      }
+      if (acceptedAsyncState.tripped) {
+        return this.finalizeTurnResponse(acceptedAsyncGatherClarification(), tracker, input);
       }
       if (signal?.aborted) throw signal.reason ?? new Error('Planning was aborted');
     }
@@ -1532,10 +1555,13 @@ export class AIPlanner {
               this.runSearches(request.calls, activeTools, input, openJiraIssues, tracker, acceptedAsyncState),
             );
           } catch (err) {
-            if (err instanceof AcceptedAsyncGatherHaltError || isAcceptedAsyncGatherError(err)) {
+            if (err instanceof AcceptedAsyncGatherHaltError || isAcceptedAsyncGatherError(err) || acceptedAsyncState.tripped) {
               return this.finalizeTurnResponse(acceptedAsyncGatherClarification(), tracker, input);
             }
             throw err;
+          }
+          if (acceptedAsyncState.tripped) {
+            return this.finalizeTurnResponse(acceptedAsyncGatherClarification(), tracker, input);
           }
           successfulReads.push(...outcomes.filter(outcome => outcome.result !== undefined && outcome.error === undefined));
           conversation.push({ role: 'user', content: formatSearchResults(outcomes, { readAnswers: this.readAnswers }) });
