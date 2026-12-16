@@ -323,6 +323,8 @@ export class PluginRegistry {
       const stagedToolBindings: Array<[string, string]> = [];
       const ownershipConflicts: string[] = [];
 
+      // Validate tool shape & non-legacy ownership across ALL tools before toolBindings checks
+      // so missing toolBindings never shadows ToolOwnershipConflictError or drops subsequent conflicts.
       for (const rawTool of runtime.tools) {
         if (!isObjectLike(rawTool) || typeof rawTool.name !== 'string') {
           throw new Error(`Plugin '${plugin.id}' declared an invalid tool entry`);
@@ -338,6 +340,8 @@ export class PluginRegistry {
         if (declaredToolsInPlugin.has(toolName)) {
           throw new Error(`Duplicate tool.name '${toolName}'`);
         }
+        declaredToolsInPlugin.add(toolName);
+
         try {
           assertNonLegacyToolOwnership(plugin, pluginKind, toolName, this.trustedReplacements, {
             legacyBridgePluginIds,
@@ -349,7 +353,21 @@ export class PluginRegistry {
             throw err;
           }
         }
-        if (ownershipConflicts.length === 0 && toolMap.has(toolName)) {
+      }
+
+      if (ownershipConflicts.length > 0) {
+        throw new ToolOwnershipConflictError(
+          ownershipConflicts[0]!,
+          plugin.id,
+          undefined,
+          ownershipConflicts,
+        );
+      }
+
+      for (const rawTool of runtime.tools) {
+        const tool = rawTool as unknown as ToolDefinition;
+        const toolName = tool.name;
+        if (toolMap.has(toolName)) {
           throw new Error(`Duplicate tool.name '${toolName}'`);
         }
         if (!Object.hasOwn(runtime.toolBindings, toolName)) {
@@ -367,19 +385,8 @@ export class PluginRegistry {
           );
         }
 
-        const tool = rawTool as unknown as ToolDefinition;
-        declaredToolsInPlugin.add(toolName);
         stagedTools.push(tool);
         stagedToolBindings.push([toolName, targetBindingKey]);
-      }
-
-      if (ownershipConflicts.length > 0) {
-        throw new ToolOwnershipConflictError(
-          ownershipConflicts[0]!,
-          plugin.id,
-          undefined,
-          ownershipConflicts,
-        );
       }
 
       for (const [toolName, targetBindingKey] of Object.entries(runtime.toolBindings)) {

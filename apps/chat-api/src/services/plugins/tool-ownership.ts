@@ -59,6 +59,19 @@ export function getToolServicePrefix(toolName: string): string {
   return dot === -1 ? toolName : toolName.slice(0, dot);
 }
 
+export function isLegacyOwnedTool(
+  toolName: string,
+  legacyBridgePluginIds?: ReadonlySet<string>,
+): boolean {
+  if (typeof toolName !== 'string' || toolName.length === 0) {
+    return false;
+  }
+  return (
+    isKnownLegacyTool(toolName) ||
+    Boolean(legacyBridgePluginIds?.has(getToolServicePrefix(toolName)))
+  );
+}
+
 export class ToolOwnershipConflictError extends Error {
   readonly code = 'TOOL_OWNERSHIP_CONFLICT' as const;
   readonly toolName: string;
@@ -89,7 +102,10 @@ export function assertNonLegacyToolOwnership(
   trustedReplacements: ReadonlyArray<TrustedReplacementRule> = [],
   options?: AssertNonLegacyToolOwnershipOptions,
 ): void {
-  if (pluginKind === 'legacy_bridge' || !isKnownLegacyTool(toolName)) {
+  if (
+    pluginKind === 'legacy_bridge' ||
+    !isLegacyOwnedTool(toolName, options?.legacyBridgePluginIds)
+  ) {
     return;
   }
 

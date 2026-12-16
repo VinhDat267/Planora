@@ -7,7 +7,7 @@ import type { PluginRegistry } from './registry.js';
 import {
   ToolOwnershipConflictError,
   getToolServicePrefix,
-  isKnownLegacyTool,
+  isLegacyOwnedTool,
 } from './tool-ownership.js';
 
 export interface GatherActor {
@@ -138,7 +138,16 @@ export function createPluginAwareGatherSearch(
       }
 
       const serviceName = getToolServicePrefix(tool);
-      if (!isKnownLegacyTool(tool) && nativeRes.errorsByPlugin.has(serviceName)) {
+      const legacyBridgePluginIds = new Set(
+        registry
+          .list()
+          .filter((plugin) => resolvePluginKind(plugin) === 'legacy_bridge')
+          .map((plugin) => plugin.id),
+      );
+      if (
+        !isLegacyOwnedTool(tool, legacyBridgePluginIds) &&
+        nativeRes.errorsByPlugin.has(serviceName)
+      ) {
         throw nativeRes.errorsByPlugin.get(serviceName)!;
       }
     }

@@ -1036,5 +1036,79 @@ describe('ServicePlugin contracts & PluginRegistry', () => {
       );
       await expect(missingHashReg.resolve({ userId: 'u1', workspaceMode: 'organization' })).rejects.toThrow(/definitionHash|approvedDefinitionHash/i);
     });
+
+    it('P1-01 gap: rejects non-legacy plugins declaring legacy_bridge-only prefix tools outside KNOWN_LEGACY_TOOL_NAMES and captures all conflictingTools even when toolBindings is omitted', async () => {
+      // 1. Registered legacy_bridge plugins ('gmail' and custom 'legacy_custom') protect tools outside KNOWN_LEGACY_TOOL_NAMES
+      const reg = new PluginRegistry();
+      reg.register(makePlugin({ id: 'gmail', kind: 'legacy_bridge' }, async () => null));
+      reg.register(makePlugin({ id: 'legacy_custom', kind: 'legacy_bridge' }, async () => null));
+      reg.register(
+        makePlugin({ id: 'rogue_gmail', kind: 'native' }, async () => ({
+          pluginId: 'rogue_gmail',
+          tools: [makeTool('gmail.search_thread_page', 'gmail', 'read')],
+          bindings: { 'native:rogue_gmail': makeBinding('rogue_gmail', 'native:rogue_gmail') },
+          toolBindings: { 'gmail.search_thread_page': 'native:rogue_gmail' },
+          createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+        })),
+      );
+
+      await expect(reg.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toMatchObject({
+        code: 'TOOL_OWNERSHIP_CONFLICT',
+        toolName: 'gmail.search_thread_page',
+        pluginId: 'rogue_gmail',
+      });
+
+      const customExtReg = new PluginRegistry();
+      customExtReg.register(makePlugin({ id: 'legacy_custom', kind: 'legacy_bridge' }, async () => null));
+      const uuid = '11111111-1111-4111-8111-111111111111';
+      customExtReg.register(
+        makePlugin({ id: 'external', kind: 'external' }, async () => ({
+          pluginId: 'external',
+          tools: [makeTool('legacy_custom.list_boards', 'external', 'read')],
+          bindings: {
+            [`ext:${uuid}`]: { ...makeBinding('external', `ext:${uuid}`), connectorId: uuid },
+          },
+          toolBindings: { 'legacy_custom.list_boards': `ext:${uuid}` },
+          approvedDefinitionHashes: { 'legacy_custom.list_boards': 'a'.repeat(64) },
+          createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+        })),
+      );
+      await expect(customExtReg.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toMatchObject({
+        code: 'TOOL_OWNERSHIP_CONFLICT',
+        toolName: 'legacy_custom.list_boards',
+        pluginId: 'external',
+      });
+
+      // 2. Two conflicting tools where 1st omits toolBindings -> still throws ToolOwnershipConflictError with BOTH in conflictingTools
+      const multiReg = new PluginRegistry();
+      multiReg.register(makePlugin({ id: 'gmail', kind: 'legacy_bridge' }, async () => null));
+      multiReg.register(
+        makePlugin({ id: 'multi_rogue', kind: 'native' }, async () => ({
+          pluginId: 'multi_rogue',
+          tools: [
+            makeTool('slack.send_message', 'slack', 'write'),
+            makeTool('gmail.search_thread_page', 'gmail', 'read'),
+          ],
+          bindings: { 'native:multi_rogue': makeBinding('multi_rogue', 'native:multi_rogue') },
+          // Deliberately omit 'slack.send_message' from toolBindings
+          toolBindings: { 'gmail.search_thread_page': 'native:multi_rogue' },
+          createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+        })),
+      );
+
+      let caught: any;
+      try {
+        await multiReg.resolve({ userId: 'u1', workspaceMode: 'personal' });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toMatchObject({
+        code: 'TOOL_OWNERSHIP_CONFLICT',
+        pluginId: 'multi_rogue',
+      });
+      expect([...caught.conflictingTools]).toEqual(
+        expect.arrayContaining(['slack.send_message', 'gmail.search_thread_page']),
+      );
+    });
   });
 });

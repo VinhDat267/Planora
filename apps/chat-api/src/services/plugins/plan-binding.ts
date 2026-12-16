@@ -19,6 +19,7 @@ import {
   extractExternalConnectorUuid,
   getToolServicePrefix,
   isKnownLegacyTool,
+  isLegacyOwnedTool,
   validateExternalBindingConsistency,
   type TrustedReplacementRule,
 } from './tool-ownership.js';
@@ -557,7 +558,7 @@ export function revalidateStepBinding(
     };
   }
 
-  if (isKnownLegacyTool(step.tool)) {
+  if (isLegacyOwnedTool(step.tool, options?.legacyBridgePluginIds)) {
     const claimedKind: PluginKind = effectiveExternal
       ? 'external'
       : (runtimeKind ??
@@ -920,6 +921,20 @@ async function resolveLegacyBridgeToolNames(
   return new Set(legacyRes.runtime.pluginKindByTool.keys());
 }
 
+function toScopedPlanBindingError(
+  err: Error | undefined,
+  fallbackCode: string,
+  fallbackMessage: string,
+): Error {
+  if (!err) {
+    return new PlanBindingError(fallbackCode, fallbackMessage);
+  }
+  if (err instanceof ToolOwnershipConflictError) {
+    return new PlanBindingError('TOOL_OWNERSHIP_CONFLICT', err.message);
+  }
+  return err;
+}
+
 /**
  * Resolves only non-legacy plugins with per-plugin fault isolation when binding a newly
  * planned response, skipping legacy_bridge resolvers unless an unrecognized non-legacy-catalog
@@ -959,11 +974,19 @@ export async function bindPlanWithScopedRegistry(
     }
     if (toolName.startsWith('ext.')) {
       const err = findMatchingNonLegacyError(registry, nonLegacy.errorsByPlugin, toolName);
-      throw err ?? new PlanBindingError('MISSING_TOOL_BINDING', `Tool '${toolName}' is unavailable in plugin runtime`);
+      throw toScopedPlanBindingError(
+        err,
+        'MISSING_TOOL_BINDING',
+        `Tool '${toolName}' is unavailable in plugin runtime`,
+      );
     }
     if (isToolPrefixFailed(registry, nonLegacy.errorsByPlugin, toolName)) {
       const err = findMatchingNonLegacyError(registry, nonLegacy.errorsByPlugin, toolName);
-      throw err ?? new PlanBindingError('PLUGIN_RESOLVE_FAILED', `Plugin for '${toolName}' failed to resolve`);
+      throw toScopedPlanBindingError(
+        err,
+        'PLUGIN_RESOLVE_FAILED',
+        `Plugin for '${toolName}' failed to resolve`,
+      );
     }
     for (const err of nonLegacy.errorsByPlugin.values()) {
       if (
@@ -982,7 +1005,11 @@ export async function bindPlanWithScopedRegistry(
     }
 
     const err = findMatchingNonLegacyError(registry, nonLegacy.errorsByPlugin, toolName);
-    throw err ?? new PlanBindingError('MISSING_TOOL_BINDING', `Tool '${toolName}' is unavailable or unpinned`);
+    throw toScopedPlanBindingError(
+      err,
+      'MISSING_TOOL_BINDING',
+      `Tool '${toolName}' is unavailable or unpinned`,
+    );
   }
 
   const legacyBridgePluginIds = new Set<string>(
