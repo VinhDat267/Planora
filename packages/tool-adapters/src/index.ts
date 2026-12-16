@@ -46,3 +46,7 @@ export * from './http/address-policy.js';
 export * from './http/safe-http-client.js';
 export * from './external/auth.js';
 export * from './external/driver.js';
+export * from './external/mcp-session.js';
+export * from './external/mcp-driver.js';
+export * from './external/openapi-compiler.js';
+export * from './external/openapi-driver.js';
