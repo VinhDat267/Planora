@@ -31,7 +31,8 @@ export interface PublicExternalAuthSummary {
   targetUrl?: string;
 }
 
-const CONTROL_CHAR_RE = /[\r\n\u0000]/;
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+const INVALID_HEADER_VALUE_RE = /[^\t\x20-\xFF]/;
 const HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const QUERY_PARAM_NAME_RE = /^[^\s\r\n\u0000=&#?]+$/;
 const FORBIDDEN_CUSTOM_AUTH_HEADERS = new Set([
@@ -145,11 +146,13 @@ export function toPublicExternalAuthSummary(input: {
 export function assertSupportedPhase3AuthType(
   authType: unknown,
 ): asserts authType is ExternalStaticAuthType {
-  if (authType === 'oauth2_pkce' || authType === 'oauth2') {
+  const normalizedAuthType = typeof authType === 'string' ? authType.trim().toLowerCase() : '';
+  if (normalizedAuthType === 'oauth2_pkce' || normalizedAuthType === 'oauth2') {
     throw new StepError({
       message: 'OAuth2 authentication is not enabled in Phase 3',
       category: 'AUTH_ERROR',
       code: 'OAUTH2_NOT_ENABLED_IN_PHASE_3',
+      statusCode: 400,
       retryable: false,
       details: {
         requestSent: false,
@@ -163,6 +166,7 @@ export function assertSupportedPhase3AuthType(
       message: 'Unsupported external connector authType',
       category: 'AUTH_ERROR',
       code: 'UNSUPPORTED_AUTH_TYPE',
+      statusCode: 400,
       retryable: false,
       details: {
         requestSent: false,
@@ -183,6 +187,7 @@ function createAuthValidationError(
     message,
     category: 'VALIDATION',
     code,
+    statusCode: 400,
     retryable: false,
     details: {
       requestSent: false,
@@ -194,7 +199,11 @@ function createAuthValidationError(
 }
 
 function validateAuthHeaderName(rawHeaderName: unknown, redactedUrl: string): string {
-  if (typeof rawHeaderName !== 'string') {
+  if (
+    typeof rawHeaderName !== 'string' ||
+    CONTROL_CHAR_RE.test(rawHeaderName) ||
+    INVALID_HEADER_VALUE_RE.test(rawHeaderName)
+  ) {
     throw createAuthValidationError(
       `Invalid auth headerName for ${redactedUrl}`,
       'INVALID_AUTH_CONFIG',
@@ -202,7 +211,7 @@ function validateAuthHeaderName(rawHeaderName: unknown, redactedUrl: string): st
     );
   }
   const trimmed = rawHeaderName.trim();
-  if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || !HTTP_HEADER_NAME_RE.test(trimmed)) {
+  if (!trimmed || !HTTP_HEADER_NAME_RE.test(trimmed)) {
     throw createAuthValidationError(
       `Invalid auth headerName for ${redactedUrl}`,
       'INVALID_AUTH_CONFIG',
@@ -229,7 +238,11 @@ function validateOptionalAuthPrefix(rawPrefix: unknown, redactedUrl: string): st
   if (rawPrefix === undefined || rawPrefix === null) {
     return null;
   }
-  if (typeof rawPrefix !== 'string') {
+  if (
+    typeof rawPrefix !== 'string' ||
+    CONTROL_CHAR_RE.test(rawPrefix) ||
+    INVALID_HEADER_VALUE_RE.test(rawPrefix)
+  ) {
     throw createAuthValidationError(
       `Invalid auth prefix for ${redactedUrl}`,
       'INVALID_AUTH_CONFIG',
@@ -240,7 +253,7 @@ function validateOptionalAuthPrefix(rawPrefix: unknown, redactedUrl: string): st
   if (!trimmed) {
     return null;
   }
-  if (CONTROL_CHAR_RE.test(trimmed) || /\s/.test(trimmed)) {
+  if (/\s/.test(trimmed)) {
     throw createAuthValidationError(
       `Invalid auth prefix for ${redactedUrl}`,
       'INVALID_AUTH_CONFIG',
@@ -250,11 +263,36 @@ function validateOptionalAuthPrefix(rawPrefix: unknown, redactedUrl: string): st
   return trimmed;
 }
 
+function setValidatedAuthHeader(
+  headers: Headers,
+  headerName: string,
+  headerValue: string,
+  redactedUrl: string,
+): void {
+  if (INVALID_HEADER_VALUE_RE.test(headerValue)) {
+    throw createAuthValidationError(
+      `Invalid characters in auth header value for ${redactedUrl}`,
+      'INVALID_EXTERNAL_CREDENTIAL',
+      redactedUrl,
+    );
+  }
+  try {
+    headers.set(headerName, headerValue);
+  } catch {
+    throw createAuthValidationError(
+      `Invalid auth header value for ${redactedUrl}`,
+      'INVALID_EXTERNAL_CREDENTIAL',
+      redactedUrl,
+    );
+  }
+}
+
 function extractRequiredSecretString(
   secret: Record<string, unknown> | null,
   candidateKeys: readonly string[],
   fieldLabel: string,
   redactedUrl: string,
+  targetPlacement: 'header' | 'query',
 ): string {
   if (!isPlainObject(secret)) {
     throw new StepError({
@@ -280,9 +318,12 @@ function extractRequiredSecretString(
         redactedUrl,
       );
     }
-    if (CONTROL_CHAR_RE.test(raw)) {
+    if (
+      CONTROL_CHAR_RE.test(raw) ||
+      (targetPlacement === 'header' && INVALID_HEADER_VALUE_RE.test(raw))
+    ) {
       throw createAuthValidationError(
-        `Invalid control characters in ${fieldLabel} credential for ${redactedUrl}`,
+        `Invalid control or non-ByteString characters in ${fieldLabel} credential for ${redactedUrl}`,
         'INVALID_EXTERNAL_CREDENTIAL',
         redactedUrl,
       );
@@ -350,9 +391,9 @@ function resolveApiKeyPlacement(
 
   if (placement === 'query') {
     const rawParamName = authConfig.paramName ?? authConfig.queryParam ?? authConfig.name;
-    if (typeof rawParamName !== 'string') {
+    if (typeof rawParamName !== 'string' || CONTROL_CHAR_RE.test(rawParamName)) {
       throw createAuthValidationError(
-        `api_key query auth requires paramName for ${redactedUrl}`,
+        `api_key query auth requires valid paramName for ${redactedUrl}`,
         'INVALID_AUTH_CONFIG',
         redactedUrl,
       );
@@ -500,6 +541,7 @@ export function applyStaticExternalAuth(
         ['apiKey', 'api_key', 'key', 'value', 'token'],
         'api_key',
         redactedTargetUrl,
+        'query',
       );
       targetUrl.searchParams.set(resolved.paramName, apiKey);
       return { url: targetUrl, headers: targetHeaders, redactedTargetUrl };
@@ -511,10 +553,13 @@ export function applyStaticExternalAuth(
       ['apiKey', 'api_key', 'key', 'value', 'token'],
       'api_key',
       redactedTargetUrl,
+      'header',
     );
-    targetHeaders.set(
+    setValidatedAuthHeader(
+      targetHeaders,
       resolved.headerName,
       resolved.prefix ? `${resolved.prefix} ${apiKey}` : apiKey,
+      redactedTargetUrl,
     );
     return { url: targetUrl, headers: targetHeaders, redactedTargetUrl };
   }
@@ -531,8 +576,9 @@ export function applyStaticExternalAuth(
       ['accessToken', 'access_token', 'bearerToken', 'bearer_token', 'token'],
       'bearer token',
       redactedTargetUrl,
+      'header',
     );
-    targetHeaders.set(headerName, `${prefix} ${token}`);
+    setValidatedAuthHeader(targetHeaders, headerName, `${prefix} ${token}`, redactedTargetUrl);
     return { url: targetUrl, headers: targetHeaders, redactedTargetUrl };
   }
 
@@ -547,6 +593,6 @@ export function applyStaticExternalAuth(
     redactedTargetUrl,
   );
   const encoded = Buffer.from(`${username}:${password}`, 'utf8').toString('base64');
-  targetHeaders.set(headerName, `Basic ${encoded}`);
+  setValidatedAuthHeader(targetHeaders, headerName, `Basic ${encoded}`, redactedTargetUrl);
   return { url: targetUrl, headers: targetHeaders, redactedTargetUrl };
 }

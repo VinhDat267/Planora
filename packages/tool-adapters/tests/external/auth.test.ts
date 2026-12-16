@@ -135,6 +135,7 @@ describe('Task 3A: ExternalDriver, Static Auth & P2-03 URL Secret Guard', () => 
         const stepErr = caught as StepError;
         expect(stepErr.category).toBe('VALIDATION');
         expect(stepErr.code).toBe('CONNECTOR_URL_SECRET_FORBIDDEN');
+        expect(stepErr.statusCode).toBe(400);
         expect(stepErr.retryable).toBe(false);
         expect(stepErr.details).toMatchObject({
           requestSent: false,
@@ -164,6 +165,15 @@ describe('Task 3A: ExternalDriver, Static Auth & P2-03 URL Secret Guard', () => 
         'sig',
         'bearer',
         'client_secret',
+        'access-token',
+        'client-secret',
+        'x-api-key',
+        'x_api_key',
+        'refresh_token',
+        'id_token',
+        'auth_token',
+        'private_key',
+        'authorization',
       ];
       for (const name of forbiddenNames) {
         const variant = name.toUpperCase();
@@ -176,13 +186,16 @@ describe('Task 3A: ExternalDriver, Static Auth & P2-03 URL Secret Guard', () => 
         expect(caught, `expected ${variant} to fail`).toBeInstanceOf(StepError);
         const stepErr = caught as StepError;
         expect(stepErr.code).toBe('CONNECTOR_URL_SECRET_FORBIDDEN');
+        expect(stepErr.statusCode).toBe(400);
         expect(stepErr.details?.requestSent).toBe(false);
         expect(JSON.stringify(stepErr)).not.toContain('s3cr3t');
       }
     });
 
     it('allows non-secret MCP query params by default, and forbids ANY query param on OpenAPI baseUrl (forbidAnyQuery: true)', () => {
-      expect(() => assertNoSecretQueryParams(new URL('https://api.example.com/mcp?tenant=acme&v=2'))).not.toThrow();
+      expect(() =>
+        assertNoSecretQueryParams(new URL('https://api.example.com/mcp?tenant=acme&v=2&page_token=p1&sort_key=name')),
+      ).not.toThrow();
 
       let caught: unknown;
       try {
@@ -196,6 +209,7 @@ describe('Task 3A: ExternalDriver, Static Auth & P2-03 URL Secret Guard', () => 
       const stepErr = caught as StepError;
       expect(stepErr.category).toBe('VALIDATION');
       expect(stepErr.code).toBe('CONNECTOR_URL_SECRET_FORBIDDEN');
+      expect(stepErr.statusCode).toBe(400);
       expect(stepErr.retryable).toBe(false);
       expect(stepErr.details).toMatchObject({
         requestSent: false,
@@ -224,31 +238,34 @@ describe('Task 3A: ExternalDriver, Static Auth & P2-03 URL Secret Guard', () => 
       expect(publicDto.oauthEnabled).toBe(false);
       expect(JSON.stringify(publicDto)).not.toContain(secret);
 
-      let caught: unknown;
-      try {
-        applyStaticExternalAuth(
-          new URL('https://api.example.com/mcp'),
-          new Headers(),
-          {
-            authType: 'oauth2_pkce',
-            authConfig: { issuer: 'https://idp.example.com' },
-            secret: { accessToken: secret },
-          } as unknown as VerifiedStaticCredential,
-        );
-      } catch (err) {
-        caught = err;
+      for (const rawAuthType of ['oauth2_pkce', 'OAUTH2_PKCE', 'oauth2', 'OAuth2']) {
+        let caught: unknown;
+        try {
+          applyStaticExternalAuth(
+            new URL('https://api.example.com/mcp'),
+            new Headers(),
+            {
+              authType: rawAuthType,
+              authConfig: { issuer: 'https://idp.example.com' },
+              secret: { accessToken: secret },
+            } as unknown as VerifiedStaticCredential,
+          );
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught, `expected ${rawAuthType} to throw StepError`).toBeInstanceOf(StepError);
+        const stepErr = caught as StepError;
+        expect(stepErr.category).toBe('AUTH_ERROR');
+        expect(stepErr.code).toBe('OAUTH2_NOT_ENABLED_IN_PHASE_3');
+        expect(stepErr.statusCode).toBe(400);
+        expect(stepErr.retryable).toBe(false);
+        expect(stepErr.details).toMatchObject({
+          requestSent: false,
+          code: 'OAUTH2_NOT_ENABLED_IN_PHASE_3',
+          oauthEnabled: false,
+        });
+        expect(JSON.stringify(stepErr)).not.toContain(secret);
       }
-      expect(caught).toBeInstanceOf(StepError);
-      const stepErr = caught as StepError;
-      expect(stepErr.category).toBe('AUTH_ERROR');
-      expect(stepErr.code).toBe('OAUTH2_NOT_ENABLED_IN_PHASE_3');
-      expect(stepErr.retryable).toBe(false);
-      expect(stepErr.details).toMatchObject({
-        requestSent: false,
-        code: 'OAUTH2_NOT_ENABLED_IN_PHASE_3',
-        oauthEnabled: false,
-      });
-      expect(JSON.stringify(stepErr)).not.toContain(secret);
     });
   });
 
@@ -370,6 +387,36 @@ describe('Task 3A: ExternalDriver, Static Auth & P2-03 URL Secret Guard', () => 
         expect((crlfErr as StepError).category).toBe('VALIDATION');
         expect((crlfErr as StepError).details?.requestSent).toBe(false);
         expect(JSON.stringify(crlfErr)).not.toContain('secret-');
+      }
+
+      // Non-ByteString (>0xFF) and ASCII CTL characters in header secrets/prefix must throw StepError VALIDATION without leaking secrets
+      const invalidHeaderCreds: VerifiedStaticCredential[] = [
+        { authType: 'bearer', authConfig: {}, secret: { accessToken: 'secret-zwsp\u200Btok' } },
+        { authType: 'bearer', authConfig: {}, secret: { accessToken: 'secret-emdash\u2014tok' } },
+        { authType: 'bearer', authConfig: {}, secret: { accessToken: 'secret-ctl\x01tok' } },
+        { authType: 'bearer', authConfig: {}, secret: { accessToken: 'secret-vt\x0btok' } },
+        { authType: 'bearer', authConfig: {}, secret: { accessToken: 'secret-ff\x0ctok' } },
+        { authType: 'bearer', authConfig: {}, secret: { accessToken: 'secret-us\x1ftok' } },
+        { authType: 'bearer', authConfig: {}, secret: { accessToken: 'secret-del\x7ftok' } },
+        { authType: 'api_key', authConfig: { in: 'header', headerName: 'X-API-Key' }, secret: { apiKey: 'secret-zwsp\u200Bkey' } },
+        { authType: 'api_key', authConfig: { in: 'header', headerName: 'X-API-Key' }, secret: { apiKey: 'secret-del\x7fkey' } },
+        { authType: 'bearer', authConfig: { prefix: 'Bearer\u200B' }, secret: { accessToken: 'secret-valid-tok' } },
+        { authType: 'bearer', authConfig: { prefix: 'Bearer\x0b' }, secret: { accessToken: 'secret-valid-tok' } },
+      ];
+      for (const cred of invalidHeaderCreds) {
+        let invalidHeaderErr: unknown;
+        try {
+          applyStaticExternalAuth(new URL('https://api.example.com/v1'), new Headers(), cred);
+        } catch (err) {
+          invalidHeaderErr = err;
+        }
+        expect(invalidHeaderErr).toBeInstanceOf(StepError);
+        const stepErr = invalidHeaderErr as StepError;
+        expect(stepErr.category).toBe('VALIDATION');
+        expect(stepErr.statusCode).toBe(400);
+        expect(stepErr.retryable).toBe(false);
+        expect(stepErr.details?.requestSent).toBe(false);
+        expect(JSON.stringify(stepErr)).not.toContain('secret-');
       }
     });
 

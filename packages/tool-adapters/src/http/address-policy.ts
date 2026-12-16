@@ -27,10 +27,26 @@ export const SECRET_QUERY_PARAM_NAMES: ReadonlySet<string> = new Set([
   'apikey',
   'api_key',
   'api-key',
+  'x-api-key',
+  'x_api_key',
   'token',
   'access_token',
+  'access-token',
+  'refresh_token',
+  'refresh-token',
+  'id_token',
+  'id-token',
+  'auth_token',
+  'auth-token',
+  'bearer_token',
+  'bearer-token',
   'auth',
+  'authorization',
   'secret',
+  'secret_key',
+  'secret-key',
+  'private_key',
+  'private-key',
   'password',
   'passwd',
   'pwd',
@@ -38,7 +54,16 @@ export const SECRET_QUERY_PARAM_NAMES: ReadonlySet<string> = new Set([
   'sig',
   'bearer',
   'client_secret',
+  'client-secret',
+  'session_token',
+  'session-token',
+  'oauth_token',
+  'oauth-token',
 ]);
+
+const NORMALIZED_SECRET_QUERY_PARAM_NAMES: ReadonlySet<string> = new Set(
+  Array.from(SECRET_QUERY_PARAM_NAMES, (name) => name.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()),
+);
 
 /**
  * Fails closed (`CONNECTOR_URL_SECRET_FORBIDDEN`) if a connector URL carries secret-bearing
@@ -54,6 +79,7 @@ export function assertNoSecretQueryParams(
       message: 'Connector URL must be a valid URL instance',
       category: 'VALIDATION',
       code: 'CONNECTOR_URL_SECRET_FORBIDDEN',
+      statusCode: 400,
       retryable: false,
       details: {
         requestSent: false,
@@ -70,12 +96,13 @@ export function assertNoSecretQueryParams(
     if (firstParam === null) {
       firstParam = rawKey;
     }
-    const normalized = rawKey.trim().toLowerCase();
-    if (SECRET_QUERY_PARAM_NAMES.has(normalized)) {
+    const normalized = rawKey.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+    if (normalized && NORMALIZED_SECRET_QUERY_PARAM_NAMES.has(normalized)) {
       throw new StepError({
         message: `Secret-bearing query parameter '${rawKey}' is forbidden in connector URL ${redactedUrl}`,
         category: 'VALIDATION',
         code: 'CONNECTOR_URL_SECRET_FORBIDDEN',
+        statusCode: 400,
         retryable: false,
         details: {
           requestSent: false,
@@ -93,6 +120,7 @@ export function assertNoSecretQueryParams(
       message: `Query parameters are forbidden in connector base URL ${redactedUrl}`,
       category: 'VALIDATION',
       code: 'CONNECTOR_URL_SECRET_FORBIDDEN',
+      statusCode: 400,
       retryable: false,
       details: {
         requestSent: false,
