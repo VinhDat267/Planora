@@ -182,6 +182,9 @@ function sanitizeAcceptedLocation(rawLocation: string | null, baseUrl: URL): str
 
   try {
     const parsed = new URL(trimmed, baseUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return undefined;
+    }
     parsed.username = '';
     parsed.password = '';
     parsed.hash = '';
@@ -299,9 +302,9 @@ function assembleAndVerifyTargetUrl(
     );
   });
 
-  if (substitutedPath.includes('{') || substitutedPath.includes('}')) {
+  if (substitutedPath.includes('{') || substitutedPath.includes('}') || substitutedPath.includes('//')) {
     throw preDispatchValidationError(
-      `Malformed path parameter placeholders for ${redactedBaseUrl}`,
+      `Malformed path parameter placeholders or double slash for ${redactedBaseUrl}`,
       'INVALID_PATH_TEMPLATE',
       { url: redactedBaseUrl },
     );
@@ -309,13 +312,18 @@ function assembleAndVerifyTargetUrl(
 
   // Verify every assembled path segment before URL resolution so adjacent placeholders cannot form '..'
   const rawSegments = substitutedPath.split('/').slice(1);
-  for (const seg of rawSegments) {
-    if (!seg && substitutedPath !== '/') {
-      throw preDispatchValidationError(
-        `Empty path segment is forbidden for ${redactedBaseUrl}`,
-        'INVALID_PATH_PARAMETER',
-        { url: redactedBaseUrl },
-      );
+  for (let i = 0; i < rawSegments.length; i++) {
+    const seg = rawSegments[i]!;
+    const isTrailingSlashSegment = i === rawSegments.length - 1;
+    if (!seg) {
+      if (substitutedPath !== '/' && !isTrailingSlashSegment) {
+        throw preDispatchValidationError(
+          `Empty path segment is forbidden for ${redactedBaseUrl}`,
+          'INVALID_PATH_PARAMETER',
+          { url: redactedBaseUrl },
+        );
+      }
+      continue;
     }
     let decodedSeg: string;
     try {

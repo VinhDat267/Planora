@@ -51,6 +51,30 @@ info:
   title: Fake OpenAPI Fixture
   version: 1.0.0
 paths:
+  /items/:
+    get:
+      operationId: listItemsTrailingSlash
+      parameters:
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        200:
+          description: List items trailing slash
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                  count:
+                    type: integer
+                required:
+                  - items
+                  - count
   /items/{id}:
     get:
       operationId: getItem
@@ -291,6 +315,28 @@ describe('Task 3C: OpenApiRestDriver & Fake OpenAPI Fixture (M-02, M-03, R2-06)'
     expect(res202.location).toContain('/api/v1/jobs/job-42');
     expect(server.stats.locationRequests).toBe(0);
     expect(server.stats.writeCalls).toBe(2); // 1 POST /items + 1 POST /jobs (no retry, no poll)
+
+    // 202 Accepted drops unsafe non-http(s) Location schemes (javascript:, data:)
+    const res202Js = (await driver.invoke(
+      toolByKey('start_async_job'),
+      { jobKind: 'export', locationMode: 'javascript_scheme' },
+      AbortSignal.timeout(2000),
+    )) as OpenApiToolOutputEnvelope;
+    expect(res202Js.statusCode).toBe(202);
+    expect(res202Js.deliveryState).toBe('accepted_async');
+    expect(res202Js.data).toBeNull();
+    expect(res202Js.location).toBeUndefined();
+
+    const res202Data = (await driver.invoke(
+      toolByKey('start_async_job'),
+      { jobKind: 'export', locationMode: 'data_scheme' },
+      AbortSignal.timeout(2000),
+    )) as OpenApiToolOutputEnvelope;
+    expect(res202Data.statusCode).toBe(202);
+    expect(res202Data.deliveryState).toBe('accepted_async');
+    expect(res202Data.data).toBeNull();
+    expect(res202Data.location).toBeUndefined();
+    expect(server.stats.writeCalls).toBe(4); // 1 POST /items + 3 POST /jobs (no retry, no poll)
 
     // 204 No Content: live loopback returns empty body and completed null envelope
     const res204 = (await driver.invoke(
@@ -578,6 +624,57 @@ describe('Task 3C: OpenApiRestDriver & Fake OpenAPI Fixture (M-02, M-03, R2-06)'
     expect((headerErr as StepError).details?.requestSent).toBe(false);
     expect(JSON.stringify(headerErr)).not.toContain(secret);
     expect(getConnects()).toBe(0);
+  });
+
+  it('invokes compiled trailing-slash pathTemplates cleanly while rejecting empty intermediate segments (//) and traversal', async () => {
+    const { server, driver, getConnects, toolByKey } = await setupDriver();
+    const trailingSlashTool = toolByKey('list_items_trailing_slash');
+
+    const okRes = (await driver.invoke(
+      trailingSlashTool,
+      { q: 'alpha' },
+      AbortSignal.timeout(2000),
+    )) as OpenApiToolOutputEnvelope;
+    expect(okRes.statusCode).toBe(200);
+    expect(okRes.deliveryState).toBe('completed');
+    expect(okRes.data).toEqual({
+      items: [{ id: 'item-1', name: 'Alpha' }],
+      count: 1,
+    });
+    expect(server.stats.callsByRoute['GET /items/']).toBe(1);
+
+    const connectsBeforeInvalid = getConnects();
+    const doubleSlashTool: DiscoveredTool = {
+      ...trailingSlashTool,
+      transportSpec: {
+        ...trailingSlashTool.transportSpec,
+        pathTemplate: '/items//alpha',
+      },
+    };
+    await expect(
+      driver.invoke(doubleSlashTool, {}, AbortSignal.timeout(2000)),
+    ).rejects.toMatchObject({
+      category: 'VALIDATION',
+      retryable: false,
+      details: { requestSent: false },
+    });
+
+    const traversalTrailingTool: DiscoveredTool = {
+      ...trailingSlashTool,
+      transportSpec: {
+        ...trailingSlashTool.transportSpec,
+        pathTemplate: '/items/../admin/',
+      },
+    };
+    await expect(
+      driver.invoke(traversalTrailingTool, {}, AbortSignal.timeout(2000)),
+    ).rejects.toMatchObject({
+      category: 'VALIDATION',
+      retryable: false,
+      details: { requestSent: false },
+    });
+
+    expect(getConnects()).toBe(connectsBeforeInvalid);
   });
 
   it('classifies 429, 5xx, timeout, malformed JSON, and response schema mismatch after write dispatch as UNKNOWN (requestSent: true, retryable: false) without leaking secrets', async () => {

@@ -333,7 +333,7 @@ export async function startFakeOpenApiServer(options = {}) {
         return sendJson(res, 200, { jobId, state: 'completed' });
       }
 
-      if (method === 'GET' && routePath === '/items') {
+      if (method === 'GET' && (routePath === '/items' || routePath === '/items/')) {
         const q = fullUrl.searchParams.get('q')?.toLowerCase() ?? '';
         const allItems = [
           { id: 'item-1', name: 'Alpha' },
@@ -345,7 +345,7 @@ export async function startFakeOpenApiServer(options = {}) {
         return sendJson(res, 200, { items, count: items.length });
       }
 
-      if (method === 'POST' && routePath === '/items') {
+      if (method === 'POST' && (routePath === '/items' || routePath === '/items/')) {
         const body = await readJsonBody(req);
         if (body.mode === 'bad-schema') {
           return sendJson(res, 201, { unexpected: true });
@@ -412,10 +412,14 @@ export async function startFakeOpenApiServer(options = {}) {
         const body = await readJsonBody(req);
         const addr = server.address();
         const origin = `http://127.0.0.1:${addr.port}`;
-        const locationUrl =
-          body.locationMode === 'with_secrets'
-            ? `http://user:pass@127.0.0.1:${addr.port}${basePath}/jobs/job-42?token=secret-job-tok&api_key=leak&step=1#frag`
-            : `${origin}${basePath}/jobs/job-42`;
+        let locationUrl = `${origin}${basePath}/jobs/job-42`;
+        if (body.locationMode === 'with_secrets') {
+          locationUrl = `http://user:pass@127.0.0.1:${addr.port}${basePath}/jobs/job-42?token=secret-job-tok&api_key=leak&step=1#frag`;
+        } else if (body.locationMode === 'javascript_scheme') {
+          locationUrl = 'javascript:alert(1)';
+        } else if (body.locationMode === 'data_scheme') {
+          locationUrl = 'data:text/html,<script>alert(1)</script>';
+        }
         res.writeHead(202, {
           'Content-Type': 'application/json',
           'Cache-Control': 'no-store',
