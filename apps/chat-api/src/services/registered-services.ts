@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto';
 import { decryptCredentials } from '@wap/tool-adapters';
 import { hasGoogleCredentialOrigin } from './gmail/credential-origin.js';
+import { ToolOwnershipConflictError } from './plugins/tool-ownership.js';
 import {
   ALL_TOOLS,
   GITHUB_OAUTH_TOOLS,
@@ -161,6 +163,8 @@ export interface CatalogEntryResolution {
   tools: ToolDefinition[];
   credentialId: string;
   identityVersion?: number;
+  authConfigHash?: string;
+  scopeHash?: string;
 }
 
 /**
@@ -196,13 +200,35 @@ export async function resolveSharedServiceCatalogEntry(
   try {
     const config = decryptCredentials(record.config, encryptionKey);
     if (!hasValidCredentials(definition.credentialFields, config)) return null;
-    if (!normalizeAllowedScope(definition, config.allowedScope)) return null;
+    const normalizedScope = normalizeAllowedScope(definition, config.allowedScope);
+    if (!normalizedScope) return null;
+
+    const authPayload = Object.fromEntries(
+      definition.credentialFields
+        .map((field) => field.key)
+        .sort()
+        .map((key) => [key, String((config as Record<string, unknown>)[key] ?? '')]),
+    );
+    const authConfigHash = createHash('sha256')
+      .update(JSON.stringify(authPayload))
+      .digest('hex');
+    const canonicalScope = Object.fromEntries(
+      Object.entries(normalizedScope)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => [k, Array.isArray(v) ? [...v].sort() : v]),
+    );
+    const scopeHash = createHash('sha256')
+      .update(JSON.stringify(canonicalScope))
+      .digest('hex');
+
     const tools = getToolsForService(definition.id);
     const resolvedTools = tools.length > 0 ? tools : ALL_TOOLS.filter((t) => t.service === definition.id);
     return {
       tools: resolvedTools,
       credentialId: typeof record.id === 'string' && record.id ? record.id : `shared:${definition.id}`,
       identityVersion: 1,
+      authConfigHash,
+      scopeHash,
     };
   } catch {
     // Corrupt or stale credentials do not authorize a service.
@@ -796,7 +822,15 @@ export async function getToolCatalogFor(
         kinds: new Set<PluginKind>(['native', 'external']),
         faultIsolate: true,
       });
-      for (const [pluginId] of resolvedExtra.errorsByPlugin) {
+      for (const [toolName, claimants] of resolvedExtra.toolConflicts) {
+        console.warn(
+          `[registered-services] Skipping contested tool '${toolName}' claimed by multiple plugins (${claimants.join(', ')}).`,
+        );
+      }
+      for (const [pluginId, err] of resolvedExtra.errorsByPlugin) {
+        if (resolvedExtra.resolvedPluginIds.has(pluginId) && err instanceof ToolOwnershipConflictError) {
+          continue;
+        }
         console.warn(
           `[registered-services] Skipping unavailable plugin '${pluginId}' during catalog resolution.`,
         );

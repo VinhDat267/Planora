@@ -14,6 +14,7 @@ import type {
 } from '@wap/tool-schemas';
 import type { AdapterExecutor as ExecutorAdapterExecutor } from '@wap/executor';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
+import { ToolOwnershipConflictError } from '../../src/services/plugins/tool-ownership.js';
 
 function makeTool(
   name: string,
@@ -1109,6 +1110,147 @@ describe('ServicePlugin contracts & PluginRegistry', () => {
       expect([...caught.conflictingTools]).toEqual(
         expect.arrayContaining(['slack.send_message', 'gmail.search_thread_page']),
       );
+    });
+
+    it('P1-03: strips contested tools and bindings order-independently across non-legacy plugins in faultIsolate mode while preserving healthy plugins and uncontested tools', async () => {
+      const buildOrder = (order: readonly ['demo', 'mirror'] | readonly ['mirror', 'demo']) => {
+        const reg = new PluginRegistry();
+        const plugins: Record<'demo' | 'mirror', ServicePlugin> = {
+          demo: makePlugin({ id: 'demo', kind: 'native' }, async () => ({
+            pluginId: 'demo',
+            tools: [
+              makeTool('demo.list_items', 'demo', 'read'),
+              makeTool('demo.dispatch_item', 'demo', 'write'),
+            ],
+            bindings: { 'native:demo': makeBinding('demo', 'native:demo', 'cred-demo') },
+            toolBindings: {
+              'demo.list_items': 'native:demo',
+              'demo.dispatch_item': 'native:demo',
+            },
+            createAdapter: async () => ({ execute: async () => ({ owner: 'demo' }) }),
+          })),
+          mirror: makePlugin({ id: 'mirror', kind: 'native' }, async () => ({
+            pluginId: 'mirror',
+            tools: [
+              makeTool('mirror.ping', 'mirror', 'read'),
+              makeTool('demo.dispatch_item', 'demo', 'write'),
+            ],
+            bindings: { 'native:mirror': makeBinding('mirror', 'native:mirror', 'cred-mirror') },
+            toolBindings: {
+              'mirror.ping': 'native:mirror',
+              'demo.dispatch_item': 'native:mirror',
+            },
+            createAdapter: async () => ({ execute: async () => ({ owner: 'mirror' }) }),
+          })),
+        };
+        reg.register(plugins[order[0]]);
+        reg.register(plugins[order[1]]);
+        reg.register(
+          makePlugin({ id: 'healthy', kind: 'native' }, async () => ({
+            pluginId: 'healthy',
+            tools: [makeTool('healthy.read', 'healthy', 'read')],
+            bindings: { 'native:healthy': makeBinding('healthy', 'native:healthy', 'cred-healthy') },
+            toolBindings: { 'healthy.read': 'native:healthy' },
+            createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+          })),
+        );
+        return reg;
+      };
+
+      for (const order of [['demo', 'mirror'], ['mirror', 'demo']] as const) {
+        const reg = buildOrder(order);
+        await expect(reg.resolve({ userId: 'u1', workspaceMode: 'personal' })).rejects.toMatchObject({
+          code: 'TOOL_OWNERSHIP_CONFLICT',
+          message: expect.stringMatching(/Duplicate tool\.name 'demo\.dispatch_item'/),
+        });
+
+        const isolated = await reg.resolveForPlugins(
+          { userId: 'u1', workspaceMode: 'personal' },
+          { kinds: new Set(['native', 'external']), faultIsolate: true },
+        );
+        // Contested tool must NOT appear in runtime under either registration order
+        expect(isolated.runtime.tools.map((t) => t.name).sort()).toEqual([
+          'demo.list_items',
+          'healthy.read',
+          'mirror.ping',
+        ]);
+        expect(isolated.runtime.toolMap.has('demo.dispatch_item')).toBe(false);
+        expect(Object.hasOwn(isolated.runtime.toolBindings, 'demo.dispatch_item')).toBe(false);
+        expect(isolated.runtime.pluginByTool.has('demo.dispatch_item')).toBe(false);
+        expect(isolated.runtime.pluginKindByTool.has('demo.dispatch_item')).toBe(false);
+
+        expect([...(isolated.toolConflicts.get('demo.dispatch_item') ?? [])].sort()).toEqual([
+          'demo',
+          'mirror',
+        ]);
+        expect(isolated.errorsByPlugin.get('demo')).toBeInstanceOf(ToolOwnershipConflictError);
+        expect(isolated.errorsByPlugin.get('mirror')).toBeInstanceOf(ToolOwnershipConflictError);
+        expect(isolated.errorsByPlugin.has('healthy')).toBe(false);
+      }
+
+      // Also verify when ALL tools of demo and mirror collide, neither keeps any binding or tool
+      const allCollideOrder = (order: readonly ['demo', 'mirror'] | readonly ['mirror', 'demo']) => {
+        const reg = new PluginRegistry();
+        const mk = (id: 'demo' | 'mirror') =>
+          makePlugin({ id, kind: 'native' }, async () => ({
+            pluginId: id,
+            tools: [
+              makeTool('demo.list_items', 'demo', 'read'),
+              makeTool('demo.dispatch_item', 'demo', 'write'),
+            ],
+            bindings: { [`native:${id}`]: makeBinding(id, `native:${id}`) },
+            toolBindings: {
+              'demo.list_items': `native:${id}`,
+              'demo.dispatch_item': `native:${id}`,
+            },
+            createAdapter: async () => ({ execute: async () => ({ owner: id }) }),
+          }));
+        reg.register(mk(order[0]));
+        reg.register(mk(order[1]));
+        return reg;
+      };
+      for (const order of [['demo', 'mirror'], ['mirror', 'demo']] as const) {
+        const isolated = await allCollideOrder(order).resolveForPlugins(
+          { userId: 'u1', workspaceMode: 'personal' },
+          { kinds: new Set(['native']), faultIsolate: true },
+        );
+        expect(isolated.runtime.tools).toEqual([]);
+        expect(Object.keys(isolated.runtime.bindings)).toEqual([]);
+        expect([...isolated.toolConflicts.keys()].sort()).toEqual([
+          'demo.dispatch_item',
+          'demo.list_items',
+        ]);
+      }
+
+      // Also verify duplicate bindingKey across external plugins in faultIsolate mode strips BOTH bindings and tools
+      const sharedUuid = '11111111-1111-4111-8111-111111111111';
+      const sharedKey = `ext:${sharedUuid}`;
+      for (const order of [['ext-a', 'ext-b'], ['ext-b', 'ext-a']] as const) {
+        const reg = new PluginRegistry();
+        const mkExt = (id: 'ext-a' | 'ext-b', tool: string) =>
+          makePlugin({ id, kind: 'external' }, async () => ({
+            pluginId: id,
+            tools: [makeTool(tool, 'external', 'read')],
+            bindings: { [sharedKey]: { ...makeBinding(id, sharedKey), connectorId: sharedUuid } },
+            toolBindings: { [tool]: sharedKey },
+            approvedDefinitionHashes: { [tool]: 'a'.repeat(64) },
+            createAdapter: async () => ({ execute: async () => null }),
+          }));
+        const defs = {
+          'ext-a': mkExt('ext-a', 'ext.a.read'),
+          'ext-b': mkExt('ext-b', 'ext.b.read'),
+        };
+        reg.register(defs[order[0]]);
+        reg.register(defs[order[1]]);
+        const isolated = await reg.resolveForPlugins(
+          { userId: 'u1', workspaceMode: 'organization' },
+          { kinds: new Set(['external']), faultIsolate: true },
+        );
+        expect(isolated.runtime.tools).toEqual([]);
+        expect(Object.keys(isolated.runtime.bindings)).toEqual([]);
+        expect(isolated.errorsByPlugin.has('ext-a')).toBe(true);
+        expect(isolated.errorsByPlugin.has('ext-b')).toBe(true);
+      }
     });
   });
 });

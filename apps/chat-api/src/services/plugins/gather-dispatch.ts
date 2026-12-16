@@ -67,11 +67,11 @@ export function createPluginAwareGatherSearch(
 
     const registry =
       typeof deps.pluginRegistry === 'function' ? deps.pluginRegistry() : deps.pluginRegistry;
-    const hasNativePlugins =
+    const hasNonLegacyPlugins =
       Boolean(registry) &&
-      registry!.list().some((plugin) => resolvePluginKind(plugin) === 'native');
+      registry!.list().some((plugin) => resolvePluginKind(plugin) !== 'legacy_bridge');
 
-    if (registry && hasNativePlugins) {
+    if (registry && hasNonLegacyPlugins) {
       const workspaceMode = normalizeGatherWorkspaceMode(
         actor?.workspaceMode,
         deps.hasWorkspaceRepo,
@@ -88,8 +88,18 @@ export function createPluginAwareGatherSearch(
           actorId: actor?.userId,
           signal,
         },
-        { kinds: new Set<PluginKind>(['native']), faultIsolate: true },
+        { kinds: new Set<PluginKind>(['native', 'external']), faultIsolate: true },
       );
+
+      if (nativeRes.toolConflicts.has(tool)) {
+        const claimants = nativeRes.toolConflicts.get(tool)!;
+        throw new ToolOwnershipConflictError(
+          tool,
+          claimants[0]!,
+          `TOOL_OWNERSHIP_CONFLICT: Tool '${tool}' is claimed by multiple plugins (${claimants.join(', ')})`,
+          nativeRes.toolConflicts.keys(),
+        );
+      }
 
       for (const err of nativeRes.errorsByPlugin.values()) {
         if (
@@ -102,6 +112,11 @@ export function createPluginAwareGatherSearch(
 
       const toolDef = nativeRes.runtime.toolMap.get(tool);
       if (toolDef) {
+        if (nativeRes.runtime.pluginKindByTool.get(tool) === 'external') {
+          throw new Error(
+            'EXTERNAL_GATHER_DISABLED: External connector tools cannot run during automatic Gather',
+          );
+        }
         if (toolDef.sideEffect !== 'read') {
           throw new Error(
             `GATHER_WRITE_FORBIDDEN: Refusing to execute non-read tool '${tool}' during Gather`,

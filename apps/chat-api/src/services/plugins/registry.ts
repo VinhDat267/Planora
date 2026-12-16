@@ -43,6 +43,17 @@ export interface ScopedPluginResolution {
   readonly runtime: MergedPluginRuntime;
   readonly errorsByPlugin: ReadonlyMap<string, Error>;
   readonly resolvedPluginIds: ReadonlySet<string>;
+  readonly toolConflicts: ReadonlyMap<string, readonly string[]>;
+}
+
+interface StagedPluginEntry {
+  readonly plugin: ServicePlugin;
+  readonly pluginKind: PluginKind;
+  readonly runtime: ResolvedPluginRuntime;
+  readonly stagedBindings: Array<[string, GenericConnectionBinding]>;
+  readonly stagedTools: ToolDefinition[];
+  readonly stagedToolBindings: Array<[string, string]>;
+  readonly stagedHashes: Array<[string, string]>;
 }
 
 function isObjectLike(value: unknown): value is Record<string, unknown> {
@@ -230,13 +241,13 @@ export class PluginRegistry {
       { plugin: ServicePlugin; runtime: ResolvedPluginRuntime }
     >();
 
-    const validateAndMergePlugin = (
+    const stagePlugin = (
       plugin: ServicePlugin,
       runtime: ResolvedPluginRuntime | null,
-    ): void => {
+    ): StagedPluginEntry | null => {
       if (runtime === null) {
         resolvedPluginIds.add(plugin.id);
-        return;
+        return null;
       }
       if (!isObjectLike(runtime)) {
         throw new Error(`Plugin '${plugin.id}' returned an invalid runtime`);
@@ -306,11 +317,7 @@ export class PluginRegistry {
             }
           }
         }
-        if (
-          bindingOwners.has(bindingKey) ||
-          Object.hasOwn(bindings, bindingKey) ||
-          stagedBindingKeys.has(bindingKey)
-        ) {
+        if (stagedBindingKeys.has(bindingKey)) {
           throw new Error(`Duplicate bindingKey '${bindingKey}'`);
         }
 
@@ -367,9 +374,6 @@ export class PluginRegistry {
       for (const rawTool of runtime.tools) {
         const tool = rawTool as unknown as ToolDefinition;
         const toolName = tool.name;
-        if (toolMap.has(toolName)) {
-          throw new Error(`Duplicate tool.name '${toolName}'`);
-        }
         if (!Object.hasOwn(runtime.toolBindings, toolName)) {
           throw new Error(
             `Tool '${toolName}' from plugin '${plugin.id}' is missing toolBindings entry`,
@@ -469,26 +473,19 @@ export class PluginRegistry {
         }
       }
 
-      // Commit atomically once the plugin's entire runtime passes validation
-      for (const [bindingKey, binding] of stagedBindings) {
-        bindings[bindingKey] = binding;
-        bindingOwners.set(bindingKey, { plugin, runtime });
-      }
-      for (const tool of stagedTools) {
-        tools.push(tool);
-        toolMap.set(tool.name, tool);
-        pluginByTool.set(tool.name, plugin);
-        pluginKindByTool.set(tool.name, pluginKind);
-      }
-      for (const [toolName, targetBindingKey] of stagedToolBindings) {
-        toolBindings[toolName] = targetBindingKey;
-      }
-      for (const [toolName, hash] of stagedHashes) {
-        approvedDefinitionHashes.set(toolName, hash);
-      }
-      resolvedPluginIds.add(plugin.id);
+      return {
+        plugin,
+        pluginKind,
+        runtime,
+        stagedBindings,
+        stagedTools,
+        stagedToolBindings,
+        stagedHashes,
+      };
     };
 
+    // Stage 1: Independent per-plugin self-validation & staging
+    const stagedPlugins: StagedPluginEntry[] = [];
     for (const entry of resolvedEntries) {
       if ('rejected' in entry && entry.rejected !== undefined) {
         errorsByPlugin.set(entry.plugin.id, toError(entry.rejected));
@@ -496,12 +493,133 @@ export class PluginRegistry {
       }
       if (faultIsolate) {
         try {
-          validateAndMergePlugin(entry.plugin, entry.runtime);
+          const staged = stagePlugin(entry.plugin, entry.runtime);
+          if (staged) stagedPlugins.push(staged);
         } catch (err) {
           errorsByPlugin.set(entry.plugin.id, toError(err));
         }
       } else {
-        validateAndMergePlugin(entry.plugin, entry.runtime);
+        const staged = stagePlugin(entry.plugin, entry.runtime);
+        if (staged) stagedPlugins.push(staged);
+      }
+    }
+
+    // Stage 2: Order-independent cross-plugin conflict detection
+    const toolClaimants = new Map<string, string[]>();
+    const bindingClaimants = new Map<string, string[]>();
+    for (const staged of stagedPlugins) {
+      for (const [bindingKey] of staged.stagedBindings) {
+        const list = bindingClaimants.get(bindingKey);
+        if (list) list.push(staged.plugin.id);
+        else bindingClaimants.set(bindingKey, [staged.plugin.id]);
+      }
+      for (const tool of staged.stagedTools) {
+        const list = toolClaimants.get(tool.name);
+        if (list) list.push(staged.plugin.id);
+        else toolClaimants.set(tool.name, [staged.plugin.id]);
+      }
+    }
+
+    const toolConflicts = new Map<string, readonly string[]>();
+    for (const [toolName, claimants] of toolClaimants) {
+      if (claimants.length > 1) {
+        toolConflicts.set(toolName, Object.freeze([...claimants]));
+      }
+    }
+    const bindingConflicts = new Map<string, readonly string[]>();
+    for (const [bindingKey, claimants] of bindingClaimants) {
+      if (claimants.length > 1) {
+        bindingConflicts.set(bindingKey, Object.freeze([...claimants]));
+      }
+    }
+
+    if (!faultIsolate) {
+      if (bindingConflicts.size > 0) {
+        const [firstKey] = bindingConflicts.entries().next().value!;
+        throw new Error(`Duplicate bindingKey '${firstKey}'`);
+      }
+      if (toolConflicts.size > 0) {
+        const [firstTool, claimants] = toolConflicts.entries().next().value!;
+        throw new ToolOwnershipConflictError(
+          firstTool,
+          claimants[1]!,
+          `Duplicate tool.name '${firstTool}' declared by multiple plugins (${claimants.join(', ')})`,
+          [...toolConflicts.keys()],
+        );
+      }
+    } else {
+      for (const [toolName, claimants] of toolConflicts) {
+        for (const claimantId of claimants) {
+          if (!errorsByPlugin.has(claimantId)) {
+            const toolsForClaimant = [...toolConflicts.entries()]
+              .filter(([, ids]) => ids.includes(claimantId))
+              .map(([name]) => name);
+            errorsByPlugin.set(
+              claimantId,
+              new ToolOwnershipConflictError(
+                toolName,
+                claimantId,
+                `TOOL_OWNERSHIP_CONFLICT: Duplicate tool.name '${toolName}' declared by multiple plugins (${claimants.join(', ')})`,
+                toolsForClaimant,
+              ),
+            );
+          }
+        }
+      }
+      for (const [bindingKey, claimants] of bindingConflicts) {
+        for (const claimantId of claimants) {
+          if (!errorsByPlugin.has(claimantId)) {
+            errorsByPlugin.set(
+              claimantId,
+              new Error(
+                `Duplicate bindingKey '${bindingKey}' declared by multiple plugins (${claimants.join(', ')})`,
+              ),
+            );
+          }
+        }
+      }
+    }
+
+    // Commit only non-contested tools & bindings
+    for (const staged of stagedPlugins) {
+      const stagedToolBindingMap = new Map(staged.stagedToolBindings);
+      const survivingTools = staged.stagedTools.filter((tool) => {
+        const bKey = stagedToolBindingMap.get(tool.name);
+        return !toolConflicts.has(tool.name) && (!bKey || !bindingConflicts.has(bKey));
+      });
+      const survivingToolNames = new Set(survivingTools.map((t) => t.name));
+      const survivingBindingKeys = new Set(
+        survivingTools.map((t) => stagedToolBindingMap.get(t.name)!),
+      );
+      const hasBindingConflict = staged.stagedBindings.some(([key]) => bindingConflicts.has(key));
+
+      for (const [bindingKey, binding] of staged.stagedBindings) {
+        if (
+          !bindingConflicts.has(bindingKey) &&
+          (staged.stagedTools.length === 0 || survivingBindingKeys.has(bindingKey))
+        ) {
+          bindings[bindingKey] = binding;
+          bindingOwners.set(bindingKey, { plugin: staged.plugin, runtime: staged.runtime });
+        }
+      }
+      for (const tool of survivingTools) {
+        tools.push(tool);
+        toolMap.set(tool.name, tool);
+        pluginByTool.set(tool.name, staged.plugin);
+        pluginKindByTool.set(tool.name, staged.pluginKind);
+      }
+      for (const [toolName, targetBindingKey] of staged.stagedToolBindings) {
+        if (survivingToolNames.has(toolName)) {
+          toolBindings[toolName] = targetBindingKey;
+        }
+      }
+      for (const [toolName, hash] of staged.stagedHashes) {
+        if (survivingToolNames.has(toolName)) {
+          approvedDefinitionHashes.set(toolName, hash);
+        }
+      }
+      if (!hasBindingConflict && (survivingTools.length > 0 || staged.stagedTools.length === 0)) {
+        resolvedPluginIds.add(staged.plugin.id);
       }
     }
 
@@ -532,6 +650,7 @@ export class PluginRegistry {
       runtime: mergedRuntime,
       errorsByPlugin,
       resolvedPluginIds,
+      toolConflicts,
     };
   }
 }

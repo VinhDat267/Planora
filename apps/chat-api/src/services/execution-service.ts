@@ -663,6 +663,8 @@ export class ExecutionService {
                     conversationId: convId,
                     planId,
                     stepId: step.id,
+                    repo: typeof (step as any).repo === 'string' ? (step as any).repo : context.repo,
+                    stepLeaseMap: context.stepLeaseMap,
                     binding: pinnedBinding,
                     stepPolicy: pinnedPolicy,
                     connections: context.connections,

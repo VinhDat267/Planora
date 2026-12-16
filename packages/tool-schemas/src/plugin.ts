@@ -113,6 +113,8 @@ export interface PluginExecutionContext {
   conversationId?: string;
   planId?: string;
   stepId?: string;
+  repo?: string;
+  stepLeaseMap?: Map<string, string>;
   binding?: GenericConnectionBinding;
   stepPolicy?: PinnedStepPolicy;
   connections?: PlanConnections;

@@ -39,8 +39,10 @@ import {
   registerServices,
 } from '../../src/services/plugins/register.js';
 import {
+  getRegisteredService,
   getRegisteredServices,
   getToolCatalogFor,
+  resolveSharedServiceCatalogEntry,
 } from '../../src/services/registered-services.js';
 
 const ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
@@ -1368,6 +1370,191 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
     for (const writeTool of FOUR_DRIVE_WRITE_TOOLS) {
       expect(envFallbackRuntime.toolMap.has(writeTool)).toBe(true);
     }
+  });
+
+  it('P1-03: getToolCatalogFor excludes contested non-legacy tools under both demo->mirror and mirror->demo orders while keeping Slack & healthy plugins', async () => {
+    const fixtures = createFixtureCredsAndRepos();
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const makeConflictingPlugin = (id: 'demo' | 'mirror'): ServicePlugin => ({
+        id,
+        kind: 'native',
+        displayName: id === 'demo' ? 'Demo' : 'Mirror',
+        description: `Plugin ${id}`,
+        ui: { category: 'ops', iconKey: id, connectMode: 'shared_credentials' },
+        resolveRuntime: async () => ({
+          pluginId: id,
+          tools: [
+            {
+              name: 'demo.list_items',
+              service: 'demo',
+              description: `${id} list_items`,
+              sideEffect: 'read',
+              riskLevel: 'low',
+              inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+              outputSchema: { type: 'object', properties: {}, additionalProperties: true },
+            },
+            {
+              name: 'demo.dispatch_item',
+              service: 'demo',
+              description: `${id} dispatch_item`,
+              sideEffect: 'write',
+              riskLevel: 'high',
+              inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+              outputSchema: { type: 'object', properties: {}, additionalProperties: true },
+            },
+            {
+              name: `${id}.healthy_only`,
+              service: id,
+              description: `${id} healthy only`,
+              sideEffect: 'read',
+              riskLevel: 'low',
+              inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+              outputSchema: { type: 'object', properties: {}, additionalProperties: true },
+            },
+          ],
+          bindings: {
+            [`native:${id}`]: {
+              pluginId: id,
+              bindingKey: `native:${id}`,
+              credentialId: `cred-${id}`,
+              identityVersion: 1,
+            },
+          },
+          toolBindings: {
+            'demo.list_items': `native:${id}`,
+            'demo.dispatch_item': `native:${id}`,
+            [`${id}.healthy_only`]: `native:${id}`,
+          },
+          createAdapter: async () => ({ execute: async () => ({ owner: id }) }),
+        }),
+      });
+
+      for (const order of [['demo', 'mirror'], ['mirror', 'demo']] as const) {
+        const registry = createPluginRegistry({
+          legacyBridgeDeps: {
+            credentialRepo: fixtures.credentialRepo,
+            encryptionKey: ENCRYPTION_KEY,
+          },
+          extraPlugins: [makeConflictingPlugin(order[0]), makeConflictingPlugin(order[1])],
+        });
+
+        const catalog = await getToolCatalogFor(fixtures.credentialRepo, ENCRYPTION_KEY, {
+          userId: 'user-a',
+          workspaceMode: 'organization',
+          workspaceId: 'ws-org-1',
+          gmailEnabled: false,
+          pluginRegistry: registry,
+        });
+
+        expect(catalog.some((t) => t.name === 'demo.list_items')).toBe(false);
+        expect(catalog.some((t) => t.name === 'demo.dispatch_item')).toBe(false);
+        expect(catalog.some((t) => t.name === 'demo.healthy_only')).toBe(true);
+        expect(catalog.some((t) => t.name === 'mirror.healthy_only')).toBe(true);
+        expect(catalog.some((t) => t.name === 'slack.send_message' && t.service === 'slack')).toBe(true);
+      }
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('P1-04: resolveSharedServiceCatalogEntry computes non-reversible authConfigHash & scopeHash and LegacyServiceBridge forwards repo, stepLeaseMap, actorId, conversationId, and planId', async () => {
+    const slackDef = getRegisteredService('slack')!.definition;
+    const encA1 = encryptCredentials(
+      { botToken: 'xoxb-secret-alpha', allowedScope: { channels: ['C2', 'C1'] } },
+      ENCRYPTION_KEY,
+    );
+    const encA1ReorderedScope = encryptCredentials(
+      { botToken: 'xoxb-secret-alpha', allowedScope: { channels: ['C1', 'C2'] } },
+      ENCRYPTION_KEY,
+    );
+    const encB1 = encryptCredentials(
+      { botToken: 'xoxb-secret-beta', allowedScope: { channels: ['C1', 'C2'] } },
+      ENCRYPTION_KEY,
+    );
+    const encScopeChanged = encryptCredentials(
+      { botToken: 'xoxb-secret-alpha', allowedScope: { channels: ['C1', 'C3'] } },
+      ENCRYPTION_KEY,
+    );
+
+    let currentConfig = encA1;
+    const repo: any = {
+      getCredentials: vi.fn(async () => ({ id: 'cred-slack-same', service: 'slack', config: currentConfig, status: 'active' })),
+      getPersonalCredentials: vi.fn(async () => null),
+    };
+
+    const resA1 = (await resolveSharedServiceCatalogEntry(slackDef, repo, ENCRYPTION_KEY, {
+      workspaceMode: 'organization',
+      workspaceId: 'ws-1',
+    }))!;
+    currentConfig = encA1ReorderedScope;
+    const resA1Reordered = (await resolveSharedServiceCatalogEntry(slackDef, repo, ENCRYPTION_KEY, {
+      workspaceMode: 'organization',
+      workspaceId: 'ws-1',
+    }))!;
+    currentConfig = encB1;
+    const resB1 = (await resolveSharedServiceCatalogEntry(slackDef, repo, ENCRYPTION_KEY, {
+      workspaceMode: 'organization',
+      workspaceId: 'ws-1',
+    }))!;
+    currentConfig = encScopeChanged;
+    const resScope = (await resolveSharedServiceCatalogEntry(slackDef, repo, ENCRYPTION_KEY, {
+      workspaceMode: 'organization',
+      workspaceId: 'ws-1',
+    }))!;
+
+    expect(resA1.authConfigHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(resA1.scopeHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(resA1.authConfigHash).not.toContain('xoxb-secret-alpha');
+    expect(resA1.scopeHash).toBe(resA1Reordered.scopeHash);
+    expect(resB1.authConfigHash).not.toBe(resA1.authConfigHash);
+    expect(resScope.scopeHash).not.toBe(resA1.scopeHash);
+
+    const capturedContexts: any[] = [];
+    const adapterFactory = {
+      getAdapterForService: vi.fn(async (serviceName: string, ctx: any) => {
+        capturedContexts.push({ serviceName, ctx });
+        return { execute: vi.fn(async () => ({ ok: true })) };
+      }),
+    };
+    currentConfig = encA1;
+    const registry = createPluginRegistry({
+      legacyBridgeDeps: {
+        credentialRepo: repo,
+        encryptionKey: ENCRYPTION_KEY,
+        adapterFactory,
+      },
+    });
+    const runtime = await registry.resolveForPlugins(
+      { userId: 'user-a', workspaceMode: 'organization', workspaceId: 'ws-1' },
+      { pluginIds: new Set(['slack']), faultIsolate: false },
+    );
+    expect(runtime.runtime.bindings['native:slack']).toMatchObject({
+      credentialId: 'cred-slack-same',
+      authConfigHash: resA1.authConfigHash,
+      scopeHash: resA1.scopeHash,
+    });
+
+    const stepLeaseMap = new Map<string, string>([['s1', 'lease-1']]);
+    const adapter = await runtime.runtime.createAdapter('native:slack', {
+      userId: 'user-a',
+      workspaceMode: 'organization',
+      workspaceId: 'ws-1',
+      phase: 'execution',
+      actorId: 'actor-a',
+      conversationId: 'conv-a',
+      planId: 'plan-a',
+      repo: 'org/repo',
+      stepLeaseMap,
+    });
+    await adapter.execute('slack.send_message', { channel: 'C1', text: 'hi' });
+    expect(capturedContexts[0]!.ctx).toMatchObject({
+      actorId: 'actor-a',
+      conversationId: 'conv-a',
+      planId: 'plan-a',
+      repo: 'org/repo',
+      stepLeaseMap,
+    });
   });
 });
 

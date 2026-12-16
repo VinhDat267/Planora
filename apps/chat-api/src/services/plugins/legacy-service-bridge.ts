@@ -133,6 +133,8 @@ function buildResolvedPluginRuntime(
     bindingKey,
     credentialId: resolution.credentialId,
     identityVersion: resolution.identityVersion ?? 1,
+    ...(resolution.authConfigHash ? { authConfigHash: resolution.authConfigHash } : {}),
+    ...(resolution.scopeHash ? { scopeHash: resolution.scopeHash } : {}),
     metadata: { source: 'legacy_bridge' },
   };
   const toolBindings: Record<string, string> = {};
@@ -163,6 +165,11 @@ function buildResolvedPluginRuntime(
           workspaceMode: execCtx.workspaceMode,
           workspaceId: execCtx.workspaceId ?? null,
           phase: execCtx.phase ?? 'execution',
+          actorId: execCtx.actorId,
+          conversationId: execCtx.conversationId,
+          planId: execCtx.planId,
+          ...(execCtx.repo !== undefined ? { repo: execCtx.repo } : {}),
+          ...(execCtx.stepLeaseMap !== undefined ? { stepLeaseMap: execCtx.stepLeaseMap } : {}),
           connections: execCtx.connections,
           signal: execCtx.signal,
           bindingKey,

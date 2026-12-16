@@ -22,6 +22,7 @@ import { ExecutionService } from '../../src/services/execution-service.js';
 import { reconcileInterruptedExecutions } from '../../src/services/startup-reconciliation.js';
 import { encryptCredentials } from '@wap/tool-adapters';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
+import { createPluginRegistry } from '../../src/services/plugins/register.js';
 import { bindPlanToRuntime } from '../../src/services/plugins/plan-binding.js';
 import { getToolCatalogFor } from '../../src/services/registered-services.js';
 
@@ -536,6 +537,20 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     const execModes: string[] = [];
     const legacyDispatchContexts: Array<{ service: string; repo?: string; workspaceMode?: string }> = [];
     const extDispatches: Array<{ bindingKey: string; tool: string; args: any }> = [];
+    let currentBridgeAdapterFactory: {
+      getAdapterForService: (serviceName: string, adapterCtx: any) => Promise<any>;
+    } = {
+      getAdapterForService: async (serviceName, adapterCtx) => {
+        legacyDispatchContexts.push({
+          service: serviceName,
+          repo: adapterCtx?.repo,
+          workspaceMode: adapterCtx?.workspaceMode,
+        });
+        return {
+          execute: async () => ({ invoiceId: 'inv_mixed_1' }),
+        };
+      },
+    };
 
     const registry = new PluginRegistry();
     registry.register({
@@ -558,9 +573,20 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
             },
           },
           toolBindings: { 'bridge.list_repos': 'native:bridge' },
-          createAdapter: async () => {
-            throw new Error('legacy_bridge step in mixed plan must dispatch via legacy getAdapter, not getBoundAdapter');
-          },
+          createAdapter: async (_bindingKey, execCtx) =>
+            currentBridgeAdapterFactory.getAdapterForService('bridge', {
+              userId: execCtx.userId,
+              workspaceMode: execCtx.workspaceMode,
+              workspaceId: execCtx.workspaceId ?? null,
+              phase: execCtx.phase ?? 'execution',
+              actorId: execCtx.actorId,
+              conversationId: execCtx.conversationId,
+              planId: execCtx.planId,
+              repo: execCtx.repo,
+              stepLeaseMap: execCtx.stepLeaseMap,
+              connections: execCtx.connections,
+              signal: execCtx.signal,
+            }),
         };
       },
     });
@@ -659,8 +685,14 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     await vi.waitFor(() => expect(savedPlanId).not.toBe(''));
 
     const persistedPlan = (await planRepo.getPlan(savedPlanId))!;
-    expect(Object.keys(persistedPlan.plan_json.connections?.stepPolicies ?? {})).toEqual(['s_ext']);
-    expect(Object.keys(persistedPlan.plan_json.connections?.bindings ?? {})).toEqual([KEY_B]);
+    expect(Object.keys(persistedPlan.plan_json.connections?.stepPolicies ?? {}).sort()).toEqual([
+      's_bridge',
+      's_ext',
+    ]);
+    expect(Object.keys(persistedPlan.plan_json.connections?.bindings ?? {}).sort()).toEqual([
+      KEY_B,
+      'native:bridge',
+    ]);
 
     const execService = new ExecutionService({
       planRepo,
@@ -672,15 +704,8 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       toolCatalog: [bridgeTool],
       enforceReportGrounding: false,
       adapterFactory: {
-        getAdapterForService: async (serviceName, adapterCtx) => {
-          legacyDispatchContexts.push({
-            service: serviceName,
-            repo: adapterCtx?.repo,
-            workspaceMode: adapterCtx?.workspaceMode,
-          });
-          return {
-            execute: async () => ({ invoiceId: 'inv_mixed_1' }),
-          };
+        getAdapterForService: async () => {
+          throw new Error('Pinned legacy_bridge step must execute via bound LegacyServiceBridge adapter');
         },
       },
     });
@@ -695,7 +720,7 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     });
 
     expect(legacyDispatchContexts).toEqual([
-      { service: 'bridge', repo: 'acme/platform', workspaceMode: 'legacy' },
+      { service: 'bridge', repo: 'acme/platform', workspaceMode: 'personal' },
     ]);
     expect(extDispatches).toEqual([
       { bindingKey: KEY_B, tool: 'ext.billing.refund', args: { invoiceId: 'inv_mixed_1', amount: 40 } },
@@ -764,6 +789,11 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     });
 
     await reconcileInterruptedExecutions(pool);
+    currentBridgeAdapterFactory = {
+      getAdapterForService: async () => {
+        throw new Error('Must not be called when s_bridge already succeeded');
+      },
+    };
     const recoveredService = new ExecutionService({
       planRepo,
       stepRepo,
@@ -773,11 +803,7 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       pluginRegistry: registry,
       toolCatalog: [bridgeTool],
       enforceReportGrounding: false,
-      adapterFactory: {
-        getAdapterForService: async () => {
-          throw new Error('Must not be called when s_bridge already succeeded');
-        },
-      },
+      adapterFactory: currentBridgeAdapterFactory,
     });
     const resumed = await recoveredService.continueExecution(plan2.id, ownerId);
     expect(resumed.status).toBe('completed');
@@ -955,7 +981,7 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     expect(legacyBridgeResolver).not.toHaveBeenCalled();
     expect(brokenResolver.mock.calls.length).toBe(brokenCallsBeforeExec);
 
-    // 2. Bound external plan ALSO approves & executes without invoking broken_native or legacy_bridge
+    // 2. Bound external plan ALSO approves & executes while isolating unrelated throwing broken_native and without invoking legacy_bridge
     const seededHealthyExt = await seedBoundPlan(defaultState(), [
       {
         id: 's_ext',
@@ -973,7 +999,6 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       expect((await planRepo.getPlan(seededHealthyExt.plan.id))?.status).toBe('completed');
     });
     expect(legacyBridgeResolver).not.toHaveBeenCalled();
-    expect(brokenResolver.mock.calls.length).toBe(brokenCallsBeforeExec);
 
     // 3. Plan referencing the throwing broken_native plugin fails closed with 409 on approval & AUTH_ERROR pre-dispatch
     const brokenPlanJson: PlanResponse = {
@@ -1474,5 +1499,306 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     });
     expect(riskApproval.status).toBe(409);
     expect(riskSpy).not.toHaveBeenCalled();
+  });
+
+  it('P1-03 (PG16): blocks duplicate non-legacy tool collisions order-independently across demo->mirror, mirror->demo, and post-preview plugin additions', async () => {
+    const demoSpy = vi.fn(async () => ({ owner: 'demo' }));
+    const mirrorSpy = vi.fn(async () => ({ owner: 'mirror' }));
+
+    const dispatchTool: ToolDefinition = {
+      name: 'demo.dispatch_item',
+      service: 'demo',
+      description: 'Dispatch item',
+      sideEffect: 'write',
+      riskLevel: 'high',
+      inputSchema: { type: 'object', properties: { title: { type: 'string' } }, additionalProperties: true },
+      outputSchema: { type: 'object', properties: { itemId: { type: 'string' } }, additionalProperties: true },
+    };
+
+    const mkPlugin = (id: 'demo' | 'mirror', spy: any): ServicePlugin => ({
+      id,
+      kind: 'native',
+      displayName: id,
+      description: id,
+      ui: { category: 'work', iconKey: id, connectMode: 'shared_credentials' },
+      resolveRuntime: async () => ({
+        pluginId: id,
+        tools: [dispatchTool],
+        bindings: {
+          [`native:${id}`]: {
+            pluginId: id,
+            bindingKey: `native:${id}`,
+            credentialId: `cred-${id}`,
+            identityVersion: 1,
+          },
+        },
+        toolBindings: { 'demo.dispatch_item': `native:${id}` },
+        createAdapter: async () => ({ execute: spy }),
+      }),
+    });
+
+    for (const order of [['demo', 'mirror'], ['mirror', 'demo']] as const) {
+      const reg = new PluginRegistry();
+      reg.register(mkPlugin(order[0], order[0] === 'demo' ? demoSpy : mirrorSpy));
+      reg.register(mkPlugin(order[1], order[1] === 'demo' ? demoSpy : mirrorSpy));
+
+      const convId = randomUUID();
+      await pool.query(
+        `INSERT INTO conversations (id, user_id, status, workspace_id, workspace_mode)
+         VALUES ($1, $2, 'chatting', $3, 'organization')`,
+        [convId, ownerId, workspaceId],
+      );
+
+      const savedMessages: any[] = [];
+      const chat = new ChatService({
+        pluginRegistry: reg,
+        msgRepo: {
+          createMessage: async (_c: string, role: string, content: string, metadata?: any) => {
+            const row = { id: randomUUID(), role, content, metadata };
+            savedMessages.push(row);
+            return row;
+          },
+          listMessages: async () => [],
+        } as any,
+        convRepo,
+        planRepo,
+        workspaceRepo,
+        planner: {
+          processMessage: async (): Promise<PlanResponse> => ({
+            kind: 'plan',
+            thinking: 'Dispatch demo item',
+            summary: 'Dispatch demo item',
+            warnings: [],
+            steps: [
+              { id: 's_demo', tool: 'demo.dispatch_item', description: 'Dispatch', args: { title: 't1' }, dependsOn: [] },
+            ],
+          }),
+        } as any,
+        eventEmitter: { emit: () => {} },
+        enforceJiraG2AContainment: false,
+      });
+
+      await chat.handleUserMessage({ conversationId: convId, userId: ownerId, content: 'dispatch demo' });
+      await vi.waitFor(() => expect(savedMessages.some((m) => m.role === 'assistant')).toBe(true));
+
+      expect(await planRepo.getPendingPlan(convId)).toBeNull();
+      expect(savedMessages.find((m) => m.role === 'assistant')?.metadata?.type).toBe('refusal');
+    }
+
+    // Post-preview collision: preview with demo alone, then register mirror before approveAndStart -> 409 & 0 dispatches
+    const postPreviewReg = new PluginRegistry();
+    postPreviewReg.register(mkPlugin('demo', demoSpy));
+    const convPost = randomUUID();
+    await pool.query(
+      `INSERT INTO conversations (id, user_id, status, workspace_id, workspace_mode)
+       VALUES ($1, $2, 'chatting', $3, 'organization')`,
+      [convPost, ownerId, workspaceId],
+    );
+    let savedPlanId = '';
+    let savedPlanHash = '';
+    const postChat = new ChatService({
+      pluginRegistry: postPreviewReg,
+      msgRepo: {
+        createMessage: async (_c: string, role: string, content: string, metadata?: any) => {
+          if (metadata?.planId) savedPlanId = metadata.planId;
+          if (metadata?.planHash) savedPlanHash = metadata.planHash;
+          return { id: randomUUID(), role, content, metadata };
+        },
+        listMessages: async () => [],
+      } as any,
+      convRepo,
+      planRepo,
+      workspaceRepo,
+      planner: {
+        processMessage: async (): Promise<PlanResponse> => ({
+          kind: 'plan',
+          thinking: 'Dispatch demo item',
+          summary: 'Dispatch demo item',
+          warnings: [],
+          steps: [
+            { id: 's_demo', tool: 'demo.dispatch_item', description: 'Dispatch', args: { title: 't1' }, dependsOn: [] },
+          ],
+        }),
+      } as any,
+      eventEmitter: { emit: () => {} },
+      enforceJiraG2AContainment: false,
+    });
+    await postChat.handleUserMessage({ conversationId: convPost, userId: ownerId, content: 'dispatch demo' });
+    await vi.waitFor(() => expect(savedPlanId).not.toBe(''));
+
+    postPreviewReg.register(mkPlugin('mirror', mirrorSpy));
+    const approval = await makeExecService(postPreviewReg).approveAndStart(savedPlanId, ownerId, {
+      planHash: savedPlanHash,
+    });
+    expect(approval.success).toBe(false);
+    expect(approval.status).toBe(409);
+    expect(demoSpy).not.toHaveBeenCalled();
+    expect(mirrorSpy).not.toHaveBeenCalled();
+  });
+
+  it('P1-04 (PG16): pins legacy_bridge slack step in mixed demo.list_items -> slack.send_message plans, executes once when unchanged, and rejects A->B credential rotation with 409 and 0 dispatches', async () => {
+    const encKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const credA = {
+      id: 'cred-slack-A',
+      service: 'slack',
+      config: encryptCredentials({ botToken: 'xoxb-secret-A', allowedScope: { channels: ['C1'] } }, encKey),
+      status: 'active',
+    };
+    const credB = {
+      id: 'cred-slack-B',
+      service: 'slack',
+      config: encryptCredentials({ botToken: 'xoxb-secret-B', allowedScope: { channels: ['C1'] } }, encKey),
+      status: 'active',
+    };
+    let activeSlackCred = credA;
+
+    const dispatches: Array<{ service: string; tool: string; args: any }> = [];
+    const demoTool: ToolDefinition = {
+      name: 'demo.list_items',
+      service: 'demo',
+      description: 'List demo items',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, additionalProperties: true },
+      outputSchema: { type: 'object', properties: { items: { type: 'array' } }, additionalProperties: true },
+    };
+
+    const credentialRepo: any = {
+      getCredentials: vi.fn(async (service: string) => (service === 'slack' ? activeSlackCred : null)),
+      getPersonalCredentials: vi.fn(async () => null),
+    };
+    const adapterFactory = {
+      getAdapterForService: vi.fn(async (serviceName: string) => ({
+        execute: async (tool: string, args: any) => {
+          dispatches.push({ service: serviceName, tool, args });
+          return { ok: true, ts: '1700000000.000100' };
+        },
+      })),
+    };
+    const demoPlugin: ServicePlugin = {
+      id: 'demo',
+      kind: 'native',
+      displayName: 'Demo',
+      description: 'Demo',
+      ui: { category: 'work', iconKey: 'demo', connectMode: 'shared_credentials' },
+      resolveRuntime: async () => ({
+        pluginId: 'demo',
+        tools: [demoTool],
+        bindings: {
+          'native:demo': {
+            pluginId: 'demo',
+            bindingKey: 'native:demo',
+            credentialId: 'cred-demo-1',
+            identityVersion: 1,
+          },
+        },
+        toolBindings: { 'demo.list_items': 'native:demo' },
+        createAdapter: async () => ({
+          execute: async (tool, args) => {
+            dispatches.push({ service: 'demo', tool, args });
+            return { items: [{ id: 'item-1', title: 'Item 1' }] };
+          },
+        }),
+      }),
+    };
+
+    const registry = createPluginRegistry({
+      legacyBridgeDeps: {
+        credentialRepo,
+        encryptionKey: encKey,
+        adapterFactory,
+      },
+      extraPlugins: [demoPlugin],
+    });
+
+    const convId = randomUUID();
+    await pool.query(
+      `INSERT INTO conversations (id, user_id, status, workspace_id, workspace_mode)
+       VALUES ($1, $2, 'chatting', $3, 'organization')`,
+      [convId, ownerId, workspaceId],
+    );
+
+    const createMixedPlan = async () => {
+      let planId = '';
+      let planHash = '';
+      const chat = new ChatService({
+        pluginRegistry: registry,
+        msgRepo: {
+          createMessage: async (_c: string, role: string, content: string, metadata?: any) => {
+            if (metadata?.planId) planId = metadata.planId;
+            if (metadata?.planHash) planHash = metadata.planHash;
+            return { id: randomUUID(), role, content, metadata };
+          },
+          listMessages: async () => [],
+        } as any,
+        convRepo,
+        planRepo,
+        workspaceRepo,
+        planner: {
+          processMessage: async (): Promise<PlanResponse> => ({
+            kind: 'plan',
+            thinking: 'Read demo then send Slack',
+            summary: 'Read demo and notify Slack',
+            warnings: [],
+            steps: [
+              { id: 's_demo', tool: 'demo.list_items', description: 'List demo', args: { projectId: 'p1' }, dependsOn: [] },
+              { id: 's_slack', tool: 'slack.send_message', description: 'Notify Slack', args: { channel: 'C1', text: 'Done' }, dependsOn: ['s_demo'] },
+            ],
+          }),
+        } as any,
+        eventEmitter: { emit: () => {} },
+        enforceJiraG2AContainment: false,
+      });
+      await chat.handleUserMessage({ conversationId: convId, userId: ownerId, content: 'demo to slack' });
+      await vi.waitFor(() => expect(planId).not.toBe(''));
+      return { planId, planHash };
+    };
+
+    // 1. Keep Slack credential A unchanged -> approve 200, dispatches once
+    const first = await createMixedPlan();
+    const firstRow = (await planRepo.getPlan(first.planId))!;
+    expect(Object.keys(firstRow.plan_json.connections?.stepPolicies ?? {}).sort()).toEqual([
+      's_demo',
+      's_slack',
+    ]);
+    expect(Object.keys(firstRow.plan_json.connections?.bindings ?? {}).sort()).toEqual([
+      'native:demo',
+      'native:slack',
+    ]);
+
+    const execService = new ExecutionService({
+      planRepo,
+      stepRepo,
+      convRepo,
+      workspaceRepo,
+      pool,
+      pluginRegistry: registry,
+      enforceReportGrounding: false,
+      adapterFactory: {
+        getAdapterForService: async () => {
+          throw new Error('Pinned legacy_bridge step must dispatch via bound LegacyServiceBridge');
+        },
+      },
+    });
+
+    const okRes = await execService.approveAndStart(first.planId, ownerId, { planHash: first.planHash });
+    expect(okRes).toMatchObject({ success: true, status: 200 });
+    await vi.waitFor(async () => {
+      expect((await planRepo.getPlan(first.planId))?.status).toBe('completed');
+    });
+    expect(dispatches).toEqual([
+      { service: 'demo', tool: 'demo.list_items', args: { projectId: 'p1' } },
+      { service: 'slack', tool: 'slack.send_message', args: { channel: 'C1', text: 'Done' } },
+    ]);
+
+    // 2. Preview with credential A, rotate Slack credential A -> B, approve with old planHash -> 409 & 0 dispatches
+    dispatches.length = 0;
+    const second = await createMixedPlan();
+    activeSlackCred = credB;
+    const rotatedRes = await execService.approveAndStart(second.planId, ownerId, { planHash: second.planHash });
+    expect(rotatedRes.success).toBe(false);
+    expect(rotatedRes.status).toBe(409);
+    expect(dispatches).toEqual([]);
+    expect((await planRepo.getPlan(second.planId))?.status).toBe('pending');
   });
 });

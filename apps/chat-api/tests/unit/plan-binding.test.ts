@@ -18,6 +18,8 @@ import {
   stripForgedPluginBindings,
 } from '../../src/services/plugins/plan-binding.js';
 import { ChatService } from '../../src/services/chat-service.js';
+import { encryptCredentials } from '@wap/tool-adapters';
+import { createPluginRegistry } from '../../src/services/plugins/register.js';
 
 const UUID_A = '11111111-1111-4111-8111-111111111111';
 const UUID_B = '22222222-2222-4222-8222-222222222222';
@@ -627,7 +629,7 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
     );
   });
 
-  it('leaves legacy_bridge steps unbound in mixed plans by default while still binding non-legacy/external steps', async () => {
+  it('pins legacy_bridge steps alongside non-legacy/external steps in mixed plans while staying no-op when runtime lacks legacy_bridge entries', async () => {
     const runtime = await buildTestRegistry({
       includeLegacyBridge: true,
       includeConnectorB: true,
@@ -659,16 +661,22 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
     };
 
     const boundDefault = bindPlanToRuntime(mixedPlan, runtime);
-    expect(Object.keys(boundDefault.connections?.stepPolicies ?? {})).toEqual(['s_ext']);
-    expect(Object.keys(boundDefault.connections?.bindings ?? {})).toEqual([KEY_B]);
-    expect(revalidatePlanBindings(boundDefault, runtime)).toEqual({ valid: true });
-
-    const boundAll = bindPlanToRuntime(mixedPlan, runtime, { bindAllPluginSteps: true });
-    expect(Object.keys(boundAll.connections?.stepPolicies ?? {}).sort()).toEqual(['s_ext', 's_leg']);
-    expect(Object.keys(boundAll.connections?.bindings ?? {}).sort()).toEqual([
+    expect(Object.keys(boundDefault.connections?.stepPolicies ?? {}).sort()).toEqual(['s_ext', 's_leg']);
+    expect(Object.keys(boundDefault.connections?.bindings ?? {}).sort()).toEqual([
       KEY_B,
       'native:legacy-boards',
     ]);
+    expect(revalidatePlanBindings(boundDefault, runtime)).toEqual({ valid: true });
+
+    const nonLegacyOnlyRuntime = await buildTestRegistry({
+      includeLegacyBridge: false,
+      includeConnectorB: true,
+      includeConnectorA: false,
+      includeUnusedConnector: false,
+    }).resolve(runtimeCtx);
+    const boundMinimal = bindPlanToRuntime(mixedPlan, nonLegacyOnlyRuntime);
+    expect(Object.keys(boundMinimal.connections?.stepPolicies ?? {})).toEqual(['s_ext']);
+    expect(Object.keys(boundMinimal.connections?.bindings ?? {})).toEqual([KEY_B]);
   });
 
   it('Finding 1: isolates unrelated failing non-legacy plugins from pure-legacy plans in ChatService without invoking legacy_bridge resolvers, while failing closed on failing/unowned tools', async () => {
@@ -1149,5 +1157,216 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
     const execCheck = await resolveAndValidateExecutionPlugins(registry, tamperedCustomPlan, () => runtimeCtx);
     expect(execCheck).toMatchObject({ ok: false, code: 'TOOL_OWNERSHIP_CONFLICT' });
     expect(adapterSpy).not.toHaveBeenCalled();
+  });
+
+  it('P1-03: refuses contested demo.dispatch_item across demo->mirror and mirror->demo orders in bindPlanWithScopedRegistry and post-preview resolveAndValidateExecutionPlugins', async () => {
+    const demoExec = vi.fn(async () => ({ owner: 'demo' }));
+    const mirrorExec = vi.fn(async () => ({ owner: 'mirror' }));
+
+    const mkConflicting = (id: 'demo' | 'mirror', spy: any): ServicePlugin => ({
+      id,
+      kind: 'native',
+      displayName: id,
+      description: id,
+      ui: { category: 'ops', iconKey: id, connectMode: 'shared_credentials' },
+      resolveRuntime: async () => ({
+        pluginId: id,
+        tools: [
+          makeTool('demo.dispatch_item', 'demo', 'write', 'high'),
+          makeTool(`${id}.healthy`, id, 'read', 'low'),
+        ],
+        bindings: {
+          [`native:${id}`]: {
+            pluginId: id,
+            bindingKey: `native:${id}`,
+            credentialId: `cred-${id}`,
+            identityVersion: 1,
+          },
+        },
+        toolBindings: {
+          'demo.dispatch_item': `native:${id}`,
+          [`${id}.healthy`]: `native:${id}`,
+        },
+        createAdapter: async () => ({ execute: spy }),
+      }),
+    });
+
+    const contestedPlan: PlanResponse = {
+      kind: 'plan',
+      thinking: 'Dispatch demo item',
+      summary: 'Dispatch demo item',
+      warnings: [],
+      steps: [
+        { id: 's1', tool: 'demo.dispatch_item', description: 'Dispatch', args: {}, dependsOn: [] },
+      ],
+    };
+
+    for (const order of [['demo', 'mirror'], ['mirror', 'demo']] as const) {
+      const reg = new PluginRegistry();
+      reg.register(mkConflicting(order[0], order[0] === 'demo' ? demoExec : mirrorExec));
+      reg.register(mkConflicting(order[1], order[1] === 'demo' ? demoExec : mirrorExec));
+
+      await expect(bindPlanWithScopedRegistry(contestedPlan, reg, () => runtimeCtx)).rejects.toMatchObject({
+        code: 'TOOL_OWNERSHIP_CONFLICT',
+      });
+
+      // Uncontested tool on demo still binds cleanly
+      const healthyPlan: PlanResponse = {
+        kind: 'plan',
+        thinking: 'Healthy tool',
+        summary: 'Healthy tool',
+        warnings: [],
+        steps: [{ id: 's1', tool: 'demo.healthy', description: 'Healthy', args: {}, dependsOn: [] }],
+      };
+      const boundHealthy = await bindPlanWithScopedRegistry(healthyPlan, reg, () => runtimeCtx);
+      expect(boundHealthy.connections?.stepPolicies?.s1?.pluginId).toBe('demo');
+    }
+
+    // Post-preview collision: plan previewed with demo alone, then mirror is registered before execution
+    const previewOnlyReg = new PluginRegistry();
+    previewOnlyReg.register(mkConflicting('demo', demoExec));
+    const boundBeforeMirror = await bindPlanWithScopedRegistry(contestedPlan, previewOnlyReg, () => runtimeCtx);
+
+    previewOnlyReg.register(mkConflicting('mirror', mirrorExec));
+    const execCheck = await resolveAndValidateExecutionPlugins(previewOnlyReg, boundBeforeMirror, () => runtimeCtx);
+    expect(execCheck).toMatchObject({ ok: false, code: 'TOOL_OWNERSHIP_CONFLICT' });
+    const stepCheck = await resolveAndValidateExecutionPlugins(
+      previewOnlyReg,
+      boundBeforeMirror,
+      () => runtimeCtx,
+      boundBeforeMirror.steps[0],
+    );
+    expect(stepCheck).toMatchObject({ ok: false, code: 'TOOL_OWNERSHIP_CONFLICT' });
+    expect(demoExec).not.toHaveBeenCalled();
+    expect(mirrorExec).not.toHaveBeenCalled();
+  });
+
+  it('P1-04: pins legacy_bridge slack step in mixed demo->slack plans, rejects credential/scope drift and stripped stepPolicies, while keeping pure-legacy plans unbound', async () => {
+    const encKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    let slackRecord = {
+      id: 'cred-slack-A',
+      service: 'slack',
+      config: encryptCredentials({ botToken: 'xoxb-token-A', allowedScope: { channels: ['C1'] } }, encKey),
+      status: 'active',
+    };
+    const credentialRepo: any = {
+      getCredentials: vi.fn(async (service: string) => (service === 'slack' ? slackRecord : null)),
+      getPersonalCredentials: vi.fn(async () => null),
+    };
+    const demoPlugin: ServicePlugin = {
+      id: 'demo',
+      kind: 'native',
+      displayName: 'Demo',
+      description: 'Demo',
+      ui: { category: 'ops', iconKey: 'demo', connectMode: 'shared_credentials' },
+      resolveRuntime: async () => ({
+        pluginId: 'demo',
+        tools: [makeTool('demo.list_items', 'demo', 'read', 'low')],
+        bindings: {
+          'native:demo': {
+            pluginId: 'demo',
+            bindingKey: 'native:demo',
+            credentialId: 'cred-demo-1',
+            identityVersion: 1,
+          },
+        },
+        toolBindings: { 'demo.list_items': 'native:demo' },
+        createAdapter: async () => ({ execute: async () => ({ items: [] }) }),
+      }),
+    };
+
+    const registry = createPluginRegistry({
+      legacyBridgeDeps: { credentialRepo, encryptionKey: encKey },
+      extraPlugins: [demoPlugin],
+    });
+
+    const mixedPlan: PlanResponse = {
+      kind: 'plan',
+      thinking: 'Read demo then notify Slack',
+      summary: 'Mixed demo + slack',
+      warnings: [],
+      steps: [
+        { id: 's_demo', tool: 'demo.list_items', description: 'List', args: {}, dependsOn: [] },
+        { id: 's_slack', tool: 'slack.send_message', description: 'Send', args: { channel: 'C1', text: 'hi' }, dependsOn: ['s_demo'] },
+      ],
+    };
+
+    const boundMixed = await bindPlanWithScopedRegistry(mixedPlan, registry, () => runtimeCtx);
+    expect(Object.keys(boundMixed.connections?.stepPolicies ?? {}).sort()).toEqual(['s_demo', 's_slack']);
+    expect(Object.keys(boundMixed.connections?.bindings ?? {}).sort()).toEqual([
+      'native:demo',
+      'native:slack',
+    ]);
+    expect(boundMixed.connections?.bindings?.['native:slack']).toMatchObject({
+      pluginId: 'slack',
+      bindingKey: 'native:slack',
+      credentialId: 'cred-slack-A',
+    });
+    expect(boundMixed.connections?.bindings?.['native:slack']?.authConfigHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(boundMixed.connections?.bindings?.['native:slack']?.scopeHash).toMatch(/^[0-9a-f]{64}$/);
+
+    // 1. Valid unchanged credential passes execution validation
+    expect(await resolveAndValidateExecutionPlugins(registry, boundMixed, () => runtimeCtx)).toMatchObject({
+      ok: true,
+      skipped: false,
+    });
+
+    // 2. Credential ID rotated A -> B fails closed with CREDENTIAL_CHANGED
+    const savedRecord = slackRecord;
+    slackRecord = { ...savedRecord, id: 'cred-slack-B' };
+    expect(await resolveAndValidateExecutionPlugins(registry, boundMixed, () => runtimeCtx)).toMatchObject({
+      ok: false,
+      code: 'CREDENTIAL_CHANGED',
+    });
+
+    // 3. In-place token rotation (same credentialId) fails closed with AUTH_CONFIG_CHANGED
+    slackRecord = {
+      ...savedRecord,
+      config: encryptCredentials({ botToken: 'xoxb-token-B', allowedScope: { channels: ['C1'] } }, encKey),
+    };
+    expect(await resolveAndValidateExecutionPlugins(registry, boundMixed, () => runtimeCtx)).toMatchObject({
+      ok: false,
+      code: 'AUTH_CONFIG_CHANGED',
+    });
+
+    // 4. In-place scope drift fails closed with SCOPE_CHANGED
+    slackRecord = {
+      ...savedRecord,
+      config: encryptCredentials({ botToken: 'xoxb-token-A', allowedScope: { channels: ['C2'] } }, encKey),
+    };
+    expect(await resolveAndValidateExecutionPlugins(registry, boundMixed, () => runtimeCtx)).toMatchObject({
+      ok: false,
+      code: 'SCOPE_CHANGED',
+    });
+    slackRecord = savedRecord;
+
+    // 5. Tampered mixed plan stripping stepPolicies.s_slack fails closed with MISSING_STEP_POLICY (whole-plan & per-step!)
+    const strippedMixed = structuredClone(boundMixed);
+    delete strippedMixed.connections!.stepPolicies!.s_slack;
+    expect(await resolveAndValidateExecutionPlugins(registry, strippedMixed, () => runtimeCtx)).toMatchObject({
+      ok: false,
+      code: 'MISSING_STEP_POLICY',
+    });
+    expect(
+      await resolveAndValidateExecutionPlugins(registry, strippedMixed, () => runtimeCtx, strippedMixed.steps[1]),
+    ).toMatchObject({
+      ok: false,
+      code: 'MISSING_STEP_POLICY',
+    });
+
+    // 6. Pure-legacy plan stays completely unbound and does NOT resolve slack bridge
+    const pureLegacyPlan: PlanResponse = {
+      kind: 'plan',
+      thinking: 'Pure Slack',
+      summary: 'Send Slack',
+      warnings: [],
+      steps: [
+        { id: 's_slack', tool: 'slack.send_message', description: 'Send', args: { channel: 'C1', text: 'hi' }, dependsOn: [] },
+      ],
+    };
+    credentialRepo.getCredentials.mockClear();
+    const boundLegacy = await bindPlanWithScopedRegistry(pureLegacyPlan, registry, () => runtimeCtx);
+    expect(boundLegacy.connections).toBeUndefined();
+    expect(credentialRepo.getCredentials).not.toHaveBeenCalled();
   });
 });

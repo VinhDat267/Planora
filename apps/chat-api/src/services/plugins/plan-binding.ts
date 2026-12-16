@@ -310,9 +310,8 @@ export function bindPlanToRuntime(
     const pluginKind = runtime.pluginKindByTool.get(step.tool);
     const isExternal = step.tool.startsWith('ext.') || pluginKind === 'external';
     const isPluginOwned = runtime.pluginByTool.has(step.tool) || pluginKind !== undefined;
-    const isNonLegacy = pluginKind !== undefined && pluginKind !== 'legacy_bridge';
 
-    if (!isExternal && !isNonLegacy && !(options?.bindAllPluginSteps === true && isPluginOwned)) {
+    if (!isExternal && !isPluginOwned) {
       continue;
     }
 
@@ -488,9 +487,15 @@ export function revalidateStepBinding(
   const isExternal = step.tool.startsWith('ext.');
   const runtimeKind = runtime.pluginKindByTool.get(step.tool);
   const isNonLegacy = runtimeKind !== undefined && runtimeKind !== 'legacy_bridge';
+  const isPluginOrMixedPlan = planHasPluginBindingsOrExternalSteps(planJson);
+  const isUnpinnedMixedPlanLegacyStep =
+    isPluginOrMixedPlan &&
+    (runtimeKind === 'legacy_bridge' ||
+      runtime.pluginByTool.has(step.tool) ||
+      Boolean(options?.legacyBridgePluginIds?.has(getToolServicePrefix(step.tool))));
 
   if (!hasPinnedPolicy) {
-    if (isExternal || isNonLegacy) {
+    if (isExternal || isNonLegacy || isUnpinnedMixedPlanLegacyStep) {
       return {
         valid: false,
         code: 'MISSING_STEP_POLICY',
@@ -896,29 +901,40 @@ function isToolPrefixFailed(
   registry: PluginRegistry,
   errorsByPlugin: ReadonlyMap<string, Error>,
   toolName: string,
+  resolvedPluginIds?: ReadonlySet<string>,
 ): boolean {
   const prefix = getToolServicePrefix(toolName);
   const matchingPlugin = registry.get(prefix);
-  if (matchingPlugin && getPluginKind(matchingPlugin) !== 'legacy_bridge' && errorsByPlugin.has(prefix)) {
-    return true;
+  if (matchingPlugin && getPluginKind(matchingPlugin) !== 'legacy_bridge') {
+    const err = errorsByPlugin.get(prefix);
+    if (err) {
+      if (
+        resolvedPluginIds?.has(prefix) &&
+        err instanceof ToolOwnershipConflictError &&
+        !err.conflictingTools.has(toolName)
+      ) {
+        return false;
+      }
+      return true;
+    }
   }
   return registry
     .getTrustedReplacements()
     .some((r) => r.replacesPluginId === prefix && errorsByPlugin.has(r.pluginId));
 }
 
-async function resolveLegacyBridgeToolNames(
+async function resolveLegacyBridgeRuntime(
   registry: PluginRegistry,
   ctx: PluginRuntimeContext,
-): Promise<ReadonlySet<string>> {
+): Promise<MergedPluginRuntime | null> {
   if (!registry.list().some((p) => getPluginKind(p) === 'legacy_bridge')) {
-    return new Set();
+    return null;
   }
   const legacyRes = await registry.resolveForPlugins(ctx, {
     kinds: new Set<PluginKind>(['legacy_bridge']),
     faultIsolate: true,
   });
-  return new Set(legacyRes.runtime.pluginKindByTool.keys());
+  return legacyRes.runtime;
 }
 
 function toScopedPlanBindingError(
@@ -936,9 +952,9 @@ function toScopedPlanBindingError(
 }
 
 /**
- * Resolves only non-legacy plugins with per-plugin fault isolation when binding a newly
- * planned response, skipping legacy_bridge resolvers unless an unrecognized non-legacy-catalog
- * tool requires verification. Pure-legacy plans remain isolated from unrelated failing plugins.
+ * Resolves non-legacy plugins with per-plugin fault isolation when binding a newly
+ * planned response, skipping legacy_bridge resolvers for pure-legacy plans while
+ * strictly pinning all plugin-owned steps (including legacy_bridge) in mixed plans.
  */
 export async function bindPlanWithScopedRegistry(
   plan: PlanResponse,
@@ -965,10 +981,17 @@ export async function bindPlanWithScopedRegistry(
     faultIsolate: true,
   });
 
-  let legacyTools: ReadonlySet<string> | undefined;
+  let legacyRuntime: MergedPluginRuntime | null | undefined;
 
   for (const step of stripped.steps) {
     const toolName = typeof step?.tool === 'string' ? step.tool : '';
+    if (nonLegacy.toolConflicts.has(toolName)) {
+      const claimants = nonLegacy.toolConflicts.get(toolName)!;
+      throw new PlanBindingError(
+        'TOOL_OWNERSHIP_CONFLICT',
+        `TOOL_OWNERSHIP_CONFLICT: Tool '${toolName}' is declared by multiple plugins (${claimants.join(', ')})`,
+      );
+    }
     if (nonLegacy.runtime.pluginKindByTool.has(toolName)) {
       continue;
     }
@@ -980,7 +1003,9 @@ export async function bindPlanWithScopedRegistry(
         `Tool '${toolName}' is unavailable in plugin runtime`,
       );
     }
-    if (isToolPrefixFailed(registry, nonLegacy.errorsByPlugin, toolName)) {
+    if (
+      isToolPrefixFailed(registry, nonLegacy.errorsByPlugin, toolName, nonLegacy.resolvedPluginIds)
+    ) {
       const err = findMatchingNonLegacyError(registry, nonLegacy.errorsByPlugin, toolName);
       throw toScopedPlanBindingError(
         err,
@@ -999,8 +1024,10 @@ export async function bindPlanWithScopedRegistry(
     if (isKnownLegacyTool(toolName)) {
       continue;
     }
-    legacyTools ??= await resolveLegacyBridgeToolNames(registry, ctx);
-    if (legacyTools.has(toolName)) {
+    if (legacyRuntime === undefined) {
+      legacyRuntime = await resolveLegacyBridgeRuntime(registry, ctx);
+    }
+    if (legacyRuntime?.pluginKindByTool.has(toolName)) {
       continue;
     }
 
@@ -1019,10 +1046,102 @@ export async function bindPlanWithScopedRegistry(
       .map((plugin) => plugin.id),
   );
 
-  return bindPlanToRuntime(stripped, nonLegacy.runtime, {
+  const hasNonLegacyOrExternalStep = stripped.steps.some((step) => {
+    const toolName = typeof step?.tool === 'string' ? step.tool : '';
+    return toolName.startsWith('ext.') || nonLegacy.runtime.pluginKindByTool.has(toolName);
+  });
+
+  if (!hasNonLegacyOrExternalStep) {
+    return stripped;
+  }
+
+  let combinedRuntime = nonLegacy.runtime;
+  const unboundSteps = stripped.steps.filter(
+    (step) => !nonLegacy.runtime.pluginKindByTool.has(step.tool),
+  );
+  if (unboundSteps.length > 0 && legacyBridgePluginIds.size > 0) {
+    const neededBridgeIds = new Set<string>();
+    const requiredTools = new Set<string>();
+    let needsAllBridges = false;
+
+    for (const step of unboundSteps) {
+      const prefix = getToolServicePrefix(step.tool);
+      if (legacyBridgePluginIds.has(prefix)) {
+        neededBridgeIds.add(prefix);
+        requiredTools.add(step.tool);
+      } else if (!isKnownLegacyTool(step.tool)) {
+        needsAllBridges = true;
+        requiredTools.add(step.tool);
+      }
+    }
+
+    if (needsAllBridges) {
+      const legacyRes = await registry.resolveForPlugins(ctx, {
+        kinds: new Set<PluginKind>(['legacy_bridge']),
+        faultIsolate: true,
+      });
+      for (const toolName of requiredTools) {
+        if (!legacyRes.runtime.pluginKindByTool.has(toolName)) {
+          const prefix = getToolServicePrefix(toolName);
+          const err = legacyRes.errorsByPlugin.get(prefix);
+          throw toScopedPlanBindingError(
+            err,
+            'MISSING_TOOL_BINDING',
+            `Legacy bridge tool '${toolName}' is unavailable or unpinned`,
+          );
+        }
+      }
+      combinedRuntime = mergeDisjointRuntimes(combinedRuntime, legacyRes.runtime);
+    } else if (neededBridgeIds.size > 0) {
+      const legacyRes = await registry.resolveForPlugins(ctx, {
+        pluginIds: neededBridgeIds,
+        faultIsolate: false,
+      });
+      for (const toolName of requiredTools) {
+        if (!legacyRes.runtime.pluginKindByTool.has(toolName)) {
+          throw new PlanBindingError(
+            'MISSING_TOOL_BINDING',
+            `Legacy bridge tool '${toolName}' is unavailable or unpinned`,
+          );
+        }
+      }
+      combinedRuntime = mergeDisjointRuntimes(combinedRuntime, legacyRes.runtime);
+    }
+  }
+
+  return bindPlanToRuntime(stripped, combinedRuntime, {
     trustedReplacements: registry.getTrustedReplacements(),
     legacyBridgePluginIds,
+    bindAllPluginSteps: true,
   });
+}
+
+function findStepOwnershipConflict(
+  toolName: string,
+  toolConflicts: ReadonlyMap<string, readonly string[]>,
+  errorsByPlugin: ReadonlyMap<string, Error>,
+): ExecutionPluginCheckResult | null {
+  if (toolConflicts.has(toolName)) {
+    const claimants = toolConflicts.get(toolName)!;
+    return {
+      ok: false,
+      code: 'TOOL_OWNERSHIP_CONFLICT',
+      reason: `TOOL_OWNERSHIP_CONFLICT: Tool '${toolName}' is claimed by multiple plugins (${claimants.join(', ')})`,
+    };
+  }
+  for (const err of errorsByPlugin.values()) {
+    if (
+      err instanceof ToolOwnershipConflictError &&
+      (err.toolName === toolName || err.conflictingTools.has(toolName))
+    ) {
+      return {
+        ok: false,
+        code: 'TOOL_OWNERSHIP_CONFLICT',
+        reason: err.message,
+      };
+    }
+  }
+  return null;
 }
 
 export type ExecutionPluginCheckResult =
@@ -1066,12 +1185,13 @@ export async function resolveAndValidateExecutionPlugins(
     ? (connections.bindings as Record<string, unknown>)
     : undefined;
 
+  const planHasPluginOrExt = planHasPluginBindingsOrExternalSteps(planJson);
   const hasPinnedOrExt = targetStep
     ? Boolean(
         (rawStepPolicies && Object.hasOwn(rawStepPolicies, targetStep.id)) ||
           (typeof targetStep.tool === 'string' && targetStep.tool.startsWith('ext.')),
       )
-    : planHasPluginBindingsOrExternalSteps(planJson);
+    : planHasPluginOrExt;
 
   const referencedPluginIds = new Set<string>();
   let needsExternal = false;
@@ -1111,6 +1231,19 @@ export async function resolveAndValidateExecutionPlugins(
     }
   }
 
+  if (planHasPluginOrExt && registry) {
+    for (const step of stepsToCheck) {
+      if (rawStepPolicies && Object.hasOwn(rawStepPolicies, step.id)) {
+        continue;
+      }
+      const prefix = getToolServicePrefix(step.tool);
+      const prefixPlugin = registry.get(prefix);
+      if (prefixPlugin && getPluginKind(prefixPlugin) === 'legacy_bridge') {
+        referencedPluginIds.add(prefixPlugin.id);
+      }
+    }
+  }
+
   if (needsExternal && registry) {
     let foundExternal = false;
     for (const plugin of registry.list()) {
@@ -1131,12 +1264,17 @@ export async function resolveAndValidateExecutionPlugins(
     return !isKnownLegacyTool(step.tool) || hasNonLegacyPluginForToolPrefix(registry, step.tool);
   });
 
-  if (!hasPinnedOrExt && referencedPluginIds.size === 0 && suspiciousUnpinnedSteps.length === 0) {
+  if (
+    !hasPinnedOrExt &&
+    !planHasPluginOrExt &&
+    referencedPluginIds.size === 0 &&
+    suspiciousUnpinnedSteps.length === 0
+  ) {
     return { ok: true, skipped: true };
   }
 
   if (!registry) {
-    if (hasPinnedOrExt || referencedPluginIds.size > 0) {
+    if (hasPinnedOrExt || planHasPluginOrExt || referencedPluginIds.size > 0) {
       return {
         ok: false,
         code: 'PLUGIN_REGISTRY_UNAVAILABLE',
@@ -1146,7 +1284,12 @@ export async function resolveAndValidateExecutionPlugins(
     return { ok: true, skipped: true };
   }
 
-  if (!hasPinnedOrExt && referencedPluginIds.size === 0 && !hasNonLegacyPlugins(registry)) {
+  if (
+    !hasPinnedOrExt &&
+    !planHasPluginOrExt &&
+    referencedPluginIds.size === 0 &&
+    !hasNonLegacyPlugins(registry)
+  ) {
     return { ok: true, skipped: true };
   }
 
@@ -1161,14 +1304,28 @@ export async function resolveAndValidateExecutionPlugins(
   }
 
   const runtimeCtx = buildCtx();
-  let strictRuntime: MergedPluginRuntime | undefined;
-  if (referencedPluginIds.size > 0) {
+  let runtime: MergedPluginRuntime | undefined;
+  let resolvedErrors: ReadonlyMap<string, Error> = new Map();
+  let resolvedIds: ReadonlySet<string> = new Set();
+  let resolvedConflicts: ReadonlyMap<string, readonly string[]> = new Map();
+
+  if (hasPinnedOrExt || planHasPluginOrExt || referencedPluginIds.size > 0) {
+    const pluginsToResolve = new Set<string>(referencedPluginIds);
+    for (const plugin of registry.list()) {
+      if (getPluginKind(plugin) !== 'legacy_bridge') {
+        pluginsToResolve.add(plugin.id);
+      }
+    }
+
     try {
       const res = await registry.resolveForPlugins(runtimeCtx, {
-        pluginIds: referencedPluginIds,
-        faultIsolate: false,
+        pluginIds: pluginsToResolve,
+        faultIsolate: true,
       });
-      strictRuntime = res.runtime;
+      runtime = res.runtime;
+      resolvedErrors = res.errorsByPlugin;
+      resolvedIds = res.resolvedPluginIds;
+      resolvedConflicts = res.toolConflicts;
     } catch (err: any) {
       return {
         ok: false,
@@ -1182,26 +1339,43 @@ export async function resolveAndValidateExecutionPlugins(
         isAbort: err?.name === 'AbortError',
       };
     }
-  }
 
-  let extraNonLegacyRuntime: MergedPluginRuntime | undefined;
-  if (suspiciousUnpinnedSteps.length > 0 && hasNonLegacyPlugins(registry)) {
-    const nonLegacyIdsToCheck = new Set<string>();
-    for (const plugin of registry.list()) {
-      if (getPluginKind(plugin) !== 'legacy_bridge' && !referencedPluginIds.has(plugin.id)) {
-        nonLegacyIdsToCheck.add(plugin.id);
+    for (const step of stepsToCheck) {
+      const conflictFailure = findStepOwnershipConflict(
+        step.tool,
+        resolvedConflicts,
+        resolvedErrors,
+      );
+      if (conflictFailure) {
+        return conflictFailure;
       }
     }
 
-    let extraErrors: ReadonlyMap<string, Error> = new Map();
-    if (nonLegacyIdsToCheck.size > 0) {
+    for (const refId of referencedPluginIds) {
+      const err = resolvedErrors.get(refId);
+      if (!err) continue;
+      if (err instanceof ToolOwnershipConflictError && resolvedIds.has(refId)) {
+        continue;
+      }
+      return {
+        ok: false,
+        code: err instanceof ToolOwnershipConflictError ? err.code : 'PLUGIN_RESOLVE_FAILED',
+        reason: err.message || `Failed to resolve plugin '${refId}'`,
+      };
+    }
+  }
+
+  if (suspiciousUnpinnedSteps.length > 0) {
+    if (!runtime && hasNonLegacyPlugins(registry)) {
       try {
         const res = await registry.resolveForPlugins(runtimeCtx, {
-          pluginIds: nonLegacyIdsToCheck,
+          kinds: new Set<PluginKind>(['native', 'external']),
           faultIsolate: true,
         });
-        extraNonLegacyRuntime = res.runtime;
-        extraErrors = res.errorsByPlugin;
+        runtime = res.runtime;
+        resolvedErrors = res.errorsByPlugin;
+        resolvedIds = res.resolvedPluginIds;
+        resolvedConflicts = res.toolConflicts;
       } catch (err: any) {
         return {
           ok: false,
@@ -1212,21 +1386,27 @@ export async function resolveAndValidateExecutionPlugins(
       }
     }
 
-    let legacyTools: ReadonlySet<string> | undefined;
+    let legacyBridgeRuntime: MergedPluginRuntime | null | undefined;
 
     for (const step of suspiciousUnpinnedSteps) {
-      if (
-        strictRuntime?.pluginKindByTool.has(step.tool) ||
-        extraNonLegacyRuntime?.pluginKindByTool.has(step.tool)
-      ) {
+      const conflictFailure = findStepOwnershipConflict(
+        step.tool,
+        resolvedConflicts,
+        resolvedErrors,
+      );
+      if (conflictFailure) {
+        return conflictFailure;
+      }
+
+      if (runtime?.pluginKindByTool.has(step.tool)) {
         continue;
       }
 
-      if (isToolPrefixFailed(registry, extraErrors, step.tool)) {
-        const err = findMatchingNonLegacyError(registry, extraErrors, step.tool);
+      if (isToolPrefixFailed(registry, resolvedErrors, step.tool, resolvedIds)) {
+        const err = findMatchingNonLegacyError(registry, resolvedErrors, step.tool);
         return {
           ok: false,
-          code: 'PLUGIN_RESOLVE_FAILED',
+          code: err instanceof ToolOwnershipConflictError ? err.code : 'PLUGIN_RESOLVE_FAILED',
           reason: err?.message || `Plugin for '${step.tool}' failed to resolve`,
         };
       }
@@ -1235,16 +1415,25 @@ export async function resolveAndValidateExecutionPlugins(
         continue;
       }
 
-      if (extraErrors.size === 0 && !hasNonLegacyPluginForToolPrefix(registry, step.tool)) {
+      if (
+        !planHasPluginOrExt &&
+        resolvedErrors.size === 0 &&
+        !hasNonLegacyPluginForToolPrefix(registry, step.tool)
+      ) {
         continue;
       }
 
-      legacyTools ??= await resolveLegacyBridgeToolNames(registry, runtimeCtx);
-      if (legacyTools.has(step.tool)) {
+      if (legacyBridgeRuntime === undefined) {
+        legacyBridgeRuntime = await resolveLegacyBridgeRuntime(registry, runtimeCtx);
+      }
+      if (legacyBridgeRuntime?.pluginKindByTool.has(step.tool)) {
+        runtime = runtime
+          ? mergeDisjointRuntimes(runtime, legacyBridgeRuntime)
+          : legacyBridgeRuntime;
         continue;
       }
 
-      const err = findMatchingNonLegacyError(registry, extraErrors, step.tool);
+      const err = findMatchingNonLegacyError(registry, resolvedErrors, step.tool);
       return {
         ok: false,
         code: 'TOOL_UNAVAILABLE',
@@ -1253,14 +1442,7 @@ export async function resolveAndValidateExecutionPlugins(
     }
   }
 
-  let runtime: MergedPluginRuntime;
-  if (strictRuntime && extraNonLegacyRuntime) {
-    runtime = mergeDisjointRuntimes(strictRuntime, extraNonLegacyRuntime);
-  } else if (strictRuntime) {
-    runtime = strictRuntime;
-  } else if (extraNonLegacyRuntime) {
-    runtime = extraNonLegacyRuntime;
-  } else {
+  if (!runtime) {
     runtime = (await registry.resolveForPlugins(runtimeCtx, { pluginIds: new Set() })).runtime;
   }
 

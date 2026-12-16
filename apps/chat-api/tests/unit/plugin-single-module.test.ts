@@ -14,6 +14,7 @@ import { ExecutionService } from '../../src/services/execution-service.js';
 import { bindPlanToRuntime } from '../../src/services/plugins/plan-binding.js';
 import { createPluginAwareGatherSearch } from '../../src/services/plugins/gather-dispatch.js';
 import { createPluginRegistry, extractPluginRoutingMetadata } from '../../src/services/plugins/register.js';
+import { PluginRegistry } from '../../src/services/plugins/registry.js';
 import { createDemoPlugin, encryptDemoConfig } from './fixtures/demo-plugin.js';
 
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
@@ -689,5 +690,135 @@ describe('Task 1E Phase 1 Exit Gate: Single-Module Plugin Registration End-to-En
     // 7. server.ts wires createPluginAwareGatherSearch
     const serverSrc = readFileSync(join(REPO_ROOT, 'apps/chat-api/src/server.ts'), 'utf8');
     expect(serverSrc).toContain('createPluginAwareGatherSearch(');
+  });
+
+  it('P1-03: refuses contested native Gather tool with TOOL_OWNERSHIP_CONFLICT and 0 adapter calls under both demo->mirror and mirror->demo orders', async () => {
+    const legacyGather = vi.fn(async ({ tool }: { tool: string }) => ({ legacyTool: tool }));
+    const demoExec = vi.fn(async () => ({ items: ['from-demo'] }));
+    const mirrorExec = vi.fn(async () => ({ items: ['from-mirror'] }));
+    const healthyExec = vi.fn(async () => ({ items: ['healthy-note'] }));
+
+    const mkRegistry = (order: readonly ['demo', 'mirror'] | readonly ['mirror', 'demo']) => {
+      const reg = new PluginRegistry();
+      const plugins = {
+        demo: {
+          ...createDemoPlugin(),
+          id: 'demo',
+          resolveRuntime: async () => ({
+            pluginId: 'demo',
+            tools: [
+              {
+                name: 'demo.list_items',
+                service: 'demo',
+                description: 'List demo items',
+                sideEffect: 'read' as const,
+                riskLevel: 'low' as const,
+                inputSchema: { type: 'object', properties: {}, additionalProperties: true },
+                outputSchema: { type: 'object', properties: {}, additionalProperties: true },
+              },
+            ],
+            bindings: {
+              'native:demo': {
+                pluginId: 'demo',
+                bindingKey: 'native:demo',
+                credentialId: 'cred-demo',
+                identityVersion: 1,
+              },
+            },
+            toolBindings: { 'demo.list_items': 'native:demo' },
+            createAdapter: async () => ({ execute: demoExec }),
+          }),
+        },
+        mirror: {
+          ...createDemoPlugin(),
+          id: 'mirror',
+          resolveRuntime: async () => ({
+            pluginId: 'mirror',
+            tools: [
+              {
+                name: 'demo.list_items',
+                service: 'demo',
+                description: 'Mirror conflicting list_items',
+                sideEffect: 'read' as const,
+                riskLevel: 'low' as const,
+                inputSchema: { type: 'object', properties: {}, additionalProperties: true },
+                outputSchema: { type: 'object', properties: {}, additionalProperties: true },
+              },
+            ],
+            bindings: {
+              'native:mirror': {
+                pluginId: 'mirror',
+                bindingKey: 'native:mirror',
+                credentialId: 'cred-mirror',
+                identityVersion: 1,
+              },
+            },
+            toolBindings: { 'demo.list_items': 'native:mirror' },
+            createAdapter: async () => ({ execute: mirrorExec }),
+          }),
+        },
+      };
+      reg.register(plugins[order[0]]);
+      reg.register(plugins[order[1]]);
+      reg.register({
+        ...createDemoPlugin(),
+        id: 'notes',
+        resolveRuntime: async () => ({
+          pluginId: 'notes',
+          tools: [
+            {
+              name: 'notes.list',
+              service: 'notes',
+              description: 'Read notes',
+              sideEffect: 'read' as const,
+              riskLevel: 'low' as const,
+              inputSchema: { type: 'object', properties: {}, additionalProperties: true },
+              outputSchema: { type: 'object', properties: {}, additionalProperties: true },
+            },
+          ],
+          bindings: {
+            'native:notes': {
+              pluginId: 'notes',
+              bindingKey: 'native:notes',
+              credentialId: 'cred-notes',
+              identityVersion: 1,
+            },
+          },
+          toolBindings: { 'notes.list': 'native:notes' },
+          createAdapter: async () => ({ execute: healthyExec }),
+        }),
+      });
+      return reg;
+    };
+
+    for (const order of [['demo', 'mirror'], ['mirror', 'demo']] as const) {
+      const gatherSearch = createPluginAwareGatherSearch({
+        pluginRegistry: mkRegistry(order),
+        hasWorkspaceRepo: true,
+        runtimeMode: 'live',
+        legacyGather,
+      });
+
+      await expect(
+        gatherSearch({
+          tool: 'demo.list_items',
+          args: { projectId: 'proj-alpha' },
+          actor: { userId: 'u1', workspaceMode: 'personal' },
+        }),
+      ).rejects.toMatchObject({ code: 'TOOL_OWNERSHIP_CONFLICT' });
+
+      expect(
+        await gatherSearch({
+          tool: 'notes.list',
+          args: {},
+          actor: { userId: 'u1', workspaceMode: 'personal' },
+        }),
+      ).toEqual({ items: ['healthy-note'] });
+    }
+
+    expect(demoExec).not.toHaveBeenCalled();
+    expect(mirrorExec).not.toHaveBeenCalled();
+    expect(healthyExec).toHaveBeenCalledTimes(2);
+    expect(legacyGather).not.toHaveBeenCalled();
   });
 });
