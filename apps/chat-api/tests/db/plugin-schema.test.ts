@@ -1,11 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, readdir, readFile, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 
+const REPO_NODE_MODULES = fileURLToPath(new URL('../../../../node_modules', import.meta.url));
 const MIGRATE_DIR = fileURLToPath(new URL('../../../../db/v3', import.meta.url));
 const MIGRATE_SCRIPT = fileURLToPath(new URL('../../../../db/v3/migrate.mjs', import.meta.url));
 const MIGRATION_0042_PATH = join(MIGRATE_DIR, '0042_plugin_external_connectors.sql');
@@ -18,8 +20,8 @@ const HASH_B = 'b'.repeat(64);
 const HASH_C = 'c'.repeat(64);
 const HASH_D = 'd'.repeat(64);
 
-function runMigrateSync(databaseUrl: string) {
-  return spawnSync(process.execPath, [MIGRATE_SCRIPT], {
+function runMigrateSync(databaseUrl: string, scriptPath = MIGRATE_SCRIPT) {
+  return spawnSync(process.execPath, [scriptPath], {
     env: { ...process.env, DATABASE_URL: databaseUrl },
     encoding: 'utf8',
   });
@@ -57,14 +59,22 @@ async function withEphemeralDb<T>(
 async function expectPgError(
   promise: Promise<unknown>,
   expectedCode: string,
+  expectedConstraint?: string,
   rejectedCodes?: string[],
 ): Promise<string> {
   try {
     await promise;
   } catch (error) {
-    const code = (error as { code?: string })?.code;
+    const pgError = error as { code?: string; constraint?: string; message: string };
+    const code = pgError?.code;
     if (code && rejectedCodes) rejectedCodes.push(code);
-    expect(code, `Expected PG error ${expectedCode}, got ${(error as Error).message}`).toBe(expectedCode);
+    expect(code, `Expected PG error ${expectedCode}, got ${pgError.message}`).toBe(expectedCode);
+    if (expectedConstraint !== undefined) {
+      expect(
+        pgError?.constraint,
+        `Expected PG constraint ${expectedConstraint}, got ${pgError?.constraint ?? '<none>'} (${pgError.message})`,
+      ).toBe(expectedConstraint);
+    }
     return code!;
   }
   throw new Error(`Expected query to fail with PostgreSQL error ${expectedCode}, but it succeeded`);
@@ -231,26 +241,31 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
     await expectPgError(
       insertSchedule({ kind: 'other', digestConfig: {}, digestConfigHash: HASH_A, digestApprovedAt: new Date() }),
       '23514',
+      'schedules_kind_check',
       rejectedCodes,
     );
     await expectPgError(
       insertSchedule({ kind: 'plan', digestConfig: {}, digestConfigHash: null, digestApprovedAt: null }),
       '23514',
+      'schedules_kind_digest_check',
       rejectedCodes,
     );
     await expectPgError(
       insertSchedule({ kind: 'plan', digestConfig: null, digestConfigHash: HASH_A, digestApprovedAt: null }),
       '23514',
+      'schedules_kind_digest_check',
       rejectedCodes,
     );
     await expectPgError(
       insertSchedule({ kind: 'plan', digestConfig: null, digestConfigHash: null, digestApprovedAt: new Date() }),
       '23514',
+      'schedules_kind_digest_check',
       rejectedCodes,
     );
     await expectPgError(
       insertSchedule({ kind: 'digest', digestConfig: null, digestConfigHash: HASH_A, digestApprovedAt: new Date() }),
       '23514',
+      'schedules_kind_digest_check',
       rejectedCodes,
     );
     await expectPgError(
@@ -261,11 +276,13 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
         digestApprovedAt: new Date(),
       }),
       '23514',
+      'schedules_kind_digest_check',
       rejectedCodes,
     );
     await expectPgError(
       insertSchedule({ kind: 'digest', digestConfig: {}, digestConfigHash: 'abc', digestApprovedAt: new Date() }),
       '23514',
+      'schedules_kind_digest_check',
       rejectedCodes,
     );
     await expectPgError(
@@ -276,11 +293,13 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
         digestApprovedAt: new Date(),
       }),
       '23514',
+      'schedules_kind_digest_check',
       rejectedCodes,
     );
     await expectPgError(
       insertSchedule({ kind: 'digest', digestConfig: {}, digestConfigHash: HASH_A, digestApprovedAt: null }),
       '23514',
+      'schedules_kind_digest_check',
       rejectedCodes,
     );
 
@@ -368,7 +387,11 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
     });
 
     // Partial unique indexes reject duplicate slugs within same org workspace or same personal user
-    await expectPgError(insertConnector({ workspaceId: ws1, slug: 'crm_mcp' }), '23505');
+    await expectPgError(
+      insertConnector({ workspaceId: ws1, slug: 'crm_mcp' }),
+      '23505',
+      'ux_ext_connectors_org_slug',
+    );
     await expectPgError(
       insertConnector({
         ownerType: 'personal',
@@ -377,6 +400,7 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
         slug: 'crm_mcp',
       }),
       '23505',
+      'ux_ext_connectors_personal_slug',
     );
 
     // CHECK rejections (23514)
@@ -670,6 +694,7 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
           issuerVerificationMode: mode,
         }),
         '23514',
+        'plugin_oauth_states_owner_check',
       );
 
       // External plugin with NULL connector_id MUST fail 23514
@@ -680,6 +705,7 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
           issuerVerificationMode: mode,
         }),
         '23514',
+        'plugin_oauth_states_owner_check',
       );
     }
 
@@ -715,6 +741,7 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
   it('C-03: enforces external_connector_credentials kind/owner/secret/refresh CHECKs, partial unique indexes, and credential_refresh_leases FK cascade', async () => {
     const user1 = await createUser(sharedDb, 'cred-u1');
     const user2 = await createUser(sharedDb, 'cred-u2');
+    const user3 = await createUser(sharedDb, 'cred-u3');
     const wsId = await createWorkspace(sharedDb, user1, 'Cred Org');
     const connectorId = (
       await sharedDb.query<{ id: string }>(
@@ -786,24 +813,36 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
     });
 
     // Partial unique indexes reject duplicates (23505)
-    await expectPgError(insertCred({ credentialKind: 'shared_secret', userId: null }), '23505');
-    await expectPgError(insertCred({ credentialKind: 'client_secret', userId: null }), '23505');
-    await expectPgError(insertCred({ credentialKind: 'member_grant', userId: user1 }), '23505');
+    await expectPgError(
+      insertCred({ credentialKind: 'shared_secret', userId: null }),
+      '23505',
+      'ux_ext_creds_connector_kind',
+    );
+    await expectPgError(
+      insertCred({ credentialKind: 'client_secret', userId: null }),
+      '23505',
+      'ux_ext_creds_connector_kind',
+    );
+    await expectPgError(
+      insertCred({ credentialKind: 'member_grant', userId: user1 }),
+      '23505',
+      'ux_ext_creds_connector_member',
+    );
 
-    // credential_kind vs user_id CHECK rejections (23514)
-    await expectPgError(insertCred({ credentialKind: 'client_secret', userId: user1 }), '23514');
-    await expectPgError(insertCred({ credentialKind: 'shared_secret', userId: user1 }), '23514');
+    // credential_kind vs user_id CHECK rejections (23514) — use distinct user3 so unique index cannot shadow CHECK
+    await expectPgError(insertCred({ credentialKind: 'client_secret', userId: user3 }), '23514');
+    await expectPgError(insertCred({ credentialKind: 'shared_secret', userId: user3 }), '23514');
     await expectPgError(insertCred({ credentialKind: 'member_grant', userId: null }), '23514');
 
     // (status = 'active') = (encrypted_secret IS NOT NULL) CHECK rejections (23514)
     await expectPgError(
-      insertCred({ credentialKind: 'member_grant', userId: user1, status: 'active', encryptedSecret: null }),
+      insertCred({ credentialKind: 'member_grant', userId: user3, status: 'active', encryptedSecret: null }),
       '23514',
     );
     await expectPgError(
       insertCred({
         credentialKind: 'member_grant',
-        userId: user1,
+        userId: user3,
         status: 'revoked',
         encryptedSecret: 'v1:iv:tag:stale',
       }),
@@ -812,7 +851,7 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
     await expectPgError(
       insertCred({
         credentialKind: 'member_grant',
-        userId: user1,
+        userId: user3,
         status: 'reconnect_required',
         encryptedSecret: 'v1:iv:tag:stale',
       }),
@@ -823,7 +862,7 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
     await expectPgError(
       insertCred({
         credentialKind: 'member_grant',
-        userId: user1,
+        userId: user3,
         status: 'revoked',
         encryptedSecret: null,
         refreshState: 'refreshing',
@@ -835,7 +874,7 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
     await expectPgError(
       insertCred({
         credentialKind: 'member_grant',
-        userId: user1,
+        userId: user3,
         status: 'reconnect_required',
         encryptedSecret: null,
         refreshState: 'refreshing',
@@ -847,7 +886,7 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
     await expectPgError(
       insertCred({
         credentialKind: 'member_grant',
-        userId: user1,
+        userId: user3,
         status: 'active',
         encryptedSecret: 'v1:iv:tag:ok',
         refreshState: 'refreshing',
@@ -859,7 +898,7 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
     await expectPgError(
       insertCred({
         credentialKind: 'member_grant',
-        userId: user1,
+        userId: user3,
         status: 'active',
         encryptedSecret: 'v1:iv:tag:ok',
         refreshState: 'refreshing',
@@ -871,7 +910,7 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
     await expectPgError(
       insertCred({
         credentialKind: 'member_grant',
-        userId: user1,
+        userId: user3,
         status: 'active',
         encryptedSecret: 'v1:iv:tag:ok',
         refreshState: 'idle',
@@ -883,7 +922,7 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
     await expectPgError(
       insertCred({
         credentialKind: 'member_grant',
-        userId: user1,
+        userId: user3,
         status: 'active',
         encryptedSecret: 'v1:iv:tag:ok',
         refreshState: 'idle',
@@ -1013,15 +1052,23 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
     });
   });
 
-  it('is idempotent on direct 0042 re-execution, fresh migrate.mjs rerun (54 rows), and legacy 0041 -> 0042 upgrade', async () => {
+  it('is idempotent on direct 0042 re-execution, fresh migrate.mjs rerun, legacy 0041 upgrade, and staged 54-file snapshot', async () => {
     const sql0042 = await readFile(MIGRATION_0042_PATH, 'utf8');
     expect(sql0042).not.toMatch(/\bschema_migrations\b/i);
     expect(sql0042).not.toMatch(/^\s*UPDATE\b/im);
 
-    // 1. Fresh DB: migrate.mjs twice leaves 54 rows in schema_migrations with pass 2 no-op; direct 0042 rerun twice succeeds
-    await withEphemeralDb('plug_fresh_54', async ({ dbUrl, db }) => {
+    const liveFiles = (await readdir(MIGRATE_DIR))
+      .filter((name) => /^\d{4}_.*\.sql$/.test(name))
+      .sort();
+    const postBaselineFiles = liveFiles.filter((f) => Number(f.slice(0, 4)) > 41);
+    expect(liveFiles.length).toBeGreaterThanOrEqual(54);
+    expect(liveFiles).toContain('0042_plugin_external_connectors.sql');
+
+    // 1. Fresh DB against live db/v3/: migrate.mjs twice leaves liveFiles.length rows in schema_migrations with pass 2 no-op; direct 0042 rerun twice succeeds
+    await withEphemeralDb('plug_fresh_live', async ({ dbUrl, db }) => {
       const pass1 = runMigrateSync(dbUrl);
       expect(pass1.status, pass1.stderr).toBe(0);
+      expect(pass1.stdout.trim().split(/\r?\n/)).toEqual(liveFiles.map((f) => `Applied ${f}`));
 
       const pass2 = runMigrateSync(dbUrl);
       expect(pass2.status, pass2.stderr).toBe(0);
@@ -1030,7 +1077,7 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
       const countAfterRerun = (
         await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM schema_migrations`)
       ).rows[0]!.n;
-      expect(countAfterRerun).toBe(54);
+      expect(countAfterRerun).toBe(liveFiles.length);
 
       const userId = await createUser(db, 'idem-user');
       const convId = await createConversation(db, userId);
@@ -1054,7 +1101,7 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
       expect(kindsAfterDirect).toEqual(['digest']);
     });
 
-    // 2. Legacy 0041 DB (without schema_migrations) upgrades via migrate.mjs: bootstraps 53 + applies 0042 = 54 rows
+    // 2. Legacy 0041 DB (without schema_migrations) upgrades via live migrate.mjs: bootstraps 53 + applies postBaselineFiles
     await withEphemeralDb('plug_upg_0041', async ({ dbUrl, db }) => {
       const baselineFiles = await applySqlRange(db, 41);
       expect(baselineFiles).toHaveLength(53);
@@ -1073,7 +1120,9 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
 
       const upgradePass1 = runMigrateSync(dbUrl);
       expect(upgradePass1.status, upgradePass1.stderr).toBe(0);
-      expect(upgradePass1.stdout.trim()).toBe('Applied 0042_plugin_external_connectors.sql');
+      expect(upgradePass1.stdout.trim().split(/\r?\n/)).toEqual(
+        postBaselineFiles.map((f) => `Applied ${f}`),
+      );
 
       const upgradePass2 = runMigrateSync(dbUrl);
       expect(upgradePass2.status, upgradePass2.stderr).toBe(0);
@@ -1082,7 +1131,7 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
       const countAfterUpgradeRerun = (
         await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM schema_migrations`)
       ).rows[0]!.n;
-      expect(countAfterUpgradeRerun).toBe(54);
+      expect(countAfterUpgradeRerun).toBe(liveFiles.length);
 
       const digestConvId = await createConversation(db, userId);
       await db.query(
@@ -1100,7 +1149,7 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
       expect(kinds).toEqual(['digest', 'slack_digest']);
     });
 
-    // 3. Direct applyPending() verification for legacy 0041 -> 0042 upgrade contract
+    // 3. Direct applyPending() verification against live db/v3/ for legacy 0041 -> postBaselineFiles upgrade contract
     await withEphemeralDb('plug_apply_pending', async ({ db }) => {
       await applySqlRange(db, 41);
       const ledger = (await import(/* @vite-ignore */ LEDGER_MODULE_URL)) as LedgerModule;
@@ -1110,7 +1159,7 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
         const firstRes = await ledger.applyPending(client, MIGRATE_DIR);
         expect(firstRes).toEqual({
           mode: 'bootstrapped',
-          applied: ['0042_plugin_external_connectors.sql'],
+          applied: postBaselineFiles,
           bootstrapped: true,
         });
         const secondRes = await ledger.applyPending(client, MIGRATE_DIR);
@@ -1127,5 +1176,35 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
         client.release();
       }
     });
-  }, 60_000);
+
+    // 4. Staged 0001..0042 snapshot (exact 54 files) stays invariant even after 0043+ are added to live db/v3/
+    const stageDir = await mkdtemp(join(tmpdir(), 'wap-plug-54-'));
+    try {
+      const stagedFiles = liveFiles.filter((f) => Number(f.slice(0, 4)) <= 42);
+      expect(stagedFiles).toHaveLength(54);
+      for (const file of stagedFiles) {
+        await copyFile(join(MIGRATE_DIR, file), join(stageDir, file));
+      }
+      await copyFile(join(MIGRATE_DIR, 'migrate.mjs'), join(stageDir, 'migrate.mjs'));
+      await copyFile(join(MIGRATE_DIR, 'migration-ledger.mjs'), join(stageDir, 'migration-ledger.mjs'));
+      await copyFile(join(MIGRATE_DIR, 'baseline-0041.json'), join(stageDir, 'baseline-0041.json'));
+      await symlink(REPO_NODE_MODULES, join(stageDir, 'node_modules'), 'junction');
+
+      await withEphemeralDb('plug_staged_54', async ({ dbUrl, db }) => {
+        const pass1 = runMigrateSync(dbUrl, join(stageDir, 'migrate.mjs'));
+        expect(pass1.status, pass1.stderr).toBe(0);
+
+        const pass2 = runMigrateSync(dbUrl, join(stageDir, 'migrate.mjs'));
+        expect(pass2.status, pass2.stderr).toBe(0);
+        expect(pass2.stdout.trim()).toBe('');
+
+        const countAfterRerun = (
+          await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM schema_migrations`)
+        ).rows[0]!.n;
+        expect(countAfterRerun).toBe(54);
+      });
+    } finally {
+      await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 90_000);
 });

@@ -293,6 +293,11 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01: migration baseline verificati
         expect(res.status).not.toBe(0);
         expect(res.stderr).toContain('MIGRATION_BASELINE_INCOMPLETE');
         expect(res.stderr).toContain('telegram_team_scope_id_check');
+
+        const ledgerCheck = await db.query<{ tbl: string | null }>(
+          `SELECT to_regclass('public.schema_migrations')::text AS tbl`,
+        );
+        expect(ledgerCheck.rows[0]?.tbl).toBeNull();
       });
 
       await withEphemeralDb('mig_not_valid_chk', async ({ dbUrl, db }) => {
@@ -310,6 +315,11 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01: migration baseline verificati
         expect(res.status).not.toBe(0);
         expect(res.stderr).toContain('MIGRATION_BASELINE_INCOMPLETE');
         expect(res.stderr).toContain('telegram_team_scope_id_check');
+
+        const ledgerCheck = await db.query<{ tbl: string | null }>(
+          `SELECT to_regclass('public.schema_migrations')::text AS tbl`,
+        );
+        expect(ledgerCheck.rows[0]?.tbl).toBeNull();
       });
 
       // Valid 0041 DB without schema_migrations bootstraps exactly 53 baseline rows and no-ops on rerun
@@ -636,6 +646,223 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01: migration baseline verificati
 
         const countRes = await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM schema_migrations`);
         expect(countRes.rows[0]!.n).toBe(54);
+      });
+    } finally {
+      await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 60_000);
+
+  it('isolates schema_migrations and DDL under non-public search_path even when public.schema_migrations already exists', async () => {
+    const ledger = await loadLedgerModule();
+    const liveFiles = await getAllLiveSqlFiles();
+    const { stageDir, baselineFiles } = await createStagedBaselineDir();
+
+    try {
+      await withEphemeralDb('mig_iso_schema', async ({ dbUrl, db }) => {
+        // Pre-populate public schema + public.schema_migrations first
+        const publicInit = runMigrateSync(LIVE_MIGRATE_SCRIPT, dbUrl);
+        expect(publicInit.status, publicInit.stderr).toBe(0);
+
+        // 1. Fresh isolated schema via ?options=-c search_path=iso_test
+        await db.query(`CREATE SCHEMA iso_test`);
+        const isoUrl = new URL(dbUrl);
+        isoUrl.searchParams.set('options', '-c search_path=iso_test');
+
+        const isoPass1 = runMigrateSync(LIVE_MIGRATE_SCRIPT, isoUrl.href);
+        expect(isoPass1.status, isoPass1.stderr).toBe(0);
+        expect(isoPass1.stdout.trim().split(/\r?\n/)).toEqual(liveFiles.map((f) => `Applied ${f}`));
+
+        const isoTracked = (
+          await db.query<{ filename: string }>(`SELECT filename FROM iso_test.schema_migrations ORDER BY filename`)
+        ).rows.map((r) => r.filename);
+        expect(isoTracked).toEqual(liveFiles);
+
+        const isoTables = (
+          await db.query<{
+            iso_users: string | null;
+            iso_connectors: string | null;
+            pub_count: number;
+          }>(
+            `SELECT to_regclass('iso_test.users')::text AS iso_users,
+                    to_regclass('iso_test.external_connectors')::text AS iso_connectors,
+                    (SELECT count(*)::int FROM public.schema_migrations) AS pub_count`,
+          )
+        ).rows[0]!;
+        expect(isoTables).toEqual({
+          iso_users: 'iso_test.users',
+          iso_connectors: 'iso_test.external_connectors',
+          pub_count: liveFiles.length,
+        });
+
+        const isoPass2 = runMigrateSync(LIVE_MIGRATE_SCRIPT, isoUrl.href);
+        expect(isoPass2.status, isoPass2.stderr).toBe(0);
+        expect(isoPass2.stdout.trim()).toBe('');
+
+        // 2. Legacy 0041 DB in an isolated non-public schema bootstraps and verifies baseline in that schema
+        await db.query(`CREATE SCHEMA iso_legacy`);
+        const legacyClient = await db.connect();
+        try {
+          await legacyClient.query('BEGIN');
+          await legacyClient.query(`SET LOCAL search_path TO iso_legacy`);
+          for (const file of baselineFiles) {
+            const raw = await readFile(join(MIGRATE_DIR, file), 'utf8');
+            await legacyClient.query(raw.replace(/^\s*(?:BEGIN|COMMIT)\s*;\s*$/gim, ''));
+          }
+          await legacyClient.query('COMMIT');
+        } catch (error) {
+          await legacyClient.query('ROLLBACK').catch(() => {});
+          throw error;
+        } finally {
+          legacyClient.release();
+        }
+
+        const isoLegacyUrl = new URL(dbUrl);
+        isoLegacyUrl.searchParams.set('options', '-c search_path=iso_legacy');
+        const legacyPass1 = runMigrateSync(join(stageDir, 'migrate.mjs'), isoLegacyUrl.href);
+        expect(legacyPass1.status, legacyPass1.stderr).toBe(0);
+        expect(legacyPass1.stdout.trim()).toBe('');
+        const legacyCount = (
+          await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM iso_legacy.schema_migrations`)
+        ).rows[0]!.n;
+        expect(legacyCount).toBe(53);
+
+        // 3. Custom non-'public' schema entry in verifyBaseline manifest is honored even when targetSchema is iso_custom
+        await db.query(`CREATE SCHEMA iso_aux; CREATE TABLE iso_aux.aux_tbl (id INT, CHECK (id > 0));`);
+        const customManifest = await ledger.loadBaselineManifest(MIGRATE_DIR);
+        const checkNameRes = await db.query<{ conname: string; def: string }>(
+          `SELECT c.conname::text AS conname, pg_get_constraintdef(c.oid) AS def
+           FROM pg_constraint c
+           JOIN pg_class cls ON cls.oid = c.conrelid
+           JOIN pg_namespace n ON n.oid = cls.relnamespace
+           WHERE n.nspname = 'iso_aux' AND cls.relname = 'aux_tbl' AND c.contype = 'c'`,
+        );
+        const auxCheck = checkNameRes.rows[0]!;
+        const directClient = await db.connect();
+        try {
+          await ledger.verifyBaseline(
+            directClient,
+            {
+              ...customManifest,
+              validatedConstraints: [
+                ...customManifest.validatedConstraints,
+                {
+                  schema: 'iso_aux',
+                  table: 'aux_tbl',
+                  constraint: auxCheck.conname,
+                  column: 'id',
+                  constraintDef: auxCheck.def,
+                },
+              ],
+            },
+            { schema: 'iso_test' },
+          );
+          await expect(
+            ledger.verifyBaseline(
+              directClient,
+              {
+                ...customManifest,
+                validatedConstraints: [
+                  {
+                    schema: 'iso_aux',
+                    table: 'aux_tbl',
+                    constraint: auxCheck.conname,
+                    column: 'id',
+                    constraintDef: 'CHECK ((id > 999))',
+                  },
+                ],
+              },
+              { schema: 'iso_test' },
+            ),
+          ).rejects.toMatchObject({ code: 'MIGRATION_BASELINE_INCOMPLETE' });
+        } finally {
+          directClient.release();
+        }
+
+        // 4. Unresolved search_path fails closed with MIGRATION_SCHEMA_UNRESOLVED
+        const unresolvedUrl = new URL(dbUrl);
+        unresolvedUrl.searchParams.set('options', '-c search_path=does_not_exist');
+        const unresolvedRes = runMigrateSync(LIVE_MIGRATE_SCRIPT, unresolvedUrl.href);
+        expect(unresolvedRes.status).not.toBe(0);
+        expect(unresolvedRes.stderr).toContain('MIGRATION_SCHEMA_UNRESOLVED');
+
+        // 5. Explicit options.schema with non-identifier character ("iso-quoted") isolates DDL/ledger and restores search_path
+        await db.query(`CREATE SCHEMA "iso-quoted"`);
+        const optClient = await db.connect();
+        try {
+          await optClient.query('BEGIN');
+          const optPass1 = await ledger.applyPending(optClient, stageDir, { schema: 'iso-quoted' });
+          expect(optPass1.mode).toBe('fresh');
+          expect(optPass1.applied).toEqual(baselineFiles);
+          const optPass2 = await ledger.applyPending(optClient, stageDir, { schema: 'iso-quoted' });
+          expect(optPass2).toEqual({ mode: 'incremental', applied: [], bootstrapped: false });
+          await optClient.query('COMMIT');
+
+          const restoredSchema = (
+            await optClient.query<{ cur: string }>(`SELECT current_schema()::text AS cur`)
+          ).rows[0]!.cur;
+          expect(restoredSchema).toBe('public');
+          const quotedCount = (
+            await optClient.query<{ n: number }>(`SELECT count(*)::int AS n FROM "iso-quoted".schema_migrations`)
+          ).rows[0]!.n;
+          expect(quotedCount).toBe(53);
+        } catch (error) {
+          await optClient.query('ROLLBACK').catch(() => {});
+          throw error;
+        } finally {
+          optClient.release();
+        }
+      });
+    } finally {
+      await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 60_000);
+
+  it('rejects a pre-existing empty schema_migrations table on an incomplete DB stopped at 0038 without replaying 0001', async () => {
+    const { stageDir, baselineFiles } = await createStagedBaselineDir();
+    try {
+      await withEphemeralDb('mig_empty_ledger_0038', async ({ dbUrl, db }) => {
+        const subset = baselineFiles.filter((f) => Number(f.slice(0, 4)) <= 38);
+        await applySqlRangeDirectly(db, subset);
+
+        await db.query(`
+          CREATE TABLE public.schema_migrations (
+            filename TEXT PRIMARY KEY,
+            sha256 TEXT NOT NULL,
+            applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+          );
+        `);
+
+        const res = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+        expect(res.status).not.toBe(0);
+        expect(res.stderr).toContain('MIGRATION_BASELINE_INCOMPLETE');
+        expect(res.stderr).not.toContain('already exists');
+
+        const ledgerCount = (
+          await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM public.schema_migrations`)
+        ).rows[0]!.n;
+        expect(ledgerCount).toBe(0);
+      });
+
+      // Valid 0041 DB with pre-existing empty schema_migrations bootstraps 53 rows instead of replaying 0001
+      await withEphemeralDb('mig_empty_ledger_0041', async ({ dbUrl, db }) => {
+        await applySqlRangeDirectly(db, baselineFiles);
+
+        await db.query(`
+          CREATE TABLE public.schema_migrations (
+            filename TEXT PRIMARY KEY,
+            sha256 TEXT NOT NULL,
+            applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+          );
+        `);
+
+        const pass1 = runMigrateSync(join(stageDir, 'migrate.mjs'), dbUrl);
+        expect(pass1.status, pass1.stderr).toBe(0);
+        expect(pass1.stdout.trim()).toBe('');
+
+        const ledgerCount = (
+          await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM public.schema_migrations`)
+        ).rows[0]!.n;
+        expect(ledgerCount).toBe(53);
       });
     } finally {
       await rm(stageDir, { recursive: true, force: true }).catch(() => {});

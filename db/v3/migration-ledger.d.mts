@@ -18,7 +18,7 @@ export interface BaselineManifest {
   postgresServerVersion?: string;
   files: BaselineFileEntry[];
   landmarkTables: string[];
-  landmarkColumns?: Array<{ table: string; column: string }>;
+  landmarkColumns?: Array<{ schema?: string; table: string; column: string }>;
   schedulesKindCheck: {
     schema: string;
     table: string;
@@ -28,9 +28,14 @@ export interface BaselineManifest {
   validatedConstraints: BaselineConstraintSpec[];
 }
 
+export interface VerifyBaselineOptions {
+  schema?: string;
+}
+
 export interface ApplyPendingOptions {
   baselineManifest?: BaselineManifest;
   onApplied?: (filename: string) => void;
+  schema?: string;
 }
 
 export interface ApplyPendingResult {
@@ -46,9 +51,10 @@ export declare function loadBaselineManifest(directory?: string): Promise<Baseli
 export declare function verifyBaseline(
   client: pg.PoolClient | pg.Client | pg.Pool,
   baselineManifest?: BaselineManifest,
+  options?: VerifyBaselineOptions,
 ): Promise<void>;
 export declare function applyPending(
-  client: pg.PoolClient | pg.Client | pg.Pool,
+  client: pg.PoolClient | pg.Client,
   directory: string,
   options?: ApplyPendingOptions,
 ): Promise<ApplyPendingResult>;

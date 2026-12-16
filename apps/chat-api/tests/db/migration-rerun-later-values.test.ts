@@ -73,7 +73,8 @@ describe.skipIf(!process.env.DATABASE_URL)('db/v3/migrate.mjs re-run with rows t
         }
 
         const sqlFiles = (await readdir(MIGRATE_DIR)).filter((name) => /^\d{4}_.*\.sql$/.test(name)).sort();
-        expect(sqlFiles).toHaveLength(54);
+        expect(sqlFiles.length).toBeGreaterThanOrEqual(54);
+        expect(sqlFiles).toContain('0042_plugin_external_connectors.sql');
         expect(first.stdout.trim().split(/\r?\n/)).toEqual(sqlFiles.map((f) => `Applied ${f}`));
 
         const second = runMigrate(targetUrl.href);
@@ -88,7 +89,7 @@ describe.skipIf(!process.env.DATABASE_URL)('db/v3/migrate.mjs re-run with rows t
         expect(counts).toEqual({
           schedules: DIGEST_KINDS.length,
           oauth_states: CONNECT_MODES.length,
-          ledger: 54,
+          ledger: sqlFiles.length,
         });
 
         const preservedKinds = (
