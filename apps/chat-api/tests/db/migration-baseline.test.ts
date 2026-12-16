@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
+import { CredentialRepo } from '../../src/db/repositories/credential-repo.js';
 
 const REPO_NODE_MODULES = fileURLToPath(new URL('../../../../node_modules', import.meta.url));
 const MIGRATE_DIR = fileURLToPath(new URL('../../../../db/v3', import.meta.url));
@@ -232,6 +233,65 @@ describe('migration-ledger pure helpers & baseline manifest', () => {
       const totalColumns = Object.values(manifest.tableColumns ?? {}).reduce((sum, cols) => sum + cols.length, 0);
       expect(totalColumns).toBe(790);
       expect(manifest.landmarkIndexes?.length).toBe(109);
+      expect(Array.isArray(manifest.landmarkIndexes)).toBe(true);
+      const indexes = Array.isArray(manifest.landmarkIndexes) ? manifest.landmarkIndexes : [];
+      const uniqueIndexes = indexes.filter((entry) => entry.unique === true);
+      expect(uniqueIndexes).toHaveLength(52);
+      for (const entry of uniqueIndexes) {
+        expect(typeof entry.nullsNotDistinct).toBe('boolean');
+        expect(typeof entry.accessMethod).toBe('string');
+        expect(Array.isArray(entry.keyExpressions) && entry.keyExpressions.length > 0).toBe(true);
+        expect(entry.predicate === null || typeof entry.predicate === 'string').toBe(true);
+      }
+
+      expect(
+        indexes.find(
+          (entry) =>
+            entry.table === 'service_credentials' &&
+            entry.index === 'ux_service_credentials_service_owner',
+        ),
+      ).toEqual({
+        table: 'service_credentials',
+        index: 'ux_service_credentials_service_owner',
+        unique: true,
+        nullsNotDistinct: true,
+        accessMethod: 'btree',
+        keyExpressions: ['service', 'user_id', 'workspace_id'],
+        predicate: null,
+      });
+
+      expect(
+        indexes.find(
+          (entry) =>
+            entry.table === 'plans' &&
+            entry.index === 'ux_plans_one_pending_per_conversation',
+        ),
+      ).toEqual({
+        table: 'plans',
+        index: 'ux_plans_one_pending_per_conversation',
+        unique: true,
+        nullsNotDistinct: false,
+        accessMethod: 'btree',
+        keyExpressions: ['conv_id'],
+        predicate: "(status = 'pending'::text)",
+      });
+
+      expect(
+        indexes.find(
+          (entry) =>
+            entry.table === 'slack_connections' &&
+            entry.index === 'slack_identity_owner',
+        ),
+      ).toEqual({
+        table: 'slack_connections',
+        index: 'slack_identity_owner',
+        unique: true,
+        nullsNotDistinct: false,
+        accessMethod: 'btree',
+        keyExpressions: ['app_id', 'workspace_id', 'actor_id'],
+        predicate: "(status <> 'disconnected'::text)",
+      });
+
       expect(manifest.landmarkTriggers?.length).toBe(13);
       expect(manifest.landmarkFunctions?.length).toBe(15);
       expect((manifest.requiredConstraints ?? []).length).toBeGreaterThanOrEqual(15);
@@ -1270,5 +1330,242 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01: migration baseline verificati
     } finally {
       await rm(stageDir, { recursive: true, force: true }).catch(() => {});
     }
+  }, 120_000);
+
+  it('P2-02: rejects stale or tampered unique index definitions on baseline 0041 and allows CredentialRepo.upsertCredentials after valid upgrade', async () => {
+    const ledger = await loadLedgerModule();
+    const baselineFiles = await getBaselineSqlFiles();
+    const liveFiles = await getAllLiveSqlFiles();
+    expect(liveFiles).toContain('0042_plugin_external_connectors.sql');
+
+    // Case 1: Old 0002 2-column ux_service_credentials_service_owner (service, user_id) NULLS NOT DISTINCT
+    await withEphemeralDb('mig_p202_2col', async ({ dbUrl, db }) => {
+      await applySqlRangeDirectly(db, baselineFiles);
+      await db.query(`
+        DROP INDEX ux_service_credentials_service_owner;
+        CREATE UNIQUE INDEX ux_service_credentials_service_owner
+          ON service_credentials (service, user_id) NULLS NOT DISTINCT;
+      `);
+
+      const res = runMigrateSync(LIVE_MIGRATE_SCRIPT, dbUrl);
+      expect(res.status).not.toBe(0);
+      expect(res.stderr).toContain('MIGRATION_BASELINE_INCOMPLETE');
+      expect(res.stderr).toContain('ux_service_credentials_service_owner');
+      expect(res.stderr).toContain('keyExpressions');
+
+      const ledgerCheck = await db.query<{ tbl: string | null }>(
+        `SELECT to_regclass('public.schema_migrations')::text AS tbl`,
+      );
+      expect(ledgerCheck.rows[0]?.tbl).toBeNull();
+
+      // Custom manifests omitting optional index structural fields remain backward-compatible
+      const client = await db.connect();
+      try {
+        await ledger.verifyBaseline(client, {
+          version: 'custom',
+          files: [],
+          landmarkTables: ['service_credentials'],
+          landmarkIndexes: [{ table: 'service_credentials', index: 'ux_service_credentials_service_owner' }],
+          validatedConstraints: [],
+        });
+        await ledger.verifyBaseline(client, {
+          version: 'custom-map',
+          files: [],
+          landmarkTables: ['service_credentials'],
+          landmarkIndexes: { service_credentials: ['ux_service_credentials_service_owner'] },
+          validatedConstraints: [],
+        });
+      } finally {
+        client.release();
+      }
+    });
+
+    // Case 2: 3-column ux_service_credentials_service_owner missing NULLS NOT DISTINCT
+    await withEphemeralDb('mig_p202_no_nnd', async ({ dbUrl, db }) => {
+      await applySqlRangeDirectly(db, baselineFiles);
+      await db.query(`
+        DROP INDEX ux_service_credentials_service_owner;
+        CREATE UNIQUE INDEX ux_service_credentials_service_owner
+          ON service_credentials (service, user_id, workspace_id);
+      `);
+
+      const res = runMigrateSync(LIVE_MIGRATE_SCRIPT, dbUrl);
+      expect(res.status).not.toBe(0);
+      expect(res.stderr).toContain('MIGRATION_BASELINE_INCOMPLETE');
+      expect(res.stderr).toContain('ux_service_credentials_service_owner');
+      expect(res.stderr).toContain('nullsNotDistinct');
+
+      const ledgerCheck = await db.query<{ tbl: string | null }>(
+        `SELECT to_regclass('public.schema_migrations')::text AS tbl`,
+      );
+      expect(ledgerCheck.rows[0]?.tbl).toBeNull();
+    });
+
+    // Case 3: Structural tamper variants (non-unique, expression swap, unexpected predicate, missing partial predicate)
+    const tamperVariants: Array<{
+      dbPrefix: string;
+      ddl: string;
+      expectedIndex: string;
+      expectedToken: string;
+    }> = [
+      {
+        dbPrefix: 'mig_p202_nonuniq',
+        ddl: `
+          DROP INDEX ux_service_credentials_service_owner;
+          CREATE INDEX ux_service_credentials_service_owner
+            ON service_credentials (service, user_id, workspace_id);
+        `,
+        expectedIndex: 'ux_service_credentials_service_owner',
+        expectedToken: 'unique',
+      },
+      {
+        dbPrefix: 'mig_p202_expr',
+        ddl: `
+          DROP INDEX ux_service_credentials_service_owner;
+          CREATE UNIQUE INDEX ux_service_credentials_service_owner
+            ON service_credentials (lower(service), user_id, workspace_id) NULLS NOT DISTINCT;
+        `,
+        expectedIndex: 'ux_service_credentials_service_owner',
+        expectedToken: 'keyExpressions',
+      },
+      {
+        dbPrefix: 'mig_p202_extra_pred',
+        ddl: `
+          DROP INDEX ux_service_credentials_service_owner;
+          CREATE UNIQUE INDEX ux_service_credentials_service_owner
+            ON service_credentials (service, user_id, workspace_id) NULLS NOT DISTINCT
+            WHERE workspace_id IS NOT NULL;
+        `,
+        expectedIndex: 'ux_service_credentials_service_owner',
+        expectedToken: 'predicate',
+      },
+      {
+        dbPrefix: 'mig_p202_miss_pred',
+        ddl: `
+          DROP INDEX ux_plans_one_pending_per_conversation;
+          CREATE UNIQUE INDEX ux_plans_one_pending_per_conversation
+            ON plans (conv_id);
+        `,
+        expectedIndex: 'ux_plans_one_pending_per_conversation',
+        expectedToken: 'predicate',
+      },
+    ];
+
+    for (const variant of tamperVariants) {
+      await withEphemeralDb(variant.dbPrefix, async ({ dbUrl, db }) => {
+        await applySqlRangeDirectly(db, baselineFiles);
+        await db.query(variant.ddl);
+
+        const res = runMigrateSync(LIVE_MIGRATE_SCRIPT, dbUrl);
+        expect(res.status, `expected failure for ${variant.dbPrefix}`).not.toBe(0);
+        expect(res.stderr).toContain('MIGRATION_BASELINE_INCOMPLETE');
+        expect(res.stderr).toContain(variant.expectedIndex);
+        expect(res.stderr).toContain(variant.expectedToken);
+
+        const ledgerCheck = await db.query<{ tbl: string | null }>(
+          `SELECT to_regclass('public.schema_migrations')::text AS tbl`,
+        );
+        expect(ledgerCheck.rows[0]?.tbl).toBeNull();
+      });
+    }
+
+    // Case 4: Valid 0041 DB upgrades via live migrate.mjs and real CredentialRepo.upsertCredentials succeeds twice with workspaceId = null
+    await withEphemeralDb('mig_p202_valid', async ({ dbUrl, db }) => {
+      await applySqlRangeDirectly(db, baselineFiles);
+
+      const res = runMigrateSync(LIVE_MIGRATE_SCRIPT, dbUrl);
+      expect(res.status, res.stderr).toBe(0);
+      const expectedPending = liveFiles.filter((file) => !baselineFiles.includes(file));
+      expect(res.stdout.trim().split(/\r?\n/)).toEqual(expectedPending.map((file) => `Applied ${file}`));
+
+      const ledgerCount = (
+        await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM schema_migrations`)
+      ).rows[0]!.n;
+      expect(ledgerCount).toBe(liveFiles.length);
+
+      const credentials = new CredentialRepo(db);
+      const first = await credentials.upsertCredentials('slack', 'v1:iv1:tag1:cipher1', 'active', undefined, null);
+      const second = await credentials.upsertCredentials('slack', 'v1:iv2:tag2:cipher2', 'active', undefined, null);
+      expect(first.service).toBe('slack');
+      expect(second.service).toBe('slack');
+      expect(second.workspaceId).toBeNull();
+      expect(second.config).toBe('v1:iv2:tag2:cipher2');
+
+      const stored = (
+        await db.query<{ config: string; user_id: string | null; workspace_id: string | null }>(
+          `SELECT config, user_id, workspace_id
+           FROM service_credentials
+           WHERE service = 'slack' AND user_id IS NULL AND workspace_id IS NULL`,
+        )
+      ).rows;
+      expect(stored).toHaveLength(1);
+      expect(stored[0]).toEqual({
+        config: 'v1:iv2:tag2:cipher2',
+        user_id: null,
+        workspace_id: null,
+      });
+
+      const totalCredentials = (
+        await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM service_credentials`)
+      ).rows[0]!.n;
+      expect(totalCredentials).toBe(1);
+
+      // Verify schema-agnostic unique index checking on a quoted non-public schema ("iso-p202")
+      await db.query(`
+        CREATE SCHEMA "iso-p202";
+        CREATE TABLE "iso-p202".iso_items (k TEXT, scope TEXT);
+        CREATE UNIQUE INDEX ux_iso_items_k_scope
+          ON "iso-p202".iso_items (k, scope) NULLS NOT DISTINCT;
+      `);
+      const isoClient = await db.connect();
+      try {
+        await ledger.verifyBaseline(
+          isoClient,
+          {
+            version: 'custom-iso',
+            files: [],
+            landmarkTables: ['iso_items'],
+            landmarkIndexes: [
+              {
+                table: 'iso_items',
+                index: 'ux_iso_items_k_scope',
+                unique: true,
+                nullsNotDistinct: true,
+                accessMethod: 'btree',
+                keyExpressions: ['k', 'scope'],
+                predicate: null,
+              },
+            ],
+            validatedConstraints: [],
+          },
+          { schema: 'iso-p202' },
+        );
+        await expect(
+          ledger.verifyBaseline(
+            isoClient,
+            {
+              version: 'custom-iso-mismatch',
+              files: [],
+              landmarkTables: ['iso_items'],
+              landmarkIndexes: [
+                {
+                  table: 'iso_items',
+                  index: 'ux_iso_items_k_scope',
+                  unique: true,
+                  nullsNotDistinct: false,
+                  accessMethod: 'btree',
+                  keyExpressions: ['k', 'scope'],
+                  predicate: null,
+                },
+              ],
+              validatedConstraints: [],
+            },
+            { schema: 'iso-p202' },
+          ),
+        ).rejects.toMatchObject({ code: 'MIGRATION_BASELINE_INCOMPLETE' });
+      } finally {
+        isoClient.release();
+      }
+    });
   }, 120_000);
 });

@@ -1237,23 +1237,63 @@
   "landmarkIndexes": [
     {
       "table": "ati_workspace_invites",
-      "index": "ati_workspace_invites_token_hash_key"
+      "index": "ati_workspace_invites_token_hash_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "token_hash"
+      ],
+      "predicate": null
     },
     {
       "table": "ati_workspace_jira_projects",
-      "index": "ati_workspace_jira_projects_ws_cloud_proj_uq"
+      "index": "ati_workspace_jira_projects_ws_cloud_proj_uq",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "workspace_id",
+        "cloud_id",
+        "numeric_project_id"
+      ],
+      "predicate": null
     },
     {
       "table": "ati_workspace_jira_sites",
-      "index": "ati_workspace_jira_sites_ws_cloud_uq"
+      "index": "ati_workspace_jira_sites_ws_cloud_uq",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "workspace_id",
+        "cloud_id"
+      ],
+      "predicate": null
     },
     {
       "table": "ati_workspace_jira_sites",
-      "index": "ati_workspace_jira_sites_ws_id_cloud_uq"
+      "index": "ati_workspace_jira_sites_ws_id_cloud_uq",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "workspace_id",
+        "id",
+        "cloud_id"
+      ],
+      "predicate": null
     },
     {
       "table": "ati_workspaces",
-      "index": "ati_workspaces_slug_key"
+      "index": "ati_workspaces_slug_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "slug"
+      ],
+      "predicate": null
     },
     {
       "table": "auth_session_refresh_history",
@@ -1265,7 +1305,14 @@
     },
     {
       "table": "auth_sessions",
-      "index": "idx_auth_sessions_refresh_token_hash"
+      "index": "idx_auth_sessions_refresh_token_hash",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "refresh_token_hash"
+      ],
+      "predicate": null
     },
     {
       "table": "auth_sessions",
@@ -1273,7 +1320,14 @@
     },
     {
       "table": "auth_tokens",
-      "index": "idx_auth_tokens_hash"
+      "index": "idx_auth_tokens_hash",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "token_hash"
+      ],
+      "predicate": null
     },
     {
       "table": "auth_tokens",
@@ -1297,7 +1351,15 @@
     },
     {
       "table": "calendar_trigger_dispatches",
-      "index": "calendar_trigger_dispatches_trigger_id_dedupe_key_key"
+      "index": "calendar_trigger_dispatches_trigger_id_dedupe_key_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "trigger_id",
+        "dedupe_key"
+      ],
+      "predicate": null
     },
     {
       "table": "calendar_trigger_watch_channels",
@@ -1329,19 +1391,49 @@
     },
     {
       "table": "github_team_repos",
-      "index": "github_team_repos_scope_repo_unique"
+      "index": "github_team_repos_scope_repo_unique",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "scope_id",
+        "full_name"
+      ],
+      "predicate": null
     },
     {
       "table": "jira_accounts",
-      "index": "jira_accounts_atlassian_active_idx"
+      "index": "jira_accounts_atlassian_active_idx",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "atlassian_account_id"
+      ],
+      "predicate": "(status = 'connected'::text)"
     },
     {
       "table": "jira_accounts",
-      "index": "jira_accounts_user_active_idx"
+      "index": "jira_accounts_user_active_idx",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "user_id"
+      ],
+      "predicate": "(status = 'connected'::text)"
     },
     {
       "table": "jira_accounts",
-      "index": "jira_accounts_user_atlassian_uq"
+      "index": "jira_accounts_user_atlassian_uq",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "user_id",
+        "atlassian_account_id"
+      ],
+      "predicate": null
     },
     {
       "table": "jira_authorization_leases",
@@ -1353,11 +1445,26 @@
     },
     {
       "table": "jira_authorization_leases",
-      "index": "jira_authorization_leases_lease_id_key"
+      "index": "jira_authorization_leases_lease_id_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "lease_id"
+      ],
+      "predicate": null
     },
     {
       "table": "jira_grant_sites",
-      "index": "jira_grant_sites_grant_cloud_uq"
+      "index": "jira_grant_sites_grant_cloud_uq",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "grant_id",
+        "cloud_id"
+      ],
+      "predicate": null
     },
     {
       "table": "jira_oauth_grants",
@@ -1369,15 +1476,40 @@
     },
     {
       "table": "notion_connections",
-      "index": "notion_connections_user_id_app_id_workspace_id_key"
+      "index": "notion_connections_user_id_app_id_workspace_id_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "user_id",
+        "app_id",
+        "workspace_id"
+      ],
+      "predicate": null
     },
     {
       "table": "notion_connections",
-      "index": "notion_identity_owner"
+      "index": "notion_identity_owner",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "app_id",
+        "workspace_id",
+        "actor_id"
+      ],
+      "predicate": "(status <> 'disconnected'::text)"
     },
     {
       "table": "notion_oauth_states",
-      "index": "notion_oauth_states_state_hash_key"
+      "index": "notion_oauth_states_state_hash_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "state_hash"
+      ],
+      "predicate": null
     },
     {
       "table": "oauth_states",
@@ -1385,7 +1517,14 @@
     },
     {
       "table": "oauth_states",
-      "index": "oauth_states_state_hash_key"
+      "index": "oauth_states_state_hash_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "state_hash"
+      ],
+      "predicate": null
     },
     {
       "table": "plans",
@@ -1393,11 +1532,25 @@
     },
     {
       "table": "plans",
-      "index": "ux_plans_one_pending_per_conversation"
+      "index": "ux_plans_one_pending_per_conversation",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "conv_id"
+      ],
+      "predicate": "(status = 'pending'::text)"
     },
     {
       "table": "schedule_runs",
-      "index": "schedule_runs_one_planning"
+      "index": "schedule_runs_one_planning",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "schedule_id"
+      ],
+      "predicate": "(status = 'planning'::text)"
     },
     {
       "table": "schedule_runs",
@@ -1405,7 +1558,15 @@
     },
     {
       "table": "schedule_runs",
-      "index": "schedule_runs_slot"
+      "index": "schedule_runs_slot",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "schedule_id",
+        "due_at"
+      ],
+      "predicate": "(trigger = 'scheduled'::text)"
     },
     {
       "table": "schedules",
@@ -1413,7 +1574,14 @@
     },
     {
       "table": "schedules",
-      "index": "schedules_conv_unique"
+      "index": "schedules_conv_unique",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "conv_id"
+      ],
+      "predicate": null
     },
     {
       "table": "schedules",
@@ -1429,7 +1597,16 @@
     },
     {
       "table": "service_credentials",
-      "index": "ux_service_credentials_service_owner"
+      "index": "ux_service_credentials_service_owner",
+      "unique": true,
+      "nullsNotDistinct": true,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "service",
+        "user_id",
+        "workspace_id"
+      ],
+      "predicate": null
     },
     {
       "table": "sheets_append_leases",
@@ -1437,11 +1614,27 @@
     },
     {
       "table": "sheets_digest_v2_migration_audit",
-      "index": "sheets_digest_v2_audit_schedule_unique"
+      "index": "sheets_digest_v2_audit_schedule_unique",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "schedule_id"
+      ],
+      "predicate": null
     },
     {
       "table": "slack_assistant_artifacts",
-      "index": "slack_assistant_artifacts_connection_id_kind_dedupe_hash_key"
+      "index": "slack_assistant_artifacts_connection_id_kind_dedupe_hash_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "connection_id",
+        "kind",
+        "dedupe_hash"
+      ],
+      "predicate": null
     },
     {
       "table": "slack_assistant_artifacts",
@@ -1449,7 +1642,15 @@
     },
     {
       "table": "slack_assistant_artifacts",
-      "index": "slack_assistant_digest_day"
+      "index": "slack_assistant_digest_day",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "connection_id",
+        "local_date"
+      ],
+      "predicate": "(kind = 'daily_digest_entry'::text)"
     },
     {
       "table": "slack_assistant_model_attempts",
@@ -1457,11 +1658,29 @@
     },
     {
       "table": "slack_connections",
-      "index": "slack_connections_user_id_app_id_workspace_id_key"
+      "index": "slack_connections_user_id_app_id_workspace_id_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "user_id",
+        "app_id",
+        "workspace_id"
+      ],
+      "predicate": null
     },
     {
       "table": "slack_connections",
-      "index": "slack_identity_owner"
+      "index": "slack_identity_owner",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "app_id",
+        "workspace_id",
+        "actor_id"
+      ],
+      "predicate": "(status <> 'disconnected'::text)"
     },
     {
       "table": "slack_derived_copies",
@@ -1469,15 +1688,46 @@
     },
     {
       "table": "slack_derived_copies",
-      "index": "uq_slack_derived_copy_active"
+      "index": "uq_slack_derived_copy_active",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "ati_user_id",
+        "target_kind",
+        "target_id",
+        "target_sub_id"
+      ],
+      "predicate": "(status = 'active'::text)"
     },
     {
       "table": "slack_derived_copies",
-      "index": "uq_slack_derived_copy_version"
+      "index": "uq_slack_derived_copy_version",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "ati_user_id",
+        "target_kind",
+        "target_id",
+        "target_sub_id",
+        "target_version"
+      ],
+      "predicate": null
     },
     {
       "table": "slack_derived_expiry_proofs",
-      "index": "slack_derived_expiry_proofs_derived_copy_id_target_version__key"
+      "index": "slack_derived_expiry_proofs_derived_copy_id_target_version__key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "derived_copy_id",
+        "target_version",
+        "segment_index",
+        "expires_at"
+      ],
+      "predicate": null
     },
     {
       "table": "slack_derived_provenance_segments",
@@ -1497,7 +1747,15 @@
     },
     {
       "table": "slack_derived_provenance_segments",
-      "index": "uq_slack_derived_segment"
+      "index": "uq_slack_derived_segment",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "derived_copy_id",
+        "segment_index"
+      ],
+      "predicate": null
     },
     {
       "table": "slack_event_receipts",
@@ -1513,11 +1771,29 @@
     },
     {
       "table": "slack_event_receipts",
-      "index": "slack_event_receipts_slack_app_id_event_id_key"
+      "index": "slack_event_receipts_slack_app_id_event_id_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "slack_app_id",
+        "event_id"
+      ],
+      "predicate": null
     },
     {
       "table": "slack_followed_threads",
-      "index": "slack_followed_open"
+      "index": "slack_followed_open",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "connection_id",
+        "identity_version",
+        "channel_id",
+        "thread_ts"
+      ],
+      "predicate": "(unfollowed_at IS NULL)"
     },
     {
       "table": "slack_invalidation_barriers",
@@ -1537,7 +1813,15 @@
     },
     {
       "table": "slack_invalidation_barriers",
-      "index": "uq_slack_barriers_source_effect"
+      "index": "uq_slack_barriers_source_effect",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "source_event_key",
+        "effect_key"
+      ],
+      "predicate": null
     },
     {
       "table": "slack_invalidation_intents",
@@ -1545,11 +1829,27 @@
     },
     {
       "table": "slack_invalidation_intents",
-      "index": "uq_slack_intents_source_effect_target"
+      "index": "uq_slack_intents_source_effect_target",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "source_event_key",
+        "effect_key",
+        "target_kind"
+      ],
+      "predicate": null
     },
     {
       "table": "slack_invalidation_receipts",
-      "index": "slack_invalidation_receipts_source_event_key_key"
+      "index": "slack_invalidation_receipts_source_event_key_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "source_event_key"
+      ],
+      "predicate": null
     },
     {
       "table": "slack_lifecycle_intents",
@@ -1561,11 +1861,26 @@
     },
     {
       "table": "slack_lifecycle_intents",
-      "index": "slack_lifecycle_intents_receipt_id_effect_key_key"
+      "index": "slack_lifecycle_intents_receipt_id_effect_key_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "receipt_id",
+        "effect_key"
+      ],
+      "predicate": null
     },
     {
       "table": "slack_oauth_states",
-      "index": "slack_oauth_states_state_hash_key"
+      "index": "slack_oauth_states_state_hash_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "state_hash"
+      ],
+      "predicate": null
     },
     {
       "table": "slack_policy_events",
@@ -1577,7 +1892,15 @@
     },
     {
       "table": "slack_processing_consents",
-      "index": "slack_processing_consents_workspace_id_provider_id_key"
+      "index": "slack_processing_consents_workspace_id_provider_id_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "workspace_id",
+        "provider_id"
+      ],
+      "predicate": null
     },
     {
       "table": "slack_sources",
@@ -1593,7 +1916,15 @@
     },
     {
       "table": "slack_sources",
-      "index": "uq_slack_sources_active_epoch"
+      "index": "uq_slack_sources_active_epoch",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "owner_source_key",
+        "policy_epoch_hash"
+      ],
+      "predicate": "(purged_at IS NULL)"
     },
     {
       "table": "slack_triage_jobs",
@@ -1609,11 +1940,27 @@
     },
     {
       "table": "slack_triage_jobs",
-      "index": "slack_triage_jobs_receipt_id_connection_id_identity_version_key"
+      "index": "slack_triage_jobs_receipt_id_connection_id_identity_version_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "receipt_id",
+        "connection_id",
+        "identity_version"
+      ],
+      "predicate": null
     },
     {
       "table": "slack_triage_jobs",
-      "index": "slack_triage_one_running"
+      "index": "slack_triage_one_running",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "connection_id"
+      ],
+      "predicate": "(status = 'running'::text)"
     },
     {
       "table": "slack_write_outbox",
@@ -1621,15 +1968,37 @@
     },
     {
       "table": "slack_write_outbox",
-      "index": "slack_write_outbox_attempt_id_key"
+      "index": "slack_write_outbox_attempt_id_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "attempt_id"
+      ],
+      "predicate": null
     },
     {
       "table": "slack_write_outbox",
-      "index": "slack_write_outbox_client_msg_id_key"
+      "index": "slack_write_outbox_client_msg_id_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "client_msg_id"
+      ],
+      "predicate": null
     },
     {
       "table": "slack_write_outbox",
-      "index": "slack_write_outbox_plan_id_step_id_key"
+      "index": "slack_write_outbox_plan_id_step_id_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "plan_id",
+        "step_id"
+      ],
+      "predicate": null
     },
     {
       "table": "telegram_chat_messages",
@@ -1641,7 +2010,15 @@
     },
     {
       "table": "telegram_team_chats",
-      "index": "telegram_team_chats_scope_chat_unique"
+      "index": "telegram_team_chats_scope_chat_unique",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "scope_id",
+        "chat_id"
+      ],
+      "predicate": null
     },
     {
       "table": "telegram_update_inbox",
@@ -1649,19 +2026,49 @@
     },
     {
       "table": "trello_team_boards",
-      "index": "trello_team_boards_scope_board_unique"
+      "index": "trello_team_boards_scope_board_unique",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "scope_id",
+        "board_id"
+      ],
+      "predicate": null
     },
     {
       "table": "trello_team_scope",
-      "index": "trello_team_scope_workspace_uq"
+      "index": "trello_team_scope_workspace_uq",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "id",
+        "workspace_id"
+      ],
+      "predicate": null
     },
     {
       "table": "users",
-      "index": "idx_users_google_sub"
+      "index": "idx_users_google_sub",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "google_sub"
+      ],
+      "predicate": null
     },
     {
       "table": "users",
-      "index": "users_email_key"
+      "index": "users_email_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "email"
+      ],
+      "predicate": null
     },
     {
       "table": "workspace_members",
@@ -1669,7 +2076,14 @@
     },
     {
       "table": "workspaces",
-      "index": "workspaces_invite_code_key"
+      "index": "workspaces_invite_code_key",
+      "unique": true,
+      "nullsNotDistinct": false,
+      "accessMethod": "btree",
+      "keyExpressions": [
+        "invite_code"
+      ],
+      "predicate": null
     }
   ],
   "landmarkTriggers": [

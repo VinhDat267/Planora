@@ -221,26 +221,83 @@ async function verifyLandmarkIndexes(client, manifest, targetSchema, mismatches)
   const idxRes = await client.query(
     `SELECT n.nspname::text AS schema_name,
             tc.relname::text AS table_name,
-            ic.relname::text AS index_name
+            ic.relname::text AS index_name,
+            i.indisunique AS is_unique,
+            i.indnullsnotdistinct AS nulls_not_distinct,
+            am.amname::text AS access_method,
+            ARRAY(
+              SELECT pg_get_indexdef(i.indexrelid, pos, true)
+              FROM generate_series(1, i.indnkeyatts) AS pos
+            ) AS key_expressions,
+            pg_get_expr(i.indpred, i.indrelid) AS predicate
      FROM pg_index i
      JOIN pg_class ic ON ic.oid = i.indexrelid
      JOIN pg_class tc ON tc.oid = i.indrelid
      JOIN pg_namespace n ON n.oid = tc.relnamespace
+     JOIN pg_am am ON am.oid = ic.relam
      WHERE n.nspname = ANY($1::text[])
        AND ic.relnamespace = n.oid
        AND NOT i.indisprimary
        AND i.indisvalid
+       AND i.indisready
        AND ic.relname::text !~ '_pkey$'
        AND tc.relname::text = ANY($2::text[])`,
     [schemas, tables],
   );
-  const presentIndexes = new Set(
-    idxRes.rows.map((row) => `${row.schema_name}.${row.table_name}.${row.index_name}`),
-  );
+  const indexesByKey = new Map();
+  for (const row of idxRes.rows) {
+    indexesByKey.set(`${row.schema_name}.${row.table_name}.${row.index_name}`, row);
+  }
   for (const entry of resolved) {
     const key = `${entry.effectiveSchema}.${entry.table}.${entry.index}`;
-    if (!presentIndexes.has(key)) {
+    const found = indexesByKey.get(key);
+    if (!found) {
       mismatches.push(`missing index ${key}`);
+      continue;
+    }
+    if (entry.unique !== undefined && Boolean(found.is_unique) !== entry.unique) {
+      mismatches.push(
+        `index ${key} unique mismatch (expected ${entry.unique}, got ${Boolean(found.is_unique)})`,
+      );
+    }
+    if (
+      entry.nullsNotDistinct !== undefined &&
+      Boolean(found.nulls_not_distinct) !== entry.nullsNotDistinct
+    ) {
+      mismatches.push(
+        `index ${key} nullsNotDistinct mismatch (expected ${entry.nullsNotDistinct}, got ${Boolean(found.nulls_not_distinct)})`,
+      );
+    }
+    if (entry.accessMethod !== undefined && found.access_method !== entry.accessMethod) {
+      mismatches.push(
+        `index ${key} accessMethod mismatch (expected ${entry.accessMethod}, got ${found.access_method})`,
+      );
+    }
+    if (Array.isArray(entry.keyExpressions)) {
+      const expectedExprs = entry.keyExpressions.map((expr) => normalizeConstraintDef(expr));
+      const actualExprs = Array.isArray(found.key_expressions)
+        ? found.key_expressions.map((expr) => normalizeConstraintDef(expr))
+        : [];
+      const sameLength = expectedExprs.length === actualExprs.length;
+      const allEqual = sameLength && expectedExprs.every((expr, idx) => expr === actualExprs[idx]);
+      if (!allEqual) {
+        mismatches.push(
+          `index ${key} keyExpressions mismatch (expected [${expectedExprs.join(', ')}], got [${actualExprs.join(', ')}])`,
+        );
+      }
+    }
+    if (entry.predicate !== undefined) {
+      const expectedPredicate =
+        entry.predicate === null ? null : normalizeConstraintDef(entry.predicate);
+      const actualPredicate =
+        found.predicate === null || found.predicate === undefined
+          ? null
+          : normalizeConstraintDef(found.predicate);
+      if (actualPredicate !== expectedPredicate) {
+        mismatches.push(
+          `index ${key} predicate mismatch (expected ${expectedPredicate ?? 'NULL'}, got ${actualPredicate ?? 'NULL'})`,
+        );
+      }
     }
   }
 }

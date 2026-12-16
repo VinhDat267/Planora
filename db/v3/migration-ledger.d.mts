@@ -17,6 +17,11 @@ export interface BaselineIndexSpec {
   schema?: string;
   table: string;
   index: string;
+  unique?: boolean;
+  nullsNotDistinct?: boolean;
+  accessMethod?: string;
+  keyExpressions?: string[];
+  predicate?: string | null;
 }
 
 export interface BaselineTriggerSpec {
