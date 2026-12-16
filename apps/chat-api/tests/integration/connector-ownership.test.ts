@@ -893,5 +893,153 @@ describe.skipIf(!process.env.DATABASE_URL)(
         ).rejects.toMatchObject({ status: 400, code: 'INVALID_AUTH_CONFIG' });
       }
     });
+
+    it('P2-02: preserves full workspace-scoped audit history after connector deletion for both org and personal workspaces', async () => {
+      const orgAdminA = await createUser(db, 'audit-admin-a');
+      const orgMemberA = await createUser(db, 'audit-member-a');
+      const orgAdminB = await createUser(db, 'audit-admin-b');
+      const personalUserA = await createUser(db, 'audit-personal-a');
+      const personalUserB = await createUser(db, 'audit-personal-b');
+
+      const orgA = await workspaceRepo.create(orgAdminA.id, 'Audit Org A', true);
+      const orgB = await workspaceRepo.create(orgAdminB.id, 'Audit Org B', true);
+      await addOrgMember(db, orgA.id, orgMemberA.id, 'member', 'active');
+
+      const actorOrgA: ConnectorActor = {
+        userId: orgAdminA.id,
+        workspaceMode: 'organization',
+        workspaceId: orgA.id,
+      };
+      const actorMemberA: ConnectorActor = {
+        userId: orgMemberA.id,
+        workspaceMode: 'organization',
+        workspaceId: orgA.id,
+      };
+      const actorOrgB: ConnectorActor = {
+        userId: orgAdminB.id,
+        workspaceMode: 'organization',
+        workspaceId: orgB.id,
+      };
+      const actorPersA: ConnectorActor = {
+        userId: personalUserA.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+      };
+      const actorPersB: ConnectorActor = {
+        userId: personalUserB.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+      };
+
+      // 1. Organization connector lifecycle: create -> sync -> approve -> upsertSecret -> update -> delete (6 events)
+      const orgConn = await connectorRepo.createConnector(actorOrgA, {
+        slug: 'audit-erp',
+        displayName: 'Audit ERP',
+        driverType: 'openapi_rest',
+        baseUrl: 'https://audit-erp.example.com/v1',
+        authType: 'api_key',
+        authOwnership: 'shared',
+        authConfig: { headerName: 'X-Api-Key' },
+      });
+      const synced = await connectorRepo.syncDiscoveredTools(actorOrgA, orgConn.id, [
+        {
+          toolKey: 'list_orders',
+          title: 'List Orders',
+          description: 'List orders',
+          inputSchema: { type: 'object', properties: {} },
+          outputSchema: { type: 'object', properties: { data: { type: 'array' } } },
+          transportSpec: { method: 'GET', path: '/orders' },
+        },
+      ]);
+      await connectorRepo.approveToolPolicy(actorOrgA, orgConn.id, 'list_orders', {
+        expectedDefinitionHash: synced.tools[0]!.definitionHash,
+        expectedPolicyVersion: orgConn.policyVersion,
+        sideEffect: 'read',
+        riskLevel: 'low',
+      });
+      const secretOrg = 'super-secret-org-audit-key-777';
+      await vault.upsertSecret(actorOrgA, {
+        connectorId: orgConn.id,
+        credentialKind: 'shared_secret',
+        secretPayload: { apiKey: secretOrg },
+      });
+      await connectorRepo.updateConnectorConfig(actorOrgA, orgConn.id, {
+        displayName: 'Audit ERP Renamed',
+      });
+
+      const beforeDeleteAll = await connectorRepo.listAuditLogsForActor(actorOrgA);
+      const beforeDeleteById = await connectorRepo.listAuditLogsForActor(actorOrgA, orgConn.id);
+      expect(beforeDeleteAll).toHaveLength(5);
+      expect(beforeDeleteById).toHaveLength(5);
+
+      await connectorRepo.deleteConnector(actorOrgA, orgConn.id);
+
+      const rawOrgRows = await db.query(
+        `SELECT connector_id, action, details FROM external_connector_audit_log`,
+      );
+      expect(rawOrgRows.rows).toHaveLength(6);
+      for (const row of rawOrgRows.rows) {
+        expect(row.connector_id).toBeNull();
+        expect(row.details.connectorId).toBe(orgConn.id);
+        expect(row.details.ownerType).toBe('organization');
+        expect(row.details.workspaceId).toBe(orgA.id);
+        expect(row.details.ownerUserId).toBeNull();
+      }
+
+      const afterDeleteAll = await connectorRepo.listAuditLogsForActor(actorOrgA);
+      const afterDeleteById = await connectorRepo.listAuditLogsForActor(actorOrgA, orgConn.id);
+      expect(afterDeleteAll).toHaveLength(6);
+      expect(afterDeleteById).toHaveLength(6);
+      expect(afterDeleteAll.map((r) => r.action).sort()).toEqual([
+        'created',
+        'credential_connected',
+        'deleted',
+        'synced',
+        'tool_approved',
+        'updated',
+      ]);
+      expect(JSON.stringify(afterDeleteAll)).not.toContain(secretOrg);
+
+      // Strict workspace isolation after deletion
+      expect(await connectorRepo.listAuditLogsForActor(actorOrgB)).toEqual([]);
+      await expect(
+        connectorRepo.listAuditLogsForActor(actorOrgB, orgConn.id),
+      ).rejects.toMatchObject({ status: 404, code: 'CONNECTOR_NOT_FOUND' });
+      await expect(
+        connectorRepo.listAuditLogsForActor(actorMemberA),
+      ).rejects.toMatchObject({ status: 403, code: 'ORG_ADMIN_REQUIRED' });
+      expect(await connectorRepo.listAuditLogsForActor(actorPersA)).toEqual([]);
+
+      // 2. Personal connector lifecycle: create -> upsertSecret -> delete (3 events)
+      const persConn = await connectorRepo.createConnector(actorPersA, {
+        slug: 'audit-erp',
+        displayName: 'Personal Audit ERP',
+        driverType: 'openapi_rest',
+        baseUrl: 'https://personal-audit.example.com/v1',
+        authType: 'bearer',
+        authConfig: {},
+      });
+      await vault.upsertSecret(actorPersA, {
+        connectorId: persConn.id,
+        credentialKind: 'shared_secret',
+        secretPayload: { accessToken: 'personal-secret-888' },
+      });
+      await connectorRepo.deleteConnector(actorPersA, persConn.id);
+
+      const persAfterAll = await connectorRepo.listAuditLogsForActor(actorPersA);
+      const persAfterById = await connectorRepo.listAuditLogsForActor(actorPersA, persConn.id);
+      expect(persAfterAll).toHaveLength(3);
+      expect(persAfterById).toHaveLength(3);
+      expect(persAfterAll.map((r) => r.action).sort()).toEqual([
+        'created',
+        'credential_connected',
+        'deleted',
+      ]);
+      expect(await connectorRepo.listAuditLogsForActor(actorPersB)).toEqual([]);
+      await expect(
+        connectorRepo.listAuditLogsForActor(actorPersB, persConn.id),
+      ).rejects.toMatchObject({ status: 404, code: 'CONNECTOR_NOT_FOUND' });
+      expect(JSON.stringify(persAfterAll)).not.toContain('personal-secret-888');
+    });
   },
 );

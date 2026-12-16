@@ -36,6 +36,7 @@ import {
 } from '../../services/external/policy.js';
 import {
   assertEncryptedCredentialsFormat,
+  buildConnectorAuditDetails,
   executeConditionalRefreshUpdate,
   invalidateGrants,
   validateOptionalDate,
@@ -91,6 +92,8 @@ export interface ExternalConnectorDto {
   updatedAt: Date;
 }
 
+export type ToolDiscoveryStatus = 'present' | 'disappeared';
+
 export interface ExternalConnectorToolDto {
   id: string;
   connectorId: string;
@@ -105,6 +108,7 @@ export interface ExternalConnectorToolDto {
   definitionHash: string;
   approvedDefinitionHash: string | null;
   policyStatus: ConnectorToolPolicyStatus;
+  discoveryStatus: ToolDiscoveryStatus;
   sideEffect: ConnectorSideEffect;
   riskLevel: ConnectorRiskLevel;
   allowPostRead: boolean;
@@ -220,6 +224,7 @@ interface ToolRow {
   definition_hash: string;
   approved_definition_hash: string | null;
   policy_status: ConnectorToolPolicyStatus;
+  discovery_status: ToolDiscoveryStatus;
   side_effect: ConnectorSideEffect;
   risk_level: ConnectorRiskLevel;
   allow_post_read: boolean;
@@ -286,6 +291,7 @@ function toToolDto(row: ToolRow): ExternalConnectorToolDto {
     definitionHash: row.definition_hash,
     approvedDefinitionHash: row.approved_definition_hash,
     policyStatus: row.policy_status,
+    discoveryStatus: row.discovery_status ?? 'present',
     sideEffect: row.side_effect,
     riskLevel: row.risk_level,
     allowPostRead: row.allow_post_read,
@@ -653,6 +659,7 @@ export class ExternalConnectorRepo {
          FROM external_connector_tools
          WHERE connector_id = ANY($1::uuid[])
            AND policy_status = 'enabled'
+           AND discovery_status = 'present'
            AND approved_definition_hash IS NOT NULL
          ORDER BY full_tool_name ASC`,
         [connectorIds],
@@ -903,13 +910,14 @@ export class ExternalConnectorRepo {
         [
           createdRow.id,
           verifiedActor.userId,
-          JSON.stringify({
-            slug,
-            driverType: input.driverType,
-            endpointOrigin,
-            authType: input.authType,
-            authOwnership,
-          }),
+          JSON.stringify(
+            buildConnectorAuditDetails(createdRow, {
+              driverType: input.driverType,
+              endpointOrigin,
+              authType: input.authType,
+              authOwnership,
+            }),
+          ),
         ],
       );
 
@@ -1124,16 +1132,18 @@ export class ExternalConnectorRepo {
           [
             connectorId,
             verifiedActor.userId,
-            JSON.stringify({
-              endpointChanged,
-              authChanged,
-              previousEndpoint: prevUrl ? redactUrlForLog(prevUrl) : null,
-              nextEndpoint: nextUrl ? redactUrlForLog(nextUrl) : null,
-              invalidatedCredentials: invalidatedCount,
-              reapprovalToolCount,
-              authConfigVersion: updated.auth_config_version,
-              policyVersion: updated.policy_version,
-            }),
+            JSON.stringify(
+              buildConnectorAuditDetails(updated, {
+                endpointChanged,
+                authChanged,
+                previousEndpoint: prevUrl ? redactUrlForLog(prevUrl) : null,
+                nextEndpoint: nextUrl ? redactUrlForLog(nextUrl) : null,
+                invalidatedCredentials: invalidatedCount,
+                reapprovalToolCount,
+                authConfigVersion: updated.auth_config_version,
+                policyVersion: updated.policy_version,
+              }),
+            ),
           ],
         );
       } else {
@@ -1143,10 +1153,12 @@ export class ExternalConnectorRepo {
           [
             connectorId,
             verifiedActor.userId,
-            JSON.stringify({
-              status: updated.status,
-              displayName: updated.display_name,
-            }),
+            JSON.stringify(
+              buildConnectorAuditDetails(updated, {
+                status: updated.status,
+                displayName: updated.display_name,
+              }),
+            ),
           ],
         );
       }
@@ -1195,13 +1207,11 @@ export class ExternalConnectorRepo {
         [
           existing.id,
           verifiedActor.userId,
-          JSON.stringify({
-            deletedConnectorId: existing.id,
-            slug: existing.slug,
-            ownerType: existing.owner_type,
-            workspaceId: existing.workspace_id,
-            ownerUserId: existing.owner_user_id,
-          }),
+          JSON.stringify(
+            buildConnectorAuditDetails(existing, {
+              deletedConnectorId: existing.id,
+            }),
+          ),
         ],
       );
 
@@ -1309,8 +1319,12 @@ export class ExternalConnectorRepo {
         const existing = existingByKey.get(incoming.toolKey);
         if (existing) {
           const hashChanged = existing.definition_hash !== definitionHash;
+          const rediscovered = existing.discovery_status === 'disappeared';
           let nextStatus = existing.policy_status;
-          if (hashChanged && existing.policy_status === 'enabled') {
+          if (rediscovered) {
+            nextStatus = existing.approved_definition_hash ? 'needs_reapproval' : 'pending_review';
+            bumpPolicyVersion = true;
+          } else if (hashChanged && existing.policy_status === 'enabled') {
             nextStatus = 'needs_reapproval';
             rugPulledTools.push(incoming.toolKey);
             bumpPolicyVersion = true;
@@ -1327,6 +1341,7 @@ export class ExternalConnectorRepo {
                  server_hints = $8::jsonb,
                  definition_hash = $9,
                  policy_status = $10,
+                 discovery_status = 'present',
                  updated_at = now()
              WHERE id = $1`,
             [
@@ -1357,13 +1372,13 @@ export class ExternalConnectorRepo {
             `INSERT INTO external_connector_tools (
                connector_id, tool_key, full_tool_name, title, description,
                input_schema, output_schema, transport_spec, server_hints,
-               definition_hash, policy_status, side_effect, risk_level,
+               definition_hash, policy_status, discovery_status, side_effect, risk_level,
                allow_post_read, param_allowlists
              )
              VALUES (
                $1, $2, $3, $4, $5,
                $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb,
-               $10, $11, $12, $13,
+               $10, $11, 'present', $12, $13,
                false, '{}'::jsonb
              )`,
             [
@@ -1387,18 +1402,17 @@ export class ExternalConnectorRepo {
       }
 
       for (const existing of existingRes.rows) {
-        if (!seenKeys.has(existing.tool_key) && existing.policy_status !== 'disabled') {
+        if (!seenKeys.has(existing.tool_key) && existing.discovery_status !== 'disappeared') {
           await client.query(
             `UPDATE external_connector_tools
-             SET policy_status = 'disabled',
+             SET discovery_status = 'disappeared',
+                 policy_status = 'disabled',
                  updated_at = now()
              WHERE id = $1`,
             [existing.id],
           );
           disappearedTools.push(existing.tool_key);
-          if (existing.policy_status === 'enabled') {
-            bumpPolicyVersion = true;
-          }
+          bumpPolicyVersion = true;
         }
       }
 
@@ -1421,10 +1435,12 @@ export class ExternalConnectorRepo {
           [
             connectorId,
             verifiedActor.userId,
-            JSON.stringify({
-              tools: rugPulledTools,
-              policyVersion: nextPolicyVersion,
-            }),
+            JSON.stringify(
+              buildConnectorAuditDetails(connector, {
+                tools: rugPulledTools,
+                policyVersion: nextPolicyVersion,
+              }),
+            ),
           ],
         );
       }
@@ -1435,14 +1451,16 @@ export class ExternalConnectorRepo {
         [
           connectorId,
           verifiedActor.userId,
-          JSON.stringify({
-            discoveredCount: discoveredTools.length,
-            addedCount,
-            updatedCount,
-            disappearedTools,
-            rugPulledTools,
-            policyVersion: nextPolicyVersion,
-          }),
+          JSON.stringify(
+            buildConnectorAuditDetails(connector, {
+              discoveredCount: discoveredTools.length,
+              addedCount,
+              updatedCount,
+              disappearedTools,
+              rugPulledTools,
+              policyVersion: nextPolicyVersion,
+            }),
+          ),
         ],
       );
 
@@ -1508,6 +1526,14 @@ export class ExternalConnectorRepo {
           409,
           'POLICY_VERSION_CONFLICT',
           `Connector policy_version conflict: expected ${approval.expectedPolicyVersion}, current ${connector.policy_version}.`,
+        );
+      }
+
+      if (tool.discovery_status !== 'present') {
+        throw new ExternalConnectorRepoError(
+          409,
+          'TOOL_NOT_DISCOVERED',
+          `Tool '${toolKey}' is no longer present in the latest discovery sync and cannot be approved until re-discovered.`,
         );
       }
 
@@ -1585,16 +1611,18 @@ export class ExternalConnectorRepo {
         [
           connectorId,
           verifiedActor.userId,
-          JSON.stringify({
-            toolKey,
-            fullToolName: updatedTool.full_tool_name,
-            sideEffect: validated.sideEffect,
-            riskLevel: validated.riskLevel,
-            allowPostRead: validated.allowPostRead,
-            paramAllowlists: validated.paramAllowlists,
-            definitionHash: updatedTool.definition_hash,
-            policyVersion: nextPolicyVersion,
-          }),
+          JSON.stringify(
+            buildConnectorAuditDetails(connector, {
+              toolKey,
+              fullToolName: updatedTool.full_tool_name,
+              sideEffect: validated.sideEffect,
+              riskLevel: validated.riskLevel,
+              allowPostRead: validated.allowPostRead,
+              paramAllowlists: validated.paramAllowlists,
+              definitionHash: updatedTool.definition_hash,
+              policyVersion: nextPolicyVersion,
+            }),
+          ),
         ],
       );
 
@@ -1664,6 +1692,13 @@ export class ExternalConnectorRepo {
       if (!tool) {
         throw new ExternalConnectorRepoError(404, 'TOOL_NOT_FOUND', `Tool '${toolKey}' not found.`);
       }
+      if (tool.discovery_status !== 'present') {
+        throw new ExternalConnectorRepoError(
+          409,
+          'TOOL_NOT_DISCOVERED',
+          `Tool '${toolKey}' is no longer present in the latest discovery sync.`,
+        );
+      }
 
       const updTool = await client.query<ToolRow>(
         `UPDATE external_connector_tools
@@ -1690,11 +1725,13 @@ export class ExternalConnectorRepo {
         [
           connectorId,
           verifiedActor.userId,
-          JSON.stringify({
-            toolKey,
-            newStatus: status,
-            policyVersion: nextPolicyVersion,
-          }),
+          JSON.stringify(
+            buildConnectorAuditDetails(connector, {
+              toolKey,
+              newStatus: status,
+              policyVersion: nextPolicyVersion,
+            }),
+          ),
         ],
       );
 
@@ -1832,30 +1869,79 @@ export class ExternalConnectorRepo {
         throw new ExternalConnectorRepoError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
       }
       const conn = await queryScopedConnector(this.pool, connectorId, ownerScope, false);
-      if (!conn) {
+      if (conn) {
+        assertConnectorPermission(verifiedActor, rowToOwnership(conn), 'crud');
+
+        const logsRes = await this.pool.query<{
+          id: string;
+          connector_id: string | null;
+          actor_user_id: string;
+          action: string;
+          details: Record<string, unknown>;
+          created_at: Date;
+        }>(
+          `SELECT id, connector_id, actor_user_id, action, details, created_at
+           FROM external_connector_audit_log
+           WHERE connector_id = $1
+           ORDER BY created_at DESC, id DESC`,
+          [connectorId],
+        );
+        return logsRes.rows.map((r) => ({
+          id: r.id,
+          connectorId: r.connector_id,
+          actorUserId: r.actor_user_id,
+          action: r.action,
+          details: r.details ?? {},
+          createdAt: r.created_at,
+        }));
+      }
+
+      const deletedLogsRes =
+        ownerScope.ownerType === 'personal'
+          ? await this.pool.query<{
+              id: string;
+              connector_id: string | null;
+              actor_user_id: string;
+              action: string;
+              details: Record<string, unknown>;
+              created_at: Date;
+            }>(
+              `SELECT id, connector_id, actor_user_id, action, details, created_at
+               FROM external_connector_audit_log
+               WHERE connector_id IS NULL
+                 AND details->>'ownerType' = 'personal'
+                 AND details->>'ownerUserId' = $1::text
+                 AND (details->>'connectorId' = $2::text OR details->>'deletedConnectorId' = $2::text)
+               ORDER BY created_at DESC, id DESC`,
+              [verifiedActor.userId, connectorId],
+            )
+          : await this.pool.query<{
+              id: string;
+              connector_id: string | null;
+              actor_user_id: string;
+              action: string;
+              details: Record<string, unknown>;
+              created_at: Date;
+            }>(
+              `SELECT id, connector_id, actor_user_id, action, details, created_at
+               FROM external_connector_audit_log
+               WHERE connector_id IS NULL
+                 AND details->>'ownerType' = 'organization'
+                 AND details->>'workspaceId' = $1::text
+                 AND (details->>'connectorId' = $2::text OR details->>'deletedConnectorId' = $2::text)
+               ORDER BY created_at DESC, id DESC`,
+              [ownerScope.workspaceId, connectorId],
+            );
+
+      if (deletedLogsRes.rows.length === 0) {
         throw new ExternalConnectorRepoError(
           404,
           'CONNECTOR_NOT_FOUND',
           'External connector not found.',
         );
       }
-      assertConnectorPermission(verifiedActor, rowToOwnership(conn), 'crud');
 
-      const logsRes = await this.pool.query<{
-        id: string;
-        connector_id: string | null;
-        actor_user_id: string;
-        action: string;
-        details: Record<string, unknown>;
-        created_at: Date;
-      }>(
-        `SELECT id, connector_id, actor_user_id, action, details, created_at
-         FROM external_connector_audit_log
-         WHERE connector_id = $1
-         ORDER BY created_at DESC, id DESC`,
-        [connectorId],
-      );
-      return logsRes.rows.map((r) => ({
+      return deletedLogsRes.rows.map((r) => ({
         id: r.id,
         connectorId: r.connector_id,
         actorUserId: r.actor_user_id,

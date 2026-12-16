@@ -907,5 +907,194 @@ describe.skipIf(!process.env.DATABASE_URL)(
         });
       }
     }, 25_000);
+
+    it('P2-01: distinguishes disappeared tools from admin-disabled tools, bumps policy_version, and blocks approval until re-discovered', async () => {
+      const ownerId = await createUser(db, 'p201-owner');
+      const actor: ConnectorActor = {
+        userId: ownerId,
+        workspaceMode: 'personal',
+        workspaceId: null,
+      };
+
+      const connector = await connectorRepo.createConnector(actor, {
+        slug: 'p201-mcp',
+        displayName: 'P2-01 MCP',
+        driverType: 'mcp_http',
+        endpointUrl: 'https://p201.example.com/mcp',
+        authType: 'none',
+      });
+      expect(connector.policyVersion).toBe(1);
+
+      const toolPending = {
+        toolKey: 'pending_tool',
+        title: 'Pending Tool',
+        description: 'Initially pending_review',
+        inputSchema: { type: 'object', properties: {} },
+        outputSchema: { type: 'object', properties: { contentText: { type: 'string' } } },
+        transportSpec: { mcpTool: 'pending_tool' },
+      };
+      const toolEnabled = {
+        toolKey: 'enabled_tool',
+        title: 'Enabled Tool',
+        description: 'Approved then disappears',
+        inputSchema: { type: 'object', properties: {} },
+        outputSchema: { type: 'object', properties: { contentText: { type: 'string' } } },
+        transportSpec: { mcpTool: 'enabled_tool' },
+      };
+      const toolAdminDisabled = {
+        toolKey: 'admin_disabled_tool',
+        title: 'Admin Disabled Tool',
+        description: 'Disabled by admin but still present',
+        inputSchema: { type: 'object', properties: {} },
+        outputSchema: { type: 'object', properties: { contentText: { type: 'string' } } },
+        transportSpec: { mcpTool: 'admin_disabled_tool' },
+      };
+
+      // 1. Initial sync discovers 3 tools (policyVersion stays 1)
+      const sync1 = await connectorRepo.syncDiscoveredTools(actor, connector.id, [
+        toolPending,
+        toolEnabled,
+        toolAdminDisabled,
+      ]);
+      expect(sync1.policyVersion).toBe(1);
+      const pendingDto1 = sync1.tools.find((t) => t.toolKey === 'pending_tool')!;
+      const enabledDto1 = sync1.tools.find((t) => t.toolKey === 'enabled_tool')!;
+      const adminDisDto1 = sync1.tools.find((t) => t.toolKey === 'admin_disabled_tool')!;
+      expect((pendingDto1 as any).discoveryStatus).toBe('present');
+
+      // 2. Approve toolEnabled (v1 -> v2), then admin-disable toolAdminDisabled (v2 -> v3)
+      const appr1 = await connectorRepo.approveToolPolicy(actor, connector.id, 'enabled_tool', {
+        expectedDefinitionHash: enabledDto1.definitionHash,
+        expectedPolicyVersion: 1,
+        sideEffect: 'read',
+        riskLevel: 'low',
+      });
+      expect(appr1.policyVersion).toBe(2);
+
+      const disAdmin = await connectorRepo.setToolStatus(
+        actor,
+        connector.id,
+        'admin_disabled_tool',
+        'disabled',
+        2,
+      );
+      expect(disAdmin.policyVersion).toBe(3);
+      expect(disAdmin.tool.policyStatus).toBe('disabled');
+      expect((disAdmin.tool as any).discoveryStatus).toBe('present');
+
+      // 3. Sync removes pending_tool ONLY (was pending_review at v3) -> MUST bump policyVersion to 4 and mark disappeared
+      const syncDropPending = await connectorRepo.syncDiscoveredTools(actor, connector.id, [
+        toolEnabled,
+        toolAdminDisabled,
+      ]);
+      expect(syncDropPending.disappearedTools).toEqual(['pending_tool']);
+      expect(syncDropPending.policyVersion).toBe(4);
+      const droppedPending = syncDropPending.tools.find((t) => t.toolKey === 'pending_tool')!;
+      expect(droppedPending.policyStatus).toBe('disabled');
+      expect((droppedPending as any).discoveryStatus).toBe('disappeared');
+
+      // 4. Stale approval (v3) fails with POLICY_VERSION_CONFLICT; fresh approval (v4) fails with TOOL_NOT_DISCOVERED
+      await expect(
+        connectorRepo.approveToolPolicy(actor, connector.id, 'pending_tool', {
+          expectedDefinitionHash: pendingDto1.definitionHash,
+          expectedPolicyVersion: 3,
+          sideEffect: 'read',
+          riskLevel: 'low',
+        }),
+      ).rejects.toMatchObject({ status: 409, code: 'POLICY_VERSION_CONFLICT' });
+
+      await expect(
+        connectorRepo.approveToolPolicy(actor, connector.id, 'pending_tool', {
+          expectedDefinitionHash: pendingDto1.definitionHash,
+          expectedPolicyVersion: 4,
+          sideEffect: 'read',
+          riskLevel: 'low',
+        }),
+      ).rejects.toMatchObject({ status: 409, code: 'TOOL_NOT_DISCOVERED' });
+
+      // 5. Sync drops ALL tools -> enabled_tool and admin_disabled_tool also disappear (v4 -> v5)
+      const syncEmpty = await connectorRepo.syncDiscoveredTools(actor, connector.id, []);
+      expect(syncEmpty.disappearedTools.sort()).toEqual(['admin_disabled_tool', 'enabled_tool']);
+      expect(syncEmpty.policyVersion).toBe(5);
+
+      // Re-running empty sync is idempotent: no redundant disappearedTools or version bump
+      const syncEmptyAgain = await connectorRepo.syncDiscoveredTools(actor, connector.id, []);
+      expect(syncEmptyAgain.disappearedTools).toEqual([]);
+      expect(syncEmptyAgain.policyVersion).toBe(5);
+
+      // Disappeared previously-enabled tool cannot be re-approved even with latest policyVersion (5)
+      await expect(
+        connectorRepo.approveToolPolicy(actor, connector.id, 'enabled_tool', {
+          expectedDefinitionHash: enabledDto1.definitionHash,
+          expectedPolicyVersion: 5,
+          sideEffect: 'read',
+          riskLevel: 'low',
+        }),
+      ).rejects.toMatchObject({ status: 409, code: 'TOOL_NOT_DISCOVERED' });
+
+      await expect(
+        connectorRepo.setToolStatus(actor, connector.id, 'enabled_tool', 'needs_reapproval', 5),
+      ).rejects.toMatchObject({ status: 409, code: 'TOOL_NOT_DISCOVERED' });
+
+      // forActor exposes 0 enabled tools while disappeared
+      const bindingsWhileGone = await connectorRepo.forActor({
+        userId: ownerId,
+        workspaceMode: 'personal',
+        workspaceId: null,
+      });
+      expect(bindingsWhileGone).toHaveLength(1);
+      expect(bindingsWhileGone[0]!.definitionHashes).toEqual({});
+
+      // 6. Re-discover all 3 tools -> present again, never auto-enabled, policyVersion bumps (5 -> 6)
+      const syncReturn = await connectorRepo.syncDiscoveredTools(actor, connector.id, [
+        toolPending,
+        toolEnabled,
+        toolAdminDisabled,
+      ]);
+      expect(syncReturn.policyVersion).toBe(6);
+      const retPending = syncReturn.tools.find((t) => t.toolKey === 'pending_tool')!;
+      const retEnabled = syncReturn.tools.find((t) => t.toolKey === 'enabled_tool')!;
+      const retAdminDis = syncReturn.tools.find((t) => t.toolKey === 'admin_disabled_tool')!;
+      expect((retPending as any).discoveryStatus).toBe('present');
+      expect(retPending.policyStatus).toBe('pending_review');
+      expect((retEnabled as any).discoveryStatus).toBe('present');
+      expect(retEnabled.policyStatus).toBe('needs_reapproval');
+      expect((retAdminDis as any).discoveryStatus).toBe('present');
+      expect(retAdminDis.policyStatus).toBe('pending_review');
+
+      // 7. Admin can approve re-discovered tool; admin-disabling a present tool still allows re-approval
+      const apprAgain = await connectorRepo.approveToolPolicy(actor, connector.id, 'enabled_tool', {
+        expectedDefinitionHash: retEnabled.definitionHash,
+        expectedPolicyVersion: 6,
+        sideEffect: 'read',
+        riskLevel: 'low',
+      });
+      expect(apprAgain.policyVersion).toBe(7);
+      expect(apprAgain.tool.policyStatus).toBe('enabled');
+
+      const adminDisPresent = await connectorRepo.setToolStatus(
+        actor,
+        connector.id,
+        'enabled_tool',
+        'disabled',
+        7,
+      );
+      expect(adminDisPresent.policyVersion).toBe(8);
+      expect((adminDisPresent.tool as any).discoveryStatus).toBe('present');
+
+      const reenableAdminDisabled = await connectorRepo.approveToolPolicy(
+        actor,
+        connector.id,
+        'enabled_tool',
+        {
+          expectedDefinitionHash: retEnabled.definitionHash,
+          expectedPolicyVersion: 8,
+          sideEffect: 'read',
+          riskLevel: 'low',
+        },
+      );
+      expect(reenableAdminDisabled.policyVersion).toBe(9);
+      expect(reenableAdminDisabled.tool.policyStatus).toBe('enabled');
+    });
   },
 );

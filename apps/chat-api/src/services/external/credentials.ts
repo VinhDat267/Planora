@@ -93,6 +93,7 @@ interface ConnectorRow {
   owner_type: 'personal' | 'organization';
   workspace_id: string | null;
   owner_user_id: string | null;
+  slug: string;
   status: 'active' | 'paused' | 'error';
   endpoint_origin: string;
   auth_type: ConnectorAuthType;
@@ -101,6 +102,28 @@ interface ConnectorRow {
   auth_config_hash: string;
   auth_config_version: number;
   created_by: string;
+}
+
+export interface AuditConnectorMetadata {
+  id: string;
+  slug: string;
+  owner_type: 'personal' | 'organization';
+  workspace_id: string | null;
+  owner_user_id: string | null;
+}
+
+export function buildConnectorAuditDetails(
+  conn: AuditConnectorMetadata,
+  extra: Record<string, unknown>,
+): Record<string, unknown> {
+  return {
+    ...extra,
+    connectorId: conn.id,
+    slug: conn.slug,
+    ownerType: conn.owner_type,
+    workspaceId: conn.workspace_id,
+    ownerUserId: conn.owner_user_id,
+  };
 }
 
 interface CredentialRow {
@@ -377,10 +400,13 @@ export async function invalidateGrants(
 
   const connRes = await client.query<{
     id: string;
+    slug: string;
+    owner_type: 'personal' | 'organization';
+    workspace_id: string | null;
     owner_user_id: string | null;
     created_by: string;
   }>(
-    `SELECT id, owner_user_id, created_by
+    `SELECT id, slug, owner_type, workspace_id, owner_user_id, created_by
      FROM external_connectors
      WHERE id = $1
      FOR UPDATE`,
@@ -456,13 +482,15 @@ export async function invalidateGrants(
         connectorId,
         actorId,
         nextStatus === 'revoked' ? 'credentials_revoked' : 'credentials_invalidated_on_config_change',
-        JSON.stringify({
-          reason: options?.reason ?? (userId ? 'member_disconnect' : 'grants_invalidated'),
-          nextStatus,
-          affectedCount: updateRes.rowCount ?? ids.length,
-          credentialKinds: Array.from(new Set(lockedCreds.map((r) => r.credential_kind))),
-          ...(userId ? { targetUserId: userId } : {}),
-        }),
+        JSON.stringify(
+          buildConnectorAuditDetails(conn, {
+            reason: options?.reason ?? (userId ? 'member_disconnect' : 'grants_invalidated'),
+            nextStatus,
+            affectedCount: updateRes.rowCount ?? ids.length,
+            credentialKinds: Array.from(new Set(lockedCreds.map((r) => r.credential_kind))),
+            ...(userId ? { targetUserId: userId } : {}),
+          }),
+        ),
       ],
     );
   }
@@ -716,12 +744,14 @@ export class ExternalCredentialVault {
         [
           conn.id,
           verifiedActor.userId,
-          JSON.stringify({
-            credentialKind: input.credentialKind,
-            identityVersion: saved.identity_version,
-            boundEndpointOrigin: conn.endpoint_origin,
-            ...(targetUserId ? { targetUserId } : {}),
-          }),
+          JSON.stringify(
+            buildConnectorAuditDetails(conn, {
+              credentialKind: input.credentialKind,
+              identityVersion: saved.identity_version,
+              boundEndpointOrigin: conn.endpoint_origin,
+              ...(targetUserId ? { targetUserId } : {}),
+            }),
+          ),
         ],
       );
 
@@ -1085,12 +1115,14 @@ export class ExternalCredentialVault {
           [
             conn.id,
             actorId,
-            JSON.stringify({
-              reason: params.reason ?? 'refresh_lease_expired_rotating_token',
-              nextStatus: 'reconnect_required',
-              credentialKind: cred.credential_kind,
-              identityVersion: cred.identity_version + 1,
-            }),
+            JSON.stringify(
+              buildConnectorAuditDetails(conn, {
+                reason: params.reason ?? 'refresh_lease_expired_rotating_token',
+                nextStatus: 'reconnect_required',
+                credentialKind: cred.credential_kind,
+                identityVersion: cred.identity_version + 1,
+              }),
+            ),
           ],
         );
         await client.query('COMMIT');

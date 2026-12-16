@@ -1207,4 +1207,97 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
       await rm(stageDir, { recursive: true, force: true }).catch(() => {});
     }
   }, 90_000);
+
+  it('0043_external_connector_tool_discovery_state.sql enforces discovery_status CHECK, enabled-requires-present CHECK, audit owner indexes, and idempotency', async () => {
+    const migration0043Path = join(MIGRATE_DIR, '0043_external_connector_tool_discovery_state.sql');
+    const sql0043 = await readFile(migration0043Path, 'utf8');
+    expect(sql0043).not.toMatch(/\bschema_migrations\b/i);
+
+    await withEphemeralDb('plug_0043_check', async ({ dbUrl, db }) => {
+      const migrated = runMigrateSync(dbUrl);
+      expect(migrated.status, migrated.stderr).toBe(0);
+
+      // Direct idempotent rerun of 0043 succeeds
+      await db.query(sql0043);
+      await db.query(sql0043);
+
+      const userId = (
+        await db.query<{ id: string }>(
+          `INSERT INTO users (email, name, password, role, status, email_verified)
+           VALUES ('m0043@example.test', 'm0043', 'pbkdf2_sha256$1$00$00', 'member', 'active', true)
+           RETURNING id`,
+        )
+      ).rows[0]!.id;
+
+      const connId = (
+        await db.query<{ id: string }>(
+          `INSERT INTO external_connectors (
+             owner_type, owner_user_id, slug, display_name, driver_type,
+             endpoint_url, endpoint_origin, auth_type, auth_ownership,
+             auth_config, auth_config_hash, created_by
+           )
+           VALUES (
+             'personal', $1, 'disc-check', 'Discovery Check', 'mcp_http',
+             'https://disc.example.com/mcp', 'https://disc.example.com', 'none', 'shared',
+             '{}'::jsonb, $2, $1
+           )
+           RETURNING id`,
+          [userId, HASH_A],
+        )
+      ).rows[0]!.id;
+
+      // Reject invalid discovery_status value
+      await expectPgError(
+        db.query(
+          `INSERT INTO external_connector_tools (
+             connector_id, tool_key, full_tool_name, title,
+             input_schema, output_schema, transport_spec,
+             definition_hash, discovery_status
+           )
+           VALUES (
+             $1, 'bad_disc', 'ext.disc-check.bad_disc', 'Bad',
+             '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
+             $2, 'unknown_state'
+           )`,
+          [connId, HASH_B],
+        ),
+        '23514',
+        'external_connector_tools_discovery_status_check',
+      );
+
+      // Reject policy_status = 'enabled' when discovery_status = 'disappeared'
+      await expectPgError(
+        db.query(
+          `INSERT INTO external_connector_tools (
+             connector_id, tool_key, full_tool_name, title,
+             input_schema, output_schema, transport_spec,
+             definition_hash, approved_definition_hash,
+             policy_status, discovery_status, approved_by, approved_at
+           )
+           VALUES (
+             $1, 'ghost_tool', 'ext.disc-check.ghost_tool', 'Ghost',
+             '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
+             $2, $2,
+             'enabled', 'disappeared', $3, now()
+           )`,
+          [connId, HASH_B, userId],
+        ),
+        '23514',
+        'external_connector_tools_enabled_requires_present_check',
+      );
+
+      // Verify both audit owner indexes exist
+      const idxRes = await db.query<{ indexname: string }>(
+        `SELECT indexname FROM pg_indexes
+         WHERE schemaname = current_schema()
+           AND tablename = 'external_connector_audit_log'
+           AND indexname IN ('ix_ext_audit_org_owner_time', 'ix_ext_audit_personal_owner_time')
+         ORDER BY indexname`,
+      );
+      expect(idxRes.rows.map((r) => r.indexname)).toEqual([
+        'ix_ext_audit_org_owner_time',
+        'ix_ext_audit_personal_owner_time',
+      ]);
+    });
+  }, 45_000);
 });
