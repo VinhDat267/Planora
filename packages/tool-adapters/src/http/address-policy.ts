@@ -218,7 +218,7 @@ function ipv4InCidr(ip: number, b0: number, b1: number, b2: number, b3: number, 
 
 function isBlockedIpv4Num(ip: number, allowLoopback: boolean): boolean {
   if (ipv4InCidr(ip, 127, 0, 0, 0, 8)) {
-    return !allowLoopback;
+    return !(allowLoopback && ip === 0x7f000001);
   }
 
   return (
@@ -308,13 +308,13 @@ function isBlockedIpv6Bytes(bytes: Uint8Array, allowLoopback: boolean): boolean 
 }
 
 /**
- * Returns true if the address is a native loopback literal (`127.0.0.0/8` or `::1`).
+ * Returns true if the address is `127.0.0.1` or `::1`.
  */
 export function isLoopbackIpAddress(ip: string): boolean {
   if (typeof ip !== 'string' || !ip || /\s/.test(ip) || ip.includes('%')) return false;
   const v4 = parseStrictIpv4(ip);
   if (v4 !== null) {
-    return ipv4InCidr(v4, 127, 0, 0, 0, 8);
+    return v4 === 0x7f000001;
   }
   const v6 = parseIpv6Bytes(ip);
   if (v6 !== null && !v6.hasZoneId) {

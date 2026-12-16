@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import http from 'node:http';
 import zlib from 'node:zlib';
 import { Duplex } from 'node:stream';
+import { buildConnector } from 'undici';
 import {
   GlobalRateLimiter,
   StepError,
@@ -261,9 +262,10 @@ describe('Task 2C: SafeHttpClient & Address Policy (SSRF / DNS Rebinding)', () =
         expect(isBlockedIpAddress(ip, LIVE_POLICY), `expected ${ip} to be allowed in live`).toBe(false);
       }
 
-      // Even when sandbox loopback is enabled, non-loopback private/metadata and mapped-IPv6 remain strictly blocked
+      // Even when sandbox loopback is enabled, non-loopback private/metadata, 127.0.0.2, and mapped-IPv6 remain strictly blocked
       expect(isBlockedIpAddress('127.0.0.1', SANDBOX_LOOPBACK_POLICY)).toBe(false);
       expect(isBlockedIpAddress('::1', SANDBOX_LOOPBACK_POLICY)).toBe(false);
+      expect(isBlockedIpAddress('127.0.0.2', SANDBOX_LOOPBACK_POLICY)).toBe(true);
       expect(isBlockedIpAddress('10.0.0.1', SANDBOX_LOOPBACK_POLICY)).toBe(true);
       expect(isBlockedIpAddress('169.254.169.254', SANDBOX_LOOPBACK_POLICY)).toBe(true);
       expect(isBlockedIpAddress('::ffff:127.0.0.1', SANDBOX_LOOPBACK_POLICY)).toBe(true);
@@ -388,7 +390,10 @@ describe('Task 2C: SafeHttpClient & Address Policy (SSRF / DNS Rebinding)', () =
       expect(JSON.parse(Buffer.from(response.body).toString('utf8'))).toEqual({ ok: true });
       expect(allowedConnects).toBe(1);
 
-      // Private non-loopback and public HTTP remain strictly blocked even with allowSandboxLoopback
+      // Private non-loopback, 127.0.0.2, and public HTTP remain strictly blocked even with allowSandboxLoopback
+      await expect(
+        loopbackClient.request(new URL('http://127.0.0.2:' + server.port + '/ok'), { signal: AbortSignal.timeout(1000) }, 'read')
+      ).rejects.toMatchObject({ code: 'EGRESS_BLOCKED', details: { requestSent: false } });
       await expect(
         loopbackClient.request(new URL('https://10.0.0.1/secret'), { signal: AbortSignal.timeout(1000) }, 'read')
       ).rejects.toMatchObject({ code: 'EGRESS_BLOCKED', details: { requestSent: false } });
@@ -560,7 +565,6 @@ describe('Task 2C: SafeHttpClient & Address Policy (SSRF / DNS Rebinding)', () =
       const TWO_MB = 2 * 1024 * 1024;
       let rawChunksSent = 0;
       let rawServerClosedEarly = false;
-      let bombServerClosedEarly = false;
 
       const server = await startLoopbackServer((req, res) => {
         if (req.url === '/content-length-too-big') {
@@ -601,9 +605,6 @@ describe('Task 2C: SafeHttpClient & Address Policy (SSRF / DNS Rebinding)', () =
           res.writeHead(200, {
             'Content-Encoding': 'gzip',
             'Content-Length': String(compressed.length),
-          });
-          res.on('close', () => {
-            if (!res.writableFinished) bombServerClosedEarly = true;
           });
           res.end(compressed);
           return;
@@ -726,7 +727,9 @@ describe('Task 2C: SafeHttpClient & Address Policy (SSRF / DNS Rebinding)', () =
       expect(bombErr.code).toBe('RESPONSE_TOO_LARGE');
       expect(bombErr.details?.requestSent).toBe(true);
       expect(bombErr.details?.streamCancelled).toBe(true);
-      expect(typeof bombServerClosedEarly).toBe('boolean');
+      expect(bombErr.details?.kind).toBe('decompressed');
+      expect(bombErr.details?.observedBytes).toBeGreaterThan(TWO_MB);
+      expect(bombErr.details?.observedBytes).toBeLessThanOrEqual(TWO_MB + 32 * 1024);
 
       await expect(
         client.request(server.url('/br-bomb'), { signal: AbortSignal.timeout(5000) }, 'read')
@@ -907,13 +910,114 @@ describe('Task 2C: SafeHttpClient & Address Policy (SSRF / DNS Rebinding)', () =
       });
       cleanupClients.push(peerCheckClient);
       await expect(
-        peerCheckClient.request(new URL('https://api.example.test/v1'), { signal: AbortSignal.timeout(1000) }, 'read')
+        peerCheckClient.request(new URL('https://api.example.test/v1'), { signal: AbortSignal.timeout(1000) }, 'write')
       ).rejects.toMatchObject({
         category: 'VALIDATION',
         code: 'EGRESS_BLOCKED',
         retryable: false,
+        details: { code: 'EGRESS_BLOCKED', requestSent: false },
       });
       expect(peerSocketDestroyed).toBe(true);
+
+      // 8. Pre-HTTP TCP connect refusal (ECONNREFUSED) on write -> NETWORK + requestSent: false
+      const closedServer = await startLoopbackServer((_req, res) => res.end());
+      const unusedPort = closedServer.port;
+      await closedServer.close();
+      const refusedClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanupClients.push(refusedClient);
+      await expect(
+        refusedClient.request(
+          new URL(`http://127.0.0.1:${unusedPort}/write-endpoint`),
+          { method: 'POST', body: 'x=1', signal: AbortSignal.timeout(2000) },
+          'write'
+        )
+      ).rejects.toMatchObject({
+        category: 'NETWORK',
+        retryable: false,
+        details: { requestSent: false },
+      });
+
+      // 9. Simulated TLS/connect failure before socket established on write -> NETWORK + requestSent: false
+      let tlsConnectAttempts = 0;
+      const tlsFailClient = new SafeHttpClient({
+        policy: LIVE_POLICY,
+        lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+        connectObserver: () => {
+          tlsConnectAttempts++;
+        },
+        connector: (_opts, cb) => {
+          const err = Object.assign(new Error('Hostname/IP does not match certificate altnames'), {
+            code: 'ERR_TLS_CERT_ALTNAME_INVALID',
+          });
+          queueMicrotask(() => cb(err, null));
+        },
+      });
+      cleanupClients.push(tlsFailClient);
+      await expect(
+        tlsFailClient.request(
+          new URL('https://api.example.test/write-endpoint'),
+          { method: 'POST', body: 'x=1', signal: AbortSignal.timeout(2000) },
+          'write'
+        )
+      ).rejects.toMatchObject({
+        category: 'NETWORK',
+        retryable: false,
+        details: { requestSent: false },
+      });
+      expect(tlsConnectAttempts).toBe(1);
+
+      // 10. Malformed headers (CRLF injection) return sanitized StepError without leaking secret header value
+      let headerErrConnects = 0;
+      const badHeaderClient = new SafeHttpClient({
+        policy: LIVE_POLICY,
+        connectObserver: () => {
+          headerErrConnects++;
+        },
+      });
+      cleanupClients.push(badHeaderClient);
+      let badHeaderErr: any;
+      try {
+        await badHeaderClient.request(
+          new URL('https://api.example.test/v1?api_key=query-secret'),
+          {
+            signal: AbortSignal.timeout(1000),
+            headers: { Authorization: 'Bearer top-secret\r\nX-Injected: 1' },
+          },
+          'read'
+        );
+      } catch (err) {
+        badHeaderErr = err;
+      }
+      expect(badHeaderErr).toBeInstanceOf(StepError);
+      expect(badHeaderErr.category).toBe('VALIDATION');
+      expect(badHeaderErr.retryable).toBe(false);
+      expect(badHeaderErr.details?.requestSent).toBe(false);
+      expect(badHeaderErr.details?.url).toBe('https://api.example.test/v1');
+      expect(JSON.stringify(badHeaderErr)).not.toContain('top-secret');
+      expect(JSON.stringify(badHeaderErr)).not.toContain('X-Injected');
+      expect(JSON.stringify(badHeaderErr)).not.toContain('query-secret');
+      expect(headerErrConnects).toBe(0);
+
+      // 11. Effective timeout is forwarded to buildConnector (honors writeTimeoutMs / timeoutMs up to 30s)
+      const capturedBuildOpts: Array<buildConnector.BuildOptions | undefined> = [];
+      const timeoutForwardClient = new SafeHttpClient({
+        policy: SANDBOX_LOOPBACK_POLICY,
+        writeTimeoutMs: 25_000,
+        buildConnector: (opts) => {
+          capturedBuildOpts.push(opts);
+          return buildConnector(opts);
+        },
+      });
+      cleanupClients.push(timeoutForwardClient);
+      const okWriteRes = await timeoutForwardClient.request(
+        server.url('/ok'),
+        { method: 'POST', body: 'hi', signal: AbortSignal.timeout(2000) },
+        'write'
+      );
+      expect(okWriteRes.status).toBe(200);
+      expect(capturedBuildOpts).toHaveLength(1);
+      expect(capturedBuildOpts[0]?.timeout).toBe(25_000);
+      expect(capturedBuildOpts[0]?.autoSelectFamily).toBe(false);
     });
   });
 });

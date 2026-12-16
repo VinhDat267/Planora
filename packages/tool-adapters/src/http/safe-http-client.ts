@@ -3,7 +3,7 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 import type { Readable, Transform } from 'node:stream';
 import zlib from 'node:zlib';
-import { Agent, buildConnector, request as undiciRequest } from 'undici';
+import { Agent, buildConnector as undiciBuildConnector, request as undiciRequest, type buildConnector } from 'undici';
 import { StepError } from '../base-adapter.js';
 import type { GlobalRateLimiter } from '../rate-limiter.js';
 import {
@@ -53,6 +53,7 @@ export interface SafeHttpClientOptions {
   lookup?: DnsLookupFn;
   connectObserver?: ConnectObserver;
   connector?: buildConnector.connector;
+  buildConnector?: typeof undiciBuildConnector;
   tls?: buildConnector.BuildOptions;
   rateLimiter?: GlobalRateLimiter;
   rateLimitKey?: string;
@@ -341,7 +342,7 @@ function readBoundedResponseBody(
         cleanupAndReject(createTooLargeError('wire', wireBytes));
         return;
       }
-      if (!decompressor!.write(buf)) {
+      if (!decompressor!.write(buf) && !settled && !body.destroyed) {
         body.pause();
       }
     });
@@ -369,6 +370,7 @@ export class SafeHttpClient {
   private readonly lookup: DnsLookupFn;
   private readonly connectObserver?: ConnectObserver;
   private readonly customConnector?: buildConnector.connector;
+  private readonly connectorFactory: typeof undiciBuildConnector;
   private readonly tlsOptions?: buildConnector.BuildOptions;
   private readonly rateLimiter?: GlobalRateLimiter;
   private readonly rateLimitKey?: string;
@@ -383,6 +385,7 @@ export class SafeHttpClient {
     this.lookup = options.lookup ?? defaultLookup;
     this.connectObserver = options.connectObserver;
     this.customConnector = options.connector;
+    this.connectorFactory = options.buildConnector ?? undiciBuildConnector;
     this.tlsOptions = options.tls;
     this.rateLimiter = options.rateLimiter;
     this.rateLimitKey = options.rateLimitKey;
@@ -424,7 +427,18 @@ export class SafeHttpClient {
     const validatedUrl = validateConnectorUrl(url, this.policy);
     const redactedUrl = redactUrlForLog(validatedUrl);
 
-    const { headers: reqHeaders, flat: flatHeaders } = normalizeHeaders(init.headers);
+    let reqHeaders: Headers;
+    let flatHeaders: string[];
+    try {
+      ({ headers: reqHeaders, flat: flatHeaders } = normalizeHeaders(init.headers));
+    } catch {
+      throw new StepError({
+        message: `Invalid request headers for ${redactedUrl}`,
+        category: 'VALIDATION',
+        retryable: false,
+        details: { requestSent: false, url: redactedUrl },
+      });
+    }
     const hostOverride = reqHeaders.get('host');
     if (hostOverride !== null && hostOverride.trim().toLowerCase() !== validatedUrl.host.toLowerCase()) {
       throw new StepError({
@@ -465,7 +479,7 @@ export class SafeHttpClient {
     timer.unref?.();
 
     const combinedSignal = AbortSignal.any([init.signal, timeoutController.signal]);
-    let socketAttempted = false;
+    let requestDispatched = false;
     let agent: Agent | null = null;
 
     try {
@@ -597,8 +611,9 @@ export class SafeHttpClient {
 
       const baseConnector =
         this.customConnector ??
-        buildConnector({
+        this.connectorFactory({
           ...this.tlsOptions,
+          timeout: effectiveTimeoutMs,
           lookup: pinnedLookup,
           autoSelectFamily: false,
         } as buildConnector.BuildOptions);
@@ -624,7 +639,6 @@ export class SafeHttpClient {
             return;
           }
 
-          socketAttempted = true;
           this.connectObserver?.({
             url: redactedUrl,
             hostname: rawHost,
@@ -662,7 +676,7 @@ export class SafeHttpClient {
                     retryable: false,
                     details: {
                       code: 'EGRESS_BLOCKED',
-                      requestSent: true,
+                      requestSent: false,
                       url: redactedUrl,
                     },
                   }),
@@ -670,6 +684,7 @@ export class SafeHttpClient {
                 );
                 return;
               }
+              requestDispatched = true;
               callback(null, socket);
             }
           );
@@ -787,7 +802,7 @@ export class SafeHttpClient {
         });
       }
 
-      if (!socketAttempted) {
+      if (!requestDispatched) {
         throw new StepError({
           message: `HTTP request failed before dispatch for ${redactedUrl}`,
           category: 'NETWORK',
