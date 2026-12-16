@@ -14,6 +14,7 @@ export type ErrorCategory =
 export interface StepErrorOptions {
   message: string;
   category: ErrorCategory;
+  code?: string;
   statusCode?: number;
   retryable?: boolean;
   details?: any;
@@ -22,6 +23,7 @@ export interface StepErrorOptions {
 
 export class StepError extends Error {
   public readonly category: ErrorCategory;
+  public readonly code?: string;
   public readonly statusCode?: number;
   public readonly retryable: boolean;
   public readonly details?: any;
@@ -30,6 +32,7 @@ export class StepError extends Error {
     super(options.message);
     this.name = 'StepError';
     this.category = options.category;
+    this.code = options.code;
     this.statusCode = options.statusCode;
     this.retryable = options.retryable ?? false;
     this.details = options.details;
