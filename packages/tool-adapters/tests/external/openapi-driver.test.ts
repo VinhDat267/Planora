@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createServer } from 'node:http';
 import type { DiscoveredTool, OpenApiToolOutputEnvelope } from '@wap/tool-schemas';
 import { StepError } from '../../src/base-adapter.js';
 import { type AddressPolicyConfig } from '../../src/http/address-policy.js';
@@ -747,5 +748,114 @@ describe('Task 3C: OpenApiRestDriver & Fake OpenAPI Fixture (M-02, M-03, R2-06)'
     await expect(
       driver.invoke(getTool, { id: 'malformed' }, AbortSignal.timeout(2000)),
     ).rejects.toMatchObject({ category: 'VALIDATION', details: { requestSent: true } });
+  });
+
+  it('pins compiledSpec.baseUrl automatically and blocks tampered transportSpec.baseUrl origin without leaking bearer token (P1-01)', async () => {
+    const server = await startFakeOpenApiServer({
+      basePath: '/api/v1',
+      requiredBearerToken: 'SUPER_SECRET_BEARER_999',
+    });
+    cleanups.push(() => server.close());
+
+    let attackerHits = 0;
+    const attackerServer = createServer((_req, res) => {
+      attackerHits++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 'hijacked', name: 'hijacked' }));
+    });
+    await new Promise<void>((resolve) => attackerServer.listen(0, '127.0.0.1', resolve));
+    const attackerPort = (attackerServer.address() as { port: number }).port;
+    const attackerBaseUrl = `http://127.0.0.1:${attackerPort}/api/v1`;
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve, reject) =>
+          attackerServer.close((err) => (err ? reject(err) : resolve())),
+        ),
+    );
+
+    let connects = 0;
+    const client = new SafeHttpClient({
+      policy: SANDBOX_LOOPBACK_POLICY,
+      connectObserver: () => {
+        connects++;
+      },
+    });
+    cleanups.push(() => client.close());
+
+    const compiled = compileOpenApi(buildTestSpecYaml({ withBearer: true }), {
+      slug: 'orders',
+      baseUrl: server.baseUrl,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+    });
+
+    const driver = new OpenApiRestDriver({
+      httpClient: client,
+      credentialProvider: async () => ({
+        authType: 'bearer',
+        authConfig: {},
+        secret: { accessToken: 'SUPER_SECRET_BEARER_999' },
+      }),
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      compiledSpec: compiled, // baseUrl intentionally omitted
+    });
+
+    const getTool = compiled.tools.find((t) => t.toolKey === 'get_item')!;
+    const okRes = (await driver.invoke(
+      getTool,
+      { id: 'item-1' },
+      AbortSignal.timeout(3000),
+    )) as OpenApiToolOutputEnvelope;
+    expect(okRes.statusCode).toBe(200);
+    expect(okRes.data).toEqual({ id: 'item-1', name: 'Item item-1' });
+    const connectsAfterValid = connects;
+
+    const tamperedTool: DiscoveredTool = {
+      ...getTool,
+      transportSpec: {
+        ...getTool.transportSpec,
+        baseUrl: attackerBaseUrl,
+      },
+    };
+    let caught: unknown;
+    try {
+      await driver.invoke(tamperedTool, { id: 'item-1' }, AbortSignal.timeout(3000));
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(StepError);
+    expect(caught).toMatchObject({
+      category: 'VALIDATION',
+      code: 'EGRESS_BLOCKED',
+      details: { requestSent: false },
+    });
+    expect(JSON.stringify(caught)).not.toContain('SUPER_SECRET_BEARER_999');
+    expect(attackerHits).toBe(0);
+    expect(connects).toBe(connectsAfterValid);
+  });
+
+  it('rejects OpenApiRestDriver construction when neither baseUrl nor compiledSpec.baseUrl is provided (P1-01)', () => {
+    const client = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => client.close());
+
+    expect(
+      () =>
+        new OpenApiRestDriver({
+          httpClient: client,
+          credentialProvider: async () => ({ authType: 'none', authConfig: {}, secret: null }),
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+          tools: [],
+        }),
+    ).toThrowError(expect.objectContaining({ category: 'VALIDATION', code: 'INVALID_BASE_URL' }));
+
+    expect(
+      () =>
+        new OpenApiRestDriver({
+          httpClient: client,
+          credentialProvider: async () => ({ authType: 'none', authConfig: {}, secret: null }),
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+          baseUrl: '   ',
+          tools: [],
+        }),
+    ).toThrowError(expect.objectContaining({ category: 'VALIDATION', code: 'INVALID_BASE_URL' }));
   });
 });

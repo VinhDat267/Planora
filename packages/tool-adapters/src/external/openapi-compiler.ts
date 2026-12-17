@@ -104,6 +104,7 @@ export interface CompiledOpenApiSpec {
   truncated: boolean;
   specSha256: string;
   sanitizedSpecJson: Record<string, unknown>;
+  baseUrl: string;
 }
 
 function validationError(
@@ -1275,5 +1276,6 @@ export function compileOpenApi(
     truncated,
     specSha256,
     sanitizedSpecJson: sanitized,
+    baseUrl: normalizedBaseUrl,
   };
 }

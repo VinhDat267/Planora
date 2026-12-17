@@ -7,6 +7,7 @@ import {
   StepError,
   applyStaticExternalAuth,
   assertNoSecretQueryParams,
+  isForbiddenOpenApiQueryParamName,
   toPublicExternalAuthSummary,
   type AddressPolicyConfig,
   type ExternalCredentialProvider,
@@ -221,6 +222,40 @@ describe('Task 3A: ExternalDriver, Static Auth & P2-03 URL Secret Guard', () => 
       expect(() =>
         assertNoSecretQueryParams(new URL('https://api.example.com/v1'), { forbidAnyQuery: true }),
       ).not.toThrow();
+    });
+
+    it('exports isForbiddenOpenApiQueryParamName and allows operation ?key= only when allowOperationKeyQueryParam is true (P1-01)', () => {
+      expect(isForbiddenOpenApiQueryParamName('key')).toBe(false);
+      expect(isForbiddenOpenApiQueryParamName('KEY')).toBe(false);
+      expect(isForbiddenOpenApiQueryParamName('api_key')).toBe(true);
+      expect(isForbiddenOpenApiQueryParamName('Access-Token')).toBe(true);
+      expect(isForbiddenOpenApiQueryParamName('tenant')).toBe(false);
+
+      // Static connector URLs still reject ?key=
+      expect(() =>
+        assertNoSecretQueryParams(new URL('https://api.example.com/v1/items?key=project-123')),
+      ).toThrowError(expect.objectContaining({ category: 'VALIDATION', code: 'CONNECTOR_URL_SECRET_FORBIDDEN' }));
+
+      // Operation URLs with allowOperationKeyQueryParam: true allow ?key= while still rejecting other secret params
+      expect(() =>
+        assertNoSecretQueryParams(new URL('https://api.example.com/v1/items?key=project-123'), {
+          allowOperationKeyQueryParam: true,
+        }),
+      ).not.toThrow();
+
+      expect(() =>
+        assertNoSecretQueryParams(new URL('https://api.example.com/v1/items?key=project-123&api_key=leaked'), {
+          allowOperationKeyQueryParam: true,
+        }),
+      ).toThrowError(expect.objectContaining({ category: 'VALIDATION', code: 'CONNECTOR_URL_SECRET_FORBIDDEN' }));
+
+      // forbidAnyQuery still blocks ?key= even if allowOperationKeyQueryParam is true
+      expect(() =>
+        assertNoSecretQueryParams(new URL('https://api.example.com/v1/items?key=project-123'), {
+          forbidAnyQuery: true,
+          allowOperationKeyQueryParam: true,
+        }),
+      ).toThrowError(expect.objectContaining({ category: 'VALIDATION', code: 'CONNECTOR_URL_SECRET_FORBIDDEN' }));
     });
   });
 
@@ -615,6 +650,83 @@ describe('Task 3A: ExternalDriver, Static Auth & P2-03 URL Secret Guard', () => 
       expect(invokeRes.redactedTargetUrl).not.toContain(secret);
       expect(observedRequests).toHaveLength(2);
       expect(observedRequests[1]!.authHeaders).toHaveLength(1);
+    });
+
+    it('exposes BaseExternalDriver.prepareAuthorizedRequest with allowOperationKeyQueryParam and abort mapping after credential lookup (P1-01)', async () => {
+      const client = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanups.push(() => client.close());
+
+      class ProbeDriver extends BaseExternalDriver {
+        async discover(): Promise<{ tools: DiscoveredTool[]; truncated: boolean }> {
+          return { tools: [], truncated: false };
+        }
+        async invoke(): Promise<unknown> {
+          return null;
+        }
+        async probePrepare(
+          url: URL | string,
+          signal: AbortSignal,
+          opts?: { allowOperationKeyQueryParam?: boolean },
+        ) {
+          return this.prepareAuthorizedRequest({
+            url,
+            signal,
+            allowOperationKeyQueryParam: opts?.allowOperationKeyQueryParam,
+          });
+        }
+      }
+
+      const driver = new ProbeDriver({
+        httpClient: client,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        credentialProvider: async () => ({
+          authType: 'bearer',
+          authConfig: {},
+          secret: { accessToken: 'probe-secret-123' },
+        }),
+      });
+
+      const allowed = await driver.probePrepare(
+        'https://api.example.com/v1/issues?key=PROJ-1',
+        AbortSignal.timeout(2000),
+        { allowOperationKeyQueryParam: true },
+      );
+      expect(allowed.url.href).toBe('https://api.example.com/v1/issues?key=PROJ-1');
+      expect(allowed.headers.get('authorization')).toBe('Bearer probe-secret-123');
+
+      await expect(
+        driver.probePrepare(
+          'https://api.example.com/v1/issues?api_key=leaked',
+          AbortSignal.timeout(2000),
+          { allowOperationKeyQueryParam: true },
+        ),
+      ).rejects.toMatchObject({
+        category: 'VALIDATION',
+        code: 'CONNECTOR_URL_SECRET_FORBIDDEN',
+        details: { requestSent: false },
+      });
+
+      const abortDriver = new ProbeDriver({
+        httpClient: client,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        credentialProvider: async (sig) => {
+          await new Promise((_, reject) => {
+            sig.addEventListener('abort', () => reject(new Error('aborted during lookup')), {
+              once: true,
+            });
+          });
+          return { authType: 'none', authConfig: {}, secret: null };
+        },
+      });
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 15);
+      await expect(
+        abortDriver.probePrepare('https://api.example.com/v1/issues', ac.signal),
+      ).rejects.toMatchObject({
+        category: 'NETWORK',
+        retryable: false,
+        details: { requestSent: false, aborted: true },
+      });
     });
   });
 });

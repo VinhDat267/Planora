@@ -5,7 +5,7 @@ import {
   type McpProtocolVersion,
 } from '@wap/tool-schemas';
 import { StepError } from '../base-adapter.js';
-import { redactUrlForLog } from '../http/address-policy.js';
+import { assertNoSecretQueryParams, redactUrlForLog } from '../http/address-policy.js';
 
 export const DEFAULT_MCP_SESSION_TTL_MS = 15 * 60 * 1000;
 export const DEFAULT_MCP_SESSION_MAX_ENTRIES = 256;
@@ -116,7 +116,8 @@ export function negotiateMcpProtocolVersion(serverVersion: unknown): McpProtocol
 }
 
 /**
- * Normalizes an MCP endpoint URL by stripping query parameters, fragments, and userinfo.
+ * Normalizes an MCP endpoint URL by validating non-secret query parameters, stripping
+ * fragments and userinfo, and canonicalizing query parameter order deterministically.
  */
 export function normalizeMcpEndpointUrl(endpointUrl: URL | string): {
   endpointUrl: string;
@@ -145,8 +146,22 @@ export function normalizeMcpEndpointUrl(endpointUrl: URL | string): {
     });
   }
 
+  parsed.username = '';
+  parsed.password = '';
+  parsed.hash = '';
+  assertNoSecretQueryParams(parsed);
+
+  const sortedEntries = Array.from(parsed.searchParams.entries()).sort((a, b) =>
+    a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0,
+  );
+  const canonicalParams = new URLSearchParams();
+  for (const [key, value] of sortedEntries) {
+    canonicalParams.append(key, value);
+  }
+  const canonicalQuery = canonicalParams.toString();
+
   return {
-    endpointUrl: `${parsed.origin}${parsed.pathname}`,
+    endpointUrl: `${parsed.origin}${parsed.pathname}${canonicalQuery ? `?${canonicalQuery}` : ''}`,
     endpointOrigin: parsed.origin,
   };
 }

@@ -62,17 +62,39 @@ export const SECRET_QUERY_PARAM_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 const NORMALIZED_SECRET_QUERY_PARAM_NAMES: ReadonlySet<string> = new Set(
-  Array.from(SECRET_QUERY_PARAM_NAMES, (name) => name.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()),
+  Array.from(SECRET_QUERY_PARAM_NAMES, (name) => normalizeSecretQueryParamName(name)),
 );
+
+function normalizeSecretQueryParamName(rawName: string): string {
+  return rawName.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+}
+
+/**
+ * Returns `true` for query parameter names that match `SECRET_QUERY_PARAM_NAMES` after
+ * non-alphanumeric normalization, excluding `'key'` which is permitted on OpenAPI operation URLs.
+ */
+export function isForbiddenOpenApiQueryParamName(rawName: string): boolean {
+  if (typeof rawName !== 'string') {
+    return false;
+  }
+  const normalized = normalizeSecretQueryParamName(rawName);
+  return (
+    normalized.length > 0 &&
+    normalized !== 'key' &&
+    NORMALIZED_SECRET_QUERY_PARAM_NAMES.has(normalized)
+  );
+}
 
 /**
  * Fails closed (`CONNECTOR_URL_SECRET_FORBIDDEN`) if a connector URL carries secret-bearing
  * query parameter names or, when `forbidAnyQuery` is true (OpenAPI baseUrl), any query params.
+ * When `allowOperationKeyQueryParam` is true, non-secret operation query parameter `'key'` is
+ * permitted while all other `SECRET_QUERY_PARAM_NAMES` remain forbidden.
  * Never includes raw query strings or parameter values in error messages or details.
  */
 export function assertNoSecretQueryParams(
   url: URL,
-  options?: { forbidAnyQuery?: boolean },
+  options?: { forbidAnyQuery?: boolean; allowOperationKeyQueryParam?: boolean },
 ): void {
   if (!(url instanceof URL)) {
     throw new StepError({
@@ -96,8 +118,11 @@ export function assertNoSecretQueryParams(
     if (firstParam === null) {
       firstParam = rawKey;
     }
-    const normalized = rawKey.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
-    if (normalized && NORMALIZED_SECRET_QUERY_PARAM_NAMES.has(normalized)) {
+    const normalized = normalizeSecretQueryParamName(rawKey);
+    const isForbidden = options?.allowOperationKeyQueryParam
+      ? isForbiddenOpenApiQueryParamName(rawKey)
+      : normalized.length > 0 && NORMALIZED_SECRET_QUERY_PARAM_NAMES.has(normalized);
+    if (isForbidden) {
       throw new StepError({
         message: `Secret-bearing query parameter '${rawKey}' is forbidden in connector URL ${redactedUrl}`,
         category: 'VALIDATION',

@@ -15,6 +15,7 @@ import {
   McpSessionManager,
   computeMcpSessionScopeKey,
   negotiateMcpProtocolVersion,
+  normalizeMcpEndpointUrl,
 } from '../../src/external/mcp-session.js';
 import { McpStreamableHttpDriver } from '../../src/external/mcp-driver.js';
 import { startFakeMcpServer } from '../../../../scripts/fake-mcp-server.mjs';
@@ -132,6 +133,10 @@ describe('Task 3B: McpStreamableHttpDriver, McpSessionManager & Bidirectional SS
       slug: 'acme-crm',
       endpointUrl: server.url('/mcp'),
       connectorId: 'conn-1b',
+      workspaceKey: 'org:ws-1',
+      actorUserId: 'user-1',
+      credentialId: 'cred-1',
+      authConfigHash: 'h1',
       httpClient,
       addressPolicy: SANDBOX_LOOPBACK_POLICY,
       credentialProvider: async () => ({
@@ -178,6 +183,10 @@ describe('Task 3B: McpStreamableHttpDriver, McpSessionManager & Bidirectional SS
       slug: 'acme-crm',
       endpointUrl: server.url('/mcp'),
       connectorId: 'conn-sse',
+      workspaceKey: 'org:ws-sse',
+      actorUserId: 'user-sse',
+      credentialId: 'none',
+      authConfigHash: 'none-hash',
       httpClient,
       addressPolicy: SANDBOX_LOOPBACK_POLICY,
       credentialProvider: noneCredProvider(),
@@ -231,8 +240,11 @@ describe('Task 3B: McpStreamableHttpDriver, McpSessionManager & Bidirectional SS
       authConfigVersion: 1,
     };
     const baseKey = computeMcpSessionScopeKey(baseScope);
-    // Changing only query/fragment preserves normalized scope key
-    expect(computeMcpSessionScopeKey({ ...baseScope, endpointUrl: 'https://api.example.com/mcp?tenant=b#other' })).toBe(
+    // Changing only fragment preserves normalized scope key, while changing query isolates tenants
+    expect(computeMcpSessionScopeKey({ ...baseScope, endpointUrl: 'https://api.example.com/mcp?tenant=a#other' })).toBe(
+      baseKey,
+    );
+    expect(computeMcpSessionScopeKey({ ...baseScope, endpointUrl: 'https://api.example.com/mcp?tenant=b#other' })).not.toBe(
       baseKey,
     );
     // Changing ANY required scope dimension produces a distinct key
@@ -557,6 +569,10 @@ describe('Task 3B: McpStreamableHttpDriver, McpSessionManager & Bidirectional SS
       slug: 'drift-mcp',
       endpointUrl: driftServer.url('/mcp'),
       connectorId: 'conn-drift',
+      workspaceKey: 'org:ws-drift',
+      actorUserId: 'user-drift',
+      credentialId: 'none',
+      authConfigHash: 'none-hash',
       httpClient,
       addressPolicy: SANDBOX_LOOPBACK_POLICY,
       credentialProvider: noneCredProvider(),
@@ -574,6 +590,10 @@ describe('Task 3B: McpStreamableHttpDriver, McpSessionManager & Bidirectional SS
       slug: 'drift-mcp',
       endpointUrl: driftServer.url('/mcp'),
       connectorId: 'conn-drift',
+      workspaceKey: 'org:ws-drift',
+      actorUserId: 'user-drift',
+      credentialId: 'none',
+      authConfigHash: 'none-hash',
       httpClient,
       addressPolicy: SANDBOX_LOOPBACK_POLICY,
       credentialProvider: noneCredProvider(),
@@ -599,6 +619,10 @@ describe('Task 3B: McpStreamableHttpDriver, McpSessionManager & Bidirectional SS
       slug: 'fault-mcp',
       endpointUrl: faultServer.url('/mcp'),
       connectorId: 'conn-fault',
+      workspaceKey: 'org:ws-fault',
+      actorUserId: 'user-fault',
+      credentialId: 'none',
+      authConfigHash: 'none-hash',
       httpClient,
       addressPolicy: SANDBOX_LOOPBACK_POLICY,
       credentialProvider: noneCredProvider(),
@@ -747,6 +771,10 @@ describe('Task 3B: McpStreamableHttpDriver, McpSessionManager & Bidirectional SS
       slug: 'fault-mcp',
       endpointUrl: faultServer.url('/mcp'),
       connectorId: 'conn-fault-rl',
+      workspaceKey: 'org:ws-fault',
+      actorUserId: 'user-fault',
+      credentialId: 'none',
+      authConfigHash: 'none-hash',
       httpClient,
       addressPolicy: SANDBOX_LOOPBACK_POLICY,
       credentialProvider: noneCredProvider(),
@@ -758,6 +786,10 @@ describe('Task 3B: McpStreamableHttpDriver, McpSessionManager & Bidirectional SS
       slug: 'fault-mcp',
       endpointUrl: faultServer.url('/mcp'),
       connectorId: 'conn-fault-rl',
+      workspaceKey: 'org:ws-fault',
+      actorUserId: 'user-fault',
+      credentialId: 'none',
+      authConfigHash: 'none-hash',
       httpClient: rlHttpClient,
       addressPolicy: SANDBOX_LOOPBACK_POLICY,
       credentialProvider: noneCredProvider(),
@@ -988,5 +1020,213 @@ describe('Task 3B: McpStreamableHttpDriver, McpSessionManager & Bidirectional SS
         requestSent: true,
       },
     });
+  });
+
+  it('rejects shared McpSessionManager when sessionScope identity fields are omitted or blank (P1-01)', () => {
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+    const sharedManager = new McpSessionManager();
+    cleanups.push(() => sharedManager.closeAll());
+
+    expect(
+      () =>
+        new McpStreamableHttpDriver({
+          slug: 'shared-mcp',
+          endpointUrl: 'https://mcp.example.com/stream',
+          httpClient,
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+          credentialProvider: noneCredProvider(),
+          sessionManager: sharedManager,
+        }),
+    ).toThrowError(
+      expect.objectContaining({
+        category: 'VALIDATION',
+        code: 'INVALID_MCP_SESSION_SCOPE',
+        details: expect.objectContaining({ code: 'INVALID_MCP_SESSION_SCOPE', requestSent: false }),
+      }),
+    );
+
+    const completeScope = {
+      workspaceKey: 'ws-1',
+      connectorId: 'conn-1',
+      actorUserId: 'user-1',
+      credentialId: 'cred-1',
+      authConfigHash: 'hash-1',
+    };
+    const requiredFields = Object.keys(completeScope) as Array<keyof typeof completeScope>;
+    for (const missingField of requiredFields) {
+      const partial = { ...completeScope };
+      delete partial[missingField];
+      expect(
+        () =>
+          new McpStreamableHttpDriver({
+            slug: 'shared-mcp',
+            endpointUrl: 'https://mcp.example.com/stream',
+            httpClient,
+            addressPolicy: SANDBOX_LOOPBACK_POLICY,
+            credentialProvider: noneCredProvider(),
+            sessionManager: sharedManager,
+            sessionScope: partial,
+          }),
+        `expected missing ${missingField} to fail`,
+      ).toThrowError(
+        expect.objectContaining({
+          category: 'VALIDATION',
+          code: 'INVALID_MCP_SESSION_SCOPE',
+          details: expect.objectContaining({ code: 'INVALID_MCP_SESSION_SCOPE', requestSent: false }),
+        }),
+      );
+
+      expect(
+        () =>
+          new McpStreamableHttpDriver({
+            slug: 'shared-mcp',
+            endpointUrl: 'https://mcp.example.com/stream',
+            httpClient,
+            addressPolicy: SANDBOX_LOOPBACK_POLICY,
+            credentialProvider: noneCredProvider(),
+            sessionManager: sharedManager,
+            sessionScope: { ...completeScope, [missingField]: '   ' },
+          }),
+        `expected blank ${missingField} to fail`,
+      ).toThrowError(
+        expect.objectContaining({
+          category: 'VALIDATION',
+          code: 'INVALID_MCP_SESSION_SCOPE',
+          details: expect.objectContaining({ code: 'INVALID_MCP_SESSION_SCOPE', requestSent: false }),
+        }),
+      );
+    }
+  });
+
+  it('isolates MCP session scope keys across distinct non-secret query parameters (?tenant=alpha vs ?tenant=beta) and rejects secret query params (P1-01)', () => {
+    const baseScope = {
+      workspaceKey: 'ws-1',
+      connectorId: 'conn-1',
+      actorUserId: 'user-1',
+      credentialId: 'cred-1',
+      identityVersion: 1,
+      authConfigHash: 'hash-1',
+      authConfigVersion: 1,
+    };
+    const keyAlpha = computeMcpSessionScopeKey({
+      ...baseScope,
+      endpointUrl: 'https://mcp.example.com/stream?b=2&tenant=alpha',
+    });
+    const keyAlphaReordered = computeMcpSessionScopeKey({
+      ...baseScope,
+      endpointUrl: 'https://mcp.example.com/stream?tenant=alpha&b=2',
+    });
+    const keyBeta = computeMcpSessionScopeKey({
+      ...baseScope,
+      endpointUrl: 'https://mcp.example.com/stream?b=2&tenant=beta',
+    });
+    expect(keyAlpha).toBe(keyAlphaReordered);
+    expect(keyAlpha).not.toBe(keyBeta);
+
+    let secretErr: unknown;
+    try {
+      normalizeMcpEndpointUrl('https://mcp.example.com/stream?api_key=leaked');
+    } catch (err) {
+      secretErr = err;
+    }
+    expect(secretErr).toBeInstanceOf(StepError);
+    expect(secretErr).toMatchObject({
+      category: 'VALIDATION',
+      code: 'CONNECTOR_URL_SECRET_FORBIDDEN',
+      details: expect.objectContaining({ requestSent: false }),
+    });
+    expect(JSON.stringify(secretErr)).not.toContain('leaked');
+  });
+
+  it('isolates Mcp-Session-Id across distinct actorUserId and credentialId on a shared McpSessionManager (P1-01)', async () => {
+    const server = await startFakeMcpServer({ protocolVersion: '2025-06-18' });
+    cleanups.push(() => server.close());
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+    const sharedManager = new McpSessionManager();
+    cleanups.push(() => sharedManager.closeAll());
+
+    const driverA = new McpStreamableHttpDriver({
+      slug: 'shared-crm',
+      endpointUrl: server.url('/mcp'),
+      workspaceKey: 'org:ws-1',
+      connectorId: 'conn-shared',
+      actorUserId: 'user-a',
+      credentialId: 'cred-a',
+      authConfigHash: 'auth-hash-1',
+      httpClient,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      credentialProvider: noneCredProvider(),
+      sessionManager: sharedManager,
+    });
+
+    const driverB = new McpStreamableHttpDriver({
+      slug: 'shared-crm',
+      endpointUrl: server.url('/mcp'),
+      workspaceKey: 'org:ws-1',
+      connectorId: 'conn-shared',
+      actorUserId: 'user-b',
+      credentialId: 'cred-b',
+      authConfigHash: 'auth-hash-1',
+      httpClient,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      credentialProvider: noneCredProvider(),
+      sessionManager: sharedManager,
+    });
+
+    const discA = await driverA.discover(AbortSignal.timeout(3000));
+    const sessionA = server.requests.find((r: { rpcMethod: string }) => r.rpcMethod === 'tools/list')?.sessionId;
+    expect(sessionA).toBeTruthy();
+
+    const discB = await driverB.discover(AbortSignal.timeout(3000));
+    const toolsListReqs = server.requests.filter((r: { rpcMethod: string }) => r.rpcMethod === 'tools/list');
+    expect(toolsListReqs).toHaveLength(2);
+    const sessionB = toolsListReqs[1]?.sessionId;
+    expect(sessionB).toBeTruthy();
+    expect(sessionB).not.toBe(sessionA);
+    expect(server.methods.filter((m: string) => m === 'initialize')).toHaveLength(2);
+
+    // Subsequent tool calls for User A and User B continue using their own isolated Mcp-Session-Id
+    const lookupToolA = discA.tools.find((t) => t.toolKey === 'lookup_contact')!;
+    const lookupToolB = discB.tools.find((t) => t.toolKey === 'lookup_contact')!;
+    await driverA.invoke(lookupToolA, { email: 'a@example.com' }, AbortSignal.timeout(3000));
+    await driverB.invoke(lookupToolB, { email: 'b@example.com' }, AbortSignal.timeout(3000));
+
+    const toolCallReqs = server.requests.filter((r: { rpcMethod: string }) => r.rpcMethod === 'tools/call');
+    expect(toolCallReqs).toHaveLength(2);
+    expect(toolCallReqs[0]?.sessionId).toBe(sessionA);
+    expect(toolCallReqs[1]?.sessionId).toBe(sessionB);
+  });
+
+  it('keeps unshared drivers without sessionManager isolated when optional identity fields are omitted (P1-01)', async () => {
+    const server = await startFakeMcpServer({ protocolVersion: '2025-06-18' });
+    cleanups.push(() => server.close());
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+
+    const privateDriver1 = new McpStreamableHttpDriver({
+      slug: 'private-mcp',
+      endpointUrl: server.url('/mcp'),
+      httpClient,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      credentialProvider: noneCredProvider(),
+    });
+    const privateDriver2 = new McpStreamableHttpDriver({
+      slug: 'private-mcp',
+      endpointUrl: server.url('/mcp'),
+      httpClient,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      credentialProvider: noneCredProvider(),
+    });
+
+    await privateDriver1.discover(AbortSignal.timeout(3000));
+    await privateDriver2.discover(AbortSignal.timeout(3000));
+
+    const listReqs = server.requests.filter((r: { rpcMethod: string }) => r.rpcMethod === 'tools/list');
+    expect(listReqs).toHaveLength(2);
+    expect(listReqs[0]?.sessionId).toBeTruthy();
+    expect(listReqs[1]?.sessionId).toBeTruthy();
+    expect(listReqs[1]?.sessionId).not.toBe(listReqs[0]?.sessionId);
   });
 });

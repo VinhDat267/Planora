@@ -466,7 +466,7 @@ function createPostDispatchFailure(
 
 function parseTransportSpec(
   tool: DiscoveredTool,
-  pinnedBaseUrl: URL | null,
+  pinnedBaseUrl: URL,
   addressPolicy?: AddressPolicyConfig,
 ): { transport: OpenApiTransportSpec; parsedBaseUrl: URL; effect: 'read' | 'write' } {
   const rawSpec = tool?.transportSpec;
@@ -509,18 +509,16 @@ function parseTransportSpec(
     );
   }
 
-  if (pinnedBaseUrl) {
-    const pinnedPrefix = pinnedBaseUrl.pathname.replace(/\/+$/, '');
-    const actualPrefix = parsedBaseUrl.pathname.replace(/\/+$/, '');
-    const prefixMatches =
-      actualPrefix === pinnedPrefix || actualPrefix.startsWith(`${pinnedPrefix}/`);
-    if (parsedBaseUrl.origin !== pinnedBaseUrl.origin || !prefixMatches) {
-      throw preDispatchValidationError(
-        `OpenAPI tool baseUrl '${redactUrlForLog(parsedBaseUrl)}' violates pinned connector origin/prefix`,
-        'EGRESS_BLOCKED',
-        { url: redactUrlForLog(parsedBaseUrl) },
-      );
-    }
+  const pinnedPrefix = pinnedBaseUrl.pathname.replace(/\/+$/, '');
+  const actualPrefix = parsedBaseUrl.pathname.replace(/\/+$/, '');
+  const prefixMatches =
+    actualPrefix === pinnedPrefix || actualPrefix.startsWith(`${pinnedPrefix}/`);
+  if (parsedBaseUrl.origin !== pinnedBaseUrl.origin || !prefixMatches) {
+    throw preDispatchValidationError(
+      `OpenAPI tool baseUrl '${redactUrlForLog(parsedBaseUrl)}' violates pinned connector origin/prefix`,
+      'EGRESS_BLOCKED',
+      { url: redactUrlForLog(parsedBaseUrl) },
+    );
   }
 
   if (typeof rawSpec.pathTemplate !== 'string' || !rawSpec.pathTemplate.startsWith('/')) {
@@ -561,7 +559,7 @@ function parseTransportSpec(
 export class OpenApiRestDriver extends BaseExternalDriver implements ExternalDriver {
   private readonly tools: DiscoveredTool[];
   private readonly truncated: boolean;
-  private readonly pinnedBaseUrl: URL | null;
+  private readonly pinnedBaseUrl: URL;
 
   constructor(options: OpenApiRestDriverOptions) {
     super(options);
@@ -574,13 +572,25 @@ export class OpenApiRestDriver extends BaseExternalDriver implements ExternalDri
       ? options.compiledSpec.truncated
       : options.truncated === true;
 
-    if (options.baseUrl !== undefined) {
-      const validated = validateConnectorUrl(options.baseUrl, this.addressPolicy);
-      assertNoSecretQueryParams(validated, { forbidAnyQuery: true });
-      this.pinnedBaseUrl = validated;
-    } else {
-      this.pinnedBaseUrl = null;
+    const rawBaseUrl = options.baseUrl ?? options.compiledSpec?.baseUrl;
+    if (
+      rawBaseUrl === undefined ||
+      (typeof rawBaseUrl === 'string' && rawBaseUrl.trim().length === 0)
+    ) {
+      throw preDispatchValidationError(
+        'OpenApiRestDriver requires baseUrl or compiledSpec.baseUrl',
+        'INVALID_BASE_URL',
+      );
     }
+    const validated = validateConnectorUrl(rawBaseUrl, this.addressPolicy);
+    assertNoSecretQueryParams(validated, { forbidAnyQuery: true });
+    if (validated.hash) {
+      throw preDispatchValidationError(
+        'OpenApiRestDriver baseUrl must not contain a fragment',
+        'INVALID_BASE_URL',
+      );
+    }
+    this.pinnedBaseUrl = validated;
   }
 
   override async discover(signal: AbortSignal): Promise<ExternalDiscoverResult> {

@@ -29,15 +29,24 @@ export interface ExternalDriverOptions {
   addressPolicy?: AddressPolicyConfig;
 }
 
-export interface AuthorizedExternalRequestOptions {
+export interface PrepareAuthorizedRequestOptions {
   url: URL | string;
-  method?: string;
   headers?: HeadersInit;
-  body?: SafeHttpRequestInit['body'];
   signal: AbortSignal;
-  effect: 'read' | 'write';
   forbidAnyQuery?: boolean;
-  skipSecretQueryCheck?: boolean;
+  allowOperationKeyQueryParam?: boolean;
+}
+
+export interface PreparedAuthorizedRequest {
+  url: URL;
+  headers: Headers;
+  redactedTargetUrl: string;
+}
+
+export interface AuthorizedExternalRequestOptions extends PrepareAuthorizedRequestOptions {
+  method?: string;
+  body?: SafeHttpRequestInit['body'];
+  effect: 'read' | 'write';
   timeoutMs?: number;
   rateLimitKey?: string;
 }
@@ -99,9 +108,9 @@ export abstract class BaseExternalDriver implements ExternalDriver {
     signal: AbortSignal,
   ): Promise<unknown>;
 
-  protected async dispatchAuthorizedRequest(
-    options: AuthorizedExternalRequestOptions,
-  ): Promise<AuthorizedExternalResponse> {
+  protected async prepareAuthorizedRequest(
+    options: PrepareAuthorizedRequestOptions,
+  ): Promise<PreparedAuthorizedRequest> {
     if (
       !options?.signal ||
       typeof options.signal.aborted !== 'boolean' ||
@@ -118,9 +127,10 @@ export abstract class BaseExternalDriver implements ExternalDriver {
     const validatedUrl = validateConnectorUrl(options.url, this.addressPolicy);
     const redactedUrl = redactUrlForLog(validatedUrl);
 
-    if (!options.skipSecretQueryCheck) {
-      assertNoSecretQueryParams(validatedUrl, { forbidAnyQuery: options.forbidAnyQuery });
-    }
+    assertNoSecretQueryParams(validatedUrl, {
+      forbidAnyQuery: options.forbidAnyQuery,
+      allowOperationKeyQueryParam: options.allowOperationKeyQueryParam,
+    });
 
     let baseHeaders: Headers;
     try {
@@ -150,6 +160,14 @@ export abstract class BaseExternalDriver implements ExternalDriver {
       if (err instanceof StepError) {
         throw err;
       }
+      if (options.signal.aborted) {
+        throw new StepError({
+          message: `External request aborted during credential lookup for ${redactedUrl}`,
+          category: 'NETWORK',
+          retryable: false,
+          details: { requestSent: false, aborted: true, url: redactedUrl },
+        });
+      }
       throw new StepError({
         message: `Failed to resolve external connector credential for ${redactedUrl}`,
         category: 'AUTH_ERROR',
@@ -159,11 +177,23 @@ export abstract class BaseExternalDriver implements ExternalDriver {
       });
     }
 
-    const { url: authedUrl, headers: authedHeaders, redactedTargetUrl } = applyStaticExternalAuth(
-      validatedUrl,
-      baseHeaders,
-      credential,
-    );
+    if (options.signal.aborted) {
+      throw new StepError({
+        message: `External request aborted after credential lookup for ${redactedUrl}`,
+        category: 'NETWORK',
+        retryable: false,
+        details: { requestSent: false, aborted: true, url: redactedUrl },
+      });
+    }
+
+    return applyStaticExternalAuth(validatedUrl, baseHeaders, credential);
+  }
+
+  protected async dispatchAuthorizedRequest(
+    options: AuthorizedExternalRequestOptions,
+  ): Promise<AuthorizedExternalResponse> {
+    const { url: authedUrl, headers: authedHeaders, redactedTargetUrl } =
+      await this.prepareAuthorizedRequest(options);
 
     const response = await this.httpClient.request(
       authedUrl,

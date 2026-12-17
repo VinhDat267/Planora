@@ -24,7 +24,6 @@ import {
   redactUrlForLog,
   validateConnectorUrl,
 } from '../http/address-policy.js';
-import { applyStaticExternalAuth } from './auth.js';
 import {
   BaseExternalDriver,
   sanitizeParsedJson,
@@ -646,6 +645,30 @@ function boundMcpOutputEnvelope(
   };
 }
 
+function requireSharedScopeField(value: unknown, fieldName: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new StepError({
+      message: `Shared McpSessionManager requires a non-empty '${fieldName}' in sessionScope`,
+      category: 'VALIDATION',
+      code: 'INVALID_MCP_SESSION_SCOPE',
+      statusCode: 400,
+      retryable: false,
+      details: {
+        code: 'INVALID_MCP_SESSION_SCOPE',
+        requestSent: false,
+      },
+    });
+  }
+  return value.trim();
+}
+
+function privateScopeFieldOrFallback(value: unknown, fallback: string): string {
+  if (typeof value === 'string' && value.trim().length > 0) {
+    return value.trim();
+  }
+  return fallback;
+}
+
 /**
  * Remote MCP Streamable HTTP driver (`2025-06-18` / `2025-03-26`, JSON + bidirectional SSE)
  * enforcing §5.5 and R2-07 invariants.
@@ -672,15 +695,27 @@ export class McpStreamableHttpDriver extends BaseExternalDriver implements Exter
 
     const normalized = normalizeMcpEndpointUrl(validatedUrl);
     const rawScope = options.sessionScope ?? {};
+    const hasSharedManager = options.sessionManager !== undefined;
+    const instanceScope = `private:${crypto.randomUUID()}`;
+
+    const resolveScopeField = (
+      field: 'workspaceKey' | 'connectorId' | 'actorUserId' | 'credentialId' | 'authConfigHash',
+    ): string => {
+      const rawValue = rawScope[field] ?? options[field];
+      return hasSharedManager
+        ? requireSharedScopeField(rawValue, field)
+        : privateScopeFieldOrFallback(rawValue, instanceScope);
+    };
+
     this.sessionScope = {
-      workspaceKey: rawScope.workspaceKey ?? options.workspaceKey ?? 'default',
-      connectorId: rawScope.connectorId ?? options.connectorId ?? `slug:${this.slug}`,
-      actorUserId: rawScope.actorUserId ?? options.actorUserId ?? 'default',
-      credentialId: rawScope.credentialId ?? options.credentialId ?? 'none',
+      workspaceKey: resolveScopeField('workspaceKey'),
+      connectorId: resolveScopeField('connectorId'),
+      actorUserId: resolveScopeField('actorUserId'),
+      credentialId: resolveScopeField('credentialId'),
       identityVersion: rawScope.identityVersion ?? options.identityVersion ?? 1,
       endpointUrl: rawScope.endpointUrl ?? normalized.endpointUrl,
       endpointOrigin: rawScope.endpointOrigin ?? normalized.endpointOrigin,
-      authConfigHash: rawScope.authConfigHash ?? options.authConfigHash ?? '',
+      authConfigHash: resolveScopeField('authConfigHash'),
       authConfigVersion: rawScope.authConfigVersion ?? options.authConfigVersion ?? 1,
     };
 
@@ -1138,66 +1173,6 @@ export class McpStreamableHttpDriver extends BaseExternalDriver implements Exter
     }
   }
 
-  private async prepareAuthorizedEndpoint(
-    headersInit: HeadersInit,
-    signal: AbortSignal,
-  ): Promise<{ url: URL; headers: Headers; redactedTargetUrl: string }> {
-    const validatedUrl = validateConnectorUrl(this.endpointUrl, this.addressPolicy);
-    assertNoSecretQueryParams(validatedUrl);
-    const redactedUrl = redactUrlForLog(validatedUrl);
-
-    let baseHeaders: Headers;
-    try {
-      baseHeaders = new Headers(headersInit);
-    } catch {
-      throw new StepError({
-        message: `Invalid request headers for ${redactedUrl}`,
-        category: 'VALIDATION',
-        retryable: false,
-        details: { requestSent: false, url: redactedUrl },
-      });
-    }
-
-    if (signal.aborted) {
-      throw new StepError({
-        message: `External request aborted before credential lookup for ${redactedUrl}`,
-        category: 'NETWORK',
-        retryable: false,
-        details: { requestSent: false, aborted: true, url: redactedUrl },
-      });
-    }
-
-    let credential;
-    try {
-      credential = await this.credentialProvider(signal);
-    } catch (err) {
-      if (err instanceof StepError) {
-        throw err;
-      }
-      if (signal.aborted) {
-        throw new StepError({
-          message: `External request aborted during credential lookup for ${redactedUrl}`,
-          category: 'NETWORK',
-          retryable: false,
-          details: { requestSent: false, aborted: true, url: redactedUrl },
-        });
-      }
-      throw new StepError({
-        message: `Failed to resolve external connector credential for ${redactedUrl}`,
-        category: 'AUTH_ERROR',
-        code: 'CREDENTIAL_RESOLUTION_FAILED',
-        retryable: false,
-        details: {
-          requestSent: false,
-          code: 'CREDENTIAL_RESOLUTION_FAILED',
-          url: redactedUrl,
-        },
-      });
-    }
-
-    return applyStaticExternalAuth(validatedUrl, baseHeaders, credential);
-  }
-
   private async getOrEstablishSession(signal: AbortSignal): Promise<McpSessionEntry> {
     const cached = this.sessionManager.get(this.sessionScope);
     if (cached) {
@@ -1276,10 +1251,11 @@ export class McpStreamableHttpDriver extends BaseExternalDriver implements Exter
         notifyHeaders['Mcp-Session-Id'] = sessionId;
       }
 
-      const { url: authedUrl, headers: authedHeaders } = await this.prepareAuthorizedEndpoint(
-        notifyHeaders,
+      const { url: authedUrl, headers: authedHeaders } = await this.prepareAuthorizedRequest({
+        url: this.endpointUrl,
+        headers: notifyHeaders,
         signal,
-      );
+      });
       const notifyRes = await this.httpClient.request(
         authedUrl,
         {
@@ -1368,10 +1344,11 @@ export class McpStreamableHttpDriver extends BaseExternalDriver implements Exter
         headers['Mcp-Session-Id'] = sessionId;
       }
       const timeoutSignal = AbortSignal.timeout(MCP_DELETE_TIMEOUT_MS);
-      const { url: authedUrl, headers: authedHeaders } = await this.prepareAuthorizedEndpoint(
+      const { url: authedUrl, headers: authedHeaders } = await this.prepareAuthorizedRequest({
+        url: this.endpointUrl,
         headers,
-        timeoutSignal,
-      );
+        signal: timeoutSignal,
+      });
       const res = await this.httpClient.request(
         authedUrl,
         {
@@ -1438,10 +1415,11 @@ export class McpStreamableHttpDriver extends BaseExternalDriver implements Exter
       headers['Mcp-Session-Id'] = session.sessionId;
     }
 
-    const { url: authedUrl, headers: authedHeaders } = await this.prepareAuthorizedEndpoint(
+    const { url: authedUrl, headers: authedHeaders } = await this.prepareAuthorizedRequest({
+      url: this.endpointUrl,
       headers,
       signal,
-    );
+    });
 
     const replyRes = await this.httpClient.request(
       authedUrl,
@@ -1502,10 +1480,11 @@ export class McpStreamableHttpDriver extends BaseExternalDriver implements Exter
       headers['Mcp-Session-Id'] = options.sessionHeaders.sessionId;
     }
 
-    const { url: authedUrl, headers: authedHeaders } = await this.prepareAuthorizedEndpoint(
+    const { url: authedUrl, headers: authedHeaders } = await this.prepareAuthorizedRequest({
+      url: this.endpointUrl,
       headers,
-      options.signal,
-    );
+      signal: options.signal,
+    });
 
     return await this.httpClient.requestStream<JsonRpcPostResult>(
       authedUrl,
