@@ -23,6 +23,7 @@ export interface LLMProvider {
   /** Diagnostic side channel; never includes request/response text or headers. */
   readonly lastCallMetrics?: ModelCallMetrics;
   generatePlan(input: LLMGeneratePlanInput): Promise<string>;
+  generateText?(systemPrompt: string, userPrompt: string, signal?: AbortSignal): Promise<string>;
 }
 
 export interface ModelAttemptMetrics {

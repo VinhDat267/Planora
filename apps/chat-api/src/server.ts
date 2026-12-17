@@ -108,6 +108,7 @@ import {
   createPluginAwareGatherSearch,
 } from './services/plugins/gather-dispatch.js';
 import type { PluginRegistry } from './services/plugins/registry.js';
+import { extractLiveExternalReportAuthority } from './services/report-evidence-guard.js';
 import {
   createBoundMySlackAdapter,
   wrapLlmProviderForLegacyBridge,
@@ -118,7 +119,7 @@ import {
   ReportArtifactStore,
   createProviderFromEnv,
 } from '@wap/planner';
-import { ALL_TOOLS } from '@wap/tool-schemas';
+import { ALL_TOOLS, type PluginKind } from '@wap/tool-schemas';
 import { createSandboxAdapter } from './sandbox/index.js';
 import { createSandboxProvider, createBackupSandboxProvider } from './sandbox/scenarios.js';
 import { selectDigestTextProvider } from './config/digest-ai.js';
@@ -1007,11 +1008,31 @@ async function bootstrap() {
       provider: guardedProvider,
       toolCatalog: catalogResult.tools,
       terminalOnlyTools: catalogResult.terminalOnlyTools,
+      externalConnectors: catalogResult.externalConnectors,
       serviceRegistry: serviceRegistryForRuntime(gmailAvailable || isNineServiceSandbox, mycalendarAvailable, mysheetsAvailable, jiraPlanningAllowed, pluginRegistry),
       pluginRouting: extractPluginRoutingMetadata(pluginRegistry),
       trustedReplacements: pluginRegistry.getTrustedReplacements(),
       nativePluginIds,
       isExternalReadAllowed: externalReadPolicy.isExternalReadAllowed,
+      resolveExternalReportAuthority: async (sourceTool, planActor) => {
+        const effActor = planActor ?? actor;
+        if (!effActor?.userId) return undefined;
+        const resolved = await pluginRegistry.resolveForPlugins(
+          {
+            userId: effActor.userId,
+            workspaceMode: effActor.workspaceMode ?? (workspaceRepo ? 'personal' : 'legacy'),
+            ...(effActor.rawWorkspaceMode !== undefined
+              ? { rawWorkspaceMode: effActor.rawWorkspaceMode }
+              : {}),
+            workspaceId: effActor.workspaceId ?? null,
+            phase: 'planning',
+            actorId: effActor.userId,
+            isFeatureEnabled: () => false,
+          },
+          { kinds: new Set<PluginKind>(['external']), faultIsolate: false },
+        );
+        return extractLiveExternalReportAuthority(resolved.runtime, sourceTool);
+      },
       gatherSearch,
       requireGroundedResources: env.RUNTIME_MODE === 'live',
       timeZone: env.APP_TIME_ZONE,
@@ -1409,6 +1430,7 @@ async function bootstrap() {
     stepRepo,
     convRepo,
     workspaceRepo,
+    msgRepo,
     adapterFactory,
     sseManager,
     pool: pool ?? undefined,

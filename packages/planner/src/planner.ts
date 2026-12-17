@@ -1,5 +1,7 @@
 import {
   SERVICE_REGISTRY,
+  computeExternalReportAuthorityHash,
+  isValidExternalReportAuthorityBinding,
   requiresReportEvidence,
   requestsOpenJiraIssues,
   reportLiteralBodies,
@@ -12,6 +14,9 @@ import {
   WORK_ITEM_REPORT_CLARIFICATION_OPTIONS,
   WORK_ITEM_REPORT_MEMORY_KEY,
   REPORT_SOURCE_TOOLS,
+  type DeferredExternalReportTarget,
+  type ExternalConnectorRoutingEntry,
+  type ExternalReportAuthorityBinding,
   type WorkItemReportClarificationState,
   type WorkItemReportChoice,
   type ToolDefinition,
@@ -33,15 +38,18 @@ import {
   type RouteIntentOptions,
   type RoutedIntent,
 } from './router.js';
-import { validatePlan, validateAnswer, type ValidationResult } from './validator.js';
+import { findUngrounded, validatePlan, validateAnswer, type ValidationResult } from './validator.js';
+import { selectToolGroups } from './tool-group-selector.js';
 import { validateSchedule } from './schedule-validator.js';
 import { buildSystemPrompt } from './prompts/system-prompt.js';
 import {
   TurnProvenanceTracker,
+  attachDeferredExternalReportTarget,
   attachPlanApprovalRequiredStepIds,
   attachTurnProvenance,
   canAutoRead,
   collectInitialTurnSources,
+  findUnresolvedExternalApprovalRefs,
   isExternalToolName,
   requiredApprovals,
   type ProvenanceTaggedMessage,
@@ -55,6 +63,7 @@ import { extractWorkspaceRecipients } from './recipients.js';
 import { ReportArtifactStore } from './reports/artifacts.js';
 import {
   githubIssueAgingDays,
+  renderExternalReport,
   renderGithubPrsReport,
   renderGithubIssueAgingReport,
   renderGithubIssueListReport,
@@ -106,6 +115,13 @@ export interface AIPlannerOptions {
   isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
   /** Tools that may return HTTP 202 Accepted and must only appear as the final step in any plan. */
   terminalOnlyTools?: ReadonlySet<string> | readonly string[];
+  /** Metadata-only routing entries for approved external connectors. */
+  externalConnectors?: readonly ExternalConnectorRoutingEntry[];
+  /** Resolves live credential-pinned authority metadata for an external report source tool. */
+  resolveExternalReportAuthority?: (
+    tool: string,
+    actor?: ProcessMessageInput['actor'],
+  ) => Promise<ExternalReportAuthorityBinding | undefined>;
 }
 
 export interface GatherSearchRequest {
@@ -142,6 +158,13 @@ export interface ProcessMessageInput {
   isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
   /** Tools that may return HTTP 202 Accepted and must only appear as the final step in any plan. */
   terminalOnlyTools?: ReadonlySet<string> | readonly string[];
+  /** Metadata-only routing entries for approved external connectors for this turn. */
+  externalConnectors?: readonly ExternalConnectorRoutingEntry[];
+  /** Resolves live credential-pinned authority metadata for an external report source tool. */
+  resolveExternalReportAuthority?: (
+    tool: string,
+    actor?: ProcessMessageInput['actor'],
+  ) => Promise<ExternalReportAuthorityBinding | undefined>;
   memory: WorkingMemory;
   signal?: AbortSignal;
   onGatherEvent?: (event: GatherEvent) => void;
@@ -312,29 +335,74 @@ function sanitizeHistoryMessageForProvider(message: ProvenanceTaggedMessage): Ch
   return rest as ChatMessage;
 }
 
-function textMatchesExternalTools(texts: readonly string[], externalTools: readonly ToolDefinition[]): boolean {
-  if (externalTools.length === 0) return false;
+function mentionsRoutingToken(text: string, token: string): boolean {
+  const trimmed = token.trim();
+  if (!trimmed) return false;
+  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'iu').test(text);
+}
+
+function externalToolSlug(tool: Pick<ToolDefinition, 'name' | 'service'>): string | undefined {
+  if (tool.name.startsWith('ext.')) {
+    const slug = tool.name.split('.')[1]?.trim().toLowerCase();
+    if (slug) return slug;
+  }
+  if (tool.service.startsWith('ext.')) {
+    const slug = tool.service.slice('ext.'.length).trim().toLowerCase();
+    if (slug) return slug;
+  }
+  return undefined;
+}
+
+function matchExternalToolsForTurn(
+  texts: readonly string[],
+  externalTools: readonly ToolDefinition[],
+  externalConnectors?: readonly ExternalConnectorRoutingEntry[],
+): ToolDefinition[] {
+  if (externalTools.length === 0) return [];
   const combined = texts.join('\n');
-  if (/(?<![\p{L}\p{N}_])ext\.[a-z0-9_-]+/iu.test(combined)) {
-    return true;
+  if (!combined.trim()) return [];
+
+  const matchedSlugs = new Set<string>();
+
+  for (const match of combined.matchAll(/(?<![\p{L}\p{N}_])ext\.([a-z0-9_-]+)/giu)) {
+    const slug = match[1]?.trim().toLowerCase();
+    if (slug) matchedSlugs.add(slug);
   }
-  const tokens = new Set<string>();
-  for (const tool of externalTools) {
-    const parts = tool.name.toLowerCase().split('.');
-    if (parts[0] === 'ext' && parts[1] && parts[1].length >= 2) {
-      tokens.add(parts[1]);
+
+  if (externalConnectors) {
+    for (const entry of externalConnectors) {
+      if (!entry || typeof entry.slug !== 'string' || !entry.slug.trim()) continue;
+      const slug = entry.slug.trim().toLowerCase();
+      if (matchedSlugs.has(slug)) continue;
+      const candidates = [
+        slug,
+        ...(typeof entry.displayName === 'string' && entry.displayName.trim() ? [entry.displayName] : []),
+        ...(Array.isArray(entry.keywords) ? entry.keywords : []),
+      ];
+      if (candidates.some((kw) => typeof kw === 'string' && kw.trim().length >= 2 && mentionsRoutingToken(combined, kw))) {
+        matchedSlugs.add(slug);
+      }
     }
-    if (tool.service && tool.service !== 'external' && tool.service.length >= 2) {
-      tokens.add(tool.service.toLowerCase());
+  } else {
+    // Fallback for tests that register ext.<slug>.<toolKey> without passing externalConnectors:
+    // match explicit slug tokens in user texts only (never tool descriptions or WorkingMemory keys).
+    for (const tool of externalTools) {
+      const slug = externalToolSlug(tool);
+      if (slug && slug.length >= 2 && !matchedSlugs.has(slug) && mentionsRoutingToken(combined, slug)) {
+        matchedSlugs.add(slug);
+      }
     }
   }
-  for (const token of tokens) {
-    const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    if (new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'iu').test(combined)) {
-      return true;
-    }
+
+  if (matchedSlugs.size === 0) {
+    return [];
   }
-  return false;
+
+  return externalTools.filter((tool) => {
+    const slug = externalToolSlug(tool);
+    return Boolean(slug && matchedSlugs.has(slug));
+  });
 }
 
 function filterHelperSnapshot(rawState: Record<string, any>, activeServices: ReadonlySet<string>): Record<string, any> {
@@ -451,6 +519,8 @@ export class AIPlanner {
   private nativePluginIds?: ReadonlySet<string>;
   private isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
   private terminalOnlyTools?: ReadonlySet<string>;
+  private externalConnectors?: readonly ExternalConnectorRoutingEntry[];
+  private resolveExternalReportAuthority?: AIPlannerOptions['resolveExternalReportAuthority'];
 
   constructor(options: AIPlannerOptions) {
     this.schedules = options.schedules ?? false;
@@ -470,6 +540,8 @@ export class AIPlanner {
     this.nativePluginIds = options.nativePluginIds;
     this.isExternalReadAllowed = options.isExternalReadAllowed;
     this.terminalOnlyTools = toTerminalToolSet(options.terminalOnlyTools);
+    this.externalConnectors = options.externalConnectors;
+    this.resolveExternalReportAuthority = options.resolveExternalReportAuthority;
     this.routeOptions =
       options.pluginRouting || options.trustedReplacements
         ? {
@@ -578,6 +650,27 @@ export class AIPlanner {
     return this.reportEvidenceStore;
   }
 
+  private resolveExternalConnectors(
+    input?: ProcessMessageInput,
+  ): readonly ExternalConnectorRoutingEntry[] | undefined {
+    return input?.externalConnectors ?? this.externalConnectors;
+  }
+
+  private resolveExternalSourceLabel(
+    toolName: string,
+    input?: ProcessMessageInput,
+  ): string {
+    const slug = externalToolSlug({ name: toolName, service: '' });
+    if (slug) {
+      const connectors = this.resolveExternalConnectors(input);
+      const entry = connectors?.find((c) => c.slug.trim().toLowerCase() === slug);
+      if (entry?.displayName?.trim()) {
+        return entry.displayName.trim();
+      }
+    }
+    return toolName;
+  }
+
   private async bindReportEvidenceIfApplicable(
     rawOutput: string,
     input: ProcessMessageInput,
@@ -586,6 +679,7 @@ export class AIPlanner {
     activeTools: ToolDefinition[],
     tracker: TurnProvenanceTracker,
     acceptedAsyncState?: { tripped: boolean },
+    deferredReportOut?: { target?: DeferredExternalReportTarget },
   ): Promise<string> {
     let parsed: any;
     try {
@@ -603,7 +697,22 @@ export class AIPlanner {
     if (reportLiteralBodies(groundingUserTexts).length > 0) {
       return JSON.stringify({ kind: 'clarification', question: 'Bạn muốn gửi báo cáo có nguồn và một tin nhắn nguyên văn riêng. Hãy tách hai yêu cầu để tôi giữ đúng nội dung và người nhận của từng phần.', context: 'Chưa gửi nội dung nào; tránh đưa báo cáo vào đích chỉ nhận tin nhắn nguyên văn.' });
     }
-    const initialTargets = reportOutputTargets(parsed.steps);
+    const readToolLookup = (toolName: string): Pick<ToolDefinition, 'name' | 'service' | 'sideEffect'> | undefined =>
+      activeTools.find((t) => t.name === toolName) ?? this.toolCatalog.find((t) => t.name === toolName);
+    const readStepIds = new Set<string>(
+      parsed.steps
+        .filter((s: any) => {
+          if (REPORT_SOURCE_TOOLS.has(s.tool)) return true;
+          const def = readToolLookup(s.tool);
+          return Boolean(def?.sideEffect === 'read' && isExternalToolName(s.tool, def.service));
+        })
+        .map((s: any) => s.id as string),
+    );
+    const initialTargets = reportOutputTargets(parsed.steps, {
+      readStepIds,
+      toolCatalog: activeTools,
+      stepPolicies: parsed.connections?.stepPolicies,
+    });
     const hasWorkItemStep = parsed.steps.some((s: any) => isWorkItemWriteStep(s));
     if (!hasWorkItemStep && initialTargets.length === 0) return rawOutput;
 
@@ -614,6 +723,7 @@ export class AIPlanner {
           s &&
           typeof s.tool === 'string' &&
           !REPORT_SOURCE_TOOLS.has(s.tool) &&
+          !readStepIds.has(s.id) &&
           !isWorkItemWriteStep(s) &&
           (['text', 'body', 'content'] as const).some((arg) => Object.hasOwn(s.args ?? {}, arg)),
       );
@@ -696,6 +806,9 @@ export class AIPlanner {
     const targets = reportOutputTargets(parsed.steps, {
       userTexts: groundingUserTexts,
       workItemChoice,
+      readStepIds,
+      toolCatalog: activeTools,
+      stepPolicies: parsed.connections?.stepPolicies,
     });
     const primary = targets.at(-1);
     if (!primary) return rawOutput;
@@ -705,37 +818,123 @@ export class AIPlanner {
     let readArgs: Record<string, unknown> = {};
     let rawResult: unknown;
 
-    const priorRead = [...successfulReads].reverse().find((r) => REPORT_SOURCE_TOOLS.has(r.tool) && r.result !== undefined && r.error === undefined);
+    const targetStepIds = new Set(targets.map((t) => t.stepId));
+    const isEligibleReportReadOutcome = (outcome: SearchOutcome): boolean => {
+      if (outcome.result === undefined || outcome.error !== undefined) return false;
+      if (REPORT_SOURCE_TOOLS.has(outcome.tool)) return true;
+      const def = readToolLookup(outcome.tool);
+      return Boolean(isExternalToolName(outcome.tool, def?.service) && (def?.sideEffect ?? 'read') === 'read');
+    };
+    const nativeReadStep = parsed.steps.find(
+      (s: any) => s && typeof s.tool === 'string' && REPORT_SOURCE_TOOLS.has(s.tool),
+    );
+    const externalReadStep = parsed.steps.find((s: any) => {
+      if (!s || typeof s.tool !== 'string' || targetStepIds.has(s.id)) return false;
+      const def = readToolLookup(s.tool);
+      if (!isExternalToolName(s.tool, def?.service)) return false;
+      return (def?.sideEffect ?? 'read') === 'read';
+    });
+    const readStep = nativeReadStep ?? externalReadStep;
+
+    const priorRead =
+      (readStep
+        ? [...successfulReads]
+            .reverse()
+            .find((r) => r.tool === readStep.tool && isEligibleReportReadOutcome(r))
+        : undefined) ??
+      [...successfulReads].reverse().find(isEligibleReportReadOutcome);
+
     if (priorRead) {
       readTool = priorRead.tool;
       readArgs = priorRead.args ?? {};
       rawResult = priorRead.result;
-    } else {
-      const readStep = parsed.steps.find(
-        (s: any) => s && typeof s.tool === 'string' && REPORT_SOURCE_TOOLS.has(s.tool),
-      );
-      if (readStep && this.gatherSearch) {
-        const readToolDef =
-          activeTools.find((t) => t.name === readStep.tool) ??
-          this.toolCatalog.find((t) => t.name === readStep.tool) ??
-          ({
-            name: readStep.tool,
-            service: readStep.tool.split('.')[0] ?? '',
-            sideEffect: 'read',
-          } as Pick<ToolDefinition, 'name' | 'service' | 'sideEffect'>);
-        if (
-          !canAutoRead(readToolDef, tracker.sources, {
-            nativePluginIds: this.nativePluginIds,
-            externalReadPolicyAllowed: this.isExternalToolAllowedForAutoRead(readToolDef, input),
-          })
-        ) {
-          return JSON.stringify({
-            kind: 'clarification',
-            question:
-              'Yêu cầu cần đọc dữ liệu từ kết nối ngoài để tổng hợp báo cáo. Bạn muốn duyệt kế hoạch đọc dữ liệu trước khi thực thi không?',
-            context: EXTERNAL_GATHER_BLOCKED_NOTICE,
-          });
+    } else if (readStep) {
+      const readToolDef =
+        readToolLookup(readStep.tool) ??
+        ({
+          name: readStep.tool,
+          service: isExternalToolName(readStep.tool) ? 'external' : readStep.tool.split('.')[0] ?? '',
+          sideEffect: 'read',
+        } as Pick<ToolDefinition, 'name' | 'service' | 'sideEffect'>);
+      const externalPolicyAllowed = this.isExternalToolAllowedForAutoRead(readToolDef, input);
+      const autoReadAllowed = canAutoRead(readToolDef, tracker.sources, {
+        nativePluginIds: this.nativePluginIds,
+        externalReadPolicyAllowed: externalPolicyAllowed,
+      });
+      if (!autoReadAllowed) {
+        const shouldDeferTwoStageExternalReport =
+          isExternalToolName(readToolDef.name, readToolDef.service) &&
+          (externalPolicyAllowed ||
+            tracker.sources.has('native') ||
+            tracker.sources.has('unknown'));
+        if (shouldDeferTwoStageExternalReport) {
+          const catalogMap = new Map(activeTools.map((t) => [t.name, t]));
+          const unresolved = findUnresolvedExternalApprovalRefs(
+            parsed.steps,
+            new Set([readStep.id]),
+            catalogMap,
+          );
+          if (unresolved.length > 0) {
+            return rawOutput;
+          }
+          const stage2Steps: PlanStep[] = parsed.steps
+            .filter((s: any) => s.id !== readStep.id && (readToolLookup(s.tool)?.sideEffect ?? 'write') !== 'read')
+            .map((s: any) => ({
+              ...s,
+              dependsOn: Array.isArray(s.dependsOn)
+                ? s.dependsOn.filter((dep: string) => dep !== readStep.id)
+                : [],
+            }));
+          if (stage2Steps.length > 0) {
+            if (this.requireGroundedResources) {
+              const activeServiceSet = new Set(activeTools.map((t) => t.service));
+              const scopedGrounding = filterHelperSnapshot(input.memory.getAll(), activeServiceSet);
+              const ungrounded = findUngrounded(stage2Steps, catalogMap, {
+                memory: groundingMemory(scopedGrounding, scopedGrounding.__observed),
+                userTexts: groundingUserTexts,
+              });
+              if (ungrounded.length > 0) {
+                return rawOutput;
+              }
+            }
+            const prefix = requestedReportPrefix(
+              groundingUserTexts.length ? groundingUserTexts : [input.userMessage],
+            );
+            const stage2Targets = targets.filter((t) =>
+              stage2Steps.some((step) => step.id === t.stepId),
+            );
+            if (deferredReportOut && stage2Targets.length > 0) {
+              deferredReportOut.target = {
+                version: 1,
+                sourceStepId: readStep.id,
+                sourceTool: readStep.tool,
+                sourceLabel: this.resolveExternalSourceLabel(readStep.tool, input),
+                stage2Summary: typeof parsed.summary === 'string' ? parsed.summary : '',
+                stage2Thinking: typeof parsed.thinking === 'string' ? parsed.thinking : '',
+                stage2Steps,
+                targets: stage2Targets,
+                ...(prefix ? { requestedPrefix: prefix } : {}),
+                ...(workItemChoice ? { workItemDisposition: workItemChoice } : {}),
+                userTexts: [...groundingUserTexts],
+              };
+            }
+            return JSON.stringify({
+              kind: 'plan',
+              thinking: typeof parsed.thinking === 'string' ? parsed.thinking : 'Read external source first',
+              summary: typeof parsed.summary === 'string' ? parsed.summary : readStep.description || readStep.tool,
+              steps: [{ ...readStep, dependsOn: [] }],
+              warnings: Array.isArray(parsed.warnings) ? parsed.warnings : [],
+            });
+          }
         }
+        return JSON.stringify({
+          kind: 'clarification',
+          question:
+            'Yêu cầu cần đọc dữ liệu từ kết nối ngoài để tổng hợp báo cáo. Bạn muốn duyệt kế hoạch đọc dữ liệu trước khi thực thi không?',
+          context: EXTERNAL_GATHER_BLOCKED_NOTICE,
+        });
+      }
+      if (this.gatherSearch) {
         readTool = readStep.tool;
         readArgs = withJiraOpenFilter(readStep.tool, readStep.args, requestsOpenJiraIssues(groundingUserTexts));
         readStep.args = readArgs;
@@ -759,41 +958,6 @@ export class AIPlanner {
             return JSON.stringify(acceptedAsyncGatherClarification());
           }
           throw err;
-        }
-      } else if (!readStep) {
-        const targetStepIds = new Set(targets.map((t) => t.stepId));
-        const hasApprovalRequiredExternalSource = parsed.steps.some((s: any) => {
-          if (!s || typeof s.tool !== 'string' || targetStepIds.has(s.id)) {
-            return false;
-          }
-          const stepToolDef =
-            activeTools.find((t) => t.name === s.tool) ??
-            this.toolCatalog.find((t) => t.name === s.tool);
-          if (!isExternalToolName(s.tool, stepToolDef?.service)) {
-            return false;
-          }
-          const effectiveDef =
-            stepToolDef ??
-            ({
-              name: s.tool,
-              service: 'external',
-              sideEffect: 'read',
-            } as Pick<ToolDefinition, 'name' | 'service' | 'sideEffect'>);
-          if (effectiveDef.sideEffect !== 'read') {
-            return false;
-          }
-          return !canAutoRead(effectiveDef, tracker.sources, {
-            nativePluginIds: this.nativePluginIds,
-            externalReadPolicyAllowed: this.isExternalToolAllowedForAutoRead(effectiveDef, input),
-          });
-        });
-        if (hasApprovalRequiredExternalSource) {
-          return JSON.stringify({
-            kind: 'clarification',
-            question:
-              'Yêu cầu cần đọc dữ liệu từ kết nối ngoài để tổng hợp báo cáo. Bạn muốn duyệt kế hoạch đọc dữ liệu trước khi thực thi không?',
-            context: EXTERNAL_GATHER_BLOCKED_NOTICE,
-          });
         }
       }
     }
@@ -822,6 +986,8 @@ export class AIPlanner {
     let rendered: RenderedReport;
     let sourceLabel: string;
     let artifactItems: unknown[];
+    let externalAuthority: ExternalReportAuthorityBinding | undefined;
+    let externalAuthorityHash: string | undefined;
 
     const rawObj =
       rawResult && typeof rawResult === 'object' && !Array.isArray(rawResult)
@@ -841,7 +1007,41 @@ export class AIPlanner {
         (typeof rawCoverage?.completeness === 'string' && rawCoverage.completeness !== 'COMPLETE')),
     );
 
-    if (readTool === 'github.list_pull_requests') {
+    const readDefForRender = readToolLookup(readTool);
+    if (isExternalToolName(readTool, readDefForRender?.service)) {
+      sourceLabel = this.resolveExternalSourceLabel(readTool, input);
+      let extRendered: RenderedReport & { items: unknown[] };
+      try {
+        extRendered = renderExternalReport(readTool, rawResult, { sourceLabel });
+      } catch (err) {
+        if (
+          err instanceof AcceptedAsyncGatherHaltError ||
+          isAcceptedAsyncGatherError(err) ||
+          (err instanceof Error && err.message.includes('ACCEPTED_ASYNC'))
+        ) {
+          return JSON.stringify(acceptedAsyncGatherClarification());
+        }
+        return JSON.stringify({
+          kind: 'clarification',
+          question: 'Không thể tổng hợp báo cáo từ dữ liệu kết nối ngoài vì kết quả đọc không hợp lệ hoặc đang lỗi.',
+          context: err instanceof Error ? err.message : 'External read output invalid for reporting',
+        });
+      }
+      const authorityResolver = input.resolveExternalReportAuthority ?? this.resolveExternalReportAuthority;
+      if (authorityResolver) {
+        externalAuthority = await authorityResolver(readTool, input.actor);
+        if (!externalAuthority || !isValidExternalReportAuthorityBinding(externalAuthority)) {
+          return JSON.stringify({
+            kind: 'refusal',
+            reason: 'Không thể xác minh thông tin xác thực hoặc chính sách kết nối ngoài tại thời điểm lập báo cáo.',
+          });
+        }
+        externalAuthorityHash = computeExternalReportAuthorityHash(externalAuthority);
+      }
+      kind = 'external_report';
+      rendered = extRendered;
+      artifactItems = extRendered.items;
+    } else if (readTool === 'github.list_pull_requests') {
       const items = Array.isArray(rawResult)
         ? rawResult
         : Array.isArray((rawResult as any)?.pullRequests)
@@ -944,6 +1144,7 @@ export class AIPlanner {
         userId: input.actor?.userId ?? 'anonymous',
         workspaceId: input.actor?.workspaceId ?? 'default',
       },
+      ...(externalAuthority ? { externalAuthority } : {}),
     });
 
     for (const target of targets) {
@@ -962,6 +1163,8 @@ export class AIPlanner {
       coverage: rendered.coverage,
       contentHash: artifact.contentHash,
       ...(workItemChoice ? { workItemDisposition: workItemChoice } : {}),
+      ...(externalAuthority ? { externalAuthority } : {}),
+      ...(externalAuthorityHash ? { externalAuthorityHash } : {}),
     };
     return JSON.stringify(parsed);
   }
@@ -1002,16 +1205,18 @@ export class AIPlanner {
   ): { route: RoutedIntent; activeTools: ToolDefinition[] } {
     const detailed = this.routeDetailed(routingTextInput, input);
     const externalTools = this.toolCatalog.filter((tool) => isExternalToolName(tool.name, tool.service));
-    const memoryKeys = Object.keys(input.memory.toCleanJSON());
-    const matchesExternal =
-      externalTools.length > 0 &&
-      textMatchesExternalTools([...userTexts, routingTextInput, ...memoryKeys], externalTools);
+    const matchedExternalTools = matchExternalToolsForTurn(
+      userTexts,
+      externalTools,
+      this.resolveExternalConnectors(input),
+    );
+    const matchesExternal = matchedExternalTools.length > 0;
 
     if (detailed.unavailable.length > 0) {
       if (!detailed.matchedPrimary && detailed.matchedFallbackKeywords && matchesExternal) {
         return {
           route: { services: [], unavailable: [] },
-          activeTools: externalTools,
+          activeTools: matchedExternalTools,
         };
       }
       const route = { services: detailed.services, unavailable: detailed.unavailable };
@@ -1021,29 +1226,29 @@ export class AIPlanner {
       };
     }
 
-    if (externalTools.length === 0) {
-      const route = { services: detailed.services, unavailable: [] };
+    if (matchedExternalTools.length === 0) {
+      const nativeActive = this.toolCatalog.filter(
+        (tool) => !isExternalToolName(tool.name, tool.service) && detailed.services.includes(tool.service),
+      );
       return {
-        route,
-        activeTools: this.toolCatalog.filter((tool) => route.services.includes(tool.service)),
+        route: { services: detailed.services, unavailable: [] },
+        activeTools: nativeActive,
       };
     }
 
-    if (!detailed.matchedPrimary && !detailed.matchedFallbackKeywords && matchesExternal) {
+    if (!detailed.matchedPrimary && !detailed.matchedFallbackKeywords) {
       return {
         route: { services: [], unavailable: [] },
-        activeTools: externalTools,
+        activeTools: matchedExternalTools,
       };
     }
 
     const nativeActive = this.toolCatalog.filter(
       (tool) => !isExternalToolName(tool.name, tool.service) && detailed.services.includes(tool.service),
     );
-    const includeExternal = matchesExternal || detailed.services.length === 0;
-    const activeTools = includeExternal ? [...nativeActive, ...externalTools] : nativeActive;
     return {
       route: { services: detailed.services, unavailable: [] },
-      activeTools,
+      activeTools: [...nativeActive, ...matchedExternalTools],
     };
   }
 
@@ -1507,7 +1712,13 @@ export class AIPlanner {
     const openJiraIssues = requestsOpenJiraIssues(groundingUserTexts);
 
     // Route on the whole conversation: a short answer such as "Minh Anh" names no service.
-    const { route, activeTools } = this.resolveTurnTools(userTexts.join('\n'), userTexts, input);
+    const { route, activeTools: routedTools } = this.resolveTurnTools(userTexts.join('\n'), userTexts, input);
+    const activeTools = await selectToolGroups(routedTools, userMessage, {
+      maxTools: 40,
+      generateText: this.provider.generateText?.bind(this.provider),
+      externalConnectors: this.resolveExternalConnectors(input),
+      signal,
+    });
     const activeServices = new Set(activeTools.map((tool) => tool.service));
     const scopedInitialMemory = scopeWorkingMemoryForTurn(memory, activeServices);
     const tracker = new TurnProvenanceTracker(
@@ -1594,6 +1805,7 @@ export class AIPlanner {
 
       let answerOutput = false;
       try { answerOutput = this.readAnswers && JSON.parse(output)?.kind === 'answer'; } catch { /* Normal JSON validation reports this. */ }
+      const deferredReportOut: { target?: DeferredExternalReportTarget } = {};
       const boundOutput = answerOutput
         ? output
         : await this.bindReportEvidenceIfApplicable(
@@ -1604,6 +1816,7 @@ export class AIPlanner {
             activeTools,
             tracker,
             acceptedAsyncState,
+            deferredReportOut,
           );
       const scopedGroundingState = filterHelperSnapshot(memory.getAll(), activeServices);
       const approvalRequiredStepIds = answerOutput
@@ -1629,10 +1842,13 @@ export class AIPlanner {
             input,
           );
         }
-        const finalResponse =
+        let finalResponse: PlannerResponse =
           validation.parsed.kind === 'plan' && approvalRequiredStepIds
             ? attachPlanApprovalRequiredStepIds(validation.parsed, approvalRequiredStepIds)
             : validation.parsed;
+        if (finalResponse.kind === 'plan' && deferredReportOut.target) {
+          finalResponse = attachDeferredExternalReportTarget(finalResponse, deferredReportOut.target);
+        }
         return this.finalizeTurnResponse(finalResponse, tracker, input);
       }
       if (validation.code === 'READ_ONLY_PLAN') return this.finalizeTurnResponse(readOnlyQuestion(), tracker, input);
@@ -1681,7 +1897,13 @@ export class AIPlanner {
       userMessage,
       ...(originalIntent ? [originalIntent] : []),
     ];
-    const { route, activeTools } = this.resolveTurnTools(originalIntent ?? userMessage, preliminaryTexts, input);
+    const { route, activeTools: routedTools } = this.resolveTurnTools(originalIntent ?? userMessage, preliminaryTexts, input);
+    const activeTools = await selectToolGroups(routedTools, userMessage, {
+      maxTools: 40,
+      generateText: this.provider.generateText?.bind(this.provider),
+      externalConnectors: this.resolveExternalConnectors(input),
+      signal,
+    });
     const activeServices = new Set(activeTools.map((tool) => tool.service));
     const scopedInitialMemory = scopeWorkingMemoryForTurn(memory, activeServices);
     const tracker = new TurnProvenanceTracker(
@@ -1735,6 +1957,7 @@ export class AIPlanner {
       workingMemory: providerMemory(filterHelperSnapshot(memory.getAll(), activeServices)),
       signal,
     });
+    const deferredReportOut1: { target?: DeferredExternalReportTarget } = {};
     const firstOutput = await this.bindReportEvidenceIfApplicable(
       firstRawOutput,
       input,
@@ -1743,6 +1966,7 @@ export class AIPlanner {
       activeTools,
       tracker,
       acceptedAsyncState,
+      deferredReportOut1,
     );
 
     const firstApprovalRequiredStepIds = this.computeApprovalRequiredStepIds(
@@ -1760,10 +1984,13 @@ export class AIPlanner {
           : {}),
       });
     if (firstValidation.valid) {
-      const finalFirstResponse =
+      let finalFirstResponse: PlannerResponse =
         firstValidation.parsed.kind === 'plan' && firstApprovalRequiredStepIds
           ? attachPlanApprovalRequiredStepIds(firstValidation.parsed, firstApprovalRequiredStepIds)
           : firstValidation.parsed;
+      if (finalFirstResponse.kind === 'plan' && deferredReportOut1.target) {
+        finalFirstResponse = attachDeferredExternalReportTarget(finalFirstResponse, deferredReportOut1.target);
+      }
       return this.finalizeTurnResponse(finalFirstResponse, tracker, input);
     }
     if (firstValidation.code === 'READ_ONLY_PLAN') return this.finalizeTurnResponse(readOnlyQuestion(), tracker, input);
@@ -1786,6 +2013,7 @@ export class AIPlanner {
       workingMemory: providerMemory(filterHelperSnapshot(memory.getAll(), activeServices)),
       signal,
     });
+    const deferredReportOut2: { target?: DeferredExternalReportTarget } = {};
     const retryOutput = await this.bindReportEvidenceIfApplicable(
       retryRawOutput,
       input,
@@ -1794,6 +2022,7 @@ export class AIPlanner {
       activeTools,
       tracker,
       acceptedAsyncState,
+      deferredReportOut2,
     );
 
     const retryApprovalRequiredStepIds = this.computeApprovalRequiredStepIds(
@@ -1811,10 +2040,13 @@ export class AIPlanner {
           : {}),
       });
     if (retryValidation.valid) {
-      const finalRetryResponse =
+      let finalRetryResponse: PlannerResponse =
         retryValidation.parsed.kind === 'plan' && retryApprovalRequiredStepIds
           ? attachPlanApprovalRequiredStepIds(retryValidation.parsed, retryApprovalRequiredStepIds)
           : retryValidation.parsed;
+      if (finalRetryResponse.kind === 'plan' && deferredReportOut2.target) {
+        finalRetryResponse = attachDeferredExternalReportTarget(finalRetryResponse, deferredReportOut2.target);
+      }
       return this.finalizeTurnResponse(finalRetryResponse, tracker, input);
     }
     if (retryValidation.code === 'READ_ONLY_PLAN') return this.finalizeTurnResponse(readOnlyQuestion(), tracker, input);

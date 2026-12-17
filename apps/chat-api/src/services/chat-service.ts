@@ -15,6 +15,7 @@ import {
   classifyToolSourceKind,
   collectInitialTurnSources,
   findUnresolvedExternalApprovalRefs,
+  getDeferredExternalReportTarget,
   getPlanApprovalRequiredStepIds,
   getTurnProvenance,
   isExternalToolName,
@@ -33,6 +34,8 @@ import {
   MYJIRA_SERVICE,
   NOTION_OAUTH_TOOLS,
   type CalendarDigestCandidate,
+  type DeferredExternalReportTarget,
+  type ExternalReportAuthorityBinding,
   type GmailWriteSource,
   type PersonalSpreadsheetItem,
   type PlanConnections,
@@ -50,7 +53,10 @@ import {
   type WorkspaceMode,
 } from '@wap/tool-schemas';
 import { filterPermittedWorkflowDefaults } from './workflow-context-guard.js';
-import { validateReportEvidenceBinding } from './report-evidence-guard.js';
+import {
+  extractLiveExternalReportAuthority,
+  validateReportEvidenceBinding,
+} from './report-evidence-guard.js';
 import { resourceLabels } from './resource-labels.js';
 import { nextRuns } from './schedules/next-occurrence.js';
 import { runMessage, type PreparedRun, type RunToPlan } from './schedules/schedule-runner.js';
@@ -2310,6 +2316,44 @@ export class ChatService {
       : undefined;
   }
 
+  private async resolveLiveExternalAuthorityForTool(
+    sourceTool: string,
+    expectedConnectorId: string | undefined,
+    actor: {
+      userId: string;
+      workspaceId?: string | null;
+      workspaceMode?: WorkspaceMode;
+      rawWorkspaceMode?: WorkspaceMode;
+    },
+    conv: ConversationRow | null,
+    signal?: AbortSignal,
+  ): Promise<ExternalReportAuthorityBinding | undefined> {
+    if (!this.pluginRegistry || !isExternalToolName(sourceTool)) {
+      return undefined;
+    }
+    const hasExternalPlugin = this.pluginRegistry
+      .list()
+      .some((plugin) => (plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native')) === 'external');
+    if (!hasExternalPlugin) {
+      return undefined;
+    }
+    const resolved = await this.pluginRegistry.resolveForPlugins(
+      {
+        userId: actor.userId,
+        workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
+        ...(actor.rawWorkspaceMode !== undefined ? { rawWorkspaceMode: actor.rawWorkspaceMode } : {}),
+        workspaceId: actor.workspaceId ?? null,
+        phase: 'planning',
+        actorId: actor.userId,
+        conversationId: conv?.id,
+        signal,
+        isFeatureEnabled: () => false,
+      },
+      { kinds: new Set<PluginKind>(['external']), faultIsolate: false },
+    );
+    return extractLiveExternalReportAuthority(resolved.runtime, sourceTool, expectedConnectorId);
+  }
+
   /**
    * Shared by the chat and by scheduled runs: binds connections, labels and
    * hashes a plan, or turns a schedule into its proposal, without writing.
@@ -2355,6 +2399,11 @@ export class ChatService {
     const plannerApprovalRequiredStepIds =
       target.approvalRequiredStepIds ??
       (planned.kind === 'plan' ? getPlanApprovalRequiredStepIds(planned) : undefined);
+    const deferredReportTarget =
+      planned.kind === 'plan' && !target.slackReadPlan && !target.slackWritePlan
+        ? getDeferredExternalReportTarget(planned)
+        : undefined;
+    let persistedDeferredTarget: DeferredExternalReportTarget | undefined;
     let response = planned.kind === 'plan' && !target.slackReadPlan && !target.slackWritePlan
       ? await this.bindConnections(
           planned,
@@ -2502,19 +2551,48 @@ export class ChatService {
     if (response.kind === 'plan') {
       const store = this.reportEvidenceStore ?? (this.planner as any)?.getReportEvidenceStore?.();
       const art = response.reportEvidence ? store?.getArtifact?.(response.reportEvidence.artifactId) : undefined;
+      const needsLiveExternalAuth = Boolean(
+        response.reportEvidence &&
+          (response.reportEvidence.kind === 'external_report' ||
+            isExternalToolName(response.reportEvidence.sourceTool) ||
+            response.reportEvidence.externalAuthority ||
+            response.reportEvidence.externalAuthorityHash),
+      );
+      const liveExternalAuthority = needsLiveExternalAuth
+        ? await this.resolveLiveExternalAuthorityForTool(
+            response.reportEvidence!.sourceTool,
+            response.reportEvidence!.externalAuthority?.connectorId,
+            actor,
+            conv,
+            signal,
+          )
+        : undefined;
       const evidenceCheck = await validateReportEvidenceBinding(response, {
         userId: target.userId,
         workspaceId: actor.workspaceId ?? 'default',
         requestTexts: userTexts,
         enforceReportGrounding: true,
+        toolCatalog: this.toolCatalog,
+        ...(deferredReportTarget
+          ? { readStepIds: new Set([deferredReportTarget.sourceStepId]) }
+          : {}),
         observedArtifact: art
           ? {
               id: art.id,
+              kind: art.kind,
               ownerUserId: art.actorUserId,
               workspaceId: art.workspaceId ?? 'default',
               contentHash: art.contentHash,
+              externalAuthority: art.externalAuthority,
+              externalAuthorityHash: art.externalAuthorityHash,
             }
           : undefined,
+        ...(needsLiveExternalAuth
+          ? {
+              liveExternalAuthority,
+              requireLiveExternalAuthority: true,
+            }
+          : {}),
       });
       if (!evidenceCheck.valid) {
         response = {
@@ -2619,6 +2697,78 @@ export class ChatService {
               };
             }
           }
+          if (response.kind === 'plan' && deferredReportTarget) {
+            const stage2Template: PlanResponse = {
+              kind: 'plan',
+              thinking: deferredReportTarget.stage2Thinking,
+              summary: deferredReportTarget.stage2Summary,
+              steps: structuredClone(deferredReportTarget.stage2Steps),
+              warnings: [],
+            };
+            let s2Boards: Array<{ boardId: string; boardName: string }> | undefined;
+            let s2Repos: Array<{ repoId: string; fullName: string; name: string }> | undefined;
+            let s2Chats: Array<{ chatId: string; title: string }> | undefined;
+            let s2Databases: Array<{ id: string; title: string }> | undefined;
+            let boundStage2: PlannerResponse = await this.bindConnections(
+              stage2Template,
+              target.userId,
+              signal,
+              memory,
+              (boards) => { s2Boards = boards; },
+              scopeId,
+              (repos) => { s2Repos = repos; },
+              (chats) => { s2Chats = chats; },
+              (databases) => { s2Databases = databases; },
+              { id: conversationId, row: conv },
+            );
+            if (boundStage2.kind === 'plan') {
+              boundStage2 = await bindPlanWithScopedRegistry(
+                boundStage2,
+                this.pluginRegistry,
+                () => ({
+                  userId: target.userId,
+                  workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
+                  ...(actor.rawWorkspaceMode !== undefined ? { rawWorkspaceMode: actor.rawWorkspaceMode } : {}),
+                  workspaceId: actor.workspaceId ?? null,
+                  phase: 'planning',
+                  actorId: target.userId,
+                  conversationId,
+                  signal,
+                  isFeatureEnabled: (flag: string) =>
+                    flag === 'jiraContext' || flag === 'jiraPlanningAllowed'
+                      ? Boolean(conv?.jira_context)
+                      : false,
+                }),
+                {
+                  computeApprovalRequiredStepIds: (_tools, runtimeToolMap, runtime) =>
+                    computeApprovalsForCatalog(
+                      boundStage2.kind === 'plan' ? boundStage2.steps : [],
+                      runtimeToolMap,
+                      runtime,
+                    ),
+                },
+              );
+            }
+            if (boundStage2.kind !== 'plan') {
+              response = boundStage2;
+            } else {
+              const s2LabelOptions =
+                s2Boards || s2Repos || s2Chats || s2Databases
+                  ? {
+                      ...(s2Boards ? { teamBoards: s2Boards } : {}),
+                      ...(s2Repos ? { teamRepos: s2Repos } : {}),
+                      ...(s2Chats ? { telegramChats: s2Chats } : {}),
+                      ...(s2Databases ? { notionDatabases: s2Databases } : {}),
+                    }
+                  : undefined;
+              persistedDeferredTarget = {
+                ...deferredReportTarget,
+                stage2Steps: boundStage2.steps,
+                ...(boundStage2.connections ? { stage2Connections: boundStage2.connections } : {}),
+                stage2ResourceLabels: resourceLabels(boundStage2, memory, userTexts, s2LabelOptions),
+              };
+            }
+          }
         }
       } catch (err: any) {
         if (signal?.aborted) throw err;
@@ -2713,6 +2863,14 @@ export class ChatService {
           plan: target.slackReadPlan || target.slackWritePlan ? withoutConnections(response) : response,
           resourceLabels: labels,
           provenance: persistedTurnProvenance,
+          ...(persistedDeferredTarget
+            ? {
+                deferredReportTarget: {
+                  ...persistedDeferredTarget,
+                  ...(planHash ? { sourcePlanHash: planHash } : {}),
+                },
+              }
+            : {}),
           ...(sourceRefs ? { sourceRefs } : {}),
           ...correlation,
         });

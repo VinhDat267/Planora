@@ -57,8 +57,17 @@ const NON_SLACK_CHANNEL_NOTICE =
  */
 function routingText(message: string, services: ServiceDefinition[]): string {
   return message.split('\n').map(line => {
-    // Strip namespaced external tool identifiers (ext.<slug>...) so native fallback keywords like 'crm' never misfire.
-    let current = line.replace(/(?<![\p{L}\p{N}_])ext\.[a-z0-9_-]+(?:\.[a-z0-9_-]+)*/giu, ' ');
+    // Strip namespaced external tool identifiers (ext.<slug>...) and directly qualified generic noun phrases
+    // so native fallback/shared keywords do not misfire when the user explicitly targets an external connector.
+    let current = line
+      .replace(
+        /(?<![\p{L}\p{N}_])(?:issues?|tickets?|tasks?|cards?|prs?|pull\s+requests?)\s+(?:(?:trên|trong|của|thuộc|từ|ở|on|in|of|from|at)\s+)?ext\.[a-z0-9_-]+(?:\.[a-z0-9_-]+)*/giu,
+        ' ',
+      )
+      .replace(
+        /(?<![\p{L}\p{N}_])ext\.[a-z0-9_-]+(?:\.[a-z0-9_-]+)*(?:\s+(?:issues?|tickets?|tasks?|cards?|prs?|pull\s+requests?))?/giu,
+        ' ',
+      );
     const quotedContent = /(?<![\p{L}\p{N}_])(?:với\s+)?nội\s+dung(?:\s+là)?\s*:\s*(?:"[^"]+"|“[^”]+”)/iu.exec(current);
     if (quotedContent) {
       const prefix = current.slice(0, quotedContent.index);

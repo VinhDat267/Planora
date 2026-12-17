@@ -2,8 +2,14 @@
  * Report Artifact Storage & Binding Verification (FLOW-01, F1 Grounding)
  */
 
-import { createHash, randomUUID } from 'node:crypto';
-import type { ReportEvidence, ReportKind } from '@wap/tool-schemas';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import {
+  computeExternalReportAuthorityHash,
+  isValidExternalReportAuthorityBinding,
+  type ExternalReportAuthorityBinding,
+  type ReportEvidence,
+  type ReportKind,
+} from '@wap/tool-schemas';
 
 export interface ReportArtifact {
   id: string;
@@ -16,6 +22,13 @@ export interface ReportArtifact {
   renderedText: string;
   contentHash: string;
   createdAt: string;
+  externalAuthority?: ExternalReportAuthorityBinding;
+  externalAuthorityHash?: string;
+}
+
+function hashesEqualConstantTime(a: string, b: string): boolean {
+  if (a.length !== b.length || a.length === 0) return false;
+  return timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
 }
 
 export class ReportArtifactStore {
@@ -53,11 +66,21 @@ export class ReportArtifactStore {
     items: unknown[];
     renderedText: string;
     actor: { userId: string; workspaceId?: string | null };
+    externalAuthority?: ExternalReportAuthorityBinding;
   }): ReportArtifact {
     this.pruneExpired();
     const nowMs = this.now();
     const id = `art_${nowMs}_${randomUUID().slice(0, 8)}`;
     const contentHash = createHash('sha256').update(params.renderedText).digest('hex');
+    let externalAuthority: ExternalReportAuthorityBinding | undefined;
+    let externalAuthorityHash: string | undefined;
+    if (params.externalAuthority !== undefined) {
+      if (!isValidExternalReportAuthorityBinding(params.externalAuthority)) {
+        throw new Error('Invalid externalAuthority binding passed to ReportArtifactStore');
+      }
+      externalAuthority = structuredClone(params.externalAuthority);
+      externalAuthorityHash = computeExternalReportAuthorityHash(externalAuthority);
+    }
     const artifact: ReportArtifact = {
       id,
       kind: params.kind,
@@ -69,6 +92,7 @@ export class ReportArtifactStore {
       renderedText: params.renderedText,
       contentHash,
       createdAt: new Date(nowMs).toISOString(),
+      ...(externalAuthority ? { externalAuthority, externalAuthorityHash } : {}),
     };
     while (this.artifacts.size >= this.maxArtifacts) {
       const oldestKey = this.artifacts.keys().next().value;
@@ -111,6 +135,39 @@ export class ReportArtifactStore {
 
     if (artifact.kind !== evidence.kind) {
       return { valid: false, error: `Kind mismatch: expected '${evidence.kind}', found '${artifact.kind}'` };
+    }
+
+    const requiresExternalAuthority =
+      artifact.kind === 'external_report' ||
+      evidence.kind === 'external_report' ||
+      Boolean(artifact.externalAuthority) ||
+      Boolean(artifact.externalAuthorityHash) ||
+      Boolean(evidence.externalAuthority) ||
+      Boolean(evidence.externalAuthorityHash);
+    if (requiresExternalAuthority) {
+      if (
+        !artifact.externalAuthority ||
+        !isValidExternalReportAuthorityBinding(artifact.externalAuthority) ||
+        typeof artifact.externalAuthorityHash !== 'string'
+      ) {
+        return { valid: false, error: 'Missing server externalAuthority on observation artifact' };
+      }
+      if (
+        !evidence.externalAuthority ||
+        !isValidExternalReportAuthorityBinding(evidence.externalAuthority) ||
+        typeof evidence.externalAuthorityHash !== 'string'
+      ) {
+        return { valid: false, error: 'Missing externalAuthority binding on reportEvidence' };
+      }
+      const artifactHash = computeExternalReportAuthorityHash(artifact.externalAuthority);
+      const evidenceHash = computeExternalReportAuthorityHash(evidence.externalAuthority);
+      if (
+        !hashesEqualConstantTime(artifactHash, artifact.externalAuthorityHash) ||
+        !hashesEqualConstantTime(evidenceHash, evidence.externalAuthorityHash) ||
+        !hashesEqualConstantTime(evidence.externalAuthorityHash, artifact.externalAuthorityHash)
+      ) {
+        return { valid: false, error: 'External report authority hash mismatch' };
+      }
     }
 
     return { valid: true };

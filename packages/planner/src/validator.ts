@@ -1,8 +1,10 @@
-import { createHash } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import {
+  computeExternalReportAuthorityHash,
   isPlainObject,
   isSlackReadTool,
   isUnsafeObjectKey,
+  isValidExternalReportAuthorityBinding,
   MYCALENDAR_RECAP_READ_TOOLS,
   MYCALENDAR_RECAP_SEND_TOOLS,
   requiresReportEvidence,
@@ -372,7 +374,7 @@ function findAmbiguousSites(steps: PlanStep[], grounding: GroundingContext): Ung
   return ambiguous;
 }
 
-function findUngrounded(steps: PlanStep[], catalog: Map<string, ToolDefinition>, grounding: GroundingContext): UngroundedArgument[] {
+export function findUngrounded(steps: PlanStep[], catalog: Map<string, ToolDefinition>, grounding: GroundingContext): UngroundedArgument[] {
   const typed = userTokens(grounding.userTexts);
   const typedEmails = userEmailAddresses(grounding.userTexts);
   const accountEmail = normalizedRecipient(grounding.memory.gmail_account?.email);
@@ -829,6 +831,20 @@ export function validatePlan(rawOutput: string, catalog: ToolDefinition[], optio
         if (targetStep) {
           const targetToolDef = catalogMap.get(targetStep.tool);
           const outSchema = targetToolDef?.outputSchema;
+          const isExternalTarget = isExternalToolName(targetStep.tool, targetToolDef?.service);
+          const allowsSchemaType = (schema: Record<string, any>, expected: string): boolean =>
+            schema.type === expected || (Array.isArray(schema.type) && schema.type.includes(expected));
+          const isScalarSchema = (schema: Record<string, any>): boolean => {
+            const types = Array.isArray(schema.type)
+              ? schema.type
+              : typeof schema.type === 'string'
+                ? [schema.type]
+                : [];
+            if (types.length > 0) {
+              return types.every((t) => t !== 'object' && t !== 'array');
+            }
+            return schema.const !== undefined;
+          };
           let cursorSchema: Record<string, any> | undefined = outSchema;
           for (let idx = 2; idx < parts.length && cursorSchema; idx++) {
             const segment = parts[idx]!;
@@ -840,21 +856,25 @@ export function validatePlan(rawOutput: string, catalog: ToolDefinition[], optio
               };
             }
             if (/^\d+$/.test(segment)) {
-              if (cursorSchema.type === 'array' && isObject(cursorSchema.items)) {
+              if (allowsSchemaType(cursorSchema, 'array') && isObject(cursorSchema.items)) {
                 cursorSchema = cursorSchema.items;
                 continue;
               }
-              if (cursorSchema.type && cursorSchema.type !== 'array') {
+              if (
+                allowsSchemaType(cursorSchema, 'array') ||
+                Boolean(cursorSchema.type && !allowsSchemaType(cursorSchema, 'array')) ||
+                isExternalTarget
+              ) {
                 return {
                   valid: false,
                   layer: 'semantic',
-                  error: `Referenced output index '${segment}' cannot index non-array schema of tool '${targetStep.tool}'`,
+                  error: `Referenced output index '${segment}' cannot index schema of tool '${targetStep.tool}'`,
                 };
               }
               cursorSchema = undefined;
               break;
             }
-            if ((cursorSchema.type === 'object' || (!cursorSchema.type && !cursorSchema.items)) && isPlainObject(cursorSchema.properties)) {
+            if ((allowsSchemaType(cursorSchema, 'object') || (!cursorSchema.type && !cursorSchema.items)) && isPlainObject(cursorSchema.properties)) {
               if (!Object.hasOwn(cursorSchema.properties, segment)) {
                 return {
                   valid: false,
@@ -866,11 +886,29 @@ export function validatePlan(rawOutput: string, catalog: ToolDefinition[], optio
               cursorSchema = isObject(nextSchema) ? nextSchema : undefined;
               continue;
             }
-            if (cursorSchema.type === 'array') {
+            if (allowsSchemaType(cursorSchema, 'array') && !allowsSchemaType(cursorSchema, 'object')) {
               return {
                 valid: false,
                 layer: 'semantic',
                 error: `Referenced output property '${segment}' cannot be read directly from array schema of tool '${targetStep.tool}'; index with [0] first`,
+              };
+            }
+            if (isScalarSchema(cursorSchema)) {
+              return {
+                valid: false,
+                layer: 'semantic',
+                error: `Referenced output property '${segment}' cannot traverse scalar schema (${String(cursorSchema.type ?? 'const')}) of tool '${targetStep.tool}'`,
+              };
+            }
+            if (isExternalTarget) {
+              if (isObject(cursorSchema.additionalProperties)) {
+                cursorSchema = cursorSchema.additionalProperties;
+                continue;
+              }
+              return {
+                valid: false,
+                layer: 'semantic',
+                error: `Referenced output property '${segment}' cannot traverse unstructured object schema of external tool '${targetStep.tool}' without a declared output schema`,
               };
             }
             cursorSchema = undefined;
@@ -1015,6 +1053,8 @@ export function validatePlan(rawOutput: string, catalog: ToolDefinition[], optio
   const targets = reportOutputTargets(steps, {
     userTexts,
     workItemChoice: parsed.reportEvidence?.workItemDisposition,
+    toolCatalog: catalogMap,
+    stepPolicies: parsed.connections?.stepPolicies,
   });
 
   if (isReportIntent && targets.length > 0) {
@@ -1060,6 +1100,35 @@ export function validatePlan(rawOutput: string, catalog: ToolDefinition[], optio
         return { valid: false, layer: 'grounding', error: `Unverified report content in step '${target.stepId}' argument '${target.argument}'` };
       }
     }
+    const requiresExternalAuth =
+      evidence.kind === 'external_report' ||
+      Boolean(evidence.externalAuthority) ||
+      Boolean(evidence.externalAuthorityHash);
+    if (requiresExternalAuth && (evidence.externalAuthority !== undefined || evidence.externalAuthorityHash !== undefined)) {
+      if (
+        !evidence.externalAuthority ||
+        !isValidExternalReportAuthorityBinding(evidence.externalAuthority) ||
+        typeof evidence.externalAuthorityHash !== 'string' ||
+        evidence.externalAuthorityHash.length === 0
+      ) {
+        return {
+          valid: false,
+          layer: 'grounding',
+          error: 'Invalid or incomplete externalAuthority metadata in reportEvidence',
+        };
+      }
+      const computedAuthHash = computeExternalReportAuthorityHash(evidence.externalAuthority);
+      if (
+        computedAuthHash.length !== evidence.externalAuthorityHash.length ||
+        !timingSafeEqual(Buffer.from(computedAuthHash, 'utf8'), Buffer.from(evidence.externalAuthorityHash, 'utf8'))
+      ) {
+        return {
+          valid: false,
+          layer: 'grounding',
+          error: 'External report authority hash mismatch in reportEvidence',
+        };
+      }
+    }
     if (options.reportEvidenceStore) {
       const art = options.reportEvidenceStore.getArtifact(evidence.artifactId);
       if (!art) {
@@ -1068,6 +1137,29 @@ export function validatePlan(rawOutput: string, catalog: ToolDefinition[], optio
           layer: 'grounding',
           error: `Observation artifact '${evidence.artifactId}' not found in reportEvidenceStore`,
         };
+      }
+      if (art.kind !== evidence.kind) {
+        return {
+          valid: false,
+          layer: 'grounding',
+          error: `Observation artifact kind mismatch: expected '${evidence.kind}', found '${art.kind}'`,
+        };
+      }
+      if (requiresExternalAuth && (art.externalAuthorityHash || evidence.externalAuthorityHash)) {
+        const artAuthHash = art.externalAuthorityHash ?? '';
+        const evAuthHash = evidence.externalAuthorityHash ?? '';
+        if (
+          !artAuthHash ||
+          !evAuthHash ||
+          artAuthHash.length !== evAuthHash.length ||
+          !timingSafeEqual(Buffer.from(artAuthHash, 'utf8'), Buffer.from(evAuthHash, 'utf8'))
+        ) {
+          return {
+            valid: false,
+            layer: 'grounding',
+            error: 'External report authority hash mismatch against observation artifact',
+          };
+        }
       }
     }
   }
