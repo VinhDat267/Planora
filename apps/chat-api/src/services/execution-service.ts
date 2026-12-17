@@ -564,7 +564,7 @@ export class ExecutionService {
       planText: options.planText,
       enforceReportGrounding: this.enforceReportGrounding,
       requestTexts: options.requestTexts,
-      toolCatalog: this.toolCatalog,
+      toolCatalog: mergeToolCatalogWithRuntime(this.toolCatalog),
       observedArtifact: art
         ? {
             id: art.id,
@@ -1615,7 +1615,7 @@ export class ExecutionService {
       planText: stage2Text,
       enforceReportGrounding: true,
       requestTexts: deferred.userTexts,
-      toolCatalog: this.toolCatalog,
+      toolCatalog: stage2CatalogMap,
       observedArtifact: {
         id: artifact.id,
         kind: artifact.kind,

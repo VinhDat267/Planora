@@ -836,7 +836,12 @@ async function bootstrap() {
   });
   const externalHttpClient = new SafeHttpClient({ policy: externalAddressPolicy });
   const mcpSessionManager = new McpSessionManager();
-  const externalConnectorRepo = pool ? new ExternalConnectorRepo(pool) : undefined;
+  const externalConnectorRepo = pool
+    ? new ExternalConnectorRepo(pool, {
+        encryptionKey: env.ENCRYPTION_KEY,
+        addressPolicy: externalAddressPolicy,
+      })
+    : undefined;
   const externalCredentialVault = pool
     ? new ExternalCredentialVault(pool, env.ENCRYPTION_KEY)
     : undefined;

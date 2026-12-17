@@ -983,6 +983,7 @@ export class AIPlanner {
                       },
                     }
                   : {}),
+                reportUserTexts: groundingUserTexts,
                 reportEvidenceStore: tempStore,
                 approvalRequiredStepIds: stage2ApprovalRequiredStepIds,
                 ...(terminalOnlyTools ? { terminalOnlyTools } : {}),

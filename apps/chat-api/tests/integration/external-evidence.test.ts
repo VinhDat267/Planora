@@ -551,7 +551,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         convRepo,
         msgRepo,
         planRepo,
-        planner: twoStageChatPlannerWrapper(twoStagePlanner),
+        planner: twoStagePlanner as any,
         reportEvidenceStore: reportStore,
         eventEmitter: { emit: (event, payload) => events.push({ event, payload }) },
       });
@@ -606,7 +606,3 @@ describe.skipIf(!process.env.DATABASE_URL)(
     }, 30_000);
   },
 );
-
-function twoStageChatPlannerWrapper(planner: AIPlanner): any {
-  return planner;
-}

@@ -444,6 +444,10 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
             body.expectedEndpointUrl !== undefined
               ? (body.expectedEndpointUrl as string | null)
               : snapshot.endpointUrl,
+          expectedPolicyVersion:
+            typeof body.expectedPolicyVersion === 'number'
+              ? body.expectedPolicyVersion
+              : snapshot.policyVersion,
         },
       );
 

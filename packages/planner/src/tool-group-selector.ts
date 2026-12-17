@@ -201,7 +201,7 @@ export async function selectToolGroups(
     const cleanGroup = sanitizeExternalPromptText(group, 64);
     catalogLines.push(`Group: ${cleanGroup}`);
     for (const tool of groupTools) {
-      const cleanName = sanitizeExternalPromptText(tool.name, 100);
+      const cleanName = sanitizeExternalPromptText(tool.name, 128);
       const cleanLabel = sanitizeExternalPromptText(tool.description, 100);
       catalogLines.push(`  - ${cleanName}: ${cleanLabel}`);
     }

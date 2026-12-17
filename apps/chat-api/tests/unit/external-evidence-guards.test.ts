@@ -689,7 +689,9 @@ describe('Task 3F Unit Guards: JiraGuardedProvider.generateText & P1-06 Credenti
       content: 'Liệt kê issues trên ext.linear rồi gửi báo cáo vào Slack #dev',
     });
     await vi.waitFor(() => {
-      const bad = appState.events.find((e) => e.event === 'refusal' || e.event === 'error');
+      const bad = appState.events.find(
+        (e) => e.event === 'refusal' || e.event === 'error' || e.event === 'clarification',
+      );
       if (bad) throw new Error(`Unexpected ${bad.event}: ${JSON.stringify(bad.payload)}`);
       expect(appState.events.some((e) => e.event === 'plan_preview')).toBe(true);
     }, { timeout: 4000, interval: 10 });
@@ -1313,7 +1315,9 @@ describe('Task 3F Unit Guards: JiraGuardedProvider.generateText & P1-06 Credenti
     });
 
     await vi.waitFor(() => {
-      const bad = appState.events.find((e) => e.event === 'refusal' || e.event === 'error');
+      const bad = appState.events.find(
+        (e) => e.event === 'refusal' || e.event === 'error' || e.event === 'clarification',
+      );
       if (bad) throw new Error(`Unexpected ${bad.event}: ${JSON.stringify(bad.payload)}`);
       expect(appState.events.some((e) => e.event === 'plan_preview')).toBe(true);
     }, { timeout: 4000, interval: 10 });
@@ -2037,4 +2041,293 @@ describe('Task 3F Unit Guards: JiraGuardedProvider.generateText & P1-06 Credenti
     expect(appState.plans.get(swapConnS1.planId)?.status).toBe('completed');
     expect(appState.plans.size).toBe(plansBeforeSwapConn);
   }, 25_000);
+
+  it('Important #1: ChatService.prepareResponse with toolCatalog: undefined runs bindPlanWithScopedRegistry before validateReportEvidenceBinding so approved ext.* read steps with text/content args are not misclassified', async () => {
+    const ownerId = randomUUID();
+    const actor: ConnectorActor = { userId: ownerId, workspaceMode: 'personal', workspaceId: null };
+    const { repo, vault } = createInMemoryExternalStore();
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+    const sessionManager = new McpSessionManager();
+    cleanups.push(() => sessionManager.closeAll());
+
+    const notesServer = await startFakeMcpServer({
+      expectedAuth: { type: 'bearer', token: 'notes-token-1' },
+      tools: [
+        {
+          name: 'read_note',
+          title: 'Read Note',
+          description: 'Read external notes matching text and content filters',
+          kind: 'read',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              text: { type: 'string' },
+              content: { type: 'string' },
+            },
+            required: ['text'],
+          },
+          outputSchema: {
+            type: 'object',
+            properties: {
+              contentText: { type: 'string' },
+              structuredContent: {
+                type: 'object',
+                properties: {
+                  items: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: { id: { type: 'string' }, title: { type: 'string' } },
+                    },
+                  },
+                },
+                required: ['items'],
+              },
+              isError: { const: false },
+            },
+            required: ['contentText', 'structuredContent', 'isError'],
+          },
+        },
+      ],
+      toolHandlers: {
+        read_note: async () => ({
+          content: [{ type: 'text', text: 'Note N-101: Q4 launch checklist' }],
+          structuredContent: {
+            items: [{ id: 'N-101', title: 'Q4 launch checklist' }],
+          },
+        }),
+      },
+    });
+    cleanups.push(() => notesServer.close());
+
+    const slackDispatches: Array<{ channel: string; text: string }> = [];
+    const slackAdapterFactory: any = {
+      getAdapterForService: async (svc: string) => ({
+        execute: async (tool: string, args: any) => {
+          if (svc === 'slack' && tool === 'slack.send_message') {
+            slackDispatches.push({ channel: args.channel, text: args.text });
+            return { ok: true, ts: '1700000000.2' };
+          }
+          return { ok: true };
+        },
+      }),
+    };
+    const slackRecord = {
+      id: 'cred-slack-notes',
+      service: 'slack',
+      config: encryptCredentials({ botToken: 'xoxb-notes', allowedScope: { channels: ['C_DEV'] } }, ENCRYPTION_KEY),
+      status: 'active',
+    };
+    const slackCredRepo: any = {
+      getCredentials: async (service: string) => (service === 'slack' ? slackRecord : null),
+      getPersonalCredentials: async (service: string) => (service === 'slack' ? slackRecord : null),
+      getPersonalConnectionStatus: async () => null,
+    };
+
+    const host = new ExternalConnectorHost({
+      connectorRepo: repo,
+      vault,
+      isEnabled: () => true,
+      httpClient,
+      sessionManager,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+    });
+    const registry = createPluginRegistry({
+      externalConnectorHost: host,
+      legacyBridgeDeps: {
+        credentialRepo: slackCredRepo,
+        encryptionKey: ENCRYPTION_KEY,
+        adapterFactory: slackAdapterFactory,
+      },
+    });
+
+    const conn = await repo.createConnector(actor, {
+      slug: 'notes',
+      displayName: 'Notes MCP',
+      driverType: 'mcp_http',
+      endpointUrl: notesServer.url('/mcp').href,
+      authType: 'bearer',
+      keywords: ['notes'],
+    });
+    await vault.upsertSecret(actor, {
+      connectorId: conn.id,
+      credentialKind: 'shared_secret',
+      secretPayload: { accessToken: 'notes-token-1' },
+    });
+    const synced = await repo.syncDiscoveredTools(actor, conn.id, [
+      {
+        toolKey: 'read_note',
+        title: 'Read Note',
+        description: 'Read external notes matching text and content filters',
+        inputSchema: {
+          type: 'object',
+          properties: { text: { type: 'string' }, content: { type: 'string' } },
+          required: ['text'],
+        },
+        outputSchema: {
+          type: 'object',
+          properties: {
+            contentText: { type: 'string' },
+            structuredContent: {
+              type: 'object',
+              properties: {
+                items: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: { id: { type: 'string' }, title: { type: 'string' } },
+                  },
+                },
+              },
+              required: ['items'],
+            },
+            isError: { const: false },
+          },
+          required: ['contentText', 'structuredContent', 'isError'],
+        },
+        transportSpec: { mcpToolName: 'read_note', protocolVersion: '2025-06-18', hasStructuredOutputSchema: true },
+      },
+    ]);
+    await repo.approveToolPolicy(actor, conn.id, 'read_note', {
+      expectedDefinitionHash: synced.tools[0]!.definitionHash,
+      expectedPolicyVersion: synced.policyVersion,
+      sideEffect: 'read',
+      riskLevel: 'low',
+    });
+
+    const catalog = await resolveToolCatalogFor(slackCredRepo, ENCRYPTION_KEY, {
+      userId: ownerId,
+      workspaceMode: 'personal',
+      rawWorkspaceMode: 'personal',
+      gmailEnabled: false,
+      pluginRegistry: registry,
+    });
+    const slackSend = SLACK_TOOLS.find((t) => t.name === 'slack.send_message')!;
+    const reportStore = new ReportArtifactStore();
+    const readPolicy = createDefaultExternalReadPolicy({ pluginRegistry: registry });
+    const appState = createInMemoryAppState(ownerId);
+
+    const gatherSearch = createPluginAwareGatherSearch({
+      pluginRegistry: registry,
+      hasWorkspaceRepo: true,
+      runtimeMode: 'live',
+      legacyGather: async () => [],
+      externalReadAllowed: readPolicy.externalReadAllowed,
+    });
+
+    const resolveLiveNotesAuthority = async (toolName: string) => {
+      const resolved = await registry.resolveForPlugins(
+        {
+          userId: ownerId,
+          workspaceMode: 'personal',
+          rawWorkspaceMode: 'personal',
+          workspaceId: null,
+          phase: 'planning',
+          actorId: ownerId,
+        },
+        { kinds: new Set(['external'] as const), faultIsolate: false },
+      );
+      return extractLiveExternalReportAuthority(resolved.runtime, toolName);
+    };
+
+    const planner = new AIPlanner({
+      provider: {
+        name: 'scripted-ext-read-with-text-content-args',
+        generatePlan: async () =>
+          JSON.stringify({
+            kind: 'plan',
+            thinking: 'Read external notes then send report to Slack',
+            summary: 'Đọc ghi chú trên ext.notes rồi gửi báo cáo vào Slack',
+            warnings: [],
+            steps: [
+              {
+                id: 'step_read_note',
+                tool: 'ext.notes.read_note',
+                description: 'Read notes',
+                args: { text: 'Q4 launch', content: 'checklist' },
+                dependsOn: [],
+              },
+              {
+                id: 'step_slack',
+                tool: 'slack.send_message',
+                description: 'Send report to Slack',
+                args: { channel: 'C_DEV', text: 'Placeholder' },
+                dependsOn: ['step_read_note'],
+              },
+            ],
+          }),
+      },
+      toolCatalog: [slackSend, ...catalog.tools],
+      externalConnectors: catalog.externalConnectors,
+      gatherSearch,
+      searchMode: 'llm',
+      prefetchDirectory: false,
+      reportEvidenceStore: reportStore,
+      nativePluginIds: new Set(['slack']),
+      isExternalReadAllowed: readPolicy.isExternalReadAllowed,
+      requireGroundedResources: false,
+      resolveExternalReportAuthority: resolveLiveNotesAuthority,
+    });
+
+    // Explicitly construct ChatService with toolCatalog: undefined (matching server.ts)
+    const chatService = new ChatService({
+      pluginRegistry: registry,
+      nativePluginIds: new Set(['slack']),
+      isExternalReadAllowed: readPolicy.isExternalReadAllowed,
+      workspaceRepo: appState.workspaceRepo,
+      convRepo: appState.convRepo,
+      msgRepo: appState.msgRepo,
+      planRepo: appState.planRepo,
+      planner: planner as any,
+      reportEvidenceStore: reportStore,
+      eventEmitter: { emit: (event, payload) => appState.events.push({ event, payload }) },
+    });
+
+    await chatService.handleUserMessage({
+      conversationId: appState.convId,
+      userId: ownerId,
+      content: 'Đọc ghi chú Q4 launch trên ext.notes rồi gửi báo cáo vào Slack #dev',
+    });
+
+    await vi.waitFor(() => {
+      const bad = appState.events.find(
+        (e) => e.event === 'refusal' || e.event === 'error' || e.event === 'clarification',
+      );
+      if (bad) throw new Error(`Unexpected ${bad.event}: ${JSON.stringify(bad.payload)}`);
+      expect(appState.events.some((e) => e.event === 'plan_preview')).toBe(true);
+    }, { timeout: 4000, interval: 10 });
+
+    const preview = appState.events.find((e) => e.event === 'plan_preview')!.payload;
+    expect(preview.plan.steps.map((s: any) => s.tool)).toEqual(['ext.notes.read_note', 'slack.send_message']);
+    expect(preview.plan.connections?.stepPolicies?.step_read_note?.sideEffect).toBe('read');
+    expect(preview.plan.reportEvidence?.stepId).toBe('step_slack');
+    expect(preview.plan.reportEvidence?.argument).toBe('text');
+
+    const persisted = await appState.planRepo.getPlan(preview.planId);
+    expect(persisted?.plan_hash).toBe(preview.planHash);
+    expect(createHash('sha256').update(JSON.stringify(persisted.plan_json)).digest('hex')).toBe(preview.planHash);
+
+    const execService = new ExecutionService({
+      runtimeMode: 'live',
+      pluginRegistry: registry,
+      nativePluginIds: new Set(['slack']),
+      isExternalReadAllowed: readPolicy.isExternalReadAllowed,
+      planRepo: appState.planRepo,
+      stepRepo: appState.stepRepo,
+      convRepo: appState.convRepo,
+      workspaceRepo: appState.workspaceRepo,
+      msgRepo: appState.msgRepo,
+      reportEvidenceStore: reportStore,
+      enforceReportGrounding: true,
+      adapterFactory: slackAdapterFactory,
+    });
+    const approveRes = await execService.approveAndStart(preview.planId, ownerId, { planHash: preview.planHash });
+    expect(approveRes.success).toBe(true);
+    await vi.waitFor(() => {
+      expect(appState.plans.get(preview.planId)?.status).toBe('completed');
+    }, { timeout: 5000, interval: 10 });
+    expect(slackDispatches).toHaveLength(1);
+    expect(slackDispatches[0]!.text).toContain('N-101');
+  }, 15_000);
 });

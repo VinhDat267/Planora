@@ -167,7 +167,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
       }, {
         label: 'LLM gateway',
         timeoutMs: Math.min(this.timeoutMs, 5_000),
-        maxRetries: this.maxRetries,
+        maxRetries: 0,
         timeoutRetries: 0,
         retryDelayMs: this.retryDelayMs,
         signal,

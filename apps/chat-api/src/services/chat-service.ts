@@ -2549,59 +2549,6 @@ export class ChatService {
       }
     }
     if (response.kind === 'plan') {
-      const store = this.reportEvidenceStore ?? (this.planner as any)?.getReportEvidenceStore?.();
-      const art = response.reportEvidence ? store?.getArtifact?.(response.reportEvidence.artifactId) : undefined;
-      const needsLiveExternalAuth = Boolean(
-        response.reportEvidence &&
-          (response.reportEvidence.kind === 'external_report' ||
-            isExternalToolName(response.reportEvidence.sourceTool) ||
-            response.reportEvidence.externalAuthority ||
-            response.reportEvidence.externalAuthorityHash),
-      );
-      const liveExternalAuthority = needsLiveExternalAuth
-        ? await this.resolveLiveExternalAuthorityForTool(
-            response.reportEvidence!.sourceTool,
-            response.reportEvidence!.externalAuthority?.connectorId,
-            actor,
-            conv,
-            signal,
-          )
-        : undefined;
-      const evidenceCheck = await validateReportEvidenceBinding(response, {
-        userId: target.userId,
-        workspaceId: actor.workspaceId ?? 'default',
-        requestTexts: userTexts,
-        enforceReportGrounding: true,
-        toolCatalog: this.toolCatalog,
-        ...(deferredReportTarget
-          ? { readStepIds: new Set([deferredReportTarget.sourceStepId]) }
-          : {}),
-        observedArtifact: art
-          ? {
-              id: art.id,
-              kind: art.kind,
-              ownerUserId: art.actorUserId,
-              workspaceId: art.workspaceId ?? 'default',
-              contentHash: art.contentHash,
-              externalAuthority: art.externalAuthority,
-              externalAuthorityHash: art.externalAuthorityHash,
-            }
-          : undefined,
-        ...(needsLiveExternalAuth
-          ? {
-              liveExternalAuthority,
-              requireLiveExternalAuthority: true,
-            }
-          : {}),
-      });
-      if (!evidenceCheck.valid) {
-        response = {
-          kind: 'refusal',
-          reason: `Báo cáo chưa được xác minh từ nguồn dữ liệu đọc thực tế: ${evidenceCheck.error}`,
-        };
-      }
-    }
-    if (response.kind === 'plan') {
       response = stripForgedPluginBindings(response);
       const preBindTurnSources = this.resolveTurnSourcesForPlan(target, response, maskedMetadata);
       const nativeIds = resolveNativePluginIds(this.nativePluginIds, this.pluginRegistry);
@@ -2697,78 +2644,6 @@ export class ChatService {
               };
             }
           }
-          if (response.kind === 'plan' && deferredReportTarget) {
-            const stage2Template: PlanResponse = {
-              kind: 'plan',
-              thinking: deferredReportTarget.stage2Thinking,
-              summary: deferredReportTarget.stage2Summary,
-              steps: structuredClone(deferredReportTarget.stage2Steps),
-              warnings: [],
-            };
-            let s2Boards: Array<{ boardId: string; boardName: string }> | undefined;
-            let s2Repos: Array<{ repoId: string; fullName: string; name: string }> | undefined;
-            let s2Chats: Array<{ chatId: string; title: string }> | undefined;
-            let s2Databases: Array<{ id: string; title: string }> | undefined;
-            let boundStage2: PlannerResponse = await this.bindConnections(
-              stage2Template,
-              target.userId,
-              signal,
-              memory,
-              (boards) => { s2Boards = boards; },
-              scopeId,
-              (repos) => { s2Repos = repos; },
-              (chats) => { s2Chats = chats; },
-              (databases) => { s2Databases = databases; },
-              { id: conversationId, row: conv },
-            );
-            if (boundStage2.kind === 'plan') {
-              boundStage2 = await bindPlanWithScopedRegistry(
-                boundStage2,
-                this.pluginRegistry,
-                () => ({
-                  userId: target.userId,
-                  workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
-                  ...(actor.rawWorkspaceMode !== undefined ? { rawWorkspaceMode: actor.rawWorkspaceMode } : {}),
-                  workspaceId: actor.workspaceId ?? null,
-                  phase: 'planning',
-                  actorId: target.userId,
-                  conversationId,
-                  signal,
-                  isFeatureEnabled: (flag: string) =>
-                    flag === 'jiraContext' || flag === 'jiraPlanningAllowed'
-                      ? Boolean(conv?.jira_context)
-                      : false,
-                }),
-                {
-                  computeApprovalRequiredStepIds: (_tools, runtimeToolMap, runtime) =>
-                    computeApprovalsForCatalog(
-                      boundStage2.kind === 'plan' ? boundStage2.steps : [],
-                      runtimeToolMap,
-                      runtime,
-                    ),
-                },
-              );
-            }
-            if (boundStage2.kind !== 'plan') {
-              response = boundStage2;
-            } else {
-              const s2LabelOptions =
-                s2Boards || s2Repos || s2Chats || s2Databases
-                  ? {
-                      ...(s2Boards ? { teamBoards: s2Boards } : {}),
-                      ...(s2Repos ? { teamRepos: s2Repos } : {}),
-                      ...(s2Chats ? { telegramChats: s2Chats } : {}),
-                      ...(s2Databases ? { notionDatabases: s2Databases } : {}),
-                    }
-                  : undefined;
-              persistedDeferredTarget = {
-                ...deferredReportTarget,
-                stage2Steps: boundStage2.steps,
-                ...(boundStage2.connections ? { stage2Connections: boundStage2.connections } : {}),
-                stage2ResourceLabels: resourceLabels(boundStage2, memory, userTexts, s2LabelOptions),
-              };
-            }
-          }
         }
       } catch (err: any) {
         if (signal?.aborted) throw err;
@@ -2776,6 +2651,141 @@ export class ChatService {
           kind: 'refusal',
           reason: `Không thể ràng buộc kết nối plugin cho kế hoạch: ${err?.message || 'Lỗi xác thực kết nối'}`,
         };
+      }
+
+      if (response.kind === 'plan') {
+        const store = this.reportEvidenceStore ?? (this.planner as any)?.getReportEvidenceStore?.();
+        const art = response.reportEvidence ? store?.getArtifact?.(response.reportEvidence.artifactId) : undefined;
+        const needsLiveExternalAuth = Boolean(
+          response.reportEvidence &&
+            (response.reportEvidence.kind === 'external_report' ||
+              isExternalToolName(response.reportEvidence.sourceTool) ||
+              response.reportEvidence.externalAuthority ||
+              response.reportEvidence.externalAuthorityHash),
+        );
+        const liveExternalAuthority = needsLiveExternalAuth
+          ? await this.resolveLiveExternalAuthorityForTool(
+              response.reportEvidence!.sourceTool,
+              response.reportEvidence!.externalAuthority?.connectorId,
+              actor,
+              conv,
+              signal,
+            )
+          : undefined;
+        const evidenceCheck = await validateReportEvidenceBinding(response, {
+          userId: target.userId,
+          workspaceId: actor.workspaceId ?? 'default',
+          requestTexts: userTexts,
+          enforceReportGrounding: true,
+          toolCatalog: boundCatalog,
+          ...(deferredReportTarget
+            ? { readStepIds: new Set([deferredReportTarget.sourceStepId]) }
+            : {}),
+          observedArtifact: art
+            ? {
+                id: art.id,
+                kind: art.kind,
+                ownerUserId: art.actorUserId,
+                workspaceId: art.workspaceId ?? 'default',
+                contentHash: art.contentHash,
+                externalAuthority: art.externalAuthority,
+                externalAuthorityHash: art.externalAuthorityHash,
+              }
+            : undefined,
+          ...(needsLiveExternalAuth
+            ? {
+                liveExternalAuthority,
+                requireLiveExternalAuthority: true,
+              }
+            : {}),
+        });
+        if (!evidenceCheck.valid) {
+          response = {
+            kind: 'refusal',
+            reason: `Báo cáo chưa được xác minh từ nguồn dữ liệu đọc thực tế: ${evidenceCheck.error}`,
+          };
+        }
+      }
+
+      if (response.kind === 'plan' && deferredReportTarget) {
+        try {
+          const stage2Template: PlanResponse = {
+            kind: 'plan',
+            thinking: deferredReportTarget.stage2Thinking,
+            summary: deferredReportTarget.stage2Summary,
+            steps: structuredClone(deferredReportTarget.stage2Steps),
+            warnings: [],
+          };
+          let s2Boards: Array<{ boardId: string; boardName: string }> | undefined;
+          let s2Repos: Array<{ repoId: string; fullName: string; name: string }> | undefined;
+          let s2Chats: Array<{ chatId: string; title: string }> | undefined;
+          let s2Databases: Array<{ id: string; title: string }> | undefined;
+          let boundStage2: PlannerResponse = await this.bindConnections(
+            stage2Template,
+            target.userId,
+            signal,
+            memory,
+            (boards) => { s2Boards = boards; },
+            scopeId,
+            (repos) => { s2Repos = repos; },
+            (chats) => { s2Chats = chats; },
+            (databases) => { s2Databases = databases; },
+            { id: conversationId, row: conv },
+          );
+          if (boundStage2.kind === 'plan') {
+            boundStage2 = await bindPlanWithScopedRegistry(
+              boundStage2,
+              this.pluginRegistry,
+              () => ({
+                userId: target.userId,
+                workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
+                ...(actor.rawWorkspaceMode !== undefined ? { rawWorkspaceMode: actor.rawWorkspaceMode } : {}),
+                workspaceId: actor.workspaceId ?? null,
+                phase: 'planning',
+                actorId: target.userId,
+                conversationId,
+                signal,
+                isFeatureEnabled: (flag: string) =>
+                  flag === 'jiraContext' || flag === 'jiraPlanningAllowed'
+                    ? Boolean(conv?.jira_context)
+                    : false,
+              }),
+              {
+                computeApprovalRequiredStepIds: (_tools, runtimeToolMap, runtime) =>
+                  computeApprovalsForCatalog(
+                    boundStage2.kind === 'plan' ? boundStage2.steps : [],
+                    runtimeToolMap,
+                    runtime,
+                  ),
+              },
+            );
+          }
+          if (boundStage2.kind !== 'plan') {
+            response = boundStage2;
+          } else {
+            const s2LabelOptions =
+              s2Boards || s2Repos || s2Chats || s2Databases
+                ? {
+                    ...(s2Boards ? { teamBoards: s2Boards } : {}),
+                    ...(s2Repos ? { teamRepos: s2Repos } : {}),
+                    ...(s2Chats ? { telegramChats: s2Chats } : {}),
+                    ...(s2Databases ? { notionDatabases: s2Databases } : {}),
+                  }
+                : undefined;
+            persistedDeferredTarget = {
+              ...deferredReportTarget,
+              stage2Steps: boundStage2.steps,
+              ...(boundStage2.connections ? { stage2Connections: boundStage2.connections } : {}),
+              stage2ResourceLabels: resourceLabels(boundStage2, memory, userTexts, s2LabelOptions),
+            };
+          }
+        } catch (err: any) {
+          if (signal?.aborted) throw err;
+          response = {
+            kind: 'refusal',
+            reason: `Không thể ràng buộc kết nối plugin cho kế hoạch: ${err?.message || 'Lỗi xác thực kết nối'}`,
+          };
+        }
       }
     }
     let proposal: ScheduleProposalMetadata | null = null;
