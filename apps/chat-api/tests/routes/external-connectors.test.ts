@@ -512,7 +512,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         baseUrl: oaServer.baseUrl.href,
         authType: 'none',
       });
-      // Simulate mid-transaction failure after specUpdate (invalid toolKey triggers 400 rollback; spec_sha256 & raw_spec_json must stay NULL!)
+      // 1. Pre-write CAS conflict short-circuits cleanly (409 CONNECTOR_SYNC_STALE) leaving spec & tools untouched
       await expect(
         connectorRepo.syncDiscoveredTools(
           actor,
@@ -525,12 +525,66 @@ describe.skipIf(!process.env.DATABASE_URL)(
         ),
       ).rejects.toMatchObject({ status: 409, code: 'CONNECTOR_SYNC_STALE' });
 
-      const rawConn = await db.query<{ spec_sha256: string | null; raw_spec_json: unknown }>(
-        `SELECT spec_sha256, raw_spec_json FROM external_connectors WHERE id = $1`,
+      // 2. Genuine mid-transaction PostgreSQL rollback after INSERT INTO external_connector_tools writes inside the tx
+      let insertedToolQueries = 0;
+      const origConnect = db.connect.bind(db);
+      const failingPool = {
+        query: db.query.bind(db),
+        connect: async () => {
+          const client = await origConnect();
+          const origQuery = client.query.bind(client) as (...args: any[]) => Promise<any>;
+          return {
+            query: (...args: any[]) => {
+              const sql = typeof args[0] === 'string' ? args[0] : (args[0]?.text ?? '');
+              if (sql.includes('INSERT INTO external_connector_tools')) {
+                insertedToolQueries += 1;
+              }
+              if (sql.includes('UPDATE external_connectors')) {
+                return origQuery('SELECT 1 / 0');
+              }
+              return origQuery(...args);
+            },
+            release: (err?: Error | boolean) => client.release(err),
+          };
+        },
+      } as unknown as pg.Pool;
+      const failingRepo = new ExternalConnectorRepo(failingPool, {
+        encryptionKey: ENCRYPTION_KEY,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+      await expect(
+        failingRepo.syncDiscoveredTools(
+          actor,
+          oaConn.id,
+          [
+            { toolKey: 'valid_one', inputSchema: { type: 'object' }, outputSchema: { type: 'object' }, transportSpec: { method: 'GET', path: '/a' } },
+            { toolKey: 'valid_two', inputSchema: { type: 'object' }, outputSchema: { type: 'object' }, transportSpec: { method: 'GET', path: '/b' } },
+          ],
+          {
+            specUpdate: { specSha256: 'b'.repeat(64), rawSpecJson: { openapi: '3.0.3', info: { title: 'RolledBack' } } },
+          },
+        ),
+      ).rejects.toThrow(/division by zero/i);
+      expect(insertedToolQueries).toBe(2);
+
+      const rawConn = await db.query<{
+        spec_sha256: string | null;
+        raw_spec_json: unknown;
+        policy_version: number;
+        last_synced_at: Date | null;
+      }>(
+        `SELECT spec_sha256, raw_spec_json, policy_version, last_synced_at FROM external_connectors WHERE id = $1`,
         [oaConn.id],
       );
       expect(rawConn.rows[0]!.spec_sha256).toBeNull();
       expect(rawConn.rows[0]!.raw_spec_json).toBeNull();
+      expect(rawConn.rows[0]!.policy_version).toBe(oaConn.policyVersion);
+      expect(rawConn.rows[0]!.last_synced_at).toBeNull();
+      const rolledBackToolsCount = await db.query<{ cnt: number }>(
+        `SELECT count(*)::int AS cnt FROM external_connector_tools WHERE connector_id = $1`,
+        [oaConn.id],
+      );
+      expect(rolledBackToolsCount.rows[0]!.cnt).toBe(0);
       expect(await connectorRepo.listToolsForConnector(actor, oaConn.id)).toEqual([]);
 
       // Valid import via HTTP persists spec_sha256, raw_spec_json & tools atomically

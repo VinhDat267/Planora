@@ -82,7 +82,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
 
     beforeEach(async () => {
       await db.query(
-        'TRUNCATE external_connector_audit_log, external_connector_credentials, external_connector_tools, external_connectors, plan_steps, plans, messages, conversations, workspace_members, workspaces, users CASCADE',
+        'TRUNCATE external_connector_audit_log, external_connector_credentials, external_connector_tools, external_connectors, execution_steps, plans, messages, conversations, workspace_members, workspaces, users CASCADE',
       );
     });
 
@@ -308,7 +308,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
       });
 
       // Drift after approval blocks execution with 0 HTTP dispatches
-      await connectorRepo.setToolStatus(actor, mcpConn.id, mcpReadTool.toolKey, 'disabled', mcpSync.policyVersion + 1);
+      const disabledRes = await connectorRepo.setToolStatus(actor, mcpConn.id, mcpReadTool.toolKey, 'disabled', mcpSync.policyVersion + 1);
       const driftApprove = await execService.approveAndStart(preview.planId, ownerId, { planHash: preview.planHash });
       expect(driftApprove.success).toBe(false);
       expect(driftApprove.status).toBe(409);
@@ -318,7 +318,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
       // Re-enable & re-plan + execute cleanly against both loopback servers
       await connectorRepo.approveToolPolicy(actor, mcpConn.id, mcpReadTool.toolKey, {
         expectedDefinitionHash: mcpReadTool.definitionHash,
-        expectedPolicyVersion: mcpSync.policyVersion + 2,
+        expectedPolicyVersion: disabledRes.policyVersion,
         sideEffect: 'read',
         riskLevel: 'low',
         paramAllowlists: { email: { prefixes: ['alice@'] } },
@@ -345,6 +345,40 @@ describe.skipIf(!process.env.DATABASE_URL)(
 
       expect(mcpServer.readCalls).toBe(1);
       expect(oaServer.stats.writeCalls).toBe(1);
+      // Verify 30/31 rate limit on dedicated host instance backed by PG16
+      const rateLimitHost = new ExternalConnectorHost({
+        connectorRepo,
+        vault,
+        isEnabled: () => true,
+        httpClient,
+        sessionManager,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+      const rlRuntime = await rateLimitHost.resolveRuntime({
+        userId: ownerId,
+        workspaceMode: 'personal',
+        rawWorkspaceMode: 'personal',
+        workspaceId: null,
+      });
+      const oaAdapter = await rlRuntime!.createAdapter(`ext:${oaConn.id}`, {
+        userId: ownerId,
+        workspaceMode: 'personal',
+        rawWorkspaceMode: 'personal',
+        workspaceId: null,
+        phase: 'execution',
+        binding: rlRuntime!.bindings[`ext:${oaConn.id}`],
+      });
+      const before30 = oaServer.stats.writeCalls;
+      for (let i = 0; i < 30; i++) {
+        await expect(
+          oaAdapter.execute(job202Tool.fullToolName, { jobKind: 'export' }, { signal: AbortSignal.timeout(2000) }),
+        ).resolves.toMatchObject({ statusCode: 202, deliveryState: 'accepted_async' });
+      }
+      expect(oaServer.stats.writeCalls - before30).toBe(30);
+      await expect(
+        oaAdapter.execute(job202Tool.fullToolName, { jobKind: 'export' }, { signal: AbortSignal.timeout(2000) }),
+      ).rejects.toMatchObject({ category: 'RATE_LIMIT', code: 'RATE_LIMIT', statusCode: 429, details: { requestSent: false } });
+      expect(oaServer.stats.writeCalls - before30).toBe(30);
       // Verify legacy conv still gets 0 external tools when flag on
       expect(
         await host.resolveRuntime({ userId: ownerId, workspaceMode: 'personal', rawWorkspaceMode: legacyConv.workspace_mode }),
