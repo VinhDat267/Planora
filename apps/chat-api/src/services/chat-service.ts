@@ -2275,7 +2275,7 @@ export class ChatService {
     }
     return this.workspaceRepo
       ? { userId, workspaceMode: 'personal', rawWorkspaceMode }
-      : { userId, rawWorkspaceMode };
+      : { userId };
   }
 
   private async resolveActorTerminalOnlyTools(

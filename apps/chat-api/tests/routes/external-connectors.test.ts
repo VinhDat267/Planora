@@ -455,15 +455,30 @@ describe.skipIf(!process.env.DATABASE_URL)(
         tools: [{ name: 'sync_b_tool', description: 'Fast B', inputSchema: { type: 'object', properties: {} } }],
       });
       cleanups.push(() => mcpServer2.close());
-      mcpServer.setFault('tools/list', { once: true, delayMs: 250 });
+      const beforeToolsListCount = mcpServer.methods.filter((m) => m === 'tools/list').length;
+      mcpServer.setFault('tools/list', { once: true, delayMs: 500 });
 
-      const syncAPromise = request(app)
-        .post(`/api/external-connectors/${mcpId}/sync`)
-        .set('Authorization', `Bearer ${owner.token}`)
-        .set('X-Workspace-Id', 'personal')
-        .send({});
+      // Supertest requests are lazy thenables; invoke Promise.resolve(...) to dispatch Sync A immediately.
+      const syncAPromise = Promise.resolve(
+        request(app)
+          .post(`/api/external-connectors/${mcpId}/sync`)
+          .set('Authorization', `Bearer ${owner.token}`)
+          .set('X-Workspace-Id', 'personal')
+          .send({}),
+      );
 
-      await new Promise((r) => setTimeout(r, 60));
+      // Wait deterministically until Sync A has read snapshot v1 and entered delayed tools/list on mcpServer
+      const waitDeadline = Date.now() + 3000;
+      while (
+        mcpServer.methods.filter((m) => m === 'tools/list').length <= beforeToolsListCount &&
+        Date.now() < waitDeadline
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(mcpServer.methods.filter((m) => m === 'tools/list').length).toBeGreaterThan(
+        beforeToolsListCount,
+      );
+
       const patchRes = await request(app)
         .patch(`/api/external-connectors/${mcpId}`)
         .set('Authorization', `Bearer ${owner.token}`)
