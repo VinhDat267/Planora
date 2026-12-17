@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  ALL_TOOLS,
   GMAIL_SERVICE,
   GMAIL_TOOLS,
   SERVICE_REGISTRY,
@@ -376,6 +377,13 @@ function createInMemoryAppState(ownerId: string) {
       const row = plans.get(id);
       if (row) row.status = status;
     }),
+    claimRecovery: vi.fn(async (plan: any, _userId: string, nextStatus: string) => {
+      const row = plans.get(plan.id);
+      if (!row || row.revision !== plan.revision) return false;
+      row.status = nextStatus;
+      row.revision = String(Number(row.revision) + 1);
+      return true;
+    }),
   };
   const stepRepo: any = {
     createStep: vi.fn(async (data: any) => {
@@ -609,7 +617,7 @@ describe('Task 3F Unit Guards: JiraGuardedProvider.generateText & P1-06 Credenti
         },
         toolCatalog: [slackSend, ...catalog.tools],
         externalConnectors: catalog.externalConnectors,
-        gatherSearch,
+          gatherSearch,
         searchMode: 'llm',
         prefetchDirectory: false,
         reportEvidenceStore: reportStore,
@@ -946,7 +954,7 @@ describe('Task 3F Unit Guards: JiraGuardedProvider.generateText & P1-06 Credenti
         },
         toolCatalog: [slackSend, ...catalogB.tools],
         externalConnectors: catalogB.externalConnectors,
-        gatherSearch,
+          gatherSearch,
         searchMode: 'llm',
         prefetchDirectory: false,
         reportEvidenceStore: reportStore,
@@ -1077,7 +1085,7 @@ describe('Task 3F Unit Guards: JiraGuardedProvider.generateText & P1-06 Credenti
         },
         toolCatalog: [slackSend, ...catalogOa.tools],
         externalConnectors: catalogOa.externalConnectors,
-        gatherSearch,
+          gatherSearch,
         searchMode: 'llm',
         prefetchDirectory: false,
         reportEvidenceStore: reportStore,
@@ -1445,4 +1453,588 @@ describe('Task 3F Unit Guards: JiraGuardedProvider.generateText & P1-06 Credenti
     expect(blockedStage2.status).toBe(409);
     expect(slackSent).toHaveLength(1);
   }, 20_000);
+
+  it('Fix Round 1: passes requestTexts in buildController for separate_content, isolates Stage-2 creation errors, supports retry/continue Stage-2 emission & reuseController drift parity, and runs Stage-2 validatePlan in ExecutionService', async () => {
+    const ownerId = randomUUID();
+    const actor: ConnectorActor = { userId: ownerId, workspaceMode: 'personal', workspaceId: null };
+    const { repo, vault } = createInMemoryExternalStore();
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+    const sessionManager = new McpSessionManager();
+    cleanups.push(() => sessionManager.closeAll());
+
+    let failFirstCrmCall = false;
+    let onCrmLookupSuccess: (() => Promise<void>) | undefined;
+    let crmToken = 'token-fix-1';
+    const crmServer = await startFakeMcpServer({
+      expectedAuth: { type: 'bearer', token: crmToken },
+      tools: [
+        {
+          name: 'lookup_customer',
+          title: 'Lookup Customer',
+          description: 'Lookup CRM customer by email',
+          kind: 'read',
+          inputSchema: { type: 'object', properties: { email: { type: 'string' } }, required: ['email'] },
+          outputSchema: {
+            type: 'object',
+            properties: {
+              customerId: { type: 'string' },
+              tier: { type: 'string' },
+            },
+            required: ['customerId', 'tier'],
+          },
+        },
+      ],
+      toolHandlers: {
+        lookup_customer: async (args: any) => {
+          if (failFirstCrmCall) {
+            failFirstCrmCall = false;
+            return { content: [{ type: 'text', text: 'transient error' }], isError: true };
+          }
+          if (onCrmLookupSuccess) {
+            const cb = onCrmLookupSuccess;
+            onCrmLookupSuccess = undefined;
+            await cb();
+          }
+          return {
+            content: [{ type: 'text', text: `CRM Customer ${args.email} tier Enterprise` }],
+            structuredContent: {
+              customerId: 'cust_fix_01',
+              tier: 'Enterprise',
+            },
+          };
+        },
+      },
+    });
+    cleanups.push(() => crmServer.close());
+
+    const host = new ExternalConnectorHost({
+      connectorRepo: repo,
+      vault,
+      isEnabled: () => true,
+      httpClient,
+      sessionManager,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+    });
+    const registry = createPluginRegistry({ externalConnectorHost: host });
+    const crmConn = await repo.createConnector(actor, {
+      slug: 'crmfix',
+      displayName: 'CRM Fix',
+      driverType: 'mcp_http',
+      endpointUrl: crmServer.url('/mcp').href,
+      authType: 'bearer',
+      keywords: ['crmfix'],
+    });
+    await vault.upsertSecret(actor, {
+      connectorId: crmConn.id,
+      credentialKind: 'shared_secret',
+      secretPayload: { accessToken: crmToken },
+    });
+    const synced = await repo.syncDiscoveredTools(actor, crmConn.id, [
+      {
+        toolKey: 'lookup_customer',
+        title: 'Lookup Customer',
+        description: 'Lookup CRM customer by email',
+        inputSchema: { type: 'object', properties: { email: { type: 'string' } }, required: ['email'] },
+        outputSchema: {
+          type: 'object',
+          properties: {
+            contentText: { type: 'string' },
+            structuredContent: {
+              type: 'object',
+              properties: { customerId: { type: 'string' }, tier: { type: 'string' } },
+              required: ['customerId', 'tier'],
+            },
+            isError: { const: false },
+          },
+          required: ['contentText', 'structuredContent', 'isError'],
+        },
+        transportSpec: { mcpToolName: 'lookup_customer', protocolVersion: '2025-06-18', hasStructuredOutputSchema: true },
+      },
+    ]);
+    await repo.approveToolPolicy(actor, crmConn.id, 'lookup_customer', {
+      expectedDefinitionHash: synced.tools[0]!.definitionHash,
+      expectedPolicyVersion: synced.policyVersion,
+      sideEffect: 'read',
+      riskLevel: 'low',
+    });
+
+    const credRepoStub: any = {
+      getCredentials: async () => null,
+      getPersonalCredentials: async () => null,
+      getPersonalConnectionStatus: async () => null,
+    };
+    const catalog = await resolveToolCatalogFor(credRepoStub, ENCRYPTION_KEY, {
+      userId: ownerId,
+      workspaceMode: 'personal',
+      rawWorkspaceMode: 'personal',
+      gmailEnabled: false,
+      pluginRegistry: registry,
+    });
+
+    const gmailSearch = GMAIL_TOOLS.find((t) => t.name === 'gmail.search_threads')!;
+    const slackSend = SLACK_TOOLS.find((t) => t.name === 'slack.send_message')!;
+    const trelloCreate = ALL_TOOLS.find((t) => t.name === 'trello.create_card')!;
+    const readPolicy = createDefaultExternalReadPolicy({ pluginRegistry: registry });
+    const reportStore = new ReportArtifactStore();
+    const gatherSearch = createPluginAwareGatherSearch({
+      pluginRegistry: registry,
+      hasWorkspaceRepo: true,
+      runtimeMode: 'live',
+      legacyGather: async () => [],
+      externalReadAllowed: readPolicy.externalReadAllowed,
+    });
+    const appState = createInMemoryAppState(ownerId);
+
+    const resolveAuthority = async (toolName: string) => {
+      const resolved = await registry.resolveForPlugins(
+        {
+          userId: ownerId,
+          workspaceMode: 'personal',
+          rawWorkspaceMode: 'personal',
+          workspaceId: null,
+          phase: 'planning',
+          actorId: ownerId,
+        },
+        { kinds: new Set(['external'] as const), faultIsolate: false },
+      );
+      return extractLiveExternalReportAuthority(resolved.runtime, toolName);
+    };
+
+    const slackDispatches: Array<{ channel: string; text: string }> = [];
+    const trelloDispatches: Array<{ title: string; desc?: string }> = [];
+    let failSlackOnce = false;
+
+    const makeExecService = () =>
+      new ExecutionService({
+        runtimeMode: 'live',
+        pluginRegistry: registry,
+        nativePluginIds: new Set(['gmail', 'slack', 'trello']),
+        isExternalReadAllowed: readPolicy.isExternalReadAllowed,
+        planRepo: appState.planRepo,
+        stepRepo: appState.stepRepo,
+        convRepo: appState.convRepo,
+        workspaceRepo: appState.workspaceRepo,
+        msgRepo: appState.msgRepo,
+        reportEvidenceStore: reportStore,
+        enforceReportGrounding: true,
+        sseManager: {
+          emitEvent: (conversationId, event, payload) =>
+            appState.events.push({ event, payload: { conversationId, ...payload } }),
+        },
+        adapterFactory: {
+          getAdapterForService: async (svc: string) => ({
+            execute: async (tool: string, args: any) => {
+              if (svc === 'slack' && tool === 'slack.send_message') {
+                if (failSlackOnce) {
+                  failSlackOnce = false;
+                  throw Object.assign(new Error('Transient Slack rate limit pre-dispatch'), {
+                    details: { requestSent: false },
+                  });
+                }
+                slackDispatches.push({ channel: args.channel, text: args.text });
+                return { ok: true };
+              }
+              if (svc === 'trello' && tool === 'trello.create_card') {
+                trelloDispatches.push({ title: args.title, desc: args.desc });
+                return { id: 'card_1', title: args.title };
+              }
+              return { ok: true };
+            },
+          }),
+        },
+      });
+
+    const execService = makeExecService();
+
+    // 1. Important #2: separate_content plan passes BOTH approveAndStart AND buildController pre-dispatch (with requestTexts!)
+    let sepCalls = 0;
+    const sepPlanner = new AIPlanner({
+      provider: {
+        name: 'scripted-separate-content',
+        generatePlan: async () => {
+          sepCalls++;
+          if (sepCalls === 1) {
+            return JSON.stringify({
+              kind: 'search',
+              calls: [{ tool: 'ext.crmfix.lookup_customer', args: { email: 'alice@example.com' } }],
+            });
+          }
+          return JSON.stringify({
+            kind: 'plan',
+            thinking: 'Send CRM report to Slack and create separate Trello card',
+            summary: 'Báo cáo khách hàng CRM gửi Slack và tạo thẻ Trello với nội dung riêng',
+            warnings: [],
+            steps: [
+              {
+                id: 's_trello',
+                tool: 'trello.create_card',
+                description: 'Create separate Trello card',
+                args: { listId: 'list_1', title: 'Follow up', desc: 'Custom explicit task body' },
+                dependsOn: [],
+              },
+              {
+                id: 's_slack',
+                tool: 'slack.send_message',
+                description: 'Send CRM report to Slack',
+                args: { channel: 'C_DEV', text: 'Placeholder' },
+                dependsOn: [],
+              },
+            ],
+          });
+        },
+      },
+      toolCatalog: [slackSend, trelloCreate, ...catalog.tools],
+      externalConnectors: catalog.externalConnectors,
+      gatherSearch,
+      searchMode: 'llm',
+      prefetchDirectory: false,
+      reportEvidenceStore: reportStore,
+      nativePluginIds: new Set(['slack', 'trello']),
+      isExternalReadAllowed: readPolicy.isExternalReadAllowed,
+      requireGroundedResources: true,
+      resolveExternalReportAuthority: resolveAuthority,
+    });
+    const sepChat = new ChatService({
+      pluginRegistry: registry,
+      nativePluginIds: new Set(['slack', 'trello']),
+      isExternalReadAllowed: readPolicy.isExternalReadAllowed,
+      workspaceRepo: appState.workspaceRepo,
+      convRepo: appState.convRepo,
+      msgRepo: appState.msgRepo,
+      planRepo: appState.planRepo,
+      planner: sepPlanner as any,
+      reportEvidenceStore: reportStore,
+      eventEmitter: { emit: (event, payload) => appState.events.push({ event, payload }) },
+    });
+    const convSep = appState.newConv();
+    await sepChat.handleUserMessage({
+      conversationId: convSep,
+      userId: ownerId,
+      content:
+        'Liệt kê thông tin khách hàng alice@example.com trên ext.crmfix gửi báo cáo Slack C_DEV và tạo thẻ Trello vào list_1 với tiêu đề "Follow up" và mô tả "Custom explicit task body" và dùng nội dung riêng cho công việc mới',
+    });
+    await vi.waitFor(() => {
+      const bad = appState.events.find((e) => e.event === 'refusal' || e.event === 'error');
+      if (bad) throw new Error(`sepChat unexpected ${bad.event}: ${JSON.stringify(bad.payload)}`);
+      expect(appState.events.some((e) => e.event === 'plan_preview')).toBe(true);
+    }, { timeout: 4000, interval: 10 });
+    const sepPreview = appState.events.find((e) => e.event === 'plan_preview')!.payload;
+    expect(sepPreview.plan.reportEvidence.workItemDisposition).toBe('separate_content');
+
+    const sepApprove = await execService.approveAndStart(sepPreview.planId, ownerId, {
+      planHash: sepPreview.planHash,
+    });
+    expect(sepApprove.success).toBe(true);
+    await vi.waitFor(() => {
+      expect(appState.plans.get(sepPreview.planId)?.status).toBe('completed');
+    }, { timeout: 4000, interval: 10 });
+    expect(trelloDispatches).toEqual([{ title: 'Follow up', desc: 'Custom explicit task body' }]);
+    expect(slackDispatches).toHaveLength(1);
+    expect(slackDispatches[0]!.text).toContain('cust_fix_01');
+
+    // 2. Important #3A: Stage-2 emission DB failure does NOT corrupt Stage-1 'completed' status or emit duplicate exec_done
+    const convIsolate = appState.newConv();
+    await appState.msgRepo.createMessage(convIsolate, 'user', 'Đọc Gmail khách hàng mới', { provenance: ['user'] });
+    await appState.msgRepo.createMessage(convIsolate, 'assistant', 'Email từ alice@example.com', {
+      type: 'answer',
+      provenance: ['native'],
+    });
+    const twoStagePlanner = new AIPlanner({
+      provider: {
+        name: 'scripted-2stage-fix',
+        generatePlan: async () =>
+          JSON.stringify({
+            kind: 'plan',
+            thinking: 'Lookup CRM then report Slack',
+            summary: 'Đọc CRM rồi báo cáo Slack',
+            warnings: [],
+            steps: [
+              {
+                id: 'step_crm',
+                tool: 'ext.crmfix.lookup_customer',
+                description: 'Lookup CRM',
+                args: { email: 'alice@example.com' },
+                dependsOn: [],
+              },
+              {
+                id: 'step_slack',
+                tool: 'slack.send_message',
+                description: 'Send Slack report',
+                args: { channel: 'C_OPS', text: 'Placeholder' },
+                dependsOn: ['step_crm'],
+              },
+            ],
+          }),
+      },
+      toolCatalog: [gmailSearch, slackSend, ...catalog.tools],
+      serviceRegistry: [...SERVICE_REGISTRY, GMAIL_SERVICE],
+      externalConnectors: catalog.externalConnectors,
+      gatherSearch,
+      searchMode: 'llm',
+      prefetchDirectory: false,
+      reportEvidenceStore: reportStore,
+      nativePluginIds: new Set(['gmail', 'slack']),
+      isExternalReadAllowed: readPolicy.isExternalReadAllowed,
+      requireGroundedResources: false,
+      resolveExternalReportAuthority: resolveAuthority,
+    });
+    const twoStageChat = new ChatService({
+      pluginRegistry: registry,
+      nativePluginIds: new Set(['gmail', 'slack']),
+      isExternalReadAllowed: readPolicy.isExternalReadAllowed,
+      workspaceRepo: appState.workspaceRepo,
+      convRepo: appState.convRepo,
+      msgRepo: appState.msgRepo,
+      planRepo: appState.planRepo,
+      planner: twoStagePlanner as any,
+      reportEvidenceStore: reportStore,
+      eventEmitter: { emit: (event, payload) => appState.events.push({ event, payload }) },
+    });
+
+    appState.events.length = 0;
+    await twoStageChat.handleUserMessage({
+      conversationId: convIsolate,
+      userId: ownerId,
+      content: 'Đọc thông tin khách hàng alice@example.com trên ext.crmfix rồi gửi báo cáo vào Slack #ops',
+    });
+    await vi.waitFor(() => {
+      expect(appState.events.some((e) => e.event === 'plan_preview')).toBe(true);
+    }, { timeout: 4000, interval: 10 });
+    const stage1Iso = appState.events.find((e) => e.event === 'plan_preview')!.payload;
+
+    // Force next planRepo.createPlan call (Stage-2 save) to throw
+    const origCreatePlan = appState.planRepo.createPlan;
+    let failNextCreatePlan = true;
+    appState.planRepo.createPlan = vi.fn(async (data: any) => {
+      if (failNextCreatePlan) {
+        failNextCreatePlan = false;
+        throw new Error('Simulated Stage-2 persistence failure');
+      }
+      return origCreatePlan(data);
+    });
+
+    appState.events.length = 0;
+    await execService.approveAndStart(stage1Iso.planId, ownerId, { planHash: stage1Iso.planHash });
+    await vi.waitFor(() => {
+      expect(
+        appState.events.some((e) => e.event === 'error' && String(e.payload?.message).includes('Simulated Stage-2')),
+      ).toBe(true);
+    }, { timeout: 4000, interval: 10 });
+    appState.planRepo.createPlan = origCreatePlan;
+
+    // Stage 1 status MUST stay 'completed' and ONLY ONE exec_done ('completed') was emitted!
+    expect(appState.plans.get(stage1Iso.planId)?.status).toBe('completed');
+    const doneEvents = appState.events.filter((e) => e.event === 'exec_done' && e.payload?.planId === stage1Iso.planId);
+    expect(doneEvents).toHaveLength(1);
+    expect(doneEvents[0]!.payload.status).toBe('completed');
+
+    // 3. Important #3B + #3C + #1 (ExecutionService): Stage 1 transient failure -> retryStep completes Stage 1 -> Stage 2 emitted!
+    // Then Stage 2 transient Slack failure -> swap CRM credential -> continueStep (reuseController=true) returns 409 BEFORE claimRecovery!
+    const convRetry = appState.newConv();
+    await appState.msgRepo.createMessage(convRetry, 'user', 'Đọc Gmail khách hàng mới', { provenance: ['user'] });
+    await appState.msgRepo.createMessage(convRetry, 'assistant', 'Email từ alice@example.com', {
+      type: 'answer',
+      provenance: ['native'],
+    });
+    appState.events.length = 0;
+    await twoStageChat.handleUserMessage({
+      conversationId: convRetry,
+      userId: ownerId,
+      content: 'Đọc thông tin khách hàng alice@example.com trên ext.crmfix rồi gửi báo cáo vào Slack #ops',
+    });
+    await vi.waitFor(() => {
+      expect(appState.events.some((e) => e.event === 'plan_preview')).toBe(true);
+    }, { timeout: 4000, interval: 10 });
+    const stage1RetryPreview = appState.events.find((e) => e.event === 'plan_preview')!.payload;
+
+    failFirstCrmCall = true;
+    appState.events.length = 0;
+    await execService.approveAndStart(stage1RetryPreview.planId, ownerId, {
+      planHash: stage1RetryPreview.planHash,
+    });
+    await vi.waitFor(() => {
+      expect(appState.plans.get(stage1RetryPreview.planId)?.status).toBe('partial');
+    }, { timeout: 4000, interval: 10 });
+
+    // Retry failed Stage-1 step -> completes & emits Stage-2 plan_preview!
+    appState.events.length = 0;
+    const retryRes = await execService.retryStep(stage1RetryPreview.planId, 'step_crm', ownerId);
+    expect(retryRes.status).toBe('completed');
+    await vi.waitFor(() => {
+      expect(
+        appState.events.some((e) => e.event === 'plan_preview' && e.payload.planId !== stage1RetryPreview.planId),
+      ).toBe(true);
+    }, { timeout: 4000, interval: 10 });
+    const stage2FromRetry = appState.events.find(
+      (e) => e.event === 'plan_preview' && e.payload.planId !== stage1RetryPreview.planId,
+    )!.payload;
+    expect(stage2FromRetry.plan.reportEvidence.externalAuthority.connectorId).toBe(crmConn.id);
+
+    // Make Stage 2 hit transient Slack failure so controller remains in activeControllers (`reuseController = true`) with status 'partial'
+    failSlackOnce = true;
+    const approveRetryS2 = await execService.approveAndStart(stage2FromRetry.planId, ownerId, {
+      planHash: stage2FromRetry.planHash,
+    });
+    expect(approveRetryS2.success).toBe(true);
+    await vi.waitFor(() => {
+      expect(appState.plans.get(stage2FromRetry.planId)?.status).toBe('partial');
+    }, { timeout: 4000, interval: 10 });
+
+    // Swap CRM credential AFTER Stage-2 paused, then retryStep on Stage-2 (`reuseController = true`)
+    const claimCallsBeforeDrift = appState.planRepo.claimRecovery.mock.calls.length;
+    const dispatchesBeforeDriftRetry = slackDispatches.length;
+    await vault.upsertSecret(actor, {
+      connectorId: crmConn.id,
+      credentialKind: 'shared_secret',
+      secretPayload: { accessToken: 'token-fix-2' },
+    });
+    await expect(execService.retryStep(stage2FromRetry.planId, 'step_slack', ownerId)).rejects.toMatchObject({
+      status: 409,
+    });
+    // Rejected BEFORE claimRecovery -> status remains 'partial' and 0 Slack dispatches!
+    expect(appState.planRepo.claimRecovery.mock.calls.length).toBe(claimCallsBeforeDrift);
+    expect(appState.plans.get(stage2FromRetry.planId)?.status).toBe('partial');
+    expect(slackDispatches).toHaveLength(dispatchesBeforeDriftRetry);
+
+    // 4. Defense-in-depth (Important #1): ExecutionService validatePlan rejects corrupted Stage-2 target tool before saving plan
+    const convBadS2 = appState.newConv();
+    await vault.upsertSecret(actor, {
+      connectorId: crmConn.id,
+      credentialKind: 'shared_secret',
+      secretPayload: { accessToken: 'token-fix-1' },
+    });
+    await appState.msgRepo.createMessage(convBadS2, 'user', 'Đọc Gmail khách hàng mới', { provenance: ['user'] });
+    await appState.msgRepo.createMessage(convBadS2, 'assistant', 'Email từ alice@example.com', {
+      type: 'answer',
+      provenance: ['native'],
+    });
+    appState.events.length = 0;
+    await twoStageChat.handleUserMessage({
+      conversationId: convBadS2,
+      userId: ownerId,
+      content: 'Đọc thông tin khách hàng alice@example.com trên ext.crmfix rồi gửi báo cáo vào Slack #ops',
+    });
+    await vi.waitFor(() => {
+      expect(appState.events.some((e) => e.event === 'plan_preview')).toBe(true);
+    }, { timeout: 4000, interval: 10 });
+    const badS1 = appState.events.find((e) => e.event === 'plan_preview')!.payload;
+    // Corrupt stored deferredReportTarget.stage2Steps directly in message metadata to inject hallucinated tool
+    const badS1Msg = appState.messages.find((m) => m.metadata?.planId === badS1.planId)!;
+    badS1Msg.metadata.deferredReportTarget.stage2Steps = [
+      {
+        id: 'step_slack',
+        tool: 'hallucinated.nonexistent_tool',
+        description: 'Fake',
+        args: { channel: 'C_OPS', text: 'Placeholder' },
+        dependsOn: [],
+      },
+    ];
+
+    const plansCountBefore = appState.plans.size;
+    appState.events.length = 0;
+    await execService.approveAndStart(badS1.planId, ownerId, { planHash: badS1.planHash });
+    await vi.waitFor(() => {
+      expect(appState.events.some((e) => e.event === 'refusal')).toBe(true);
+    }, { timeout: 4000, interval: 10 });
+    expect(appState.plans.size).toBe(plansCountBefore);
+
+    // 5. Important #3B (continueExecution parity): fresh ExecutionService (restart recovery) resuming an incomplete Stage-1 plan completes and emits Stage 2
+    const convContinue = appState.newConv();
+    await appState.msgRepo.createMessage(convContinue, 'user', 'Đọc Gmail khách hàng mới', { provenance: ['user'] });
+    await appState.msgRepo.createMessage(convContinue, 'assistant', 'Email từ alice@example.com', {
+      type: 'answer',
+      provenance: ['native'],
+    });
+    appState.events.length = 0;
+    await twoStageChat.handleUserMessage({
+      conversationId: convContinue,
+      userId: ownerId,
+      content: 'Đọc thông tin khách hàng alice@example.com trên ext.crmfix rồi gửi báo cáo vào Slack #ops',
+    });
+    await vi.waitFor(() => {
+      expect(appState.events.some((e) => e.event === 'plan_preview')).toBe(true);
+    }, { timeout: 4000, interval: 10 });
+    const contS1 = appState.events.find((e) => e.event === 'plan_preview')!.payload;
+    const contPlanRow = appState.plans.get(contS1.planId)!;
+    // Simulate Stage-1 interrupted cleanly before dispatching pending step ('reconciliation_required' snapshot)
+    await appState.stepRepo.createStep({
+      planId: contS1.planId,
+      stepId: 'step_crm',
+      tool: 'ext.crmfix.lookup_customer',
+      argsJson: { email: 'alice@example.com' },
+      requestedBy: ownerId,
+    });
+    contPlanRow.status = 'reconciliation_required';
+
+    const restartedExecService = makeExecService();
+    appState.events.length = 0;
+    const contSummary = await restartedExecService.continueExecution(contS1.planId, ownerId);
+    expect(contSummary.status).toBe('completed');
+    await vi.waitFor(() => {
+      expect(
+        appState.events.some((e) => e.event === 'plan_preview' && e.payload.planId !== contS1.planId),
+      ).toBe(true);
+    }, { timeout: 4000, interval: 10 });
+
+    // 6. Important #3D (Stage-1 connector UUID pin): replacing crmConn with a new connector sharing slug 'crmfix' refuses Stage 2
+    const convSwapConn = appState.newConv();
+    await appState.msgRepo.createMessage(convSwapConn, 'user', 'Đọc Gmail khách hàng mới', { provenance: ['user'] });
+    await appState.msgRepo.createMessage(convSwapConn, 'assistant', 'Email từ alice@example.com', {
+      type: 'answer',
+      provenance: ['native'],
+    });
+    appState.events.length = 0;
+    await twoStageChat.handleUserMessage({
+      conversationId: convSwapConn,
+      userId: ownerId,
+      content: 'Đọc thông tin khách hàng alice@example.com trên ext.crmfix rồi gửi báo cáo vào Slack #ops',
+    });
+    await vi.waitFor(() => {
+      expect(appState.events.some((e) => e.event === 'plan_preview')).toBe(true);
+    }, { timeout: 4000, interval: 10 });
+    const swapConnS1 = appState.events.find((e) => e.event === 'plan_preview')!.payload;
+
+    onCrmLookupSuccess = async () => {
+      crmConn.status = 'disabled';
+      const replacementConn = await repo.createConnector(actor, {
+        slug: 'crmfix',
+        displayName: 'CRM Replacement',
+        driverType: 'mcp_http',
+        endpointUrl: crmServer.url('/mcp').href,
+        authType: 'bearer',
+        keywords: ['crmfix'],
+      });
+      await vault.upsertSecret(actor, {
+        connectorId: replacementConn.id,
+        credentialKind: 'shared_secret',
+        secretPayload: { accessToken: crmToken },
+      });
+      const repSynced = await repo.syncDiscoveredTools(actor, replacementConn.id, [
+        {
+          toolKey: 'lookup_customer',
+          title: 'Lookup Customer',
+          description: 'Lookup CRM customer by email',
+          inputSchema: { type: 'object', properties: { email: { type: 'string' } }, required: ['email'] },
+          outputSchema: synced.tools[0]!.outputSchema,
+          transportSpec: { mcpToolName: 'lookup_customer', protocolVersion: '2025-06-18', hasStructuredOutputSchema: true },
+        },
+      ]);
+      await repo.approveToolPolicy(actor, replacementConn.id, 'lookup_customer', {
+        expectedDefinitionHash: repSynced.tools[0]!.definitionHash,
+        expectedPolicyVersion: repSynced.policyVersion,
+        sideEffect: 'read',
+        riskLevel: 'low',
+      });
+    };
+
+    const plansBeforeSwapConn = appState.plans.size;
+    appState.events.length = 0;
+    await execService.approveAndStart(swapConnS1.planId, ownerId, { planHash: swapConnS1.planHash });
+    await vi.waitFor(() => {
+      expect(appState.events.some((e) => e.event === 'refusal')).toBe(true);
+    }, { timeout: 4000, interval: 10 });
+    expect(appState.plans.get(swapConnS1.planId)?.status).toBe('completed');
+    expect(appState.plans.size).toBe(plansBeforeSwapConn);
+  }, 25_000);
 });

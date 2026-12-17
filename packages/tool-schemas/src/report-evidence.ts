@@ -327,7 +327,11 @@ export function requiresReportEvidence(userTexts: readonly string[]): boolean {
       const before = value.slice(0, mutation.index);
       const after = value.slice(mutation.index + mutation[0].length);
       const separateReport = /(?:^|[.;!?]\s*|\b(?:va|roi|and|then|de)\s+)(?:(?:gui|send|post)\s+(?:a\s+)?)?(?:bao cao|tong hop|thong ke|tom tat|reports?|digest|summary|summari[sz]e|dem|count|danh sach|list)\b/;
-      return (topic.test(before) && report.test(before)) || separateReport.test(before) || separateReport.test(after);
+      return (
+        ((topic.test(before) || externalTopic.test(before)) && report.test(before)) ||
+        separateReport.test(before) ||
+        separateReport.test(after)
+      );
     }
     // Reading a contact table solely to address an ordinary email is not a data report.
     if (!report.test(value) && !/\b(?:dem|bao nhieu|tong so|ket qua|count|results?|how many)\b/.test(value) && /\b(?:khach hang|dia chi|nguoi nhan|recipients?|contacts?)\b/.test(value) &&

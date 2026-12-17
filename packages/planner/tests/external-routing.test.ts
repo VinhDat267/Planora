@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   ALL_TOOLS,
   GMAIL_TOOLS,
+  NOTION_OAUTH_TOOLS,
   SERVICE_REGISTRY,
   SLACK_TOOLS,
   computeExternalReportAuthorityHash,
@@ -839,6 +840,234 @@ describe('Task 3F: Metadata-First Routing, selectToolGroups (<= 40), Prompt Sani
       expect(deferred?.targets).toEqual([{ stepId: 'step_slack', argument: 'text' }]);
       // Must NOT leak deferred target into JSON.stringify (which feeds plan_hash)
       expect(JSON.stringify(res)).not.toContain('step_slack');
+    });
+
+    it('rejects Stage-2 deferred steps containing an unknown tool or dangling $ref to Stage-1 readStep.id in a non-target argument', async () => {
+      const gmailSearch = GMAIL_TOOLS.find((t) => t.name === 'gmail.search_threads')!;
+      const crmLookup = makeExternalTool('crm', 'lookup_customer', {
+        description: 'Lookup CRM customer',
+        sideEffect: 'read',
+        outputSchema: {
+          type: 'object',
+          properties: {
+            contentText: { type: 'string' },
+            structuredContent: {
+              type: 'object',
+              properties: { tier: { type: 'string' }, channelHint: { type: 'string' } },
+            },
+            isError: { const: false },
+          },
+          required: ['contentText', 'isError'],
+        },
+      });
+      const slackSend = SLACK_TOOLS.find((t) => t.name === 'slack.send_message')!;
+      const gmailHistory: ProvenanceTaggedMessage[] = [
+        { role: 'user', content: 'Đọc Gmail về khách hàng alice@example.com', provenance: ['user'] },
+        { role: 'assistant', content: 'Đã đọc email từ alice@example.com', provenance: ['native'] },
+      ];
+
+      // 1. Unknown/hallucinated tool in Stage-2 must fail validation instead of emitting Stage 1
+      const badToolPlanner = new AIPlanner({
+        provider: {
+          name: 'bad-stage2-tool',
+          generatePlan: async () =>
+            JSON.stringify({
+              kind: 'plan',
+              thinking: 'Report CRM via unknown tool',
+              summary: 'Tra cứu CRM rồi gửi qua tool ảo',
+              warnings: [],
+              steps: [
+                {
+                  id: 'step_crm',
+                  tool: 'ext.crm.lookup_customer',
+                  description: 'Read CRM customer',
+                  args: { query: 'alice@example.com' },
+                  dependsOn: [],
+                },
+                {
+                  id: 'step_fake',
+                  tool: 'nonexistent.send_alert',
+                  description: 'Send via fake tool',
+                  args: { text: 'Placeholder' },
+                  dependsOn: ['step_crm'],
+                },
+              ],
+            }),
+        },
+        toolCatalog: [gmailSearch, crmLookup, slackSend],
+        externalConnectors: [
+          {
+            connectorId: '22222222-2222-4222-8222-222222222222',
+            slug: 'crm',
+            displayName: 'Acme CRM',
+            keywords: ['crm'],
+          },
+        ],
+        gatherSearch: async () => [],
+        searchMode: 'llm',
+        prefetchDirectory: false,
+        requireGroundedResources: false,
+        isExternalReadAllowed: () => true,
+      });
+
+      await expect(
+        badToolPlanner.processMessage({
+          userMessage: 'Đọc thông tin khách hàng trên ext.crm rồi gửi báo cáo vào Slack #ops',
+          history: gmailHistory,
+          historyProvenance: [['user'], ['native']],
+          memory: new WorkingMemory(),
+        }),
+      ).rejects.toThrow(/nonexistent\.send_alert|not found in catalog/i);
+
+      // 2. Dangling $ref pointing at readStep.id inside a non-target argument (channel) must be rejected cleanly
+      const danglingRefPlanner = new AIPlanner({
+        provider: {
+          name: 'dangling-stage2-ref',
+          generatePlan: async () =>
+            JSON.stringify({
+              kind: 'plan',
+              thinking: 'Send CRM report using dangling $ref on non-target channel arg',
+              summary: 'Tra cứu CRM rồi gửi báo cáo Slack',
+              warnings: [],
+              steps: [
+                {
+                  id: 'step_crm',
+                  tool: 'ext.crm.lookup_customer',
+                  description: 'Read CRM customer',
+                  args: { query: 'alice@example.com' },
+                  dependsOn: [],
+                },
+                {
+                  id: 'step_slack',
+                  tool: 'slack.send_message',
+                  description: 'Send report',
+                  args: {
+                    channel: { $ref: 'step_crm.output.structuredContent.channelHint' },
+                    text: 'Placeholder',
+                  },
+                  dependsOn: ['step_crm'],
+                },
+              ],
+            }),
+        },
+        toolCatalog: [gmailSearch, crmLookup, slackSend],
+        externalConnectors: [
+          {
+            connectorId: '22222222-2222-4222-8222-222222222222',
+            slug: 'crm',
+            displayName: 'Acme CRM',
+            keywords: ['crm'],
+          },
+        ],
+        gatherSearch: async () => [],
+        searchMode: 'llm',
+        prefetchDirectory: false,
+        requireGroundedResources: false,
+        isExternalReadAllowed: () => true,
+      });
+
+      await expect(
+        danglingRefPlanner.processMessage({
+          userMessage: 'Đọc thông tin khách hàng trên ext.crm rồi gửi báo cáo vào Slack #ops',
+          history: gmailHistory,
+          historyProvenance: [['user'], ['native']],
+          memory: new WorkingMemory(),
+        }),
+      ).rejects.toThrow(/step_crm.*not found|Validation failed/i);
+    });
+
+    it('drops fallback-only native services (notion/trello) on external-only turns when connected so directory prefetch does not taint provenance', async () => {
+      const linearMeta: ExternalConnectorRoutingEntry = {
+        connectorId: '11111111-1111-4111-8111-111111111111',
+        slug: 'linear',
+        displayName: 'Linear',
+        keywords: ['linear', 'roadmap'],
+      };
+      const crmMeta: ExternalConnectorRoutingEntry = {
+        connectorId: '22222222-2222-4222-8222-222222222222',
+        slug: 'crm',
+        displayName: 'Acme CRM',
+        keywords: ['crm', 'khách hàng'],
+      };
+      const crmLookup = makeExternalTool('crm', 'lookup_customer', {
+        description: 'Lookup CRM customer',
+        sideEffect: 'read',
+      });
+      const linearList = makeExternalTool('linear', 'list_issues', {
+        description: 'List Linear roadmap items',
+        sideEffect: 'read',
+      });
+
+      const gatherCalledTools: string[] = [];
+      const seenCatalogs: ToolDefinition[][] = [];
+      const seenProvenances: Array<string[]> = [];
+
+      const notionListable = NOTION_OAUTH_TOOLS.map((tool) =>
+        tool.name === 'notion.search_databases' ? { ...tool, listable: true, discovers: 'database' } : tool,
+      );
+
+      const planner = new AIPlanner({
+        provider: {
+          name: 'spy-no-notion-fallback',
+          generatePlan: async (input) => {
+            seenCatalogs.push(input.toolCatalog);
+            return JSON.stringify({
+              kind: 'clarification',
+              question: 'Clarify',
+              context: 'test',
+            });
+          },
+        },
+        toolCatalog: [...ALL_TOOLS, ...notionListable, crmLookup, linearList],
+        externalConnectors: [crmMeta, linearMeta],
+        searchMode: 'llm',
+        prefetchDirectory: true,
+        nativePluginIds: new Set(['notion', 'trello', 'slack', 'gmail']),
+        isExternalReadAllowed: () => true,
+        gatherSearch: async ({ tool }) => {
+          gatherCalledTools.push(tool);
+          if (tool === 'notion.search_databases') {
+            return [{ id: 'db_1', title: 'Secret CRM Notion DB' }];
+          }
+          return [];
+        },
+        requireGroundedResources: false,
+      });
+
+      // Turn 1: "Tra cứu Acme CRM" matches ext.crm while notion fallback keyword 'crm' must NOT be active or prefetched
+      await planner.processMessage({
+        userMessage: 'Tra cứu Acme CRM',
+        memory: new WorkingMemory(),
+        onTurnProvenance: (sources) => seenProvenances.push([...sources]),
+      });
+
+      expect(gatherCalledTools).not.toContain('notion.search_databases');
+      expect(seenCatalogs[0]!.some((t) => t.service === 'notion')).toBe(false);
+      expect(seenCatalogs[0]!.some((t) => t.name === 'ext.crm.lookup_customer')).toBe(true);
+      expect(seenProvenances[0]).not.toContain('native');
+
+      // Turn 2: "Xem roadmap trên Linear" matches ext.linear while notion fallback keyword 'roadmap' must NOT be active
+      seenCatalogs.length = 0;
+      gatherCalledTools.length = 0;
+      await planner.processMessage({
+        userMessage: 'Xem roadmap trên Linear',
+        memory: new WorkingMemory(),
+        onTurnProvenance: (sources) => seenProvenances.push([...sources]),
+      });
+
+      expect(gatherCalledTools).not.toContain('notion.search_databases');
+      expect(seenCatalogs[0]!.some((t) => t.service === 'notion')).toBe(false);
+      expect(seenCatalogs[0]!.some((t) => t.name === 'ext.linear.list_issues')).toBe(true);
+      expect(seenProvenances[1]).not.toContain('native');
+
+      // Turn 3: Explicit primary native service + external connector MUST keep both
+      seenCatalogs.length = 0;
+      await planner.processMessage({
+        userMessage: 'Xem roadmap trên Notion và Linear',
+        memory: new WorkingMemory(),
+      });
+      expect(seenCatalogs[0]!.some((t) => t.service === 'notion')).toBe(true);
+      expect(seenCatalogs[0]!.some((t) => t.name === 'ext.linear.list_issues')).toBe(true);
     });
   });
 });

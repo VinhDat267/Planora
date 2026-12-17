@@ -66,6 +66,8 @@ export interface ValidatePlanOptions {
   completedStepIds?: ReadonlySet<string>;
   /** Tools that may return HTTP 202 Accepted and must appear only as the final terminal step. */
   terminalOnlyTools?: ReadonlySet<string> | readonly string[];
+  /** Original user texts for Stage-2 report grounding / workItemDisposition exemption without full working memory. */
+  reportUserTexts?: readonly string[];
 }
 
 export const INJECTION_PATTERNS = [
@@ -1048,7 +1050,9 @@ export function validatePlan(rawOutput: string, catalog: ToolDefinition[], optio
   }
 
   // Layer 5b: Report Grounding (FLOW-01 & FLOW-05, F1) — factual reports must have verified reportEvidence
-  const userTexts = options.grounding?.userTexts;
+  const userTexts =
+    options.grounding?.userTexts ??
+    (options.reportUserTexts ? [...options.reportUserTexts] : undefined);
   const isReportIntent = requiresReportEvidence(userTexts?.length ? userTexts : [parsed.summary || '', parsed.thinking || '']);
   const targets = reportOutputTargets(steps, {
     userTexts,

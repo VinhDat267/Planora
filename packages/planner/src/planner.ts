@@ -1,6 +1,7 @@
 import {
   SERVICE_REGISTRY,
   computeExternalReportAuthorityHash,
+  isPlainObject,
   isValidExternalReportAuthorityBinding,
   requiresReportEvidence,
   requestsOpenJiraIssues,
@@ -38,7 +39,13 @@ import {
   type RouteIntentOptions,
   type RoutedIntent,
 } from './router.js';
-import { findUngrounded, validatePlan, validateAnswer, type ValidationResult } from './validator.js';
+import {
+  findUngrounded,
+  validatePlan,
+  validateAnswer,
+  type ValidationFailure,
+  type ValidationResult,
+} from './validator.js';
 import { selectToolGroups } from './tool-group-selector.js';
 import { validateSchedule } from './schedule-validator.js';
 import { buildSystemPrompt } from './prompts/system-prompt.js';
@@ -679,7 +686,10 @@ export class AIPlanner {
     activeTools: ToolDefinition[],
     tracker: TurnProvenanceTracker,
     acceptedAsyncState?: { tripped: boolean },
-    deferredReportOut?: { target?: DeferredExternalReportTarget },
+    deferredReportOut?: {
+      target?: DeferredExternalReportTarget;
+      stage2ValidationError?: ValidationFailure;
+    },
   ): Promise<string> {
     let parsed: any;
     try {
@@ -886,29 +896,110 @@ export class AIPlanner {
                 : [],
             }));
           if (stage2Steps.length > 0) {
-            if (this.requireGroundedResources) {
-              const activeServiceSet = new Set(activeTools.map((t) => t.service));
-              const scopedGrounding = filterHelperSnapshot(input.memory.getAll(), activeServiceSet);
-              const ungrounded = findUngrounded(stage2Steps, catalogMap, {
-                memory: groundingMemory(scopedGrounding, scopedGrounding.__observed),
-                userTexts: groundingUserTexts,
-              });
-              if (ungrounded.length > 0) {
-                return rawOutput;
-              }
-            }
             const prefix = requestedReportPrefix(
               groundingUserTexts.length ? groundingUserTexts : [input.userMessage],
             );
             const stage2Targets = targets.filter((t) =>
               stage2Steps.some((step) => step.id === t.stepId),
             );
-            if (deferredReportOut && stage2Targets.length > 0) {
+            if (stage2Targets.length === 0) {
+              return rawOutput;
+            }
+            const sourceLabel = this.resolveExternalSourceLabel(readStep.tool, input);
+            const placeholderText = 'Stage-2 deferred external report placeholder';
+            const hydratedStage2Steps: PlanStep[] = stage2Steps.map((step) => {
+              const nextArgs = isPlainObject(step.args) ? { ...step.args } : {};
+              for (const target of stage2Targets) {
+                if (target.stepId === step.id) {
+                  nextArgs[target.argument] = placeholderText;
+                }
+              }
+              return { ...step, args: nextArgs };
+            });
+            const primaryStage2Target = stage2Targets.at(-1)!;
+            const tempStore = new ReportArtifactStore();
+            const tempArtifact = tempStore.createArtifact({
+              kind: 'external_report',
+              sourceTool: readStep.tool,
+              sourceLabel,
+              items: [],
+              renderedText: placeholderText,
+              actor: {
+                userId: input.actor?.userId ?? 'anonymous',
+                workspaceId: input.actor?.workspaceId ?? 'default',
+              },
+            });
+            const hydratedStage2Plan = {
+              kind: 'plan' as const,
+              thinking:
+                typeof parsed.thinking === 'string'
+                  ? parsed.thinking
+                  : 'Send verified external report',
+              summary:
+                typeof parsed.summary === 'string'
+                  ? parsed.summary
+                  : readStep.description || readStep.tool,
+              steps: hydratedStage2Steps,
+              warnings: Array.isArray(parsed.warnings) ? parsed.warnings : [],
+              reportEvidence: {
+                artifactId: tempArtifact.id,
+                kind: 'external_report' as const,
+                stepId: primaryStage2Target.stepId,
+                argument: primaryStage2Target.argument,
+                sourceTool: readStep.tool,
+                sourceLabel,
+                readAt: tempArtifact.createdAt,
+                itemCount: 0,
+                coverage: 'complete' as const,
+                contentHash: tempArtifact.contentHash,
+                ...(workItemChoice ? { workItemDisposition: workItemChoice } : {}),
+              },
+            };
+            const activeServiceSet = new Set(activeTools.map((t) => t.service));
+            const scopedGroundingState = filterHelperSnapshot(input.memory.getAll(), activeServiceSet);
+            const stage2Sources = new Set<SourceKind>([...tracker.sources, 'external']);
+            const stage2ApprovalRequiredStepIds = requiredApprovals(
+              hydratedStage2Steps,
+              catalogMap,
+              stage2Sources,
+              {
+                nativePluginIds: this.nativePluginIds,
+                isExternalReadAllowed: (tool) => this.isExternalToolAllowedForAutoRead(tool, input),
+              },
+            );
+            const terminalOnlyTools = this.resolveTerminalOnlyTools(input);
+            const stage2Validation = validatePlan(
+              JSON.stringify(hydratedStage2Plan),
+              activeTools,
+              {
+                ...(this.requireGroundedResources
+                  ? {
+                      grounding: {
+                        memory: groundingMemory(
+                          scopedGroundingState,
+                          scopedGroundingState.__observed,
+                        ),
+                        userTexts: groundingUserTexts,
+                      },
+                    }
+                  : {}),
+                reportEvidenceStore: tempStore,
+                approvalRequiredStepIds: stage2ApprovalRequiredStepIds,
+                ...(terminalOnlyTools ? { terminalOnlyTools } : {}),
+              },
+            );
+            if (!stage2Validation.valid) {
+              if (deferredReportOut) {
+                deferredReportOut.stage2ValidationError = stage2Validation;
+              }
+              return rawOutput;
+            }
+            if (deferredReportOut) {
               deferredReportOut.target = {
                 version: 1,
                 sourceStepId: readStep.id,
                 sourceTool: readStep.tool,
-                sourceLabel: this.resolveExternalSourceLabel(readStep.tool, input),
+                sourceLabel,
                 stage2Summary: typeof parsed.summary === 'string' ? parsed.summary : '',
                 stage2Thinking: typeof parsed.thinking === 'string' ? parsed.thinking : '',
                 stage2Steps,
@@ -1236,7 +1327,7 @@ export class AIPlanner {
       };
     }
 
-    if (!detailed.matchedPrimary && !detailed.matchedFallbackKeywords) {
+    if (!detailed.matchedPrimary && matchesExternal) {
       return {
         route: { services: [], unavailable: [] },
         activeTools: matchedExternalTools,
@@ -1805,7 +1896,10 @@ export class AIPlanner {
 
       let answerOutput = false;
       try { answerOutput = this.readAnswers && JSON.parse(output)?.kind === 'answer'; } catch { /* Normal JSON validation reports this. */ }
-      const deferredReportOut: { target?: DeferredExternalReportTarget } = {};
+      const deferredReportOut: {
+        target?: DeferredExternalReportTarget;
+        stage2ValidationError?: ValidationFailure;
+      } = {};
       const boundOutput = answerOutput
         ? output
         : await this.bindReportEvidenceIfApplicable(
@@ -1827,7 +1921,10 @@ export class AIPlanner {
           ? successfulReads.some((read) => read.tool === 'github.list_pull_requests' && read.error === undefined && read.result !== undefined)
           : asksForCalendarEvents(userTexts)
             ? successfulReads.some((read) => read.tool.endsWith('.list_events') && read.error === undefined && read.result !== undefined)
-            : successfulReads.length > 0 || usedDirectory.length > 0 }) : this.scheduleValidation(boundOutput, input) ?? validatePlan(boundOutput, activeTools,
+            : successfulReads.length > 0 || usedDirectory.length > 0 })
+        : deferredReportOut.stage2ValidationError
+          ?? this.scheduleValidation(boundOutput, input)
+          ?? validatePlan(boundOutput, activeTools,
         {
           ...(this.requireGroundedResources ? { grounding: { memory: groundingMemory(scopedGroundingState, scopedGroundingState.__observed), userTexts: groundingUserTexts } } : {}),
           reportEvidenceStore: this.reportEvidenceStore,
@@ -1957,7 +2054,10 @@ export class AIPlanner {
       workingMemory: providerMemory(filterHelperSnapshot(memory.getAll(), activeServices)),
       signal,
     });
-    const deferredReportOut1: { target?: DeferredExternalReportTarget } = {};
+    const deferredReportOut1: {
+      target?: DeferredExternalReportTarget;
+      stage2ValidationError?: ValidationFailure;
+    } = {};
     const firstOutput = await this.bindReportEvidenceIfApplicable(
       firstRawOutput,
       input,
@@ -1976,6 +2076,7 @@ export class AIPlanner {
       input,
     );
     const firstValidation =
+      deferredReportOut1.stage2ValidationError ??
       this.scheduleValidation(firstOutput, input) ??
       validatePlan(firstOutput, activeTools, {
         ...validationOptions,
@@ -2013,7 +2114,10 @@ export class AIPlanner {
       workingMemory: providerMemory(filterHelperSnapshot(memory.getAll(), activeServices)),
       signal,
     });
-    const deferredReportOut2: { target?: DeferredExternalReportTarget } = {};
+    const deferredReportOut2: {
+      target?: DeferredExternalReportTarget;
+      stage2ValidationError?: ValidationFailure;
+    } = {};
     const retryOutput = await this.bindReportEvidenceIfApplicable(
       retryRawOutput,
       input,
@@ -2032,6 +2136,7 @@ export class AIPlanner {
       input,
     );
     const retryValidation =
+      deferredReportOut2.stage2ValidationError ??
       this.scheduleValidation(retryOutput, input) ??
       validatePlan(retryOutput, activeTools, {
         ...validationOptions,

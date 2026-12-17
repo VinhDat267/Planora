@@ -47,6 +47,7 @@ import {
   renderExternalReport,
   requiredApprovals,
   sanitizeMetadataProvenance,
+  validatePlan,
   type ReportArtifactStore,
   type ChatMessage,
   type SourceKind,
@@ -70,6 +71,7 @@ import {
   resolveNativePluginIds,
   type ResolveExecutionPluginsOptions,
 } from './plugins/plan-binding.js';
+import { extractExternalConnectorUuid } from './plugins/tool-ownership.js';
 
 export interface ApproveResult {
   success: boolean;
@@ -453,6 +455,78 @@ export class ExecutionService {
     return extractLiveExternalReportAuthority(resolved.runtime, sourceTool, expectedConnectorId);
   }
 
+  private async resolveRequestTextsForPlan(
+    planId: string | undefined,
+    convId: string | undefined,
+  ): Promise<string[] | undefined> {
+    if (!planId || !convId) {
+      return undefined;
+    }
+    if (this.pool) {
+      const { rows: origins } = await this.pool.query<{ id: string }>(
+        `SELECT request.id FROM messages response JOIN messages request
+         ON request.conv_id=response.conv_id AND request.id::text=response.metadata->>'replyToMessageId'
+         WHERE response.conv_id=$1 AND response.role='assistant' AND response.metadata->>'planId'=$2
+         AND request.role='user' ORDER BY response.created_at DESC LIMIT 1`,
+        [convId, planId],
+      );
+      const origin = origins[0]?.id;
+      const { rows } = await this.pool.query<ChatMessage & { id: string; metadata?: { type?: string } }>(
+        `SELECT id, role, content, metadata FROM messages WHERE conv_id=$1
+         AND created_at <= COALESCE((SELECT created_at FROM messages WHERE id=$3 AND conv_id=$1),
+                                   (SELECT created_at FROM plans WHERE id=$2 AND conv_id=$1))
+         AND role IN ('user','assistant') AND (metadata->>'type') IS DISTINCT FROM 'working_memory'
+         ORDER BY created_at DESC, id DESC LIMIT 100`,
+        [convId, planId, origin ?? null],
+      );
+      const history = rows.reverse().map((message) => ({
+        ...message,
+        content:
+          message.role === 'assistant' &&
+          ['plan', 'answer', 'refusal', 'schedule_proposal'].includes(message.metadata?.type ?? '')
+            ? JSON.stringify({ kind: message.metadata!.type })
+            : message.content,
+      }));
+      let current = origin ? history.findIndex((message) => message.id === origin) : history.length - 1;
+      while (current >= 0 && history[current]!.role !== 'user') current--;
+      return current >= 0
+        ? relevantGroundingUserTexts(history.slice(0, current), history[current]!.content)
+        : undefined;
+    }
+    if (this.msgRepo?.listMessages) {
+      const rawRows = await this.msgRepo.listMessages(convId, 100, 'planning');
+      const planMsg = [...rawRows]
+        .reverse()
+        .find((m) => m.role === 'assistant' && m.metadata?.type === 'plan' && m.metadata?.planId === planId);
+      const origin =
+        typeof planMsg?.metadata?.replyToMessageId === 'string'
+          ? planMsg.metadata.replyToMessageId
+          : undefined;
+      const endIndex = planMsg ? rawRows.indexOf(planMsg) : rawRows.length - 1;
+      const sliced = (endIndex >= 0 ? rawRows.slice(0, endIndex + 1) : rawRows).filter(
+        (m) =>
+          (m.role === 'user' || m.role === 'assistant') &&
+          m.metadata?.type !== 'working_memory',
+      );
+      const history = sliced.map((message) => ({
+        role: message.role as ChatMessage['role'],
+        content:
+          message.role === 'assistant' &&
+          ['plan', 'answer', 'refusal', 'schedule_proposal'].includes(message.metadata?.type ?? '')
+            ? JSON.stringify({ kind: message.metadata!.type })
+            : message.content,
+      }));
+      let current = origin
+        ? sliced.findIndex((message) => message.id === origin)
+        : history.length - 1;
+      while (current >= 0 && history[current]!.role !== 'user') current--;
+      return current >= 0
+        ? relevantGroundingUserTexts(history.slice(0, current), history[current]!.content)
+        : undefined;
+    }
+    return undefined;
+  }
+
   private async verifyPlanReportEvidence(
     planJson: any,
     options: {
@@ -688,29 +762,7 @@ export class ExecutionService {
     // Everything that can fail is done before the approval CAS commits.
     const context = this.executionContext(userId, planJson?.connections, planRow.conversation);
     if (planJson?.reportEvidence || this.enforceReportGrounding) {
-      let requestTexts: string[] | undefined;
-      if (this.pool) {
-        // Bind the exact ingested turn, including overlapping requests during model latency.
-        const { rows: origins } = await this.pool.query<{ id: string }>(
-          `SELECT request.id FROM messages response JOIN messages request
-           ON request.conv_id=response.conv_id AND request.id::text=response.metadata->>'replyToMessageId'
-           WHERE response.conv_id=$1 AND response.role='assistant' AND response.metadata->>'planId'=$2
-           AND request.role='user' ORDER BY response.created_at DESC LIMIT 1`, [planRow.conv_id, planRow.id]);
-        const origin = origins[0]?.id;
-        const { rows } = await this.pool.query<ChatMessage & { id: string; metadata?: { type?: string } }>(
-          `SELECT id, role, content, metadata FROM messages WHERE conv_id=$1
-           AND created_at <= COALESCE((SELECT created_at FROM messages WHERE id=$3 AND conv_id=$1),
-                                     (SELECT created_at FROM plans WHERE id=$2 AND conv_id=$1))
-           AND role IN ('user','assistant') AND (metadata->>'type') IS DISTINCT FROM 'working_memory'
-           ORDER BY created_at DESC, id DESC LIMIT 100`, [planRow.conv_id, planRow.id, origin ?? null]);
-        const history = rows.reverse().map(message => ({ ...message,
-          content: message.role === 'assistant' && ['plan', 'answer', 'refusal', 'schedule_proposal'].includes(message.metadata?.type ?? '')
-            ? JSON.stringify({ kind: message.metadata!.type }) : message.content,
-        }));
-        let current = origin ? history.findIndex(message => message.id === origin) : history.length - 1;
-        while (current >= 0 && history[current]!.role !== 'user') current--;
-        if (current >= 0) requestTexts = relevantGroundingUserTexts(history.slice(0, current), history[current]!.content);
-      }
+      const requestTexts = await this.resolveRequestTextsForPlan(planRow.id, planRow.conv_id);
       const evidenceCheck = await this.verifyPlanReportEvidence(planJson, {
         userId,
         workspaceId: context.workspaceId ?? 'default',
@@ -871,6 +923,7 @@ export class ExecutionService {
     const stepLeaseMap = context.stepLeaseMap ?? new Map<string, string>();
     context.stepLeaseMap = stepLeaseMap;
     let cachedTurnSourcesPromise: Promise<ReadonlySet<SourceKind>> | null = null;
+    let cachedRequestTextsPromise: Promise<string[] | undefined> | null = null;
     const writePlan=dispatch&&isBoundSlackExecutableWritePlan({kind:'plan',thinking:'',summary:'',warnings:[],steps,connections:context.connections},dispatch.userId);
     const writeSnapshot:SlackExecutionSnapshot|undefined=writePlan&&dispatch?{planId,planHash:dispatch.planHash,userId:dispatch.userId,steps,bindings:context.connections!.myslack!}:undefined;
     const slackSnapshot:SlackExecutionSnapshot|undefined=!writePlan&&context.connections?.myslack&&dispatch?{planId,planHash:dispatch.planHash,userId:dispatch.userId,steps,bindings:context.connections.myslack,
@@ -883,9 +936,11 @@ export class ExecutionService {
           const stepPolicies = context.connections?.stepPolicies;
 
           if (planJson && this.isExternalReportEvidence(planJson.reportEvidence)) {
+            const requestTexts = await (cachedRequestTextsPromise ??= this.resolveRequestTextsForPlan(planId, convId));
             const liveCheck = await this.verifyPlanReportEvidence(planJson, {
               userId: context.userId ?? dispatch?.userId ?? '',
               workspaceId: context.workspaceId ?? 'default',
+              requestTexts,
               conversation,
               planId,
               signal: runOptions?.signal,
@@ -1172,6 +1227,7 @@ export class ExecutionService {
     );
     const fullRecoveryPlan = { ...rawPlanJson, steps, connections };
     if (this.isExternalReportEvidence(fullRecoveryPlan.reportEvidence)) {
+      const requestTexts = await this.resolveRequestTextsForPlan(plan.id, plan.conv_id);
       const recoveryEvidence = await this.verifyPlanReportEvidence(fullRecoveryPlan, {
         userId,
         workspaceId:
@@ -1180,6 +1236,7 @@ export class ExecutionService {
           'default',
         expectedPlanHash: plan.plan_hash,
         planText: plan.plan_text || undefined,
+        requestTexts,
         conversation: (plan as any).conversation,
         planId: plan.id,
       });
@@ -1351,9 +1408,18 @@ export class ExecutionService {
     const finalText =
       prefix && !rendered.text.startsWith(prefix) ? `${prefix}\n${rendered.text}` : rendered.text;
 
+    const stage1BindingKey = context.connections?.stepPolicies?.[deferred.sourceStepId]?.bindingKey;
+    const stage1Binding = stage1BindingKey
+      ? context.connections?.bindings?.[stage1BindingKey]
+      : undefined;
+    const expectedStage1ConnectorId =
+      stage1Binding?.credentialBinding?.connectorId ??
+      (typeof stage1Binding?.connectorId === 'string' ? stage1Binding.connectorId : undefined) ??
+      (stage1BindingKey ? (extractExternalConnectorUuid(stage1BindingKey) ?? undefined) : undefined);
+
     const liveAuthority = await this.resolveLiveExternalReportAuthority(
       deferred.sourceTool,
-      undefined,
+      expectedStage1ConnectorId,
       userId,
       context.connections,
       conversation,
@@ -1432,6 +1498,9 @@ export class ExecutionService {
       ],
     );
 
+    let stage2CatalogMap = mergeToolCatalogWithRuntime(this.toolCatalog);
+    let stage2TerminalOnlyTools: ReadonlySet<string> | undefined;
+    let stage2ApprovedDefinitionHashes: ReadonlyMap<string, string> | undefined;
     if (this.pluginRegistry) {
       try {
         const nativeIds = resolveNativePluginIds(this.nativePluginIds, this.pluginRegistry);
@@ -1467,12 +1536,73 @@ export class ExecutionService {
             },
           },
         );
+        const runtimeRes = await this.pluginRegistry.resolveForPlugins(
+          this.pluginRuntimeContext(userId, 'planning', stage2Plan.connections, conversation),
+          { kinds: new Set<PluginKind>(['native', 'external', 'legacy_bridge']), faultIsolate: true },
+        );
+        stage2CatalogMap = mergeToolCatalogWithRuntime(this.toolCatalog, runtimeRes.runtime.toolMap);
+        stage2ApprovedDefinitionHashes = runtimeRes.runtime.approvedDefinitionHashes;
+        if (runtimeRes.runtime.terminalOnlyTools.size > 0) {
+          stage2TerminalOnlyTools = runtimeRes.runtime.terminalOnlyTools;
+        }
       } catch (err) {
         await emitStage2Refusal(
           err instanceof Error ? err.message : 'Không thể ràng buộc kết nối cho kế hoạch gửi báo cáo chặng 2.',
         );
         return;
       }
+    }
+
+    const stage2ApprovalRequiredIds = requiredApprovals(
+      stage2Plan.steps,
+      stage2CatalogMap,
+      stage2TurnSources,
+      {
+        nativePluginIds: resolveNativePluginIds(this.nativePluginIds, this.pluginRegistry),
+        isExternalReadAllowed: (tool) => {
+          if (!this.isExternalReadAllowed) return false;
+          const approvedDefinitionHash = stage2ApprovedDefinitionHashes?.get(tool.name);
+          if (isExternalToolName(tool.name, tool.service) && !approvedDefinitionHash) {
+            return false;
+          }
+          return (
+            this.isExternalReadAllowed(
+              tool,
+              stage2ApprovedDefinitionHashes ? { approvedDefinitionHash } : undefined,
+            ) === true
+          );
+        },
+      },
+    );
+    const stage2ValidationClone: PlanResponse = {
+      ...stage2Plan,
+      steps: stage2Plan.steps.map((step) => {
+        if (!isPlainObject(step.args) || !Object.hasOwn(step.args, 'approvedSource')) {
+          return step;
+        }
+        const def = stage2CatalogMap.get(step.tool);
+        if (def?.inputSchema?.properties && Object.hasOwn(def.inputSchema.properties, 'approvedSource')) {
+          return step;
+        }
+        const { approvedSource: _serverPinned, ...restArgs } = step.args;
+        return { ...step, args: restArgs };
+      }),
+    };
+    const stage2PlanValidation = validatePlan(
+      JSON.stringify(stage2ValidationClone),
+      [...stage2CatalogMap.values()],
+      {
+        reportEvidenceStore: this.reportEvidenceStore,
+        approvalRequiredStepIds: stage2ApprovalRequiredIds,
+        ...(deferred.userTexts ? { reportUserTexts: deferred.userTexts } : {}),
+        ...(stage2TerminalOnlyTools ? { terminalOnlyTools: stage2TerminalOnlyTools } : {}),
+      },
+    );
+    if (!stage2PlanValidation.valid) {
+      await emitStage2Refusal(
+        `Kế hoạch báo cáo chặng 2 không hợp lệ (${stage2PlanValidation.layer}): ${stage2PlanValidation.error}`,
+      );
+      return;
     }
 
     const stage2Text = JSON.stringify(stage2Plan);
@@ -1541,6 +1671,39 @@ export class ExecutionService {
       conversationId: convId,
       state: 'waiting_for_approval',
     });
+  }
+
+  private async safelyEmitDeferredStage2ReportPlan(
+    convId: string,
+    planId: string,
+    planHash: string | undefined,
+    userId: string,
+    context: AdapterContext,
+    conversation: any,
+    stepStates: Record<string, StepState>,
+  ): Promise<void> {
+    try {
+      await this.maybeEmitDeferredStage2ReportPlan(
+        convId,
+        planId,
+        planHash,
+        userId,
+        context,
+        conversation,
+        stepStates,
+      );
+    } catch (err: any) {
+      // Stage 1 is already persisted as 'completed' and exec_done was emitted; never revert Stage 1 or emit a duplicate exec_done.
+      this.sseManager?.emitEvent(convId, 'error', {
+        conversationId: convId,
+        planId,
+        message: err?.message || 'Không thể phát hành kế hoạch chặng 2 sau khi hoàn tất chặng 1.',
+      });
+      this.sseManager?.emitEvent(convId, 'agent_state', {
+        conversationId: convId,
+        state: 'idle',
+      });
+    }
   }
 
   private async executePlan(
@@ -1623,7 +1786,7 @@ export class ExecutionService {
       this.executionOutcomes.set(planId, { status: summary.status, pausedStepId: summary.pausedAtStepId });
       this.emitExecution(convId, 'exec_done', { planId, ...summary });
       if (summary.status === 'completed') {
-        await this.maybeEmitDeferredStage2ReportPlan(
+        await this.safelyEmitDeferredStage2ReportPlan(
           convId,
           planId,
           planHash,
@@ -1667,6 +1830,11 @@ export class ExecutionService {
       throw recoveryConflict('Execution is already running');
     }
     const controller = await this.restoreController(plan, userId, '', 'continue');
+    const recoveryContext = this.executionContext(
+      userId,
+      planJsonForCheck?.connections,
+      (plan as any).conversation,
+    );
     this.executionOutcomes.delete(planId);
     this.emitExecution(plan.conv_id, 'exec_start', { planId });
     const run = (async () => {
@@ -1675,6 +1843,17 @@ export class ExecutionService {
         await this.planRepo.updatePlanStatus(planId, summary.status);
         this.executionOutcomes.set(planId, { status: summary.status, pausedStepId: summary.pausedAtStepId });
         this.emitExecution(plan.conv_id, 'exec_done', { planId, ...summary });
+        if (summary.status === 'completed') {
+          await this.safelyEmitDeferredStage2ReportPlan(
+            plan.conv_id,
+            planId,
+            plan.plan_hash,
+            userId,
+            recoveryContext,
+            (plan as any).conversation,
+            controller.getAllStepStates(),
+          );
+        }
         return summary;
       } catch (err) {
         await this.markExecutionFailed(planId, plan.conv_id, err);
@@ -1719,6 +1898,28 @@ export class ExecutionService {
     }
     validateRecoveryAction(status, controller.getAllStepStates(), stepId, action, verifiedSteps);
     if (reuseController) {
+      if (this.isExternalReportEvidence(planJsonForCheck?.reportEvidence)) {
+        const reuseContext = this.executionContext(
+          userId,
+          planJsonForCheck?.connections,
+          (planRow as any).conversation,
+        );
+        const requestTexts = await this.resolveRequestTextsForPlan(planRow.id, planRow.conv_id);
+        const recoveryEvidence = await this.verifyPlanReportEvidence(planJsonForCheck, {
+          userId,
+          workspaceId: reuseContext.workspaceId ?? 'default',
+          expectedPlanHash: planRow.plan_hash,
+          planText: planRow.plan_text || undefined,
+          requestTexts,
+          conversation: (planRow as any).conversation,
+          planId: planRow.id,
+        });
+        if (!recoveryEvidence.valid) {
+          throw recoveryConflict(
+            `Recovery denied: ${recoveryEvidence.error || 'Report evidence invalid'}`,
+          );
+        }
+      }
       const states = controller.getAllStepStates();
       const reuseCompletedStepIds = new Set<string>(
         Object.values(states)
@@ -1779,6 +1980,22 @@ export class ExecutionService {
           pausedAtStepId: summary.pausedAtStepId,
           error: summary.error,
         });
+      }
+      if (summary.status === 'completed' && convId) {
+        const stageContext = this.executionContext(
+          userId,
+          planJsonForCheck?.connections,
+          (planRow as any).conversation,
+        );
+        await this.safelyEmitDeferredStage2ReportPlan(
+          convId,
+          planId,
+          planRow.plan_hash,
+          userId,
+          stageContext,
+          (planRow as any).conversation,
+          controller.getAllStepStates(),
+        );
       }
       return summary;
     })();
