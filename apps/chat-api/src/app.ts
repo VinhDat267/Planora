@@ -13,12 +13,18 @@ import { createExecutionRoutes } from './routes/execution-routes.js';
 import { createServicesRoutes } from './routes/services-routes.js';
 import { createScheduleRoutes, isSchedulePath, type ScheduleRoutesOptions } from './routes/schedule-routes.js';
 import { createAuthMiddleware } from './auth/jwt.js';
-import { createWorkspaceContextMiddleware } from './middleware/workspace-context.js';
+import {
+  createWorkspaceContextMiddleware,
+  requireExternalConnectorWorkspace,
+} from './middleware/workspace-context.js';
 import { createWorkspacesRouter } from './routes/workspaces-routes.js';
 import { createWorkspaceRoutes } from './routes/workspace-routes.js';
+import { createExternalConnectorsRouter } from './routes/external-connectors.js';
 import type { WorkspaceRateLimitConfig } from './routes/workspace-rate-limiter.js';
 import type { WorkspaceRepo } from './db/repositories/workspace-repo.js';
 import type { JiraWorkspaceRepo } from './db/repositories/index.js';
+import type { ExternalConnectorRepo } from './db/repositories/external-connector-repo.js';
+import type { ExternalCredentialVault } from './services/external/credentials.js';
 import type { ConversationRepo } from './db/repositories/conversation-repo.js';
 import type { MessageRepo } from './db/repositories/message-repo.js';
 import type { JiraHistorySanitizer } from './services/jira/jira-history-sanitizer.js';
@@ -47,7 +53,12 @@ import { createGitHubConnectionRoutes, type GitHubConnectionsOptions } from './r
 import { createTelegramConnectionRoutes, type TelegramConnectionsOptions } from './routes/connections/telegram.js';
 import { createNotionConnectionRoutes, isNotionConnectAvailable, type NotionConnectionsOptions } from './routes/connections/notion.js';
 import { createMyJiraConnectionRoutes, isMyJiraAvailable, type MyJiraConnectionsOptions } from './routes/connections/myjira.js';
-import type { GlobalRateLimiter } from '@wap/tool-adapters';
+import type {
+  AddressPolicyConfig,
+  GlobalRateLimiter,
+  McpSessionManager,
+  SafeHttpClient,
+} from '@wap/tool-adapters';
 import type { GoogleAuthRepo } from './db/repositories/google-auth-repo.js';
 import type { GmailTokenManager } from './services/gmail/token-manager.js';
 import type { SlackSourceRepo } from './db/repositories/slack-source-repo.js';
@@ -165,6 +176,17 @@ export interface JiraAppOptions {
   onConnectionChanged?: (userId: string) => void;
 }
 
+export interface ExternalConnectorsAppOptions {
+  enabled: boolean;
+  repo?: ExternalConnectorRepo;
+  vault?: ExternalCredentialVault;
+  httpClient?: SafeHttpClient;
+  sessionManager?: McpSessionManager;
+  addressPolicy?: AddressPolicyConfig;
+  rateLimit?: WorkspaceRateLimitConfig;
+  extraReservedSlugs?: Iterable<string>;
+}
+
 export interface AppOptions extends AdminUsersOptions {
   slackAssistant?:SlackAssistantServices;
   myslack?: Pick<SlackConnectionsOptions, 'oauth' | 'repo' | 'fetchFn' | 'timeoutMs'>;
@@ -230,6 +252,8 @@ export interface AppOptions extends AdminUsersOptions {
   slackIngress?: SlackEventsRouterOptions;
   /** Optional PluginRegistry forwarded to GET /api/services (optional for tests). */
   pluginRegistry?: PluginRegistry;
+  /** Phase 3 external connectors API + kill-switch configuration. */
+  externalConnectors?: ExternalConnectorsAppOptions;
 }
 
 export function createApp(options: AppOptions): Express {
@@ -344,6 +368,8 @@ export function createApp(options: AppOptions): Express {
   // express.json() parses it and before the user-facing error rewrite can alter a response.
   if (options.slackIngress) app.use(createSlackEventsRouter(options.slackIngress));
 
+  // External connector OpenAPI spec imports allow up to 1 MiB specs wrapped in JSON (parsed before global 100kb limit).
+  app.use('/api/external-connectors', express.json({ limit: '2mb' }));
   app.use(express.json());
   app.use((_req, res, next) => {
     const json = res.json.bind(res);
@@ -420,6 +446,9 @@ export function createApp(options: AppOptions): Express {
       ...(options.chatService?.hasSlackWrites?.() ? { myslackWritesEnabled: true } : {}),
       ...(jiraRoutes ? { jiraEnabled: isMyJiraAvailable(jiraRoutes) } : {}),
       ...(options.schedules ? { schedulesEnabled: true } : {}),
+      ...(options.externalConnectors !== undefined
+        ? { externalConnectorsEnabled: options.externalConnectors.enabled === true }
+        : {}),
       ...(nonLegacyPlugins.length > 0
         ? {
             plugins: nonLegacyPlugins.map((plugin) => ({
@@ -513,6 +542,23 @@ export function createApp(options: AppOptions): Express {
         options.notionConnectionRepo ?? (notionCfg?.oauth ? notionCfg.repo : undefined),
       notionConnection: options.notionConnection,
       pluginRegistry: options.pluginRegistry })
+  );
+
+  // External connectors workspace API (fail-closed kill-switch when disabled or DB missing)
+  app.use(
+    '/api/external-connectors',
+    withAuthAndWorkspace,
+    requireExternalConnectorWorkspace(options.workspaceRepo),
+    createExternalConnectorsRouter({
+      isEnabled: () => options.externalConnectors?.enabled === true,
+      connectorRepo: options.externalConnectors?.repo,
+      vault: options.externalConnectors?.vault,
+      httpClient: options.externalConnectors?.httpClient,
+      sessionManager: options.externalConnectors?.sessionManager,
+      addressPolicy: options.externalConnectors?.addressPolicy,
+      rateLimit: options.externalConnectors?.rateLimit,
+      extraReservedSlugs: options.externalConnectors?.extraReservedSlugs,
+    }),
   );
 
   if(options.slackAssistant&&sessionRepo)app.use(createSlackAssistantRoutes({...options.slackAssistant,jwtSecret:options.jwtSecret,sessionRepo}));

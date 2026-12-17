@@ -39,6 +39,7 @@ import {
   type PlannerResponse,
   type PlanResponse,
   type PlanStep,
+  type PluginKind,
   type ScheduleProposalMetadata,
   type ScheduleResponse,
   type ScheduleView,
@@ -46,6 +47,7 @@ import {
   type TelegramDigestConfig,
   type ToolDefinition,
   type WorkflowContext,
+  type WorkspaceMode,
 } from '@wap/tool-schemas';
 import { filterPermittedWorkflowDefaults } from './workflow-context-guard.js';
 import { validateReportEvidenceBinding } from './report-evidence-guard.js';
@@ -209,7 +211,7 @@ export interface ChatPlanner {
   /** The services a schedule's task needs, among those the member can use. */
   routeSchedule(
     request: string,
-    actor: { userId: string; workspaceId?: string | null; workspaceMode?: 'legacy' | 'personal' | 'organization'; jiraContext?: boolean }
+    actor: { userId: string; workspaceId?: string | null; workspaceMode?: 'legacy' | 'personal' | 'organization'; rawWorkspaceMode?: 'legacy' | 'personal' | 'organization'; jiraContext?: boolean }
   ): RoutedIntent | Promise<RoutedIntent>;
 }
 
@@ -1766,7 +1768,7 @@ export class ChatService {
    */
   private async prepareProposal(
     rawProposal: ScheduleResponse,
-    actor: { userId: string; workspaceId?: string | null; workspaceMode?: 'legacy' | 'personal' | 'organization'; jiraContext?: boolean },
+    actor: { userId: string; workspaceId?: string | null; workspaceMode?: 'legacy' | 'personal' | 'organization'; rawWorkspaceMode?: 'legacy' | 'personal' | 'organization'; jiraContext?: boolean },
     schedule: ScheduleView | null,
     userTexts: string[],
     conv?: { workspace_mode?: string | null; workspace_id?: string | null; jira_context?: boolean | null } | null
@@ -1791,6 +1793,7 @@ export class ChatService {
       userId: actor.userId,
       workspaceId: trustedScope.workspaceId,
       workspaceMode: trustedScope.workspaceMode,
+      ...(actor.rawWorkspaceMode !== undefined ? { rawWorkspaceMode: actor.rawWorkspaceMode } : {}),
       ...(jiraContext ? { jiraContext: true } : {}),
     };
     let services: string[];
@@ -2242,16 +2245,69 @@ export class ChatService {
   private actorForConversation(
     conv: ConversationRow | null,
     userId: string
-  ): { userId: string; workspaceId?: string | null; workspaceMode?: 'legacy' | 'personal' | 'organization'; jiraContext?: boolean } {
+  ): {
+    userId: string;
+    workspaceId?: string | null;
+    workspaceMode?: 'legacy' | 'personal' | 'organization';
+    rawWorkspaceMode?: 'legacy' | 'personal' | 'organization';
+    jiraContext?: boolean;
+  } {
+    const rawWorkspaceMode =
+      conv?.workspace_mode === 'personal' ||
+      conv?.workspace_mode === 'organization' ||
+      conv?.workspace_mode === 'legacy'
+        ? conv.workspace_mode
+        : undefined;
     if (conv?.workspace_mode && conv.workspace_mode !== 'legacy') {
       return {
         userId,
         workspaceId: conv.workspace_id ?? null,
         workspaceMode: conv.workspace_mode,
+        rawWorkspaceMode,
         jiraContext: conv.jira_context === true,
       };
     }
-    return this.workspaceRepo ? { userId, workspaceMode: 'personal' } : { userId };
+    return this.workspaceRepo
+      ? { userId, workspaceMode: 'personal', rawWorkspaceMode }
+      : { userId, rawWorkspaceMode };
+  }
+
+  private async resolveActorTerminalOnlyTools(
+    actor: {
+      userId: string;
+      workspaceId?: string | null;
+      workspaceMode?: WorkspaceMode;
+      rawWorkspaceMode?: WorkspaceMode;
+    },
+    conv: ConversationRow | null,
+    signal?: AbortSignal,
+  ): Promise<ReadonlySet<string> | undefined> {
+    if (!this.pluginRegistry) return undefined;
+    const hasNonLegacy = this.pluginRegistry.list().some((plugin) => {
+      const kind = plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
+      return kind !== 'legacy_bridge';
+    });
+    if (!hasNonLegacy) return undefined;
+    const resolved = await this.pluginRegistry.resolveForPlugins(
+      {
+        userId: actor.userId,
+        workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
+        ...(actor.rawWorkspaceMode !== undefined ? { rawWorkspaceMode: actor.rawWorkspaceMode } : {}),
+        workspaceId: actor.workspaceId ?? null,
+        phase: 'planning',
+        actorId: actor.userId,
+        conversationId: conv?.id,
+        signal,
+        isFeatureEnabled: (flag: string) =>
+          flag === 'jiraContext' || flag === 'jiraPlanningAllowed'
+            ? Boolean(conv?.jira_context)
+            : false,
+      },
+      { kinds: new Set<PluginKind>(['native', 'external']), faultIsolate: true },
+    );
+    return resolved.runtime.terminalOnlyTools.size > 0
+      ? resolved.runtime.terminalOnlyTools
+      : undefined;
   }
 
   /**
@@ -2512,6 +2568,7 @@ export class ChatService {
           () => ({
             userId: target.userId,
             workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
+            ...(actor.rawWorkspaceMode !== undefined ? { rawWorkspaceMode: actor.rawWorkspaceMode } : {}),
             workspaceId: actor.workspaceId ?? null,
             phase: 'planning',
             actorId: target.userId,
@@ -2734,7 +2791,7 @@ export class ChatService {
 
   private async loadActiveConnections(
     userId: string,
-    actor?: { userId: string; workspaceId?: string | null; workspaceMode?: 'legacy' | 'personal' | 'organization' },
+    actor?: { userId: string; workspaceId?: string | null; workspaceMode?: 'legacy' | 'personal' | 'organization'; rawWorkspaceMode?: 'legacy' | 'personal' | 'organization' },
   ): Promise<PlanConnections> {
     const scopeId =
       actor?.workspaceMode === 'organization' && actor.workspaceId
@@ -2882,7 +2939,8 @@ export class ChatService {
     }
     const previousState = structuredClone(memory.toCleanJSON());
     if (slackContext) await this.msgRepo.inSlackTransaction(conversationId, slackContext, async () => undefined, undefined, 'planning');
-    const actor = this.actorForConversation(await this.requirePlanningConversation(conversationId, userId), userId);
+    const planningConv = await this.requirePlanningConversation(conversationId, userId);
+    const actor = this.actorForConversation(planningConv, userId);
 
     // FLOW-04: Validate workflowContext defaults against user's actual connections and seed into memory
     if (workflowContext) {
@@ -2892,6 +2950,7 @@ export class ChatService {
         memory.setEntity('workflow_resource_defaults', filtered.resourceDefaults, ['native']);
       }
     }
+    const terminalOnlyTools = await this.resolveActorTerminalOnlyTools(actor, planningConv);
     const gatheredJiraSourceRefs: any[] = [];
     let plannerReportedProvenance: SourceKind[] | undefined;
     const gatheredToolSources = new Set<SourceKind>();
@@ -2901,6 +2960,7 @@ export class ChatService {
       historyProvenance,
       memory,
       actor,
+      ...(terminalOnlyTools ? { terminalOnlyTools } : {}),
       onTurnProvenance: (sources) => {
         plannerReportedProvenance = sanitizeMetadataProvenance([...sources]) ?? undefined;
       },
@@ -3003,9 +3063,18 @@ export class ChatService {
       throw new Error('Scheduled runs do not support personal Jira (myjira)');
     }
     const convForRun = await this.requirePlanningConversation(convId, run.userId);
+    const convActor = this.actorForConversation(convForRun, run.userId);
     const actor = run.workspaceMode && run.workspaceMode !== 'legacy'
-      ? { userId: run.userId, workspaceId: run.workspaceId ?? null, workspaceMode: run.workspaceMode }
-      : this.actorForConversation(convForRun, run.userId);
+      ? {
+          userId: run.userId,
+          workspaceId: run.workspaceId ?? null,
+          workspaceMode: run.workspaceMode,
+          rawWorkspaceMode: run.workspaceMode,
+        }
+      : {
+          ...convActor,
+          ...(run.workspaceMode === 'legacy' ? { rawWorkspaceMode: 'legacy' as const } : {}),
+        };
     if (!actor.userId || (actor.workspaceMode === 'organization' && !actor.workspaceId)) {
       throw new Error('Scheduler execution requires valid actor and workspace');
     }
@@ -3040,6 +3109,7 @@ export class ChatService {
     }
     let plannerReportedProvenance: SourceKind[] | undefined;
     const gatheredToolSources = new Set<SourceKind>();
+    const terminalOnlyTools = await this.resolveActorTerminalOnlyTools(actor, convForRun, signal);
     const response = await this.planner.processMessage({
       userMessage,
       history: [],
@@ -3047,6 +3117,7 @@ export class ChatService {
       memory,
       signal,
       actor,
+      ...(terminalOnlyTools ? { terminalOnlyTools } : {}),
       scheduledRun: true,
       onTurnProvenance: (sources) => {
         plannerReportedProvenance = sanitizeMetadataProvenance([...sources]) ?? undefined;

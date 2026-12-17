@@ -26,6 +26,7 @@ export interface GatherActor {
   userId: string;
   workspaceId?: string | null;
   workspaceMode?: WorkspaceMode;
+  rawWorkspaceMode?: WorkspaceMode;
   jiraContext?: boolean;
 }
 
@@ -204,7 +205,12 @@ async function executeGuardedExternalGather(
     );
   }
 
-  if (!actor.workspaceMode || actor.workspaceMode === 'legacy') {
+  if (
+    actor.rawWorkspaceMode === 'legacy' ||
+    !actor.workspaceMode ||
+    actor.workspaceMode === 'legacy' ||
+    (actor.rawWorkspaceMode !== undefined && actor.rawWorkspaceMode !== actor.workspaceMode)
+  ) {
     throw new Error(
       'WORKSPACE_HEADER_REQUIRED: External Gather requires an explicit workspace mode',
     );
@@ -240,6 +246,9 @@ async function executeGuardedExternalGather(
         {
           userId: actor.userId,
           workspaceMode,
+          ...(actor.rawWorkspaceMode !== undefined
+            ? { rawWorkspaceMode: actor.rawWorkspaceMode }
+            : {}),
           workspaceId,
           runtimeMode: deps.runtimeMode,
           phase: 'planning',
@@ -334,6 +343,9 @@ async function executeGuardedExternalGather(
   const execCtx: PluginExecutionContext = {
     userId: actor.userId,
     workspaceMode,
+    ...(actor.rawWorkspaceMode !== undefined
+      ? { rawWorkspaceMode: actor.rawWorkspaceMode }
+      : {}),
     workspaceId,
     runtimeMode: deps.runtimeMode,
     phase: 'planning',
@@ -399,6 +411,9 @@ export function createPluginAwareGatherSearch(
         {
           userId: actor?.userId,
           workspaceMode,
+          ...(actor?.rawWorkspaceMode !== undefined
+            ? { rawWorkspaceMode: actor.rawWorkspaceMode }
+            : {}),
           workspaceId,
           runtimeMode: deps.runtimeMode,
           phase: 'planning',
@@ -439,6 +454,9 @@ export function createPluginAwareGatherSearch(
         const execCtx: PluginExecutionContext = {
           userId: actor?.userId,
           workspaceMode,
+          ...(actor?.rawWorkspaceMode !== undefined
+            ? { rawWorkspaceMode: actor.rawWorkspaceMode }
+            : {}),
           workspaceId,
           runtimeMode: deps.runtimeMode,
           phase: 'planning',

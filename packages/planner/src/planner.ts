@@ -117,6 +117,7 @@ export interface GatherSearchRequest {
     userId: string;
     workspaceId?: string | null;
     workspaceMode?: 'legacy' | 'personal' | 'organization';
+    rawWorkspaceMode?: 'legacy' | 'personal' | 'organization';
   };
   /** Server-computed turn provenance passed to egress checks. */
   provenance?: ReadonlySet<SourceKind> | ReadonlyArray<SourceKind>;
@@ -153,6 +154,7 @@ export interface ProcessMessageInput {
     userId: string;
     workspaceId?: string | null;
     workspaceMode?: 'legacy' | 'personal' | 'organization';
+    rawWorkspaceMode?: 'legacy' | 'personal' | 'organization';
   };
   /** The conversation's schedule: its services join the routed ones, and only update, pause, resume or cancel are accepted. */
   schedule?: { services: string[] };

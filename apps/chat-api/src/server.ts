@@ -18,7 +18,7 @@ import {
 import { DEMO_ADMIN_ID } from './routes/auth-routes.js';
 import { verifyPassword } from './db/repositories/user-repo.js';
 import { createRuntimePlanner, mayUseMemoryStorage } from './config/runtime-policy.js';
-import { createToolRuntimeFactory, gmailServiceRegistry, runtimeToolCatalog, runtimeGmailAdapter, runtimeMyCalendarAdapter, runtimeMySheetsAdapter, runtimeMySheetsEndpoints, serviceRegistryForRuntime, mayFallbackToShared, runtimePlannerSearchMode, sandboxKeepsSharedJira, wrapSandboxAdapterWithScope } from './config/gmail-tools-runtime.js';
+import { createToolRuntimeFactory, gmailServiceRegistry, runtimeToolCatalogWithMetadata, runtimeGmailAdapter, runtimeMyCalendarAdapter, runtimeMySheetsAdapter, runtimeMySheetsEndpoints, serviceRegistryForRuntime, mayFallbackToShared, runtimePlannerSearchMode, sandboxKeepsSharedJira, wrapSandboxAdapterWithScope } from './config/gmail-tools-runtime.js';
 import { SSEManager } from './sse/sse-manager.js';
 import { ChatService } from './services/chat-service.js';
 import { ExecutionService } from './services/execution-service.js';
@@ -73,7 +73,16 @@ import { TelegramBotClient } from './services/telegram/bot-client.js';
 import { createTelegramConnectionLookup } from './services/telegram/connection-reference.js';
 import { TelegramDigestRunner } from './services/schedules/telegram-digest-runner.js';
 import { SlackDigestRunner } from './services/schedules/slack-digest-runner.js';
-import { GMAIL_SEARCH_PAGE_TOOL, StepError } from '@wap/tool-adapters';
+import {
+  GMAIL_SEARCH_PAGE_TOOL,
+  McpSessionManager,
+  SafeHttpClient,
+  StepError,
+  parseAddressPolicyFromEnv,
+} from '@wap/tool-adapters';
+import { ExternalConnectorRepo } from './db/repositories/external-connector-repo.js';
+import { ExternalCredentialVault } from './services/external/credentials.js';
+import { ExternalConnectorHost } from './services/external/host.js';
 import { createTrelloConnectionLookup } from './services/trello/connection-reference.js';
 import { GitHubTokenManager } from './services/github/token-manager.js';
 import { GitHubOAuthClient } from './services/github/oauth-client.js';
@@ -820,7 +829,33 @@ async function bootstrap() {
     plans: planRepo,
     env: process.env,
   });
+  const externalAddressPolicy = parseAddressPolicyFromEnv({
+    ...process.env,
+    RUNTIME_MODE: env.RUNTIME_MODE,
+  });
+  const externalHttpClient = new SafeHttpClient({ policy: externalAddressPolicy });
+  const mcpSessionManager = new McpSessionManager();
+  const externalConnectorRepo = pool ? new ExternalConnectorRepo(pool) : undefined;
+  const externalCredentialVault = pool
+    ? new ExternalCredentialVault(pool, env.ENCRYPTION_KEY)
+    : undefined;
+  const externalConnectorsAvailable = Boolean(
+    env.EXTERNAL_CONNECTORS_ENABLED && pool && workspaceRepo && externalConnectorRepo && externalCredentialVault,
+  );
+  const externalConnectorHost =
+    externalConnectorRepo && externalCredentialVault
+      ? new ExternalConnectorHost({
+          connectorRepo: externalConnectorRepo,
+          vault: externalCredentialVault,
+          isEnabled: () => externalConnectorsAvailable,
+          httpClient: externalHttpClient,
+          sessionManager: mcpSessionManager,
+          addressPolicy: externalAddressPolicy,
+        })
+      : undefined;
+
   pluginRegistry = createPluginRegistry({
+    ...(externalConnectorHost ? { externalConnectorHost } : {}),
     legacyBridgeDeps: {
       credentialRepo: credRepo,
       encryptionKey: env.ENCRYPTION_KEY,
@@ -919,6 +954,7 @@ async function bootstrap() {
     userId: string;
     workspaceId?: string | null;
     workspaceMode?: 'legacy' | 'personal' | 'organization';
+    rawWorkspaceMode?: 'legacy' | 'personal' | 'organization';
     jiraContext?: boolean;
   }) => {
     const jiraPlanningAllowed = Boolean(jiraAvailable && env.JIRA_LLM_EGRESS_ENABLED &&
@@ -935,12 +971,10 @@ async function bootstrap() {
         actor,
       },
     });
-
-    return new AIPlanner({
-      provider: guardedProvider,
-    toolCatalog: await runtimeToolCatalog(env.RUNTIME_MODE, credRepo, env.ENCRYPTION_KEY, {
+    const catalogResult = await runtimeToolCatalogWithMetadata(env.RUNTIME_MODE, credRepo, env.ENCRYPTION_KEY, {
       userId: actor?.userId,
       workspaceMode: actor?.workspaceMode ?? (workspaceRepo ? 'personal' : undefined),
+      ...(actor?.rawWorkspaceMode !== undefined ? { rawWorkspaceMode: actor.rawWorkspaceMode } : {}),
       workspaceId: actor?.workspaceId,
       gmailEnabled: gmailAvailable || isNineServiceSandbox,
       gmailOAuthClientId: gmailAvailable ? env.GMAIL_OAUTH?.clientId : undefined,
@@ -967,21 +1001,26 @@ async function bootstrap() {
       myjiraConnection: myjiraDigestConnection,
       jiraWorkspaceRepo: jiraWorkspaceRepo ?? undefined,
       pluginRegistry,
-    }),
-    serviceRegistry: serviceRegistryForRuntime(gmailAvailable || isNineServiceSandbox, mycalendarAvailable, mysheetsAvailable, jiraPlanningAllowed, pluginRegistry),
-    pluginRouting: extractPluginRoutingMetadata(pluginRegistry),
-    trustedReplacements: pluginRegistry.getTrustedReplacements(),
-    nativePluginIds,
-    isExternalReadAllowed: externalReadPolicy.isExternalReadAllowed,
-    gatherSearch,
-    requireGroundedResources: env.RUNTIME_MODE === 'live',
-    timeZone: env.APP_TIME_ZONE,
-    searchMode: runtimePlannerSearchMode(env.RUNTIME_MODE, env.PLANNER_SEARCH_MODE, process.env.SANDBOX_SCENARIO),
-    readAnswers: env.PLANNER_READ_ANSWERS,
-    schedules: Boolean(schedules),
-    reportEvidenceStore,
-  });
-};
+    });
+
+    return new AIPlanner({
+      provider: guardedProvider,
+      toolCatalog: catalogResult.tools,
+      terminalOnlyTools: catalogResult.terminalOnlyTools,
+      serviceRegistry: serviceRegistryForRuntime(gmailAvailable || isNineServiceSandbox, mycalendarAvailable, mysheetsAvailable, jiraPlanningAllowed, pluginRegistry),
+      pluginRouting: extractPluginRoutingMetadata(pluginRegistry),
+      trustedReplacements: pluginRegistry.getTrustedReplacements(),
+      nativePluginIds,
+      isExternalReadAllowed: externalReadPolicy.isExternalReadAllowed,
+      gatherSearch,
+      requireGroundedResources: env.RUNTIME_MODE === 'live',
+      timeZone: env.APP_TIME_ZONE,
+      searchMode: runtimePlannerSearchMode(env.RUNTIME_MODE, env.PLANNER_SEARCH_MODE, process.env.SANDBOX_SCENARIO),
+      readAnswers: env.PLANNER_READ_ANSWERS,
+      schedules: Boolean(schedules),
+      reportEvidenceStore,
+    });
+  };
   const planner = {
     ...createRuntimePlanner(env.RUNTIME_MODE,
       async (input: any) => (await plannerFor(input?.actor)).processMessage(input),
@@ -991,7 +1030,7 @@ async function bootstrap() {
       }),
     routeSchedule: async (
       request: string,
-      actor: { userId: string; workspaceId?: string | null; workspaceMode?: 'legacy' | 'personal' | 'organization'; jiraContext?: boolean }
+      actor: { userId: string; workspaceId?: string | null; workspaceMode?: 'legacy' | 'personal' | 'organization'; rawWorkspaceMode?: 'legacy' | 'personal' | 'organization'; jiraContext?: boolean }
     ) => (await plannerFor(actor)).routeSchedule(request),
   };
 
@@ -1557,6 +1596,14 @@ async function bootstrap() {
     slackInvalidationService,
     slackInvalidationRunner,
     slackIngress,
+    externalConnectors: {
+      enabled: externalConnectorsAvailable,
+      repo: externalConnectorRepo,
+      vault: externalCredentialVault,
+      httpClient: externalHttpClient,
+      sessionManager: mcpSessionManager,
+      addressPolicy: externalAddressPolicy,
+    },
   });
 
   // Receipts are body-free routing metadata kept for 7 days so Slack retries stay idempotent.
@@ -1631,6 +1678,8 @@ async function bootstrap() {
       slackLifecycleRuntime?.stop(),
       slackFanoutRuntime?.stop(),
       slackAssistant?.runner?.stop(),
+      mcpSessionManager.closeAll(),
+      externalHttpClient.close(),
     ]);
     process.exit(0);
   };

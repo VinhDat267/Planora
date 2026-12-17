@@ -223,6 +223,12 @@ export class ExecutionService {
     planId?: string,
     signal?: AbortSignal,
   ): PluginRuntimeContext {
+    const rawWorkspaceMode: WorkspaceMode | undefined =
+      conversation?.workspace_mode === 'personal' ||
+      conversation?.workspace_mode === 'organization' ||
+      conversation?.workspace_mode === 'legacy'
+        ? conversation.workspace_mode
+        : undefined;
     let workspaceMode: WorkspaceMode;
     if (conversation?.workspace_mode && conversation.workspace_mode !== 'legacy') {
       workspaceMode = conversation.workspace_mode;
@@ -238,6 +244,7 @@ export class ExecutionService {
     return {
       userId: ownerId,
       workspaceMode,
+      ...(rawWorkspaceMode !== undefined ? { rawWorkspaceMode } : {}),
       workspaceId,
       phase,
       actorId: ownerId,
@@ -837,9 +844,20 @@ export class ExecutionService {
                     Object.hasOwn(context.connections.bindings, bindingKey)
                       ? context.connections.bindings[bindingKey]
                       : undefined;
+                  const effectiveRawWorkspaceMode: WorkspaceMode | undefined =
+                    resolvedRuntimeCtx && Object.hasOwn(resolvedRuntimeCtx, 'rawWorkspaceMode')
+                      ? resolvedRuntimeCtx.rawWorkspaceMode
+                      : conversation?.workspace_mode === 'personal' ||
+                          conversation?.workspace_mode === 'organization' ||
+                          conversation?.workspace_mode === 'legacy'
+                        ? conversation.workspace_mode
+                        : undefined;
                   const execCtx: PluginExecutionContext = {
                     userId: context.userId,
                     workspaceMode: resolvedRuntimeCtx?.workspaceMode ?? context.workspaceMode ?? 'legacy',
+                    ...(effectiveRawWorkspaceMode !== undefined
+                      ? { rawWorkspaceMode: effectiveRawWorkspaceMode }
+                      : {}),
                     workspaceId: resolvedRuntimeCtx?.workspaceId ?? context.workspaceId ?? null,
                     phase: 'execution',
                     actorId: context.userId,

@@ -1390,9 +1390,63 @@ export class ExternalCredentialVault {
   }
 
   /**
+   * Lists non-secret credential metadata visible to the actor for UI/details (`GET /:id`).
+   * Never queries or decrypts `encrypted_secret`, and scopes `member_grant` to the caller.
+   */
+  async listCredentialsMetadata(
+    actor: ConnectorActor,
+    connectorId: string,
+  ): Promise<CredentialMetadataDto[]> {
+    if (!UUID_REGEX.test(connectorId)) {
+      throw new ConnectorCredentialError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
+    }
+
+    const client = await this.pool.connect();
+    let inTx = false;
+    try {
+      await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      inTx = true;
+
+      const { verifiedActor, ownerScope } = await resolveActorMembership(client, actor, 'use_in_chat');
+      const conn = await queryScopedConnector(client, connectorId, ownerScope, false);
+      if (!conn) {
+        throw new ConnectorCredentialError(404, 'CONNECTOR_NOT_FOUND', 'External connector not found.');
+      }
+      assertConnectorPermission(verifiedActor, connectorRowToOwnership(conn), 'use_in_chat');
+
+      const credsRes = await client.query<Omit<CredentialRow, 'encrypted_secret'>>(
+        `SELECT id, connector_id, credential_kind, user_id, status, identity_version,
+                bound_endpoint_origin, bound_auth_config_hash, token_expires_at,
+                refresh_state, refresh_attempt_id, refresh_lease_expires_at,
+                created_at, updated_at
+         FROM external_connector_credentials
+         WHERE connector_id = $1
+           AND (user_id IS NULL OR user_id = $2)
+         ORDER BY credential_kind ASC, created_at ASC`,
+        [conn.id, verifiedActor.userId],
+      );
+
+      await client.query('COMMIT');
+      inTx = false;
+
+      return credsRes.rows.map((row) =>
+        toMetadataDto({ ...row, encrypted_secret: null }, conn.auth_config_version),
+      );
+    } catch (err) {
+      if (inTx) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
    * Internal-only secret retrieval path for runtime HTTP dispatch.
-   * Never exposed on public connector DTOs; verifies live actor membership,
-   * active connector/credential state, endpoint/hash binding, and optional pinned CredentialBinding.
+   * Never exposed on public connector DTOs; executes under REPEATABLE READ READ ONLY,
+   * verifies live actor membership, active connector/credential state, endpoint/hash binding,
+   * and optional pinned CredentialBinding, decrypting only after commit.
    */
   async getActiveSecretForDispatch(
     actor: ConnectorActor,
@@ -1408,9 +1462,13 @@ export class ExternalCredentialVault {
     }
 
     const client = await this.pool.connect();
+    let inTx = false;
     let conn: ConnectorRow | undefined;
     let cred: CredentialRow | undefined;
     try {
+      await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      inTx = true;
+
       let verifiedActor: ConnectorActor;
       let ownerScope: ScopedOwnerTarget;
       try {
@@ -1443,6 +1501,8 @@ export class ExternalCredentialVault {
             throw createBindingMismatchError('none_auth_binding_mismatch');
           }
         }
+        await client.query('COMMIT');
+        inTx = false;
         return {
           connectorId: conn.id,
           credentialId: 'none',
@@ -1499,6 +1559,14 @@ export class ExternalCredentialVault {
           throw createBindingMismatchError('pinned_binding_mismatch');
         }
       }
+
+      await client.query('COMMIT');
+      inTx = false;
+    } catch (err) {
+      if (inTx) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+      throw err;
     } finally {
       client.release();
     }

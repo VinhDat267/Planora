@@ -930,6 +930,7 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
         const runtimeCtx: PluginRuntimeContext = {
           userId,
           workspaceMode: mode,
+          rawWorkspaceMode: req.workspace?.mode,
           workspaceId,
           phase: 'catalog',
         };
@@ -1095,6 +1096,7 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
         const runtime = await target.plugin!.resolveRuntime({
           userId,
           workspaceMode: mode,
+          rawWorkspaceMode: req.workspace?.mode,
           workspaceId,
           phase: 'catalog',
           signal: AbortSignal.timeout(10_000),
