@@ -1,6 +1,7 @@
 import {
   isExternalToolName,
   isPlainObject,
+  sanitizeExternalReceiptLocation,
   truncateExternalProjection,
   truncateUtf8Text,
   type AcceptedAsyncReceiptDetails,
@@ -88,7 +89,12 @@ export function buildAcceptedAsyncReceiptDetails(
     return details;
   }
   if (typeof src.location === 'string' && src.location.trim().length > 0) {
-    details.location = truncateUtf8Text(src.location.trim(), MAX_LOCATION_BYTES).text;
+    const safeLocation = sanitizeExternalReceiptLocation(src.location, {
+      maxBytes: MAX_LOCATION_BYTES,
+    });
+    if (safeLocation !== undefined) {
+      details.location = safeLocation;
+    }
   }
   if (typeof src.retryAfter === 'string' && src.retryAfter.trim().length > 0) {
     details.retryAfter = truncateUtf8Text(src.retryAfter.trim(), MAX_RETRY_AFTER_BYTES).text;

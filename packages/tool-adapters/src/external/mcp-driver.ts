@@ -573,6 +573,7 @@ function extractContentText(rawContent: unknown): string | null {
 function boundMcpOutputEnvelope(
   contentText: string,
   structuredContent: Record<string, unknown> | undefined,
+  outputSchema?: JSONSchema,
 ): McpToolOutputEnvelope {
   const baseEnvelope: McpToolOutputEnvelope =
     structuredContent !== undefined
@@ -613,34 +614,57 @@ function boundMcpOutputEnvelope(
     }
   }
 
-  // Otherwise bound both contentText and structuredContent while preserving McpToolOutputEnvelope invariants
+  // Otherwise bound both contentText (<= 2048 B) and structuredContent (lion's share of 16 KB)
   const shellBytes = utf8ByteLength(
     JSON.stringify({ contentText: '', structuredContent: {}, isError: false }),
   );
-  const textBudget = Math.min(4 * 1024, Math.floor((MAX_EXTERNAL_PROJECTION_BYTES - shellBytes) / 2));
+  const textBudget = Math.min(2048, Math.floor((MAX_EXTERNAL_PROJECTION_BYTES - shellBytes) / 4));
   const boundedTextRes = truncateExternalProjection(contentText, Math.max(2, textBudget));
   const boundedText = typeof boundedTextRes.value === 'string' ? boundedTextRes.value : '';
-  const withoutStructuredBytes = utf8ByteLength(
-    JSON.stringify({ contentText: boundedText, isError: false }),
-  );
-  const remainingForStructured = MAX_EXTERNAL_PROJECTION_BYTES - withoutStructuredBytes - 24;
 
-  if (remainingForStructured > 32) {
-    const projectedStructured = truncateExternalProjection(structuredContent, remainingForStructured);
-    if (isPlainObject(projectedStructured.value)) {
-      const finalEnvelope: McpToolOutputEnvelope = {
-        contentText: boundedText,
-        structuredContent: projectedStructured.value,
-        isError: false,
-      };
-      if (utf8ByteLength(JSON.stringify(finalEnvelope)) <= MAX_EXTERNAL_PROJECTION_BYTES) {
-        return finalEnvelope;
-      }
+  let fallbackEnvelope: McpToolOutputEnvelope | null = null;
+  for (const candidateText of boundedText ? [boundedText, ''] : ['']) {
+    const shellWithoutStructuredBytes =
+      utf8ByteLength(
+        JSON.stringify({ contentText: candidateText, structuredContent: null, isError: false }),
+      ) - 4;
+    const remainingForStructured = MAX_EXTERNAL_PROJECTION_BYTES - shellWithoutStructuredBytes;
+    if (remainingForStructured < 2) {
+      continue;
+    }
+    const projectedStructured = truncateExternalProjection(
+      structuredContent,
+      remainingForStructured,
+    );
+    if (!isPlainObject(projectedStructured.value)) {
+      continue;
+    }
+    const finalEnvelope: McpToolOutputEnvelope = {
+      contentText: candidateText,
+      structuredContent: projectedStructured.value,
+      isError: false,
+    };
+    if (utf8ByteLength(JSON.stringify(finalEnvelope)) > MAX_EXTERNAL_PROJECTION_BYTES) {
+      continue;
+    }
+    if (!fallbackEnvelope) {
+      fallbackEnvelope = finalEnvelope;
+    }
+    if (
+      !outputSchema ||
+      validateSchemaValue(finalEnvelope, outputSchema, 'output', 'resolved') === null
+    ) {
+      return finalEnvelope;
     }
   }
 
+  if (fallbackEnvelope) {
+    return fallbackEnvelope;
+  }
+
   return {
-    contentText: boundedText,
+    contentText: '',
+    structuredContent: {},
     isError: false,
   };
 }
@@ -1072,7 +1096,12 @@ export class McpStreamableHttpDriver extends BaseExternalDriver implements Exter
     }
 
     if (session.protocolVersion === '2025-03-26') {
-      return boundMcpOutputEnvelope(contentText, undefined);
+      const envelope = boundMcpOutputEnvelope(
+        contentText,
+        undefined,
+        isPlainObject(tool.definition?.outputSchema) ? tool.definition.outputSchema : undefined,
+      );
+      return this.verifyBoundedMcpOutputEnvelope(envelope, tool, effect, hasApprovedSchema);
     }
 
     // 2025-06-18 structuredContent validation
@@ -1134,7 +1163,51 @@ export class McpStreamableHttpDriver extends BaseExternalDriver implements Exter
       validatedStructured = result.structuredContent;
     }
 
-    return boundMcpOutputEnvelope(contentText, validatedStructured);
+    const envelope = boundMcpOutputEnvelope(
+      contentText,
+      validatedStructured,
+      isPlainObject(tool.definition?.outputSchema) ? tool.definition.outputSchema : undefined,
+    );
+    return this.verifyBoundedMcpOutputEnvelope(envelope, tool, effect, hasApprovedSchema);
+  }
+
+  private verifyBoundedMcpOutputEnvelope(
+    envelope: McpToolOutputEnvelope,
+    tool: DiscoveredTool,
+    effect: 'read' | 'write',
+    hasApprovedSchema: boolean,
+  ): McpToolOutputEnvelope {
+    const failMismatch = (message: string): never => {
+      throw new StepError({
+        message,
+        category: effect === 'write' ? 'UNKNOWN' : 'VALIDATION',
+        code: 'MCP_OUTPUT_SCHEMA_MISMATCH',
+        retryable: false,
+        details: {
+          code: 'MCP_OUTPUT_SCHEMA_MISMATCH',
+          requestSent: true,
+          url: this.redactedEndpointUrl,
+        },
+      });
+    };
+
+    if (utf8ByteLength(JSON.stringify(envelope)) > MAX_EXTERNAL_PROJECTION_BYTES) {
+      failMismatch(`MCP output exceeded ${MAX_EXTERNAL_PROJECTION_BYTES} byte projection ceiling`);
+    }
+    if (hasApprovedSchema || isPlainObject(tool.definition?.outputSchema)) {
+      const postErr = validateSchemaValue(
+        envelope,
+        tool.definition.outputSchema,
+        'output',
+        'resolved',
+      );
+      if (postErr !== null) {
+        failMismatch(
+          `MCP output failed post-truncation outputSchema validation: ${sanitizeMcpErrorText(postErr)}`,
+        );
+      }
+    }
+    return envelope;
   }
 
   private assertValidSignal(signal: AbortSignal): void {

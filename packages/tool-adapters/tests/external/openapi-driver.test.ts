@@ -858,4 +858,148 @@ describe('Task 3C: OpenApiRestDriver & Fake OpenAPI Fixture (M-02, M-03, R2-06)'
         }),
     ).toThrowError(expect.objectContaining({ category: 'VALIDATION', code: 'INVALID_BASE_URL' }));
   });
+
+  it('preserves required trailing scalar fields under 16 KB envelope projection and rejects irreducible post-truncation schema mismatches (P1-02)', async () => {
+    const server = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'POST' && url.pathname === '/orders') {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            bigLog: Array(400).fill('x'.repeat(60)),
+            orderId: 'ORD-777',
+          }),
+        );
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/blobs') {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ tokenBlob: 'x'.repeat(20_000) }));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/blobs') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ tokenBlob: 'x'.repeat(20_000) }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    const baseUrl = new URL(`http://127.0.0.1:${port}`);
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve, reject) =>
+          server.close((err) => (err ? reject(err) : resolve())),
+        ),
+    );
+
+    const specYaml = `
+openapi: 3.0.3
+info:
+  title: Orders API
+  version: 1.0.0
+paths:
+  /orders:
+    post:
+      operationId: createOrder
+      responses:
+        201:
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  bigLog:
+                    type: array
+                    items:
+                      type: string
+                  orderId:
+                    type: string
+                required:
+                  - bigLog
+                  - orderId
+  /blobs:
+    post:
+      operationId: createBlob
+      responses:
+        201:
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tokenBlob:
+                    type: string
+                    minLength: 20000
+                required:
+                  - tokenBlob
+    get:
+      operationId: getBlob
+      responses:
+        200:
+          description: Found
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tokenBlob:
+                    type: string
+                    minLength: 20000
+                required:
+                  - tokenBlob
+`;
+
+    const compiled = compileOpenApi(specYaml, {
+      slug: 'orders-api',
+      baseUrl,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+    });
+    const client = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => client.close());
+    const driver = new OpenApiRestDriver({
+      httpClient: client,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      compiledSpec: compiled,
+      credentialProvider: async () => ({ authType: 'none', authConfig: {}, secret: null }),
+    });
+
+    const createOrderTool = compiled.tools.find((t) => t.toolKey === 'create_order')!;
+    const orderEnvelope = (await driver.invoke(
+      createOrderTool,
+      {},
+      AbortSignal.timeout(3000),
+    )) as OpenApiToolOutputEnvelope;
+    expect(orderEnvelope.statusCode).toBe(201);
+    expect(orderEnvelope.deliveryState).toBe('completed');
+    expect((orderEnvelope.data as Record<string, unknown>).orderId).toBe('ORD-777');
+    expect(Array.isArray((orderEnvelope.data as Record<string, unknown>).bigLog)).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(orderEnvelope), 'utf8')).toBeLessThanOrEqual(
+      16 * 1024,
+    );
+
+    const createBlobTool = compiled.tools.find((t) => t.toolKey === 'create_blob')!;
+    await expect(
+      driver.invoke(createBlobTool, {}, AbortSignal.timeout(3000)),
+    ).rejects.toMatchObject({
+      category: 'UNKNOWN',
+      code: 'RESPONSE_SCHEMA_MISMATCH',
+      retryable: false,
+      details: { requestSent: true },
+    });
+
+    const getBlobTool = compiled.tools.find((t) => t.toolKey === 'get_blob')!;
+    await expect(
+      driver.invoke(getBlobTool, {}, AbortSignal.timeout(3000)),
+    ).rejects.toMatchObject({
+      category: 'VALIDATION',
+      code: 'RESPONSE_SCHEMA_MISMATCH',
+      retryable: false,
+      details: { requestSent: true },
+    });
+  });
 });

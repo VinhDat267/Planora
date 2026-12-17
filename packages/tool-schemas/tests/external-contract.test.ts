@@ -17,6 +17,7 @@ import {
   isMcpProtocolVersion,
   isValidExternalSlug,
   isValidExternalToolKey,
+  sanitizeExternalReceiptLocation,
   truncateExternalProjection,
   truncateUtf8Text,
   utf8ByteLength,
@@ -304,5 +305,72 @@ describe('Task 3A: External Connector Contracts (@wap/tool-schemas)', () => {
     expect(Object.hasOwn(bigObj, 'prototype')).toBe(false);
     expect(bigObj).toEqual({ keep: 'yes' });
     expect(({} as { polluted?: boolean }).polluted).toBeUndefined();
+  });
+
+  it('preserves compact trailing object keys and keeps truncated arrays as arrays under 16 KB (P1-02)', () => {
+    const payload = {
+      bigLog: Array(400).fill('x'.repeat(60)),
+      orderId: 'ORD-777',
+      status: 'created',
+    };
+    expect(utf8ByteLength(JSON.stringify(payload))).toBeGreaterThan(MAX_EXTERNAL_PROJECTION_BYTES);
+
+    const res = truncateExternalProjection(payload, MAX_EXTERNAL_PROJECTION_BYTES);
+    expect(res.truncated).toBe(true);
+    expect(res.byteLength).toBeLessThanOrEqual(MAX_EXTERNAL_PROJECTION_BYTES);
+    expect(utf8ByteLength(JSON.stringify(res.value))).toBeLessThanOrEqual(
+      MAX_EXTERNAL_PROJECTION_BYTES,
+    );
+    expect(res.value).toMatchObject({
+      orderId: 'ORD-777',
+      status: 'created',
+    });
+    const projectedObj = res.value as Record<string, unknown>;
+    expect(Array.isArray(projectedObj.bigLog)).toBe(true);
+    expect(Object.keys(projectedObj)).toEqual(['bigLog', 'orderId', 'status']);
+
+    const singleOversizedElementArray = [{ detail: 'x'.repeat(20_000), id: 'item-1' }];
+    const arrRes = truncateExternalProjection(
+      singleOversizedElementArray,
+      MAX_EXTERNAL_PROJECTION_BYTES,
+    );
+    expect(arrRes.truncated).toBe(true);
+    expect(arrRes.byteLength).toBeLessThanOrEqual(MAX_EXTERNAL_PROJECTION_BYTES);
+    expect(utf8ByteLength(JSON.stringify(arrRes.value))).toBeLessThanOrEqual(
+      MAX_EXTERNAL_PROJECTION_BYTES,
+    );
+    expect(Array.isArray(arrRes.value)).toBe(true);
+    expect((arrRes.value as Array<Record<string, unknown>>)[0]?.id).toBe('item-1');
+  });
+
+  it('sanitizes 202 receipt locations by stripping userinfo, fragments, secret params, unsafe schemes, and bounding length safely (P2-03)', () => {
+    expect(
+      sanitizeExternalReceiptLocation(
+        'https://user:pass@jobs.example.com/status/1?api_key=K1&token=T1&sig=S1&client_secret=CS1&my_secret=MS1&id=1&step=2#frag',
+      ),
+    ).toBe('https://jobs.example.com/status/1?id=1&step=2');
+
+    expect(
+      sanitizeExternalReceiptLocation('/status/42?auth_token=secret&job=ok#section', {
+        baseUrl: 'https://user:pw@api.example.com/v1',
+      }),
+    ).toBe('https://api.example.com/status/42?job=ok');
+
+    expect(sanitizeExternalReceiptLocation('javascript:alert(1)')).toBeUndefined();
+    expect(sanitizeExternalReceiptLocation('data:text/html,<script>alert(1)</script>')).toBeUndefined();
+    expect(sanitizeExternalReceiptLocation('/relative/without-base')).toBeUndefined();
+    expect(sanitizeExternalReceiptLocation('https://jobs.example.com/a\r\nb')).toBeUndefined();
+
+    // Long URL bounded to maxBytes remains a valid http(s) URL preserving origin
+    const longUrl = `https://jobs.example.com/status/1?cursor=${'a'.repeat(700)}`;
+    const bounded = sanitizeExternalReceiptLocation(longUrl, { maxBytes: 120 });
+    expect(bounded).toBeDefined();
+    expect(utf8ByteLength(bounded!)).toBeLessThanOrEqual(120);
+    expect(new URL(bounded!).origin).toBe('https://jobs.example.com');
+
+    // Origin itself exceeding maxBytes omits location instead of returning truncated scheme/host
+    expect(
+      sanitizeExternalReceiptLocation('https://jobs.example.com/status/1', { maxBytes: 12 }),
+    ).toBeUndefined();
   });
 });

@@ -96,6 +96,130 @@ const STATIC_AUTH_TYPE_SET = new Set<string>(EXTERNAL_STATIC_AUTH_TYPES);
 const MCP_PROTOCOL_VERSION_SET = new Set<string>(SUPPORTED_MCP_PROTOCOL_VERSIONS);
 const OPENAPI_READ_METHODS = new Set(['GET', 'HEAD']);
 const OPENAPI_MEDIUM_WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH']);
+const DEFAULT_MAX_RECEIPT_LOCATION_BYTES = 512;
+const RECEIPT_LOCATION_CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+const NORMALIZED_RECEIPT_SECRET_QUERY_NAMES: ReadonlySet<string> = new Set([
+  'key',
+  'apikey',
+  'xapikey',
+  'token',
+  'accesstoken',
+  'refreshtoken',
+  'idtoken',
+  'authtoken',
+  'bearertoken',
+  'auth',
+  'authorization',
+  'secret',
+  'secretkey',
+  'privatekey',
+  'password',
+  'passwd',
+  'pwd',
+  'signature',
+  'sig',
+  'bearer',
+  'clientsecret',
+  'sessiontoken',
+  'oauthtoken',
+]);
+const RECEIPT_SECRET_QUERY_SUFFIX_RE =
+  /(?:secret|token|password|passwd|pwd|apikey|key|signature|sig|auth|cookie)$/;
+
+export interface SanitizeExternalReceiptLocationOptions {
+  baseUrl?: URL | string;
+  maxBytes?: number;
+}
+
+/**
+ * Sanitizes an external HTTP 202 `Location` receipt URL before persistence or return:
+ * allows only `http:` / `https:`, rejects control characters and unresolved relative
+ * URLs without `baseUrl`, strips userinfo/fragments/secret query parameters, and bounds
+ * to `maxBytes` without breaking scheme or origin.
+ */
+export function sanitizeExternalReceiptLocation(
+  rawLocation: string | null | undefined,
+  options?: SanitizeExternalReceiptLocationOptions,
+): string | undefined {
+  if (typeof rawLocation !== 'string') {
+    return undefined;
+  }
+  const trimmed = rawLocation.trim();
+  if (!trimmed || RECEIPT_LOCATION_CONTROL_CHAR_RE.test(trimmed)) {
+    return undefined;
+  }
+
+  const maxBytes = options?.maxBytes ?? DEFAULT_MAX_RECEIPT_LOCATION_BYTES;
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+    return undefined;
+  }
+
+  try {
+    const parsed =
+      options?.baseUrl !== undefined ? new URL(trimmed, options.baseUrl) : new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return undefined;
+    }
+    parsed.username = '';
+    parsed.password = '';
+    parsed.hash = '';
+
+    const keysToDelete: string[] = [];
+    for (const key of parsed.searchParams.keys()) {
+      const normalized = key.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+      if (
+        normalized &&
+        (NORMALIZED_RECEIPT_SECRET_QUERY_NAMES.has(normalized) ||
+          RECEIPT_SECRET_QUERY_SUFFIX_RE.test(normalized))
+      ) {
+        keysToDelete.push(key);
+      }
+    }
+    for (const key of keysToDelete) {
+      parsed.searchParams.delete(key);
+    }
+
+    const sanitizedHref = parsed.href;
+    if (utf8ByteLength(sanitizedHref) <= maxBytes) {
+      return sanitizedHref;
+    }
+
+    const originBytes = utf8ByteLength(parsed.origin);
+    if (originBytes > maxBytes) {
+      return undefined;
+    }
+
+    const truncated = truncateUtf8Text(sanitizedHref, maxBytes).text;
+    try {
+      const reparsed = new URL(truncated);
+      if (
+        (reparsed.protocol === 'http:' || reparsed.protocol === 'https:') &&
+        reparsed.origin === parsed.origin
+      ) {
+        return truncated;
+      }
+    } catch {
+      // Fall back to origin + bounded pathname below
+    }
+
+    const remainingPathBytes = maxBytes - originBytes;
+    const boundedPath =
+      remainingPathBytes > 0 ? truncateUtf8Text(parsed.pathname, remainingPathBytes).text : '';
+    const fallback = `${parsed.origin}${boundedPath}`;
+    if (utf8ByteLength(fallback) <= maxBytes) {
+      const reparsedFallback = new URL(fallback);
+      if (
+        (reparsedFallback.protocol === 'http:' || reparsedFallback.protocol === 'https:') &&
+        reparsedFallback.origin === parsed.origin
+      ) {
+        return fallback;
+      }
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export function isMcpProtocolVersion(value: unknown): value is McpProtocolVersion {
   return typeof value === 'string' && MCP_PROTOCOL_VERSION_SET.has(value);
@@ -361,23 +485,6 @@ function defineOwnSafeProperty(
   });
 }
 
-function cloneWithSafeProperty(
-  base: Record<string, unknown>,
-  key: string,
-  value: unknown,
-): Record<string, unknown> {
-  const next: Record<string, unknown> = {};
-  for (const existingKey of Object.keys(base)) {
-    if (!isUnsafeObjectKey(existingKey)) {
-      defineOwnSafeProperty(next, existingKey, base[existingKey]);
-    }
-  }
-  if (!isUnsafeObjectKey(key)) {
-    defineOwnSafeProperty(next, key, value);
-  }
-  return next;
-}
-
 function sanitizeProjectionValue(value: unknown): unknown {
   if (value === null || typeof value !== 'object') {
     return value;
@@ -396,6 +503,24 @@ function sanitizeProjectionValue(value: unknown): unknown {
     defineOwnSafeProperty(clean, key, sanitizeProjectionValue(value[key]));
   }
   return clean;
+}
+
+function jsonArrayElementByteLength(item: unknown): number {
+  const serialized = JSON.stringify(item);
+  return serialized === undefined ? 4 : utf8ByteLength(serialized);
+}
+
+function buildOrderedSafeObject(
+  keysInOrder: readonly string[],
+  selectedValues: ReadonlyMap<string, unknown>,
+): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const key of keysInOrder) {
+    if (selectedValues.has(key)) {
+      defineOwnSafeProperty(result, key, selectedValues.get(key));
+    }
+  }
+  return result;
 }
 
 /**
@@ -426,47 +551,104 @@ export function truncateExternalProjection(
 
   if (Array.isArray(normalized)) {
     const kept: unknown[] = [];
+    let arrayBytes = 2;
     for (const item of normalized) {
-      const next = [...kept, item];
-      if (jsonByteLength(next) > maxBytes) {
+      const itemBytes = jsonArrayElementByteLength(item);
+      const nextBytes = arrayBytes + (kept.length > 0 ? 1 : 0) + itemBytes;
+      if (nextBytes > maxBytes) {
         break;
       }
       kept.push(item);
+      arrayBytes = nextBytes;
     }
     if (kept.length > 0) {
       return { value: kept, truncated: true, byteLength: jsonByteLength(kept) };
+    }
+    if (normalized.length > 0 && maxBytes >= 4) {
+      const firstProjected = truncateExternalProjection(normalized[0], Math.max(2, maxBytes - 2));
+      const singleItemArray = [firstProjected.value];
+      const singleBytes = jsonByteLength(singleItemArray);
+      if (singleBytes <= maxBytes) {
+        return { value: singleItemArray, truncated: true, byteLength: singleBytes };
+      }
+    }
+    if (maxBytes >= 2) {
+      return { value: [], truncated: true, byteLength: 2 };
     }
     const preview = buildBoundedPreviewObject(serialized, maxBytes);
     return { value: preview, truncated: true, byteLength: jsonByteLength(preview) };
   }
 
   if (isPlainObject(normalized)) {
-    const kept: Record<string, unknown> = {};
+    const compactThreshold = Math.min(1024, Math.max(64, Math.floor(maxBytes / 4)));
+    const declarationKeys: string[] = [];
+    const compactEntries: Array<{ key: string; value: unknown; entryBytes: number }> = [];
+    const largeEntries: Array<{ key: string; value: unknown; keyBytes: number }> = [];
+
     for (const [key, entryVal] of Object.entries(normalized)) {
       if (isUnsafeObjectKey(key)) {
         continue;
       }
-      const candidate = cloneWithSafeProperty(kept, key, entryVal);
-      if (jsonByteLength(candidate) <= maxBytes) {
-        defineOwnSafeProperty(kept, key, entryVal);
+      const valSerialized = JSON.stringify(entryVal);
+      if (valSerialized === undefined) {
         continue;
       }
-      if (Array.isArray(entryVal) || isPlainObject(entryVal) || typeof entryVal === 'string') {
-        const probe = cloneWithSafeProperty(kept, key, null);
-        const keyOverhead = jsonByteLength(probe) - 4;
-        const remaining = maxBytes - keyOverhead;
-        if (remaining > 16) {
-          const nested = truncateExternalProjection(entryVal, remaining);
-          const withNested = cloneWithSafeProperty(kept, key, nested.value);
-          if (jsonByteLength(withNested) <= maxBytes) {
-            defineOwnSafeProperty(kept, key, nested.value);
-          }
+      declarationKeys.push(key);
+      const keyBytes = utf8ByteLength(JSON.stringify(key));
+      const valBytes = utf8ByteLength(valSerialized);
+      const entryJsonBytes = 2 + keyBytes + 1 + valBytes;
+      if (entryJsonBytes <= compactThreshold && entryJsonBytes <= maxBytes) {
+        compactEntries.push({ key, value: entryVal, entryBytes: entryJsonBytes });
+      } else {
+        largeEntries.push({ key, value: entryVal, keyBytes });
+      }
+    }
+
+    const selected = new Map<string, unknown>();
+    let usedBytes = 2;
+
+    // Pass 1: preserve compact keys whole so trailing scalar/status/id fields survive oversized siblings
+    for (const entry of compactEntries) {
+      const addedBytes = selected.size === 0 ? entry.entryBytes - 2 : entry.entryBytes - 1;
+      if (usedBytes + addedBytes <= maxBytes) {
+        selected.set(entry.key, entry.value);
+        usedBytes += addedBytes;
+      }
+    }
+
+    // Pass 2: partition remaining budget across large entries without breaking past later entries that fit
+    for (let i = 0; i < largeEntries.length; i++) {
+      const entry = largeEntries[i]!;
+      const remainingLargeCount = largeEntries.length - i;
+      const remainingForAllLarge = maxBytes - usedBytes;
+      if (remainingForAllLarge <= 0) {
+        break;
+      }
+      const perLargeBudget = Math.floor(remainingForAllLarge / remainingLargeCount);
+      const keyOverhead = entry.keyBytes + (selected.size === 0 ? 1 : 2);
+      const valueBudget = perLargeBudget - keyOverhead;
+
+      if (
+        valueBudget > 16 &&
+        (Array.isArray(entry.value) ||
+          isPlainObject(entry.value) ||
+          typeof entry.value === 'string')
+      ) {
+        const nested = truncateExternalProjection(entry.value, valueBudget);
+        const nestedValBytes = jsonByteLength(nested.value);
+        if (usedBytes + keyOverhead + nestedValBytes <= maxBytes) {
+          selected.set(entry.key, nested.value);
+          usedBytes += keyOverhead + nestedValBytes;
         }
       }
-      break;
     }
-    if (Object.keys(kept).length > 0) {
-      return { value: kept, truncated: true, byteLength: jsonByteLength(kept) };
+
+    if (selected.size > 0) {
+      const resultObj = buildOrderedSafeObject(declarationKeys, selected);
+      const finalBytes = jsonByteLength(resultObj);
+      if (finalBytes <= maxBytes) {
+        return { value: resultObj, truncated: true, byteLength: finalBytes };
+      }
     }
     const preview = buildBoundedPreviewObject(serialized, maxBytes);
     return { value: preview, truncated: true, byteLength: jsonByteLength(preview) };

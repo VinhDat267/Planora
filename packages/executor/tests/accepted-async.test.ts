@@ -1,3 +1,4 @@
+import { createServer } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { DiscoveredTool, PlanStep, ToolDefinition } from '@wap/tool-schemas';
 import {
@@ -9,6 +10,7 @@ import {
 import {
   ExecutionController,
   StepRunner,
+  buildAcceptedAsyncError,
   isAcceptedAsync,
   isAcceptedAsyncEnvelope,
   isStopOnlyUnknownStep,
@@ -644,5 +646,173 @@ describe('Task 3D: HTTP 202 Accepted handling & stop-only classification (@wap/e
         },
       },
     });
+  });
+
+  it('sanitizes receipt location in buildAcceptedAsyncError without leaking credentials or unsafe schemes (P2-03)', () => {
+    const sanitizedErr = buildAcceptedAsyncError({
+      statusCode: 202,
+      deliveryState: 'accepted_async',
+      location: 'https://user:pass@jobs.example.com/status/1?api_key=RAW_SECRET_KEY&id=1#frag',
+    });
+    expect(sanitizedErr.details?.location).toBe('https://jobs.example.com/status/1?id=1');
+
+    const jsErr = buildAcceptedAsyncError({
+      statusCode: 202,
+      deliveryState: 'accepted_async',
+      location: 'javascript:alert(1)',
+    });
+    expect(jsErr.details?.location).toBeUndefined();
+
+    const relErr = buildAcceptedAsyncError({
+      statusCode: 202,
+      deliveryState: 'accepted_async',
+      location: '/status/1',
+    });
+    expect(relErr.details?.location).toBeUndefined();
+  });
+
+  it('preserves trailing orderId under 16 KB OpenAPI projection for downstream $ref delivery in StepRunner + ExecutionController (P1-02)', async () => {
+    const ordersServer = createServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/orders') {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            bigLog: Array(400).fill('x'.repeat(60)),
+            orderId: 'ORD-777',
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => ordersServer.listen(0, '127.0.0.1', resolve));
+    const port = (ordersServer.address() as { port: number }).port;
+    const baseUrl = new URL(`http://127.0.0.1:${port}`);
+    servers.push({
+      port,
+      origin: baseUrl.origin,
+      basePath: '',
+      baseUrl,
+      stats: {
+        readCalls: 0,
+        writeCalls: 0,
+        locationRequests: 0,
+        externalRefRequests: 0,
+        callsByRoute: {},
+      },
+      url: (path = '/') => new URL(path, baseUrl),
+      close: () =>
+        new Promise<void>((resolve, reject) =>
+          ordersServer.close((err) => (err ? reject(err) : resolve())),
+        ),
+    });
+
+    const specYaml = `
+openapi: 3.0.3
+info:
+  title: Orders API
+  version: 1.0.0
+paths:
+  /orders:
+    post:
+      operationId: createOrder
+      responses:
+        201:
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  bigLog:
+                    type: array
+                    items:
+                      type: string
+                  orderId:
+                    type: string
+                required:
+                  - bigLog
+                  - orderId
+`;
+    const compiled = compileOpenApi(specYaml, {
+      slug: 'orders',
+      baseUrl,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+    });
+    const createOrderTool = compiled.tools.find((t) => t.toolKey === 'create_order')!;
+
+    const deliveredMessages: Array<Record<string, unknown>> = [];
+    const client = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    clients.push(client);
+    const driver = new OpenApiRestDriver({
+      httpClient: client,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      baseUrl,
+      compiledSpec: compiled,
+      credentialProvider: async () => ({ authType: 'none', authConfig: {}, secret: null }),
+    });
+
+    const catalog = new Map<string, ToolDefinition>([
+      [createOrderTool.definition.name, createOrderTool.definition],
+      [slackSendTool.name, slackSendTool],
+    ]);
+
+    const runner = new StepRunner({
+      catalog,
+      stepPolicies: {
+        s1: {
+          toolName: createOrderTool.definition.name,
+          sideEffect: 'write',
+          requiresApproval: true,
+          riskLevel: 'medium',
+          pluginId: 'external',
+          bindingKey: EXT_BINDING_KEY,
+        },
+      },
+      getBoundAdapter: () => ({
+        execute: async (toolName, args, opts) => {
+          if (toolName !== createOrderTool.definition.name) {
+            throw new Error(`Unexpected bound tool '${toolName}'`);
+          }
+          return driver.invoke(createOrderTool, args, opts?.signal ?? new AbortController().signal);
+        },
+      }),
+      getAdapter: () => ({
+        execute: async (_toolName, args) => {
+          deliveredMessages.push(args);
+          return { ok: true };
+        },
+      }),
+    });
+
+    const controller = new ExecutionController({
+      runner,
+      steps: [
+        {
+          id: 's1',
+          tool: createOrderTool.definition.name,
+          description: 'Create order with >16KB log',
+          args: {},
+          dependsOn: [],
+        },
+        {
+          id: 's2',
+          tool: slackSendTool.name,
+          description: 'Send orderId to Slack',
+          args: {
+            channel: 'C123',
+            text: { $ref: 's1.output.data.orderId' },
+          },
+          dependsOn: ['s1'],
+        },
+      ],
+    });
+
+    const summary = await controller.runUntilPause();
+    expect(summary.status).toBe('completed');
+    expect(controller.getStepState('s1')?.status).toBe('succeeded');
+    expect(controller.getStepState('s2')?.status).toBe('succeeded');
+    expect(deliveredMessages).toEqual([{ channel: 'C123', text: 'ORD-777' }]);
   });
 });

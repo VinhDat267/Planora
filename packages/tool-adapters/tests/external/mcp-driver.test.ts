@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   MAX_EXTERNAL_PROJECTION_BYTES,
   createDiscoveredTool,
+  validateSchemaValue,
   type DiscoveredTool,
 } from '@wap/tool-schemas';
 import {
@@ -1228,5 +1229,102 @@ describe('Task 3B: McpStreamableHttpDriver, McpSessionManager & Bidirectional SS
     expect(listReqs[0]?.sessionId).toBeTruthy();
     expect(listReqs[1]?.sessionId).toBeTruthy();
     expect(listReqs[1]?.sessionId).not.toBe(listReqs[0]?.sessionId);
+  });
+
+  it('preserves required trailing structuredContent fields under 16 KB cap and fails closed on irreducible post-truncation outputSchema mismatch (P1-02)', async () => {
+    const server = await startFakeMcpServer({
+      protocolVersion: '2025-06-18',
+      tools: [
+        {
+          name: 'get_report',
+          description: 'Returns a large report with trailing summary',
+          kind: 'read',
+          inputSchema: { type: 'object', properties: {} },
+          outputSchema: {
+            type: 'object',
+            properties: {
+              items: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    id: { type: 'integer' },
+                    text: { type: 'string' },
+                  },
+                  required: ['id', 'text'],
+                },
+              },
+              summary: { type: 'string' },
+            },
+            required: ['items', 'summary'],
+          },
+          handler: async () => ({
+            content: [{ type: 'text', text: 't'.repeat(5000) }],
+            structuredContent: {
+              items: Array.from({ length: 400 }, (_, i) => ({
+                id: i,
+                text: 'r'.repeat(60),
+              })),
+              summary: 'Q4 Revenue OK',
+            },
+            isError: false,
+          }),
+        },
+        {
+          name: 'emit_huge_token',
+          description: 'Write tool returning irreducible >16KB required string',
+          kind: 'write',
+          inputSchema: { type: 'object', properties: {} },
+          outputSchema: {
+            type: 'object',
+            properties: {
+              tokenBlob: { type: 'string', minLength: 20_000 },
+            },
+            required: ['tokenBlob'],
+          },
+          handler: async () => ({
+            content: [{ type: 'text', text: 'ok' }],
+            structuredContent: {
+              tokenBlob: 'x'.repeat(20_000),
+            },
+            isError: false,
+          }),
+        },
+      ],
+    });
+    cleanups.push(() => server.close());
+
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+    const driver = new McpStreamableHttpDriver({
+      slug: 'report-mcp',
+      endpointUrl: server.url('/mcp'),
+      httpClient,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      credentialProvider: noneCredProvider(),
+    });
+
+    const discovered = await driver.discover(AbortSignal.timeout(3000));
+    const reportTool = discovered.tools.find((t) => t.toolKey === 'get_report')!;
+    const reportRes = await driver.invoke(reportTool, {}, AbortSignal.timeout(3000));
+
+    expect(Buffer.byteLength(JSON.stringify(reportRes), 'utf8')).toBeLessThanOrEqual(
+      MAX_EXTERNAL_PROJECTION_BYTES,
+    );
+    expect(reportRes.structuredContent?.summary).toBe('Q4 Revenue OK');
+    expect(Array.isArray(reportRes.structuredContent?.items)).toBe(true);
+    expect(
+      validateSchemaValue(reportRes, reportTool.definition.outputSchema, 'output', 'resolved'),
+    ).toBeNull();
+
+    const writeTool = discovered.tools.find((t) => t.toolKey === 'emit_huge_token')!;
+    await expect(
+      driver.invoke(writeTool, {}, AbortSignal.timeout(3000)),
+    ).rejects.toMatchObject({
+      category: 'UNKNOWN',
+      code: 'MCP_OUTPUT_SCHEMA_MISMATCH',
+      retryable: false,
+      details: { requestSent: true },
+    });
   });
 });

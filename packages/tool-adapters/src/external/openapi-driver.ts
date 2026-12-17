@@ -2,8 +2,10 @@ import {
   MAX_EXTERNAL_PROJECTION_BYTES,
   isPlainObject,
   isUnsafeObjectKey,
+  sanitizeExternalReceiptLocation,
   truncateExternalProjection,
   truncateUtf8Text,
+  utf8ByteLength,
   validateSchemaValue,
   type DiscoveredTool,
   type JSONSchema,
@@ -11,7 +13,6 @@ import {
 } from '@wap/tool-schemas';
 import { StepError } from '../base-adapter.js';
 import {
-  SECRET_QUERY_PARAM_NAMES,
   assertNoSecretQueryParams,
   redactUrlForLog,
   validateConnectorUrl,
@@ -40,14 +41,6 @@ const ALLOWED_REST_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DE
 const STRICT_WRITE_ONLY_METHODS = new Set(['PUT', 'PATCH', 'DELETE']);
 const MAX_ACCEPTED_LOCATION_BYTES = 512;
 const MAX_RETRY_AFTER_BYTES = 128;
-
-const NORMALIZED_SECRET_QUERY_NAMES: ReadonlySet<string> = new Set(
-  Array.from(SECRET_QUERY_PARAM_NAMES, (name) =>
-    name.replace(/[^a-zA-Z0-9]/g, '').toLowerCase(),
-  ),
-);
-const SECRET_LOCATION_QUERY_SUFFIX_RE =
-  /(?:secret|token|password|passwd|pwd|apikey|key|signature|sig|auth|cookie)$/;
 
 export interface OpenApiRestDriverOptions extends ExternalDriverOptions {
   compiledSpec?: CompiledOpenApiSpec;
@@ -150,41 +143,10 @@ function validateAgainstOpenApiSchema(
 }
 
 function sanitizeAcceptedLocation(rawLocation: string | null, baseUrl: URL): string | undefined {
-  if (!rawLocation) return undefined;
-  const trimmed = rawLocation.trim();
-  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) {
-    return undefined;
-  }
-
-  try {
-    const parsed = new URL(trimmed, baseUrl);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return undefined;
-    }
-    parsed.username = '';
-    parsed.password = '';
-    parsed.hash = '';
-
-    const keysToDelete: string[] = [];
-    for (const key of parsed.searchParams.keys()) {
-      const normalized = key.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
-      if (
-        normalized &&
-        (NORMALIZED_SECRET_QUERY_NAMES.has(normalized) ||
-          SECRET_LOCATION_QUERY_SUFFIX_RE.test(normalized))
-      ) {
-        keysToDelete.push(key);
-      }
-    }
-    for (const key of keysToDelete) {
-      parsed.searchParams.delete(key);
-    }
-
-    const sanitizedHref = parsed.href;
-    return truncateUtf8Text(sanitizedHref, MAX_ACCEPTED_LOCATION_BYTES).text;
-  } catch {
-    return undefined;
-  }
+  return sanitizeExternalReceiptLocation(rawLocation, {
+    baseUrl,
+    maxBytes: MAX_ACCEPTED_LOCATION_BYTES,
+  });
 }
 
 function sanitizeRetryAfter(rawRetryAfter: string | null): string | undefined {
@@ -892,12 +854,59 @@ export class OpenApiRestDriver extends BaseExternalDriver implements ExternalDri
       }
     }
 
-    const projected = truncateExternalProjection(parsedData, MAX_EXTERNAL_PROJECTION_BYTES);
-
-    return {
+    const envelopeShellBytes =
+      utf8ByteLength(JSON.stringify({ statusCode: status, deliveryState: 'completed', data: null })) + 16;
+    const dataBudget = Math.max(2, MAX_EXTERNAL_PROJECTION_BYTES - envelopeShellBytes);
+    const projected = truncateExternalProjection(parsedData, dataBudget);
+    const envelope: OpenApiToolOutputEnvelope = {
       statusCode: status,
       deliveryState: 'completed',
       data: projected.value,
     };
+
+    if (utf8ByteLength(JSON.stringify(envelope)) > MAX_EXTERNAL_PROJECTION_BYTES) {
+      throw createPostDispatchFailure(
+        effect,
+        'RESPONSE_SCHEMA_MISMATCH',
+        `OpenAPI projected response envelope exceeded ${MAX_EXTERNAL_PROJECTION_BYTES} bytes`,
+        status,
+        redactedTargetUrl,
+      );
+    }
+
+    if (transport.hasResponseDataSchema) {
+      const dataSchema = isPlainObject(tool.definition?.outputSchema?.properties?.data)
+        ? (tool.definition.outputSchema.properties.data as JSONSchema)
+        : {};
+      const postDataErr = validateAgainstOpenApiSchema(envelope.data, dataSchema, 'output.data');
+      if (postDataErr) {
+        throw createPostDispatchFailure(
+          effect,
+          'RESPONSE_SCHEMA_MISMATCH',
+          `OpenAPI response body failed post-truncation schema validation: ${postDataErr}`,
+          status,
+          redactedTargetUrl,
+        );
+      }
+    }
+
+    if (isPlainObject(tool.definition?.outputSchema)) {
+      const postEnvelopeErr = validateAgainstOpenApiSchema(
+        envelope,
+        tool.definition.outputSchema,
+        'output',
+      );
+      if (postEnvelopeErr) {
+        throw createPostDispatchFailure(
+          effect,
+          'RESPONSE_SCHEMA_MISMATCH',
+          `OpenAPI response envelope failed post-truncation schema validation: ${postEnvelopeErr}`,
+          status,
+          redactedTargetUrl,
+        );
+      }
+    }
+
+    return envelope;
   }
 }
