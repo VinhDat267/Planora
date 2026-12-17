@@ -583,6 +583,7 @@ export class AIPlanner {
     groundingUserTexts: string[],
     activeTools: ToolDefinition[],
     tracker: TurnProvenanceTracker,
+    acceptedAsyncState?: { tripped: boolean },
   ): Promise<string> {
     let parsed: any;
     try {
@@ -738,13 +739,19 @@ export class AIPlanner {
         readStep.args = readArgs;
         tracker.markBeforeRead(readToolDef, this.nativePluginIds);
         try {
-          rawResult = await this.invokeGatherSearch({
-            tool: readStep.tool,
-            args: readArgs,
-            signal: input.signal,
-            actor: input.actor,
-            provenance: tracker.sources,
-          });
+          rawResult = await this.invokeGatherSearch(
+            {
+              tool: readStep.tool,
+              args: readArgs,
+              signal: input.signal,
+              actor: input.actor,
+              provenance: tracker.sources,
+            },
+            acceptedAsyncState,
+          );
+          if (acceptedAsyncState?.tripped) {
+            return JSON.stringify(acceptedAsyncGatherClarification());
+          }
         } catch (err) {
           if (err instanceof AcceptedAsyncGatherHaltError || isAcceptedAsyncGatherError(err)) {
             return JSON.stringify(acceptedAsyncGatherClarification());
@@ -1172,6 +1179,9 @@ export class AIPlanner {
           { tool: request.rule.tool, args, signal, actor: input.actor, provenance: tracker.sources },
           acceptedAsyncState,
         );
+        if (acceptedAsyncState?.tripped) {
+          return acceptedAsyncGatherClarification();
+        }
       } catch (err) {
         if (err instanceof AcceptedAsyncGatherHaltError || isAcceptedAsyncGatherError(err)) {
           return acceptedAsyncGatherClarification();
@@ -1276,6 +1286,9 @@ export class AIPlanner {
       };
     }
     if (!this.gatherSearch) return { tool: tool.name, args, error: 'Search is unavailable in this session' };
+    if (acceptedAsyncState?.tripped) {
+      throw new AcceptedAsyncGatherHaltError();
+    }
     const sourceKind = tracker.markBeforeRead(tool, this.nativePluginIds);
     onGatherEvent?.({ tool: tool.name, status: 'started' });
     try {
@@ -1289,6 +1302,9 @@ export class AIPlanner {
         },
         acceptedAsyncState,
       );
+      if (acceptedAsyncState?.tripped) {
+        throw new AcceptedAsyncGatherHaltError();
+      }
       const outputSchema = tool.searchOutputSchema ?? tool.outputSchema;
       const list = searchEntities(raw, outputSchema);
       if (signal?.aborted) throw signal.reason ?? new Error('Lookup was aborted');
@@ -1362,10 +1378,15 @@ export class AIPlanner {
       };
     } catch (err: any) {
       if (err instanceof AcceptedAsyncGatherHaltError || isAcceptedAsyncGatherError(err)) {
-        onGatherEvent?.({ tool: tool.name, status: 'completed', output: [] });
+        if (!acceptedAsyncState?.tripped) {
+          onGatherEvent?.({ tool: tool.name, status: 'completed', output: [] });
+        }
         throw err instanceof AcceptedAsyncGatherHaltError
           ? err
           : new AcceptedAsyncGatherHaltError(err instanceof Error ? err.message : undefined);
+      }
+      if (acceptedAsyncState?.tripped) {
+        throw new AcceptedAsyncGatherHaltError();
       }
       onGatherEvent?.({ tool: tool.name, status: 'completed', output: [] });
       return { tool: tool.name, args, error: String(err?.message ?? err).slice(0, 300) };
@@ -1573,7 +1594,15 @@ export class AIPlanner {
       try { answerOutput = this.readAnswers && JSON.parse(output)?.kind === 'answer'; } catch { /* Normal JSON validation reports this. */ }
       const boundOutput = answerOutput
         ? output
-        : await this.bindReportEvidenceIfApplicable(output, input, successfulReads, groundingUserTexts, activeTools, tracker);
+        : await this.bindReportEvidenceIfApplicable(
+            output,
+            input,
+            successfulReads,
+            groundingUserTexts,
+            activeTools,
+            tracker,
+            acceptedAsyncState,
+          );
       const scopedGroundingState = filterHelperSnapshot(memory.getAll(), activeServices);
       const approvalRequiredStepIds = answerOutput
         ? undefined
@@ -1711,6 +1740,7 @@ export class AIPlanner {
       groundingUserTexts,
       activeTools,
       tracker,
+      acceptedAsyncState,
     );
 
     const firstApprovalRequiredStepIds = this.computeApprovalRequiredStepIds(
@@ -1761,6 +1791,7 @@ export class AIPlanner {
       groundingUserTexts,
       activeTools,
       tracker,
+      acceptedAsyncState,
     );
 
     const retryApprovalRequiredStepIds = this.computeApprovalRequiredStepIds(

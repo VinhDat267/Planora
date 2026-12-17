@@ -13,6 +13,7 @@ import {
   compileOpenApi,
   type OpenApiTransportSpec,
 } from '../../src/external/openapi-compiler.js';
+import type { OpenApiSkippedOperation } from '../../src/index.js';
 
 const HTTPS_BASE_URL = new URL('https://api.example.com/v1');
 const SANDBOX_LOOPBACK_POLICY: AddressPolicyConfig = {
@@ -832,5 +833,285 @@ paths:
     }
 
     expect(crypto.createHash('sha256').update('x').digest('hex')).toHaveLength(64);
+  });
+
+  it('P2-01: normalizes nullable enum, const, and oneOf, and safely flattens allOf only for disjoint object branches', () => {
+    const spec = JSON.stringify({
+      openapi: '3.0.3',
+      info: { title: 'Schema Edge Cases', version: '1.0.0' },
+      paths: {
+        '/cancellations': {
+          post: {
+            operationId: 'cancelOrder',
+            requestBody: {
+              required: true,
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      cancelReason: {
+                        type: 'string',
+                        enum: ['fraud', 'user_request'],
+                        nullable: true,
+                      },
+                      untypedNullableEnum: {
+                        enum: ['a', 'b'],
+                        nullable: true,
+                      },
+                      apiVersion: {
+                        type: 'string',
+                        const: 'v1',
+                        nullable: true,
+                      },
+                      refValue: {
+                        oneOf: [{ type: 'string' }, { type: 'integer' }],
+                        nullable: true,
+                      },
+                      disjointPayload: {
+                        allOf: [
+                          {
+                            type: 'object',
+                            additionalProperties: false,
+                            properties: { a: { type: 'string' } },
+                            required: ['a'],
+                          },
+                          {
+                            type: 'object',
+                            properties: { b: { type: 'string' } },
+                          },
+                        ],
+                      },
+                      overlappingPayload: {
+                        allOf: [
+                          {
+                            type: 'object',
+                            properties: { code: { type: 'string', minLength: 3 } },
+                            required: ['code'],
+                          },
+                          {
+                            type: 'object',
+                            properties: { code: { type: 'string', maxLength: 5 } },
+                          },
+                        ],
+                      },
+                      schemaAddlPropsAllOf: {
+                        allOf: [
+                          {
+                            type: 'object',
+                            properties: { tag: { type: 'string' } },
+                            additionalProperties: { type: 'integer' },
+                          },
+                          {
+                            type: 'object',
+                            properties: { label: { type: 'string' } },
+                          },
+                        ],
+                      },
+                      minPropsAllOf: {
+                        allOf: [
+                          { type: 'object', minProperties: 1, properties: { x: { type: 'string' } } },
+                          { type: 'object', properties: { y: { type: 'string' } } },
+                        ],
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            responses: {
+              '201': {
+                description: 'Created',
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      properties: {
+                        cancelReason: {
+                          type: 'string',
+                          enum: ['fraud', 'user_request'],
+                          nullable: true,
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const compiled = compileOpenApi(spec, { slug: 'edge', baseUrl: HTTPS_BASE_URL });
+    const tool = compiled.tools.find((t) => t.toolKey === 'cancel_order')!;
+    const props = tool.definition.inputSchema.properties as Record<string, JSONSchema>;
+
+    // 1. nullable + enum keeps null in both type and enum
+    expect(props.cancelReason).toEqual({
+      type: ['string', 'null'],
+      enum: ['fraud', 'user_request', null],
+    });
+    expect(validateSchemaValue(null, props.cancelReason!, 'cancelReason', 'resolved')).toBeNull();
+    expect(validateSchemaValue('fraud', props.cancelReason!, 'cancelReason', 'resolved')).toBeNull();
+    expect(validateSchemaValue('invalid_reason', props.cancelReason!, 'cancelReason', 'resolved')).not.toBeNull();
+
+    expect(validateSchemaValue(null, props.untypedNullableEnum!, 'untypedNullableEnum', 'resolved')).toBeNull();
+    expect(validateSchemaValue('a', props.untypedNullableEnum!, 'untypedNullableEnum', 'resolved')).toBeNull();
+    expect(validateSchemaValue('z', props.untypedNullableEnum!, 'untypedNullableEnum', 'resolved')).not.toBeNull();
+
+    // 2. nullable + const wraps in anyOf BEFORE mutating type
+    expect(validateSchemaValue('v1', props.apiVersion!, 'apiVersion', 'resolved')).toBeNull();
+    expect(validateSchemaValue(null, props.apiVersion!, 'apiVersion', 'resolved')).toBeNull();
+    expect(validateSchemaValue('v2', props.apiVersion!, 'apiVersion', 'resolved')).not.toBeNull();
+
+    // 3. nullable + oneOf preserves oneOf inside anyOf
+    expect(props.refValue).toEqual({
+      anyOf: [
+        { oneOf: [{ type: 'string' }, { type: 'integer' }] },
+        { type: 'null' },
+      ],
+    });
+
+    // 4. Disjoint object allOf flattens AND preserves additionalProperties: false
+    expect(props.disjointPayload).toEqual({
+      type: 'object',
+      properties: {
+        a: { type: 'string' },
+        b: { type: 'string' },
+      },
+      required: ['a'],
+      additionalProperties: false,
+    });
+    expect(
+      validateSchemaValue({ a: 'ok', b: 'two' }, props.disjointPayload!, 'disjointPayload', 'resolved'),
+    ).toBeNull();
+    expect(
+      validateSchemaValue(
+        { a: 'ok', unapprovedExtra: 'bypass' },
+        props.disjointPayload!,
+        'disjointPayload',
+        'resolved',
+      ),
+    ).not.toBeNull();
+
+    // 5. Overlapping / schema-valued additionalProperties / minProperties allOf stay unflattened
+    expect(Array.isArray(props.overlappingPayload?.allOf)).toBe(true);
+    expect(props.overlappingPayload?.allOf).toHaveLength(2);
+    expect(Array.isArray(props.schemaAddlPropsAllOf?.allOf)).toBe(true);
+    expect(Array.isArray(props.minPropsAllOf?.allOf)).toBe(true);
+  });
+
+  it('P2-02a: allows non-secret query param "key" while rejecting forbidden secret query params at compile time', () => {
+    const allowedKeySpec = JSON.stringify({
+      openapi: '3.0.3',
+      paths: {
+        '/projects': {
+          get: {
+            operationId: 'listProjects',
+            parameters: [{ name: 'key', in: 'query', required: false, schema: { type: 'string' } }],
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      },
+    });
+    const compiledOk = compileOpenApi(allowedKeySpec, { slug: 'proj', baseUrl: HTTPS_BASE_URL });
+    expect(compiledOk.tools).toHaveLength(1);
+    expect(compiledOk.skippedOperations).toEqual([]);
+
+    for (const badParam of ['api_key', 'token', 'secret', 'sig', 'auth', 'Access-Token']) {
+      for (const level of ['operation', 'path'] as const) {
+        const spec = JSON.stringify({
+          openapi: '3.0.3',
+          paths: {
+            '/projects': {
+              ...(level === 'path'
+                ? { parameters: [{ name: badParam, in: 'query', schema: { type: 'string' } }] }
+                : {}),
+              get: {
+                ...(level === 'operation'
+                  ? { parameters: [{ name: badParam, in: 'query', schema: { type: 'string' } }] }
+                  : {}),
+                responses: { '200': { description: 'OK' } },
+              },
+            },
+          },
+        });
+
+        let caught: unknown;
+        try {
+          compileOpenApi(spec, { slug: 'proj', baseUrl: HTTPS_BASE_URL });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught, `Expected ${badParam} at ${level} level to throw`).toBeInstanceOf(StepError);
+        expect(caught).toMatchObject({
+          category: 'VALIDATION',
+          code: 'FORBIDDEN_OPENAPI_QUERY_PARAM',
+          details: { requestSent: false, code: 'FORBIDDEN_OPENAPI_QUERY_PARAM', paramName: badParam },
+        });
+      }
+    }
+  });
+
+  it('P2-02c: skips non-JSON required requestBody without burning tool slots/keys, compiles schemaless JSON bodies, and records skippedOperations', () => {
+    const paths: Record<string, unknown> = {
+      '/upload': {
+        post: {
+          operationId: 'listItems', // intentionally collides with GET /items if not skipped before toolKey allocation
+          requestBody: {
+            required: true,
+            content: {
+              'multipart/form-data': {
+                schema: { type: 'object', properties: { file: { type: 'string' } } },
+              },
+            },
+          },
+          responses: { '200': { description: 'Uploaded' } },
+        },
+      },
+      '/raw-json': {
+        post: {
+          operationId: 'postRawJson',
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {},
+            },
+          },
+          responses: { '200': { description: 'Accepted' } },
+        },
+      },
+    };
+    for (let i = 0; i < MAX_OPENAPI_OPERATIONS - 1; i++) {
+      paths[`/items-${i}`] = {
+        get: {
+          operationId: i === 0 ? 'listItems' : `listItems${i}`,
+          responses: { '200': { description: 'ok' } },
+        },
+      };
+    }
+
+    const compiled = compileOpenApi(
+      JSON.stringify({
+        openapi: '3.0.3',
+        info: { title: 'Uploads + 60 JSON Ops', version: '1.0.0' },
+        paths,
+      }),
+      { slug: 'files', baseUrl: HTTPS_BASE_URL },
+    );
+
+    const expectedSkipped: OpenApiSkippedOperation[] = [
+      {
+        method: 'POST',
+        pathTemplate: '/upload',
+        reason: 'UNSUPPORTED_REQUEST_BODY_MEDIA_TYPE',
+      },
+    ];
+    expect(compiled.skippedOperations).toEqual(expectedSkipped);
+    expect(compiled.truncated).toBe(false);
+    expect(compiled.tools).toHaveLength(MAX_OPENAPI_OPERATIONS);
+    expect(compiled.tools.find((t) => t.toolKey === 'list_items')).toBeDefined();
+    expect(compiled.tools.find((t) => t.toolKey === 'post_raw_json')).toBeDefined();
   });
 });

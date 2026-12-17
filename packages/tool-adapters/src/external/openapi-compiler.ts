@@ -23,6 +23,7 @@ import {
 import { StepError } from '../base-adapter.js';
 import {
   assertNoSecretQueryParams,
+  isForbiddenOpenApiQueryParamName,
   validateConnectorUrl,
   type AddressPolicyConfig,
 } from '../http/address-policy.js';
@@ -64,6 +65,14 @@ const OPENAPI_VERSION_RE = /^3\.(0|1)\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 const OPENAPI_HTTP_METHODS = ['get', 'head', 'post', 'put', 'patch', 'delete'] as const;
 const PATH_DISALLOWED_ENCODED_RE = /%(?:2e|2f|5c|00|3f|23)/i;
 const MAX_OPERATION_DESCRIPTION_LENGTH = 2000;
+const FLATTENABLE_ALLOF_BRANCH_KEYS: ReadonlySet<string> = new Set([
+  'type',
+  'properties',
+  'required',
+  'additionalProperties',
+  'title',
+  'description',
+]);
 
 export interface CompileOpenApiOptions {
   slug: string;
@@ -99,9 +108,16 @@ export interface OpenApiTransportSpec {
   hasResponseDataSchema: boolean;
 }
 
+export interface OpenApiSkippedOperation {
+  method: OpenApiTransportSpec['method'];
+  pathTemplate: string;
+  reason: 'UNSUPPORTED_REQUEST_BODY_MEDIA_TYPE';
+}
+
 export interface CompiledOpenApiSpec {
   tools: DiscoveredTool[];
   truncated: boolean;
+  skippedOperations: OpenApiSkippedOperation[];
   specSha256: string;
   sanitizedSpecJson: Record<string, unknown>;
   baseUrl: string;
@@ -632,30 +648,99 @@ function normalizeSchemaForTool(rawSchema: unknown): JSONSchema {
     }
   }
 
-  // Flatten simple object-only `allOf` so Planner outputSchema property traversal works cleanly
-  if (Array.isArray(out.allOf) && out.allOf.length > 0 && !out.type && !out.properties) {
+  // Flatten simple disjoint object-only `allOf` so Planner outputSchema property traversal works cleanly
+  if (
+    Array.isArray(out.allOf) &&
+    out.allOf.length > 0 &&
+    !out.type &&
+    !out.properties &&
+    !out.oneOf &&
+    !out.anyOf &&
+    !out.not &&
+    out.minProperties === undefined &&
+    out.maxProperties === undefined &&
+    out.additionalProperties === undefined
+  ) {
     const branches = out.allOf as JSONSchema[];
-    if (branches.every((b) => isPlainObject(b) && (b.type === 'object' || isPlainObject(b.properties)))) {
-      const mergedProps: Record<string, JSONSchema> = {};
-      const mergedReq = new Set<string>();
-      for (const branch of branches) {
-        if (isPlainObject(branch.properties)) {
-          for (const [k, v] of Object.entries(branch.properties)) {
-            if (!isUnsafeObjectKey(k)) {
-              mergedProps[k] = v as JSONSchema;
-            }
+    const mergedProps: Record<string, JSONSchema> = {};
+    const mergedReq = new Set<string>(
+      Array.isArray(out.required)
+        ? out.required.filter((r): r is string => typeof r === 'string')
+        : [],
+    );
+    let canFlatten = true;
+    let hasObjectKeyword = false;
+    let anyAdditionalPropsFalse = false;
+    let allAdditionalPropsTrue = true;
+
+    for (const branch of branches) {
+      if (!isPlainObject(branch)) {
+        canFlatten = false;
+        break;
+      }
+      const branchKeys = Object.keys(branch);
+      if (!branchKeys.every((k) => FLATTENABLE_ALLOF_BRANCH_KEYS.has(k))) {
+        canFlatten = false;
+        break;
+      }
+      if (branch.type !== undefined && branch.type !== 'object') {
+        canFlatten = false;
+        break;
+      }
+      if (
+        branch.additionalProperties !== undefined &&
+        typeof branch.additionalProperties !== 'boolean'
+      ) {
+        canFlatten = false;
+        break;
+      }
+      if (
+        branch.type === 'object' ||
+        isPlainObject(branch.properties) ||
+        Array.isArray(branch.required) ||
+        typeof branch.additionalProperties === 'boolean'
+      ) {
+        hasObjectKeyword = true;
+      }
+      if (branch.additionalProperties === false) {
+        anyAdditionalPropsFalse = true;
+        allAdditionalPropsTrue = false;
+      } else if (branch.additionalProperties !== true) {
+        allAdditionalPropsTrue = false;
+      }
+      if (isPlainObject(branch.properties)) {
+        for (const [k, v] of Object.entries(branch.properties)) {
+          if (isUnsafeObjectKey(k)) continue;
+          if (Object.hasOwn(mergedProps, k)) {
+            canFlatten = false;
+            break;
           }
+          Object.defineProperty(mergedProps, k, {
+            value: v as JSONSchema,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
         }
-        if (Array.isArray(branch.required)) {
-          for (const r of branch.required) {
-            if (typeof r === 'string') mergedReq.add(r);
-          }
+        if (!canFlatten) break;
+      }
+      if (Array.isArray(branch.required)) {
+        for (const r of branch.required) {
+          if (typeof r === 'string') mergedReq.add(r);
         }
       }
+    }
+
+    if (canFlatten && hasObjectKeyword) {
       out.type = 'object';
       out.properties = mergedProps;
       if (mergedReq.size > 0) {
         out.required = Array.from(mergedReq);
+      }
+      if (anyAdditionalPropsFalse) {
+        out.additionalProperties = false;
+      } else if (allAdditionalPropsTrue) {
+        out.additionalProperties = true;
       }
       delete out.allOf;
     }
@@ -663,6 +748,15 @@ function normalizeSchemaForTool(rawSchema: unknown): JSONSchema {
 
   // Normalize OpenAPI 3.0 `nullable: true` into JSON Schema `type: [..., 'null']` or `anyOf`
   if (rawSchema.nullable === true) {
+    if (Object.hasOwn(out, 'const') && out.const !== null) {
+      return { anyOf: [out, { type: 'null' }] };
+    }
+    if (Array.isArray(out.enum) && !out.enum.includes(null)) {
+      out.enum = [...out.enum, null];
+    }
+    if (out.oneOf || out.allOf || out.not || (out.type !== undefined && Array.isArray(out.anyOf))) {
+      return { anyOf: [out, { type: 'null' }] };
+    }
     if (typeof out.type === 'string' && out.type !== 'null') {
       out.type = [out.type, 'null'];
     } else if (Array.isArray(out.type)) {
@@ -671,7 +765,7 @@ function normalizeSchemaForTool(rawSchema: unknown): JSONSchema {
       }
     } else if (Array.isArray(out.anyOf)) {
       out.anyOf = [...out.anyOf, { type: 'null' }];
-    } else {
+    } else if (out.type !== 'null') {
       return { anyOf: [out, { type: 'null' }] };
     }
   }
@@ -789,12 +883,14 @@ function pickJsonMediaSchema(contentObj: unknown): { contentType: string; schema
 
   const [rawContentType, mediaTypeObj] = preferred;
   const contentType = rawContentType.split(';', 1)[0]!.trim().toLowerCase();
-  if (!isPlainObject(mediaTypeObj) || !Object.hasOwn(mediaTypeObj, 'schema')) {
+  if (!isPlainObject(mediaTypeObj)) {
     return null;
   }
   return {
     contentType,
-    schema: normalizeSchemaForTool(mediaTypeObj.schema),
+    schema: Object.hasOwn(mediaTypeObj, 'schema')
+      ? normalizeSchemaForTool(mediaTypeObj.schema)
+      : {},
   };
 }
 
@@ -859,6 +955,12 @@ function compileOperationParameters(
           );
         }
         levelHeaderNames.add(lower);
+      } else if (location === 'query' && isForbiddenOpenApiQueryParamName(item.name)) {
+        throw validationError(
+          `Forbidden secret-bearing OpenAPI query parameter '${item.name}' in ${levelLabel}; configure credentials in the connector vault instead`,
+          'FORBIDDEN_OPENAPI_QUERY_PARAM',
+          { paramName: item.name },
+        );
       }
 
       const mapKey =
@@ -921,7 +1023,11 @@ function buildOperationInputAndRequestBody(
   method: string,
   parameters: OpenApiParameterSpec[],
   rawRequestBody: unknown,
-): { inputSchema: JSONSchema; requestBody: OpenApiRequestBodySpec | null } {
+): {
+  inputSchema: JSONSchema;
+  requestBody: OpenApiRequestBodySpec | null;
+  unsupportedRequiredRequestBody?: boolean;
+} {
   const inputProperties: Record<string, JSONSchema> = {};
   const inputRequired: string[] = [];
   const paramArgKeys = new Set<string>();
@@ -938,6 +1044,13 @@ function buildOperationInputAndRequestBody(
   if (method !== 'GET' && method !== 'HEAD' && isPlainObject(rawRequestBody)) {
     const bodyRequired = rawRequestBody.required === true;
     const media = pickJsonMediaSchema(rawRequestBody.content);
+    if (!media && bodyRequired) {
+      return {
+        inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+        requestBody: null,
+        unsupportedRequiredRequestBody: true,
+      };
+    }
     if (media) {
       const bodySchema = media.schema;
       const bodyProps = isPlainObject(bodySchema.properties) ? bodySchema.properties : null;
@@ -1149,6 +1262,7 @@ export function compileOpenApi(
     .digest('hex');
 
   const tools: DiscoveredTool[] = [];
+  const skippedOperations: OpenApiSkippedOperation[] = [];
   let truncated = false;
   const usedToolKeys = new Set<string>();
   const refState: RefResolverState = { count: 0 };
@@ -1201,6 +1315,17 @@ export function compileOpenApi(
         contextLabel,
       );
 
+      const { inputSchema, requestBody, unsupportedRequiredRequestBody } =
+        buildOperationInputAndRequestBody(method, parameters, resolvedOp.requestBody);
+      if (unsupportedRequiredRequestBody) {
+        skippedOperations.push({
+          method,
+          pathTemplate,
+          reason: 'UNSUPPORTED_REQUEST_BODY_MEDIA_TYPE',
+        });
+        continue;
+      }
+
       if (tools.length >= MAX_OPENAPI_OPERATIONS) {
         truncated = true;
         continue;
@@ -1211,12 +1336,6 @@ export function compileOpenApi(
         pathTemplate,
         resolvedOp.operationId,
         usedToolKeys,
-      );
-
-      const { inputSchema, requestBody } = buildOperationInputAndRequestBody(
-        method,
-        parameters,
-        resolvedOp.requestBody,
       );
       const { supports202, hasResponseDataSchema, outputSchema } = compileResponseOutputSchema(
         resolvedOp.responses,
@@ -1274,6 +1393,7 @@ export function compileOpenApi(
   return {
     tools,
     truncated,
+    skippedOperations,
     specSha256,
     sanitizedSpecJson: sanitized,
     baseUrl: normalizedBaseUrl,

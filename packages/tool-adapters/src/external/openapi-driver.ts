@@ -14,6 +14,7 @@ import {
 import { StepError } from '../base-adapter.js';
 import {
   assertNoSecretQueryParams,
+  isForbiddenOpenApiQueryParamName,
   redactUrlForLog,
   validateConnectorUrl,
   type AddressPolicyConfig,
@@ -91,13 +92,23 @@ function assertValidSignal(signal: AbortSignal): void {
 
 function validateAgainstOpenApiSchema(
   value: unknown,
-  schema: JSONSchema,
+  schema: JSONSchema | boolean,
   path: string,
 ): string | null {
+  if (schema === true) {
+    return null;
+  }
+  if (schema === false) {
+    return `${path} is disallowed by schema`;
+  }
+  if (!isPlainObject(schema)) {
+    return null;
+  }
+
   if (Array.isArray(schema.oneOf) && schema.oneOf.length > 0) {
     let matches = 0;
     for (const branch of schema.oneOf) {
-      if (!isPlainObject(branch)) continue;
+      if (!isPlainObject(branch) && typeof branch !== 'boolean') continue;
       if (validateAgainstOpenApiSchema(value, branch, path) === null) {
         matches++;
       }
@@ -109,30 +120,95 @@ function validateAgainstOpenApiSchema(
 
   if (Array.isArray(schema.allOf) && schema.allOf.length > 0) {
     for (const branch of schema.allOf) {
-      if (!isPlainObject(branch)) continue;
+      if (!isPlainObject(branch) && typeof branch !== 'boolean') continue;
       const branchErr = validateAgainstOpenApiSchema(value, branch, path);
       if (branchErr) return branchErr;
     }
   }
 
-  // Delegate primitive, object, array, enum, const, anyOf, not constraints to @wap/tool-schemas
+  if (Array.isArray(schema.anyOf) && schema.anyOf.length > 0) {
+    const branchErrors: string[] = [];
+    let matched = false;
+    for (const branch of schema.anyOf) {
+      if (!isPlainObject(branch) && typeof branch !== 'boolean') continue;
+      const err = validateAgainstOpenApiSchema(value, branch, path);
+      if (err === null) {
+        matched = true;
+        break;
+      }
+      branchErrors.push(err);
+    }
+    if (!matched) {
+      return branchErrors[0] ?? `${path} does not match any allowed schema`;
+    }
+  }
+
+  if (
+    (isPlainObject(schema.not) || typeof schema.not === 'boolean') &&
+    validateAgainstOpenApiSchema(value, schema.not, path) === null
+  ) {
+    return `${path} violates forbidden schema combination`;
+  }
+
+  // Delegate primitive, object, array, enum, const constraints to @wap/tool-schemas
+  // while recursive properties, items, additionalProperties, anyOf, oneOf, allOf, not are evaluated here
   const schemaForCore: JSONSchema = { ...schema };
   delete schemaForCore.oneOf;
   delete schemaForCore.allOf;
+  delete schemaForCore.anyOf;
+  delete schemaForCore.not;
+  if (isPlainObject(schema.properties)) {
+    const maskedProps: Record<string, JSONSchema> = {};
+    for (const key of Object.keys(schema.properties)) {
+      if (isUnsafeObjectKey(key)) continue;
+      Object.defineProperty(maskedProps, key, {
+        value: {},
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    schemaForCore.properties = maskedProps;
+  }
+  if (schema.items !== undefined) {
+    schemaForCore.items = {};
+  }
+  if (isPlainObject(schema.additionalProperties)) {
+    schemaForCore.additionalProperties = true;
+  }
 
-  // Recurse properties/items if nested schemas contain oneOf/allOf
   const coreErr = validateSchemaValue(value, schemaForCore, path, 'resolved');
   if (coreErr) return coreErr;
 
-  if (isPlainObject(value) && isPlainObject(schema.properties)) {
-    for (const [key, propSchema] of Object.entries(schema.properties)) {
-      if (Object.hasOwn(value, key) && isPlainObject(propSchema)) {
-        const propErr = validateAgainstOpenApiSchema(value[key], propSchema, `${path}.${key}`);
-        if (propErr) return propErr;
+  if (isPlainObject(value)) {
+    const declaredProps = isPlainObject(schema.properties) ? schema.properties : null;
+    if (declaredProps) {
+      for (const [key, propSchema] of Object.entries(declaredProps)) {
+        if (
+          Object.hasOwn(value, key) &&
+          (isPlainObject(propSchema) || typeof propSchema === 'boolean')
+        ) {
+          const propErr = validateAgainstOpenApiSchema(value[key], propSchema, `${path}.${key}`);
+          if (propErr) return propErr;
+        }
+      }
+    }
+    if (isPlainObject(schema.additionalProperties)) {
+      for (const [key, childVal] of Object.entries(value)) {
+        if (declaredProps && Object.hasOwn(declaredProps, key)) continue;
+        const addErr = validateAgainstOpenApiSchema(
+          childVal,
+          schema.additionalProperties,
+          `${path}.${key}`,
+        );
+        if (addErr) return addErr;
       }
     }
   }
-  if (Array.isArray(value) && isPlainObject(schema.items)) {
+  if (
+    Array.isArray(value) &&
+    (isPlainObject(schema.items) || typeof schema.items === 'boolean')
+  ) {
     for (let i = 0; i < value.length; i++) {
       const itemErr = validateAgainstOpenApiSchema(value[i], schema.items, `${path}[${i}]`);
       if (itemErr) return itemErr;
@@ -618,6 +694,13 @@ export class OpenApiRestDriver extends BaseExternalDriver implements ExternalDri
       if (param.in === 'path') {
         pathParamsByName.set(param.name, val);
       } else if (param.in === 'query') {
+        if (isForbiddenOpenApiQueryParamName(param.name)) {
+          throw preDispatchValidationError(
+            `Forbidden secret-bearing OpenAPI query parameter '${param.name}' for ${redactedBaseUrl}`,
+            'FORBIDDEN_OPENAPI_QUERY_PARAM',
+            { paramName: param.name, url: redactedBaseUrl },
+          );
+        }
         queryParams.push({ name: param.name, value: val });
       } else if (param.in === 'header') {
         if (!HTTP_HEADER_NAME_RE.test(param.name) || isForbiddenOpenApiHeaderName(param.name)) {
@@ -684,8 +767,9 @@ export class OpenApiRestDriver extends BaseExternalDriver implements ExternalDri
             hasBodyPayload = true;
           }
         }
-        if (hasBodyPayload) {
+        if (hasBodyPayload || rb.required) {
           bodyPayload = collected;
+          hasBodyPayload = true;
         }
       }
 
@@ -721,6 +805,7 @@ export class OpenApiRestDriver extends BaseExternalDriver implements ExternalDri
         signal,
         effect,
         forbidAnyQuery: false,
+        allowOperationKeyQueryParam: true,
       });
     } catch (err) {
       if (err instanceof StepError) {

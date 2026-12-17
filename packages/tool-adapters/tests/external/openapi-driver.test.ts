@@ -1002,4 +1002,384 @@ paths:
       details: { requestSent: true },
     });
   });
+
+  it('P2-01 & P2-02: enforces nullable enum/const/oneOf, non-flattened allOf, ?key= query parity, forbidden query rejection, and spread optional required requestBody', async () => {
+    const dispatchedRequests: Array<{ method: string; url: string; contentType?: string; bodyText: string }> = [];
+    const server = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const bodyText = Buffer.concat(chunks).toString('utf8');
+      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+      dispatchedRequests.push({
+        method: req.method ?? 'GET',
+        url: `${reqUrl.pathname}${reqUrl.search}`,
+        contentType: typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined,
+        bodyText,
+      });
+
+      if (req.method === 'POST' && reqUrl.pathname === '/cancellations') {
+        const parsed = bodyText ? JSON.parse(bodyText) : {};
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'can-1',
+            cancelReason: parsed.cancelReason ?? null,
+            apiVersion: parsed.apiVersion ?? null,
+          }),
+        );
+        return;
+      }
+      if (req.method === 'GET' && reqUrl.pathname === '/projects') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ key: reqUrl.searchParams.get('key'), name: 'Project One' }));
+        return;
+      }
+      if (req.method === 'POST' && reqUrl.pathname === '/triggers') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ triggered: true, receivedBody: bodyText }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    const baseUrl = new URL(`http://127.0.0.1:${port}`);
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve, reject) =>
+          server.close((err) => (err ? reject(err) : resolve())),
+        ),
+    );
+
+    const spec = JSON.stringify({
+      openapi: '3.0.3',
+      info: { title: 'Parity & Schema Driver Spec', version: '1.0.0' },
+      paths: {
+        '/cancellations': {
+          post: {
+            operationId: 'createCancellation',
+            requestBody: {
+              required: true,
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      cancelReason: {
+                        type: 'string',
+                        enum: ['fraud', 'user_request'],
+                        nullable: true,
+                      },
+                      apiVersion: {
+                        type: 'string',
+                        const: 'v1',
+                        nullable: true,
+                      },
+                      refValue: {
+                        oneOf: [{ type: 'string' }, { type: 'integer' }],
+                        nullable: true,
+                      },
+                      disjointPayload: {
+                        allOf: [
+                          {
+                            type: 'object',
+                            additionalProperties: false,
+                            properties: { a: { type: 'string' } },
+                          },
+                          {
+                            type: 'object',
+                            properties: { b: { type: 'string' } },
+                          },
+                        ],
+                      },
+                      overlappingPayload: {
+                        allOf: [
+                          { type: 'object', properties: { code: { type: 'string', minLength: 3 } } },
+                          { type: 'object', properties: { code: { type: 'string', maxLength: 5 } } },
+                        ],
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            responses: {
+              '201': {
+                description: 'Created',
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      properties: {
+                        id: { type: 'string' },
+                        cancelReason: {
+                          type: 'string',
+                          enum: ['fraud', 'user_request'],
+                          nullable: true,
+                        },
+                        apiVersion: {
+                          type: 'string',
+                          const: 'v1',
+                          nullable: true,
+                        },
+                      },
+                      required: ['id', 'cancelReason', 'apiVersion'],
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        '/projects': {
+          get: {
+            operationId: 'getProject',
+            parameters: [
+              { name: 'key', in: 'query', required: true, schema: { type: 'string' } },
+            ],
+            responses: {
+              '200': {
+                description: 'Found',
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      properties: {
+                        key: { type: 'string' },
+                        name: { type: 'string' },
+                      },
+                      required: ['key', 'name'],
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        '/triggers': {
+          post: {
+            operationId: 'fireTrigger',
+            requestBody: {
+              required: true,
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      reason: { type: 'string' },
+                      dryRun: { type: 'boolean' },
+                    },
+                  },
+                },
+              },
+            },
+            responses: {
+              '200': {
+                description: 'Triggered',
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      properties: {
+                        triggered: { type: 'boolean' },
+                        receivedBody: { type: 'string' },
+                      },
+                      required: ['triggered', 'receivedBody'],
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const compiled = compileOpenApi(spec, {
+      slug: 'parity',
+      baseUrl,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+    });
+
+    let connects = 0;
+    const client = new SafeHttpClient({
+      policy: SANDBOX_LOOPBACK_POLICY,
+      connectObserver: () => {
+        connects++;
+      },
+    });
+    cleanups.push(() => client.close());
+
+    const driver = new OpenApiRestDriver({
+      httpClient: client,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      compiledSpec: compiled,
+      credentialProvider: async () => ({ authType: 'none', authConfig: {}, secret: null }),
+    });
+
+    const cancelTool = compiled.tools.find((t) => t.toolKey === 'create_cancellation')!;
+
+    // 1. Valid nullable enum + const + oneOf + allOf combinations execute & validate 201 response
+    const resNull = (await driver.invoke(
+      cancelTool,
+      {
+        cancelReason: null,
+        apiVersion: null,
+        refValue: null,
+        disjointPayload: { a: 'ok', b: 'two' },
+        overlappingPayload: { code: 'abcd' },
+      },
+      AbortSignal.timeout(3000),
+    )) as OpenApiToolOutputEnvelope;
+    expect(resNull.statusCode).toBe(201);
+    expect(resNull.data).toEqual({ id: 'can-1', cancelReason: null, apiVersion: null });
+
+    const resConcrete = (await driver.invoke(
+      cancelTool,
+      {
+        cancelReason: 'fraud',
+        apiVersion: 'v1',
+        refValue: 'abc',
+      },
+      AbortSignal.timeout(3000),
+    )) as OpenApiToolOutputEnvelope;
+    expect(resConcrete.statusCode).toBe(201);
+    expect(resConcrete.data).toEqual({ id: 'can-1', cancelReason: 'fraud', apiVersion: 'v1' });
+
+    const resOneOfInt = (await driver.invoke(
+      cancelTool,
+      { refValue: 42 },
+      AbortSignal.timeout(3000),
+    )) as OpenApiToolOutputEnvelope;
+    expect(resOneOfInt.statusCode).toBe(201);
+
+    // Invalid nullable enum / const / oneOf / allOf must reject pre-dispatch (requestSent: false)
+    const connectsBeforeRejects = connects;
+    const requestsBeforeRejects = dispatchedRequests.length;
+    const invalidPayloads: Array<Record<string, unknown>> = [
+      { cancelReason: 'invalid_reason' },
+      { apiVersion: 'v2' },
+      { refValue: false },
+      { refValue: {} },
+      { disjointPayload: { a: 'ok', unapprovedExtra: 'bypass' } },
+      { overlappingPayload: { code: 'ab' } },
+      { overlappingPayload: { code: 'abcdef' } },
+    ];
+    for (const badArgs of invalidPayloads) {
+      await expect(
+        driver.invoke(cancelTool, badArgs, AbortSignal.timeout(3000)),
+        `Expected args ${JSON.stringify(badArgs)} to reject pre-dispatch`,
+      ).rejects.toMatchObject({
+        category: 'VALIDATION',
+        code: 'INVALID_ARGUMENTS',
+        details: { requestSent: false },
+      });
+    }
+    expect(connects).toBe(connectsBeforeRejects);
+    expect(dispatchedRequests).toHaveLength(requestsBeforeRejects);
+
+    // 2. Recursive schema-valued additionalProperties and boolean branches in validateAgainstOpenApiSchema
+    const addlPropsTool: DiscoveredTool = {
+      ...cancelTool,
+      definition: {
+        ...cancelTool.definition,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            meta: {
+              type: 'object',
+              additionalProperties: {
+                oneOf: [{ type: 'string' }, { type: 'integer' }],
+              },
+            },
+            guarded: {
+              anyOf: [false, { oneOf: [{ type: 'string' }, { type: 'integer' }] }],
+            },
+          },
+          additionalProperties: false,
+        },
+      },
+    };
+    await expect(
+      driver.invoke(addlPropsTool, { meta: { count: true } }, AbortSignal.timeout(3000)),
+    ).rejects.toMatchObject({
+      category: 'VALIDATION',
+      code: 'INVALID_ARGUMENTS',
+      details: { requestSent: false },
+    });
+    await expect(
+      driver.invoke(addlPropsTool, { guarded: true }, AbortSignal.timeout(3000)),
+    ).rejects.toMatchObject({
+      category: 'VALIDATION',
+      code: 'INVALID_ARGUMENTS',
+      details: { requestSent: false },
+    });
+
+    // 3. Query parameter parity: ?key=PROJ-1 succeeds while hand-crafted forbidden query params fail pre-dispatch
+    const getProjectTool = compiled.tools.find((t) => t.toolKey === 'get_project')!;
+    const projRes = (await driver.invoke(
+      getProjectTool,
+      { key: 'PROJ-1' },
+      AbortSignal.timeout(3000),
+    )) as OpenApiToolOutputEnvelope;
+    expect(projRes.statusCode).toBe(200);
+    expect(projRes.data).toEqual({ key: 'PROJ-1', name: 'Project One' });
+    expect(dispatchedRequests.at(-1)?.url).toBe('/projects?key=PROJ-1');
+
+    const connectsBeforeSecretQuery = connects;
+    for (const secretParam of ['api_key', 'token', 'secret', 'sig', 'auth']) {
+      const tamperedQueryTool: DiscoveredTool = {
+        ...getProjectTool,
+        definition: {
+          ...getProjectTool.definition,
+          inputSchema: {
+            type: 'object',
+            properties: { [secretParam]: { type: 'string' } },
+            required: [secretParam],
+            additionalProperties: false,
+          },
+        },
+        transportSpec: {
+          ...getProjectTool.transportSpec,
+          parameters: [
+            {
+              name: secretParam,
+              in: 'query',
+              required: true,
+              argKey: secretParam,
+              schema: { type: 'string' },
+            },
+          ],
+        },
+      };
+      await expect(
+        driver.invoke(tamperedQueryTool, { [secretParam]: 'secret-val' }, AbortSignal.timeout(3000)),
+      ).rejects.toMatchObject({
+        category: 'VALIDATION',
+        code: 'FORBIDDEN_OPENAPI_QUERY_PARAM',
+        details: { requestSent: false, code: 'FORBIDDEN_OPENAPI_QUERY_PARAM', paramName: secretParam },
+      });
+    }
+    expect(connects).toBe(connectsBeforeSecretQuery);
+
+    // 4. Spread required requestBody with all optional fields and args: {} dispatches "{}"
+    const triggerTool = compiled.tools.find((t) => t.toolKey === 'fire_trigger')!;
+    const triggerRes = (await driver.invoke(
+      triggerTool,
+      {},
+      AbortSignal.timeout(3000),
+    )) as OpenApiToolOutputEnvelope;
+    expect(triggerRes.statusCode).toBe(200);
+    expect(triggerRes.data).toEqual({ triggered: true, receivedBody: '{}' });
+    expect(dispatchedRequests.at(-1)).toMatchObject({
+      method: 'POST',
+      url: '/triggers',
+      contentType: 'application/json',
+      bodyText: '{}',
+    });
+  });
 });

@@ -964,4 +964,166 @@ describe('Task 2F: Approved Sensitive External Reads (R2-03, C-01)', () => {
       expect([...(getPlanApprovalRequiredStepIds(chainedAllowedRes) ?? [])]).toEqual(['step_3']);
     }
   });
+
+  it('P3-01: halts parallel Gather immediately on HTTP 202 so late siblings do not emit completed events or mutate working memory', async () => {
+    const extPollTool: ToolDefinition = {
+      name: 'ext.jobs.poll',
+      service: 'external',
+      description: 'Poll async job status',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      inputSchema: {
+        type: 'object',
+        properties: { jobId: { type: 'string' } },
+        additionalProperties: false,
+      },
+      outputSchema: {
+        type: 'object',
+        properties: {
+          statusCode: { type: 'integer' },
+          deliveryState: { type: 'string' },
+          data: {},
+        },
+        required: ['statusCode', 'deliveryState', 'data'],
+      },
+    };
+    const siblingListChannelsTool: ToolDefinition = {
+      name: 'ext.slack.list_channels',
+      service: 'external',
+      description: 'List Slack channels via external connector',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      discovers: 'channel',
+      inputSchema: {
+        type: 'object',
+        properties: { query: { type: 'string' } },
+        additionalProperties: false,
+      },
+      outputSchema: {
+        type: 'array',
+        items: { type: 'object', properties: { id: { type: 'string' }, name: { type: 'string' } } },
+      },
+    };
+    const nativeSlackListTool: ToolDefinition = {
+      name: 'slack.list_channels',
+      service: 'slack',
+      description: 'List Slack channels',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      discovers: 'channel',
+      inputSchema: {
+        type: 'object',
+        properties: { query: { type: 'string' } },
+        additionalProperties: false,
+      },
+      outputSchema: {
+        type: 'array',
+        items: { type: 'object', properties: { id: { type: 'string' }, name: { type: 'string' } } },
+      },
+    };
+
+    const { provider, inputs } = scriptedProvider(
+      {
+        kind: 'search',
+        calls: [
+          { tool: 'ext.jobs.poll', args: { jobId: 'job-202' } },
+          { tool: 'ext.slack.list_channels', args: { query: 'general' } },
+        ],
+      },
+      {
+        kind: 'answer',
+        text: 'Should never reach final answer after 202',
+      },
+    );
+
+    const gatherEvents: Array<{ tool: string; status: string; output?: unknown }> = [];
+    const memory = new WorkingMemory();
+    const planner = new AIPlanner({
+      provider,
+      toolCatalog: [extPollTool, siblingListChannelsTool, nativeSlackListTool],
+      searchMode: 'llm',
+      prefetchDirectory: false,
+      readAnswers: true,
+      requireGroundedResources: false,
+      isExternalReadAllowed: () => true,
+      gatherSearch: async ({ tool }) => {
+        if (tool === 'ext.jobs.poll') {
+          return {
+            statusCode: 202,
+            deliveryState: 'accepted_async',
+            data: null,
+          };
+        }
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        return [{ id: 'C1', name: 'general' }];
+      },
+    });
+
+    const outcome = await planner.processMessage({
+      userMessage: 'Check ext.jobs.poll for job-202 and ext.slack.list_channels',
+      memory,
+      onGatherEvent: (event) => gatherEvents.push(event),
+    });
+
+    expect(outcome.kind).toBe('clarification');
+    if (outcome.kind === 'clarification') {
+      expect(outcome.context).toMatch(/ACCEPTED_ASYNC|202/);
+    }
+    expect(inputs).toHaveLength(1);
+
+    // Wait past the 30ms late sibling delay to verify no post-202 completed event or memory mutation occurs
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    expect(
+      gatherEvents.filter((e) => e.tool === 'ext.slack.list_channels' && e.status === 'completed'),
+    ).toEqual([]);
+    expect(
+      gatherEvents.filter((e) => e.tool === 'ext.jobs.poll' && e.status === 'completed'),
+    ).toEqual([]);
+    expect(memory.getEntity('__observed')).toBeUndefined();
+
+    // Also verify bindReportEvidenceIfApplicable halts cleanly on HTTP 202 without binding partial evidence
+    const reportPlan = {
+      kind: 'plan',
+      thinking: 'Send GitHub issues report via Gmail',
+      summary: 'Gửi báo cáo GitHub issues qua Gmail',
+      warnings: [],
+      steps: [
+        {
+          id: 'step_1',
+          tool: 'github.list_issues',
+          description: 'List open GitHub issues',
+          args: { state: 'open' },
+          dependsOn: [],
+        },
+        {
+          id: 'step_2',
+          tool: 'gmail.send_message',
+          description: 'Send email summary',
+          args: { to: ['alice@example.com'], subject: 'Issues Report', body: '' },
+          dependsOn: ['step_1'],
+        },
+      ],
+    };
+    const reportPlanner = new AIPlanner({
+      provider: scriptedProvider(reportPlan).provider,
+      toolCatalog: [githubListIssuesTool, gmailSendTool],
+      serviceRegistry: [...SERVICE_REGISTRY, GMAIL_SERVICE],
+      searchMode: 'regex',
+      requireGroundedResources: false,
+      gatherSearch: async () => ({
+        statusCode: 202,
+        deliveryState: 'accepted_async',
+        data: null,
+      }),
+    });
+    const reportOutcome = await reportPlanner.processMessage({
+      userMessage: 'Tổng hợp báo cáo github issues đang mở và gửi Gmail',
+      memory: new WorkingMemory(),
+    });
+    expect(reportOutcome.kind).toBe('clarification');
+    if (reportOutcome.kind === 'clarification') {
+      expect(reportOutcome.context).toMatch(/ACCEPTED_ASYNC|202/);
+    }
+  });
 });
