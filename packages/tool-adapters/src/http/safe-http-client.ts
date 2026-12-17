@@ -79,6 +79,18 @@ export interface SafeHttpResponse {
   body: Uint8Array;
 }
 
+export interface SafeHttpStreamRequestInit extends SafeHttpRequestInit {
+  signal: AbortSignal;
+  effect?: 'read' | 'write';
+}
+
+export interface SafeHttpStreamResponse {
+  status: number;
+  headers: Headers;
+  chunks: AsyncIterable<Uint8Array>;
+  abort: () => void;
+}
+
 /**
  * Computes the hashed rate-limiter key per §5.2: `sha256('ext:' + connectorId + ':' + actorScope)`.
  */
@@ -241,6 +253,319 @@ async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promi
   });
 }
 
+function createTooLargeResponseError(
+  kind: 'wire' | 'decompressed',
+  maxBytes: number,
+  observedBytes: number,
+  redactedUrl: string,
+  effect: 'read' | 'write',
+): StepError {
+  return new StepError({
+    message: `Response body exceeded ${maxBytes} byte limit (${kind}) for ${redactedUrl}`,
+    category: effect === 'write' ? 'UNKNOWN' : 'VALIDATION',
+    code: 'RESPONSE_TOO_LARGE',
+    retryable: false,
+    details: {
+      code: 'RESPONSE_TOO_LARGE',
+      requestSent: true,
+      streamCancelled: true,
+      maxBytes,
+      observedBytes,
+      kind,
+      url: redactedUrl,
+    },
+  });
+}
+
+function createDecompressor(encoding: Exclude<SupportedContentEncoding, 'none'>, maxBytes: number): Transform {
+  const zlibChunkSize = Math.min(16 * 1024, Math.max(256, maxBytes));
+  return encoding === 'gzip'
+    ? zlib.createGunzip({ chunkSize: zlibChunkSize })
+    : encoding === 'deflate'
+      ? zlib.createInflate({ chunkSize: zlibChunkSize })
+      : zlib.createBrotliDecompress({ chunkSize: zlibChunkSize });
+}
+
+interface BoundedChunkStream {
+  chunks: AsyncIterable<Uint8Array>;
+  abort: () => void;
+  cleanup: () => void;
+  didStreamFail: () => boolean;
+}
+
+function createBoundedChunkStream(
+  body: Readable,
+  encoding: SupportedContentEncoding,
+  maxBytes: number,
+  combinedSignal: AbortSignal,
+  redactedUrl: string,
+  effect: 'read' | 'write',
+  isTimedOut: () => boolean,
+  userSignal: AbortSignal,
+): BoundedChunkStream {
+  const queue: Uint8Array[] = [];
+  let ended = false;
+  let closed = false;
+  let manuallyAborted = false;
+  let streamFailed = false;
+  let terminalError: StepError | null = null;
+  let wireBytes = 0;
+  let decompressedBytes = 0;
+  let decompressor: Transform | null = null;
+  let paused = false;
+  let waiter: {
+    resolve: (res: IteratorResult<Uint8Array>) => void;
+    reject: (err: unknown) => void;
+  } | null = null;
+
+  const createAbortOrTimeoutError = (): StepError =>
+    new StepError({
+      message: isTimedOut()
+        ? `HTTP request timed out for ${redactedUrl}`
+        : userSignal.aborted
+          ? `HTTP request aborted after dispatch for ${redactedUrl}`
+          : `HTTP stream aborted for ${redactedUrl}`,
+      category: effect === 'write' ? 'UNKNOWN' : 'NETWORK',
+      retryable: false,
+      details: {
+        requestSent: true,
+        timedOut: isTimedOut(),
+        aborted: userSignal.aborted,
+        url: redactedUrl,
+      },
+    });
+
+  const mapStreamError = (err: unknown): StepError => {
+    if (err instanceof StepError) {
+      return err;
+    }
+    const errCode = (err as { code?: unknown } | null)?.code;
+    if (errCode === 'UND_ERR_RES_EXCEEDED_MAX_SIZE') {
+      return createTooLargeResponseError('wire', maxBytes, wireBytes || maxBytes, redactedUrl, effect);
+    }
+    if (combinedSignal.aborted) {
+      return createAbortOrTimeoutError();
+    }
+    return new StepError({
+      message: `HTTP stream transport error for ${redactedUrl}`,
+      category: effect === 'write' ? 'UNKNOWN' : 'NETWORK',
+      retryable: false,
+      details: {
+        requestSent: true,
+        timedOut: false,
+        aborted: false,
+        url: redactedUrl,
+      },
+    });
+  };
+
+  const detachSignal = () => {
+    combinedSignal.removeEventListener('abort', onSignalAbort);
+  };
+
+  const destroyStreams = () => {
+    destroyStreamSafely(decompressor);
+    destroyStreamSafely(body);
+  };
+
+  const finishCleanly = () => {
+    if (ended || terminalError) return;
+    ended = true;
+    detachSignal();
+    if (waiter) {
+      const w = waiter;
+      waiter = null;
+      w.resolve({ value: undefined, done: true });
+    }
+  };
+
+  const fail = (err: unknown) => {
+    if (ended || terminalError) return;
+    streamFailed = true;
+    const mapped = mapStreamError(err);
+    terminalError = mapped;
+    ended = true;
+    detachSignal();
+    destroyStreams();
+    if (waiter) {
+      const w = waiter;
+      waiter = null;
+      w.reject(mapped);
+    }
+  };
+
+  const closeStream = (asManualAbort: boolean) => {
+    if (closed) return;
+    closed = true;
+    if (asManualAbort) {
+      manuallyAborted = true;
+    }
+    ended = true;
+    detachSignal();
+    destroyStreams();
+    if (waiter) {
+      const w = waiter;
+      waiter = null;
+      w.resolve({ value: undefined, done: true });
+    }
+  };
+
+  const onSignalAbort = () => {
+    if (!manuallyAborted && !closed) {
+      fail(createAbortOrTimeoutError());
+    }
+  };
+
+  const pushOutputChunk = (buf: Buffer, sourceStream: Readable | Transform) => {
+    if (ended || terminalError) return;
+    const chunk = new Uint8Array(buf.length);
+    chunk.set(buf);
+    if (waiter) {
+      const w = waiter;
+      waiter = null;
+      w.resolve({ value: chunk, done: false });
+      return;
+    }
+    queue.push(chunk);
+    if (queue.length >= 16 && !paused && !sourceStream.destroyed) {
+      paused = true;
+      sourceStream.pause();
+    }
+  };
+
+  if (combinedSignal.aborted) {
+    onSignalAbort();
+  } else {
+    combinedSignal.addEventListener('abort', onSignalAbort, { once: true });
+  }
+
+  if (!ended && !terminalError) {
+    if (encoding === 'none') {
+      body.on('data', (chunk: Buffer | Uint8Array) => {
+        if (ended || terminalError) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        wireBytes += buf.length;
+        if (wireBytes > maxBytes) {
+          fail(createTooLargeResponseError('wire', maxBytes, wireBytes, redactedUrl, effect));
+          return;
+        }
+        pushOutputChunk(buf, body);
+      });
+      body.once('end', finishCleanly);
+      body.once('error', fail);
+      body.once('close', () => {
+        if (!ended && !terminalError && !manuallyAborted && !body.readableEnded) {
+          fail(new Error('Response stream closed prematurely'));
+        }
+      });
+    } else {
+      const transform = createDecompressor(encoding, maxBytes);
+      decompressor = transform;
+
+      transform.on('data', (outChunk: Buffer | Uint8Array) => {
+        if (ended || terminalError) return;
+        const buf = Buffer.isBuffer(outChunk) ? outChunk : Buffer.from(outChunk);
+        decompressedBytes += buf.length;
+        if (decompressedBytes > maxBytes) {
+          fail(createTooLargeResponseError('decompressed', maxBytes, decompressedBytes, redactedUrl, effect));
+          return;
+        }
+        pushOutputChunk(buf, transform);
+      });
+
+      transform.once('end', finishCleanly);
+      transform.once('error', fail);
+      transform.once('close', () => {
+        if (!ended && !terminalError && !manuallyAborted && !transform.readableEnded) {
+          fail(new Error('Decompression stream closed prematurely'));
+        }
+      });
+      transform.on('drain', () => {
+        if (!ended && !terminalError && !body.destroyed) {
+          body.resume();
+        }
+      });
+
+      body.on('data', (wireChunk: Buffer | Uint8Array) => {
+        if (ended || terminalError) return;
+        const buf = Buffer.isBuffer(wireChunk) ? wireChunk : Buffer.from(wireChunk);
+        wireBytes += buf.length;
+        if (wireBytes > maxBytes) {
+          fail(createTooLargeResponseError('wire', maxBytes, wireBytes, redactedUrl, effect));
+          return;
+        }
+        if (!transform.write(buf) && !ended && !terminalError && !body.destroyed) {
+          body.pause();
+        }
+      });
+
+      body.once('end', () => {
+        if (!ended && !terminalError && !transform.destroyed) {
+          transform.end();
+        }
+      });
+      body.once('error', fail);
+      body.once('close', () => {
+        if (!ended && !terminalError && !manuallyAborted && !body.readableEnded) {
+          fail(new Error('Response stream closed prematurely'));
+        }
+      });
+    }
+  }
+
+  const chunks: AsyncIterable<Uint8Array> = {
+    [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
+      return {
+        async next(): Promise<IteratorResult<Uint8Array>> {
+          if (queue.length > 0) {
+            const value = queue.shift()!;
+            const outputStream = decompressor ?? body;
+            if (paused && queue.length < 8 && !ended && !terminalError && !outputStream.destroyed) {
+              paused = false;
+              outputStream.resume();
+            }
+            return { value, done: false };
+          }
+          if (terminalError !== null) {
+            const err = terminalError;
+            terminalError = null;
+            throw err;
+          }
+          if (ended) {
+            return { value: undefined, done: true };
+          }
+          return await new Promise<IteratorResult<Uint8Array>>((resolve, reject) => {
+            waiter = { resolve, reject };
+          });
+        },
+        async return(): Promise<IteratorResult<Uint8Array>> {
+          closeStream(true);
+          return { value: undefined, done: true };
+        },
+      };
+    },
+  };
+
+  return {
+    chunks,
+    abort: () => closeStream(true),
+    cleanup: () => closeStream(false),
+    didStreamFail: () => streamFailed,
+  };
+}
+
+function createEmptyAsyncIterable(): AsyncIterable<Uint8Array> {
+  return {
+    [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
+      return {
+        async next(): Promise<IteratorResult<Uint8Array>> {
+          return { value: undefined, done: true };
+        },
+      };
+    },
+  };
+}
+
 function readBoundedResponseBody(
   body: Readable,
   encoding: SupportedContentEncoding,
@@ -276,21 +601,7 @@ function readBoundedResponseBody(
     signal.addEventListener('abort', onAbort, { once: true });
 
     const createTooLargeError = (kind: 'wire' | 'decompressed', observedBytes: number) =>
-      new StepError({
-        message: `Response body exceeded ${maxBytes} byte limit (${kind}) for ${redactedUrl}`,
-        category: effect === 'write' ? 'UNKNOWN' : 'VALIDATION',
-        code: 'RESPONSE_TOO_LARGE',
-        retryable: false,
-        details: {
-          code: 'RESPONSE_TOO_LARGE',
-          requestSent: true,
-          streamCancelled: true,
-          maxBytes,
-          observedBytes,
-          kind,
-          url: redactedUrl,
-        },
-      });
+      createTooLargeResponseError(kind, maxBytes, observedBytes, redactedUrl, effect);
 
     if (encoding === 'none') {
       body.on('data', (chunk: Buffer | Uint8Array) => {
@@ -320,13 +631,7 @@ function readBoundedResponseBody(
       return;
     }
 
-    const zlibChunkSize = Math.min(16 * 1024, Math.max(256, maxBytes));
-    decompressor =
-      encoding === 'gzip'
-        ? zlib.createGunzip({ chunkSize: zlibChunkSize })
-        : encoding === 'deflate'
-          ? zlib.createInflate({ chunkSize: zlibChunkSize })
-          : zlib.createBrotliDecompress({ chunkSize: zlibChunkSize });
+    decompressor = createDecompressor(encoding, maxBytes);
 
     decompressor.on('data', (outChunk: Buffer | Uint8Array) => {
       if (settled) return;
@@ -429,6 +734,118 @@ export class SafeHttpClient {
     init: SafeHttpRequestInit & { signal: AbortSignal },
     effect: 'read' | 'write'
   ): Promise<SafeHttpResponse> {
+    return await this.executeDispatchedRequest(url, init, effect, async (ctx) => {
+      if (!ctx.bodyStream) {
+        return {
+          status: ctx.status,
+          headers: ctx.headers,
+          body: new Uint8Array(0),
+        };
+      }
+
+      const bodyBytes = await readBoundedResponseBody(
+        ctx.bodyStream,
+        ctx.encoding,
+        this.maxResponseBytes,
+        ctx.combinedSignal,
+        ctx.redactedUrl,
+        effect,
+      );
+
+      return {
+        status: ctx.status,
+        headers: ctx.headers,
+        body: bodyBytes,
+      };
+    });
+  }
+
+  /**
+   * Dispatches a streaming HTTP request sharing all SSRF/IP-pinning/SNI/redirect/rate-limit/encoding
+   * guards with `request()` while delivering decompressed `Uint8Array` chunks incrementally (`P1-02`).
+   */
+  async requestStream<T>(
+    url: URL,
+    init: SafeHttpStreamRequestInit,
+    onResponse: (response: SafeHttpStreamResponse) => Promise<T> | T,
+    effect?: 'read' | 'write',
+  ): Promise<T> {
+    if (typeof onResponse !== 'function') {
+      throw new StepError({
+        message: 'SafeHttpClient.requestStream requires an onResponse callback',
+        category: 'VALIDATION',
+        retryable: false,
+        details: { requestSent: false },
+      });
+    }
+    const rawEffect = effect ?? init?.effect;
+    if (rawEffect !== undefined && rawEffect !== 'read' && rawEffect !== 'write') {
+      throw new StepError({
+        message: 'SafeHttpClient.requestStream effect must be read or write',
+        category: 'VALIDATION',
+        retryable: false,
+        details: { requestSent: false },
+      });
+    }
+    const resolvedEffect: 'read' | 'write' = rawEffect ?? 'read';
+
+    return await this.executeDispatchedRequest(url, init, resolvedEffect, async (ctx) => {
+      if (!ctx.bodyStream) {
+        return await onResponse({
+          status: ctx.status,
+          headers: ctx.headers,
+          chunks: createEmptyAsyncIterable(),
+          abort: () => {},
+        });
+      }
+
+      const stream = createBoundedChunkStream(
+        ctx.bodyStream,
+        ctx.encoding,
+        this.maxResponseBytes,
+        ctx.combinedSignal,
+        ctx.redactedUrl,
+        resolvedEffect,
+        ctx.isTimedOut,
+        init.signal,
+      );
+
+      try {
+        return await onResponse({
+          status: ctx.status,
+          headers: ctx.headers,
+          chunks: stream.chunks,
+          abort: stream.abort,
+        });
+      } catch (err) {
+        if (err instanceof StepError) {
+          throw err;
+        }
+        const errCode = (err as { code?: unknown } | null)?.code;
+        if (errCode === 'UND_ERR_RES_EXCEEDED_MAX_SIZE' || ctx.combinedSignal.aborted || stream.didStreamFail()) {
+          throw err;
+        }
+        throw new SafeHttpConsumerError(err);
+      } finally {
+        stream.cleanup();
+      }
+    });
+  }
+
+  private async executeDispatchedRequest<T>(
+    url: URL,
+    init: SafeHttpRequestInit & { signal: AbortSignal },
+    effect: 'read' | 'write',
+    consumeResponse: (ctx: {
+      status: number;
+      headers: Headers;
+      bodyStream: Readable | null;
+      encoding: SupportedContentEncoding;
+      combinedSignal: AbortSignal;
+      redactedUrl: string;
+      isTimedOut: () => boolean;
+    }) => Promise<T>,
+  ): Promise<T> {
     if (
       !init ||
       !init.signal ||
@@ -750,11 +1167,15 @@ export class SafeHttpClient {
 
       if (NO_BODY_STATUS_CODES.has(status) || method === 'HEAD') {
         destroyStreamSafely(response.body);
-        return {
+        return await consumeResponse({
           status,
           headers: responseHeaders,
-          body: new Uint8Array(0),
-        };
+          bodyStream: null,
+          encoding: 'none',
+          combinedSignal,
+          redactedUrl,
+          isTimedOut: () => timedOut,
+        });
       }
 
       const rawContentLength = responseHeaders.get('content-length')?.trim();
@@ -788,40 +1209,26 @@ export class SafeHttpClient {
         throw err;
       }
 
-      const bodyBytes = await readBoundedResponseBody(
-        response.body as unknown as Readable,
-        encoding,
-        this.maxResponseBytes,
-        combinedSignal,
-        redactedUrl,
-        effect,
-      );
-
-      return {
+      return await consumeResponse({
         status,
         headers: responseHeaders,
-        body: bodyBytes,
-      };
+        bodyStream: response.body as unknown as Readable,
+        encoding,
+        combinedSignal,
+        redactedUrl,
+        isTimedOut: () => timedOut,
+      });
     } catch (err) {
+      if (err instanceof SafeHttpConsumerError) {
+        throw err.cause;
+      }
       if (err instanceof StepError) {
         throw err;
       }
 
       const errCode = (err as { code?: unknown } | null)?.code;
       if (errCode === 'UND_ERR_RES_EXCEEDED_MAX_SIZE') {
-        throw new StepError({
-          message: `Response body exceeded ${this.maxResponseBytes} byte limit for ${redactedUrl}`,
-          category: effect === 'write' ? 'UNKNOWN' : 'VALIDATION',
-          code: 'RESPONSE_TOO_LARGE',
-          retryable: false,
-          details: {
-            code: 'RESPONSE_TOO_LARGE',
-            requestSent: true,
-            streamCancelled: true,
-            maxBytes: this.maxResponseBytes,
-            url: redactedUrl,
-          },
-        });
+        throw createTooLargeResponseError('wire', this.maxResponseBytes, this.maxResponseBytes, redactedUrl, effect);
       }
 
       if (!requestDispatched) {
@@ -860,5 +1267,11 @@ export class SafeHttpClient {
         await destroyAgentSafely(agent);
       }
     }
+  }
+}
+
+class SafeHttpConsumerError extends Error {
+  constructor(public readonly cause: unknown) {
+    super('SafeHttpStream consumer error');
   }
 }

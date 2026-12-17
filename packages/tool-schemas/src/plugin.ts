@@ -92,6 +92,7 @@ export type PluginRouteHandler = (req: any, res: any, next: (err?: any) => void)
 export interface PluginRuntimeContext {
   userId?: string;
   workspaceMode: WorkspaceMode;
+  rawWorkspaceMode?: WorkspaceMode;
   workspaceId?: string | null;
   runtimeMode?: 'sandbox' | 'live';
   phase?: 'catalog' | 'planning' | 'execution';
@@ -106,6 +107,7 @@ export interface PluginRuntimeContext {
 export interface PluginExecutionContext {
   userId?: string;
   workspaceMode: WorkspaceMode;
+  rawWorkspaceMode?: WorkspaceMode;
   workspaceId?: string | null;
   runtimeMode?: 'sandbox' | 'live';
   phase?: 'planning' | 'execution';
@@ -245,6 +247,7 @@ export interface ResolvedPluginRuntime {
   bindings: Record<string, GenericConnectionBinding>;
   toolBindings: Record<string, string>; // toolName -> bindingKey
   approvedDefinitionHashes?: Record<string, string>;
+  terminalOnlyTools?: ReadonlySet<string> | readonly string[];
   createAdapter(bindingKey: string, ctx: PluginExecutionContext): Promise<AdapterExecutor>;
 }
 

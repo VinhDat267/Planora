@@ -32,6 +32,7 @@ export type ErrorCategory =
 export interface StepErrorDetail {
   category: ErrorCategory;
   message: string;
+  retryable?: boolean;
   details?: any;
 }
 

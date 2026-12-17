@@ -1,4 +1,10 @@
 import type { PlanStep } from '@wap/tool-schemas';
+import {
+  buildAcceptedAsyncError,
+  isAcceptedAsync,
+  isAcceptedAsyncEnvelope,
+  isStopOnlyUnknownStep,
+} from './accepted-async.js';
 import type {
   ExecutionControllerOptions,
   ExecutionSummary,
@@ -78,12 +84,38 @@ export class ExecutionController {
     return { status: 'stopped' };
   }
 
+  private findStopOnlyStep(): { step: PlanStep; state: StepState } | undefined {
+    for (const candidateStep of this.steps) {
+      const candidateState = this.stepStates.get(candidateStep.id);
+      if (
+        candidateState &&
+        isStopOnlyUnknownStep({
+          tool: candidateStep.tool,
+          status: candidateState.status,
+          error: candidateState.error,
+        })
+      ) {
+        return { step: candidateStep, state: candidateState };
+      }
+    }
+    return undefined;
+  }
+
   async runUntilPause(): Promise<ExecutionSummary> {
     if (this.stopped) {
       return { status: 'stopped' };
     }
     if (this.isRunning) {
       return { status: 'partial' };
+    }
+
+    const existingStopOnly = this.findStopOnlyStep();
+    if (existingStopOnly) {
+      return {
+        status: 'reconciliation_required',
+        pausedAtStepId: existingStopOnly.step.id,
+        error: existingStopOnly.state.error,
+      };
     }
 
     this.isRunning = true;
@@ -126,6 +158,24 @@ export class ExecutionController {
         // Execute step
         const result = await this.runner.executeStep(step, this.stepOutputs, { signal: this.abortController.signal });
 
+        // Enforce HTTP 202 Accepted (accepted_async) stop BEFORE success branch so
+        // stepOutputs is never recorded and downstream steps never run.
+        if (isAcceptedAsyncEnvelope(result.output) || isAcceptedAsync(result.error)) {
+          const acceptedError = isAcceptedAsync(result.error)
+            ? result.error
+            : buildAcceptedAsyncError(result.output);
+          await this.updateStepState(step.id, {
+            status: 'unknown',
+            output: undefined,
+            error: acceptedError,
+          });
+          return {
+            status: 'reconciliation_required',
+            pausedAtStepId: step.id,
+            error: acceptedError,
+          };
+        }
+
         if (result.status === 'success' || result.status === 'succeeded') {
           this.stepOutputs.set(step.id, result.output);
           await this.updateStepState(step.id, {
@@ -154,6 +204,21 @@ export class ExecutionController {
     }
   }
 
+  private buildStopOnlyActionError(
+    action: 'retry' | 'skip',
+    requestedStepId: string,
+    stopOnlyState: StepState,
+  ): Error & { status: number; code: string } {
+    const accepted202 = isAcceptedAsync(stopOnlyState.error);
+    const code = accepted202 ? 'ACCEPTED_ASYNC' : 'EXTERNAL_UNKNOWN_STOP_ONLY';
+    const targetKind = accepted202 ? 'an HTTP 202 Accepted step' : 'an external unknown step';
+    const message =
+      action === 'retry'
+        ? `Cannot retry step '${requestedStepId}' unless its outcome is known; ${targetKind} can only be stopped`
+        : `Cannot skip step '${requestedStepId}' because ${targetKind} can only be stopped`;
+    return Object.assign(new Error(message), { status: 409, code });
+  }
+
   async retryStep(stepId: string): Promise<ExecutionSummary> {
     if (this.stopped) throw new Error(`Cannot retry step '${stepId}' after execution was stopped`);
     const step = this.steps.find((s) => s.id === stepId);
@@ -162,6 +227,13 @@ export class ExecutionController {
     }
 
     const current = this.stepStates.get(stepId);
+    const stopOnly =
+      (current && isStopOnlyUnknownStep({ tool: step.tool, status: current.status, error: current.error })
+        ? { step, state: current }
+        : undefined) ?? this.findStopOnlyStep();
+    if (stopOnly) {
+      throw this.buildStopOnlyActionError('retry', stepId, stopOnly.state);
+    }
     if (current?.status !== 'failed') {
       throw new Error(`Cannot retry step '${stepId}' unless it failed and its outcome is known`);
     }
@@ -178,6 +250,13 @@ export class ExecutionController {
     }
 
     const current = this.stepStates.get(stepId);
+    const stopOnly =
+      (current && isStopOnlyUnknownStep({ tool: step.tool, status: current.status, error: current.error })
+        ? { step, state: current }
+        : undefined) ?? this.findStopOnlyStep();
+    if (stopOnly) {
+      throw this.buildStopOnlyActionError('skip', stepId, stopOnly.state);
+    }
     if (current?.status !== 'failed' && current?.status !== 'unknown') {
       throw new Error(`Cannot skip step '${stepId}' unless it failed or has an unknown outcome`);
     }

@@ -104,6 +104,8 @@ export interface AIPlannerOptions {
   nativePluginIds?: ReadonlySet<string>;
   /** Optional policy callback governing whether an external read tool may run during automatic Gather. */
   isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
+  /** Tools that may return HTTP 202 Accepted and must only appear as the final step in any plan. */
+  terminalOnlyTools?: ReadonlySet<string> | readonly string[];
 }
 
 export interface GatherSearchRequest {
@@ -137,6 +139,8 @@ export interface ProcessMessageInput {
   onTurnProvenance?: (sources: ReadonlySet<SourceKind>) => void;
   /** Optional per-turn policy callback governing whether an external read tool may run during automatic Gather. */
   isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
+  /** Tools that may return HTTP 202 Accepted and must only appear as the final step in any plan. */
+  terminalOnlyTools?: ReadonlySet<string> | readonly string[];
   memory: WorkingMemory;
   signal?: AbortSignal;
   onGatherEvent?: (event: GatherEvent) => void;
@@ -364,6 +368,60 @@ function scopeWorkingMemoryForTurn(memory: WorkingMemory, activeServices: Readon
 const EXTERNAL_GATHER_BLOCKED_NOTICE =
   'EXTERNAL_GATHER_APPROVAL_REQUIRED: External connector auto-read is blocked when native or unknown sources are present in the turn. Return a plan preview (kind: "plan") for explicit user approval or ask a clarification instead of searching directly.';
 
+class AcceptedAsyncGatherHaltError extends Error {
+  constructor(message = 'External Gather operation returned HTTP 202 Accepted') {
+    super(message);
+    this.name = 'AcceptedAsyncGatherHaltError';
+  }
+}
+
+function toTerminalToolSet(
+  tools?: ReadonlySet<string> | readonly string[],
+): ReadonlySet<string> | undefined {
+  if (!tools) return undefined;
+  const set = tools instanceof Set ? new Set<string>(tools) : new Set<string>(tools as readonly string[]);
+  return set.size > 0 ? set : undefined;
+}
+
+function isAcceptedAsyncGatherOutput(value: unknown): boolean {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  if (obj.deliveryState !== 'accepted_async') {
+    return false;
+  }
+  return obj.statusCode === undefined || obj.statusCode === 202;
+}
+
+function isAcceptedAsyncGatherError(err: unknown): boolean {
+  if (err instanceof AcceptedAsyncGatherHaltError) {
+    return true;
+  }
+  if (err === null || typeof err !== 'object' || Array.isArray(err)) {
+    return false;
+  }
+  const obj = err as Record<string, unknown>;
+  if (obj.code === 'ACCEPTED_ASYNC' || obj.deliveryState === 'accepted_async') {
+    return true;
+  }
+  if (obj.details !== null && typeof obj.details === 'object' && !Array.isArray(obj.details)) {
+    const details = obj.details as Record<string, unknown>;
+    return details.code === 'ACCEPTED_ASYNC' || details.deliveryState === 'accepted_async';
+  }
+  return false;
+}
+
+function acceptedAsyncGatherClarification(): PlannerResponse {
+  return {
+    kind: 'clarification',
+    question:
+      'Yêu cầu tra cứu đã được dịch vụ ngoài tiếp nhận xử lý bất đồng bộ (HTTP 202 Accepted) và chưa có kết quả ngay. Hãy kiểm tra trạng thái trên dịch vụ ngoài rồi thử lại sau.',
+    context:
+      'ACCEPTED_ASYNC: External REST operation returned HTTP 202 Accepted; search halted without releasing partial evidence or retrying.',
+  };
+}
+
 export class AIPlanner {
   private async measure<T>(phase: PlanningPhaseMetrics['phase'], input: ProcessMessageInput, work: () => Promise<T>): Promise<T> {
     const started = performance.now();
@@ -390,6 +448,7 @@ export class AIPlanner {
   private routeOptions?: RouteIntentOptions;
   private nativePluginIds?: ReadonlySet<string>;
   private isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
+  private terminalOnlyTools?: ReadonlySet<string>;
 
   constructor(options: AIPlannerOptions) {
     this.schedules = options.schedules ?? false;
@@ -408,6 +467,7 @@ export class AIPlanner {
     this.reportEvidenceStore = options.reportEvidenceStore ?? new ReportArtifactStore();
     this.nativePluginIds = options.nativePluginIds;
     this.isExternalReadAllowed = options.isExternalReadAllowed;
+    this.terminalOnlyTools = toTerminalToolSet(options.terminalOnlyTools);
     this.routeOptions =
       options.pluginRouting || options.trustedReplacements
         ? {
@@ -415,6 +475,49 @@ export class AIPlanner {
             ...(options.trustedReplacements ? { trustedReplacements: options.trustedReplacements } : {}),
           }
         : undefined;
+  }
+
+  private resolveTerminalOnlyTools(input: ProcessMessageInput): ReadonlySet<string> | undefined {
+    const inputSet = toTerminalToolSet(input.terminalOnlyTools);
+    if (!this.terminalOnlyTools && !inputSet) {
+      return undefined;
+    }
+    const merged = new Set<string>();
+    if (this.terminalOnlyTools) {
+      for (const tool of this.terminalOnlyTools) merged.add(tool);
+    }
+    if (inputSet) {
+      for (const tool of inputSet) merged.add(tool);
+    }
+    return merged.size > 0 ? merged : undefined;
+  }
+
+  private async invokeGatherSearch(
+    request: GatherSearchRequest,
+    acceptedAsyncState?: { tripped: boolean },
+  ): Promise<unknown> {
+    if (acceptedAsyncState?.tripped) {
+      throw new AcceptedAsyncGatherHaltError();
+    }
+    if (!this.gatherSearch) {
+      throw new Error('Search is unavailable in this session');
+    }
+    try {
+      const raw = await this.gatherSearch(request);
+      if (isAcceptedAsyncGatherOutput(raw)) {
+        if (acceptedAsyncState) acceptedAsyncState.tripped = true;
+        throw new AcceptedAsyncGatherHaltError();
+      }
+      return raw;
+    } catch (err) {
+      if (isAcceptedAsyncGatherError(err)) {
+        if (acceptedAsyncState) acceptedAsyncState.tripped = true;
+        throw err instanceof AcceptedAsyncGatherHaltError
+          ? err
+          : new AcceptedAsyncGatherHaltError(err instanceof Error ? err.message : undefined);
+      }
+      throw err;
+    }
   }
 
   private isExternalToolAllowedForAutoRead(
@@ -480,6 +583,7 @@ export class AIPlanner {
     groundingUserTexts: string[],
     activeTools: ToolDefinition[],
     tracker: TurnProvenanceTracker,
+    acceptedAsyncState?: { tripped: boolean },
   ): Promise<string> {
     let parsed: any;
     try {
@@ -634,13 +738,26 @@ export class AIPlanner {
         readArgs = withJiraOpenFilter(readStep.tool, readStep.args, requestsOpenJiraIssues(groundingUserTexts));
         readStep.args = readArgs;
         tracker.markBeforeRead(readToolDef, this.nativePluginIds);
-        rawResult = await this.gatherSearch({
-          tool: readStep.tool,
-          args: readArgs,
-          signal: input.signal,
-          actor: input.actor,
-          provenance: tracker.sources,
-        });
+        try {
+          rawResult = await this.invokeGatherSearch(
+            {
+              tool: readStep.tool,
+              args: readArgs,
+              signal: input.signal,
+              actor: input.actor,
+              provenance: tracker.sources,
+            },
+            acceptedAsyncState,
+          );
+          if (acceptedAsyncState?.tripped) {
+            return JSON.stringify(acceptedAsyncGatherClarification());
+          }
+        } catch (err) {
+          if (err instanceof AcceptedAsyncGatherHaltError || isAcceptedAsyncGatherError(err)) {
+            return JSON.stringify(acceptedAsyncGatherClarification());
+          }
+          throw err;
+        }
       } else if (!readStep) {
         const targetStepIds = new Set(targets.map((t) => t.stepId));
         const hasApprovalRequiredExternalSource = parsed.steps.some((s: any) => {
@@ -965,6 +1082,7 @@ export class AIPlanner {
   private async gather(
     input: ProcessMessageInput,
     tracker: TurnProvenanceTracker,
+    acceptedAsyncState?: { tripped: boolean },
   ): Promise<PlannerResponse | undefined> {
     const { memory, userMessage, signal, onGatherEvent } = input;
     const bindings = memory.getEntity<Record<string, string>>('__gatherBindings') ?? {};
@@ -1055,8 +1173,23 @@ export class AIPlanner {
       }
       const sourceKind = tracker.markBeforeRead(tool, this.nativePluginIds);
       onGatherEvent?.({ tool: request.rule.tool, status: 'started' });
+      let rawCandidates: unknown;
+      try {
+        rawCandidates = await this.invokeGatherSearch(
+          { tool: request.rule.tool, args, signal, actor: input.actor, provenance: tracker.sources },
+          acceptedAsyncState,
+        );
+        if (acceptedAsyncState?.tripped) {
+          return acceptedAsyncGatherClarification();
+        }
+      } catch (err) {
+        if (err instanceof AcceptedAsyncGatherHaltError || isAcceptedAsyncGatherError(err)) {
+          return acceptedAsyncGatherClarification();
+        }
+        throw err;
+      }
       const candidates = asCandidates(
-        await this.gatherSearch({ tool: request.rule.tool, args, signal, actor: input.actor, provenance: tracker.sources }),
+        rawCandidates,
         request.rule.nameField,
       );
       onGatherEvent?.({ tool: request.rule.tool, status: 'completed', output: candidates });
@@ -1089,6 +1222,7 @@ export class AIPlanner {
     input: ProcessMessageInput,
     openJiraIssues: boolean,
     tracker: TurnProvenanceTracker,
+    acceptedAsyncState?: { tripped: boolean },
   ): Promise<SearchOutcome[]> {
     const { signal } = input;
     const classifications = tracker.classifyGatherBatch(calls, activeTools, {
@@ -1122,7 +1256,7 @@ export class AIPlanner {
         .filter(([name, schema]) => typeof (schema as any)['x-resource'] === 'string' && typeof prepared.args[name] === 'string')
         .map(([name]) => [name, prepared.args[name]]));
       tracker.markBeforeRead(tool, this.nativePluginIds);
-      const outcome = await this.lookup(tool, prepared.args, signal, input, stamp, tracker);
+      const outcome = await this.lookup(tool, prepared.args, signal, input, stamp, tracker, acceptedAsyncState);
       if (outcome.error !== undefined && signal?.aborted) throw signal.reason ?? new Error('Planning was aborted');
       return outcome;
     }));
@@ -1136,6 +1270,7 @@ export class AIPlanner {
     input: ProcessMessageInput,
     stamp: Record<string, unknown>,
     tracker: TurnProvenanceTracker,
+    acceptedAsyncState?: { tripped: boolean },
   ): Promise<SearchOutcome> {
     const { memory, onGatherEvent } = input;
     if (
@@ -1151,16 +1286,25 @@ export class AIPlanner {
       };
     }
     if (!this.gatherSearch) return { tool: tool.name, args, error: 'Search is unavailable in this session' };
+    if (acceptedAsyncState?.tripped) {
+      throw new AcceptedAsyncGatherHaltError();
+    }
     const sourceKind = tracker.markBeforeRead(tool, this.nativePluginIds);
     onGatherEvent?.({ tool: tool.name, status: 'started' });
     try {
-      const raw = await this.gatherSearch({
-        tool: tool.name,
-        args,
-        signal,
-        actor: input.actor,
-        provenance: tracker.sources,
-      });
+      const raw = await this.invokeGatherSearch(
+        {
+          tool: tool.name,
+          args,
+          signal,
+          actor: input.actor,
+          provenance: tracker.sources,
+        },
+        acceptedAsyncState,
+      );
+      if (acceptedAsyncState?.tripped) {
+        throw new AcceptedAsyncGatherHaltError();
+      }
       const outputSchema = tool.searchOutputSchema ?? tool.outputSchema;
       const list = searchEntities(raw, outputSchema);
       if (signal?.aborted) throw signal.reason ?? new Error('Lookup was aborted');
@@ -1233,6 +1377,17 @@ export class AIPlanner {
         ...(truncated ? { truncated: true } : {}),
       };
     } catch (err: any) {
+      if (err instanceof AcceptedAsyncGatherHaltError || isAcceptedAsyncGatherError(err)) {
+        if (!acceptedAsyncState?.tripped) {
+          onGatherEvent?.({ tool: tool.name, status: 'completed', output: [] });
+        }
+        throw err instanceof AcceptedAsyncGatherHaltError
+          ? err
+          : new AcceptedAsyncGatherHaltError(err instanceof Error ? err.message : undefined);
+      }
+      if (acceptedAsyncState?.tripped) {
+        throw new AcceptedAsyncGatherHaltError();
+      }
       onGatherEvent?.({ tool: tool.name, status: 'completed', output: [] });
       return { tool: tool.name, args, error: String(err?.message ?? err).slice(0, 300) };
     }
@@ -1248,6 +1403,7 @@ export class AIPlanner {
     activeTools: ToolDefinition[],
     input: ProcessMessageInput,
     tracker: TurnProvenanceTracker,
+    acceptedAsyncState?: { tripped: boolean },
   ): Promise<string[]> {
     const { memory } = input;
     const successful = new Set<string>();
@@ -1285,16 +1441,33 @@ export class AIPlanner {
       for (const call of allowedCalls) {
         tracker.markBeforeRead(call.tool, this.nativePluginIds);
       }
-      return Promise.race([Promise.all(allowedCalls.map(async (call) => {
-        const outcome = await this.lookup(call.tool, call.args, signal, input, call.stamp ?? {}, tracker);
+      const batch = Promise.all(allowedCalls.map(async (call) => {
+        const outcome = await this.lookup(call.tool, call.args, signal, input, call.stamp ?? {}, tracker, acceptedAsyncState);
         if (!signal.aborted && outcome.result !== undefined && outcome.error === undefined) successful.add(call.tool.service);
         return outcome;
-      })), expired]);
+      }));
+      // Prevent unhandled rejections if expired wins Promise.race before batch settles
+      batch.catch((err) => {
+        if ((err instanceof AcceptedAsyncGatherHaltError || isAcceptedAsyncGatherError(err)) && acceptedAsyncState) {
+          acceptedAsyncState.tripped = true;
+        }
+      });
+      return Promise.race([batch, expired]).then(async () => {
+        // Yield microtasks so an already-resolved 202 gatherSearch continuation can mark tripped
+        // even when AbortController.abort() settled `expired` earlier in the same turn.
+        if (signal.aborted && acceptedAsyncState && !acceptedAsyncState.tripped) {
+          await Promise.resolve();
+          await Promise.resolve();
+        }
+      });
     };
 
     try {
       await run(listable.filter((tool) => parentsOf(tool).length === 0)
         .map((tool) => ({ tool, args: { query: '', limit: MAX_RESULTS_PER_CALL } })));
+      if (acceptedAsyncState?.tripped) {
+        throw new AcceptedAsyncGatherHaltError();
+      }
       if (signal.aborted) return [...successful];
       const children = listable.flatMap((tool) => {
         const parents = parentsOf(tool);
@@ -1307,6 +1480,9 @@ export class AIPlanner {
         }));
       });
       await run(children.slice(0, MAX_DIRECTORY_CALLS));
+      if (acceptedAsyncState?.tripped) {
+        throw new AcceptedAsyncGatherHaltError();
+      }
     } finally {
       clearTimeout(timer);
       budget.abort();
@@ -1351,13 +1527,27 @@ export class AIPlanner {
 
     const systemPrompt = buildSystemPrompt(activeTools, { now: this.now(), timeZone: this.timeZone },
       { search: Boolean(this.gatherSearch), readAnswers: this.readAnswers, schedules: this.scheduling(input) });
+    const terminalOnlyTools = this.resolveTerminalOnlyTools(input);
+    const acceptedAsyncState = { tripped: false };
     let searchRounds = 0;
     let rejectedPlans = 0;
     const successfulReads: SearchOutcome[] = [];
     let usedDirectory: string[] = [];
     // Changing a schedule needs no resources: they are looked up when each run is planned.
     if (this.prefetchDirectory && this.gatherSearch && !input.schedule) {
-      usedDirectory = await this.measure('prefetch', input, () => this.listDirectory(activeTools, input, tracker));
+      try {
+        usedDirectory = await this.measure('prefetch', input, () =>
+          this.listDirectory(activeTools, input, tracker, acceptedAsyncState),
+        );
+      } catch (err) {
+        if (err instanceof AcceptedAsyncGatherHaltError || isAcceptedAsyncGatherError(err) || acceptedAsyncState.tripped) {
+          return this.finalizeTurnResponse(acceptedAsyncGatherClarification(), tracker, input);
+        }
+        throw err;
+      }
+      if (acceptedAsyncState.tripped) {
+        return this.finalizeTurnResponse(acceptedAsyncGatherClarification(), tracker, input);
+      }
       if (signal?.aborted) throw signal.reason ?? new Error('Planning was aborted');
     }
     // Search rounds, one final answer, and one correction of a rejected plan.
@@ -1380,9 +1570,20 @@ export class AIPlanner {
           conversation.push({ role: 'user', content: 'The search limit was reached, so no more searches are allowed. Answer now with a plan, or ask the user for what is still missing.' });
         } else {
           searchRounds++;
-          const outcomes = await this.measure('search', input, () =>
-            this.runSearches(request.calls, activeTools, input, openJiraIssues, tracker),
-          );
+          let outcomes: SearchOutcome[];
+          try {
+            outcomes = await this.measure('search', input, () =>
+              this.runSearches(request.calls, activeTools, input, openJiraIssues, tracker, acceptedAsyncState),
+            );
+          } catch (err) {
+            if (err instanceof AcceptedAsyncGatherHaltError || isAcceptedAsyncGatherError(err) || acceptedAsyncState.tripped) {
+              return this.finalizeTurnResponse(acceptedAsyncGatherClarification(), tracker, input);
+            }
+            throw err;
+          }
+          if (acceptedAsyncState.tripped) {
+            return this.finalizeTurnResponse(acceptedAsyncGatherClarification(), tracker, input);
+          }
           successfulReads.push(...outcomes.filter(outcome => outcome.result !== undefined && outcome.error === undefined));
           conversation.push({ role: 'user', content: formatSearchResults(outcomes, { readAnswers: this.readAnswers }) });
         }
@@ -1393,7 +1594,15 @@ export class AIPlanner {
       try { answerOutput = this.readAnswers && JSON.parse(output)?.kind === 'answer'; } catch { /* Normal JSON validation reports this. */ }
       const boundOutput = answerOutput
         ? output
-        : await this.bindReportEvidenceIfApplicable(output, input, successfulReads, groundingUserTexts, activeTools, tracker);
+        : await this.bindReportEvidenceIfApplicable(
+            output,
+            input,
+            successfulReads,
+            groundingUserTexts,
+            activeTools,
+            tracker,
+            acceptedAsyncState,
+          );
       const scopedGroundingState = filterHelperSnapshot(memory.getAll(), activeServices);
       const approvalRequiredStepIds = answerOutput
         ? undefined
@@ -1408,6 +1617,7 @@ export class AIPlanner {
           ...(this.requireGroundedResources ? { grounding: { memory: groundingMemory(scopedGroundingState, scopedGroundingState.__observed), userTexts: groundingUserTexts } } : {}),
           reportEvidenceStore: this.reportEvidenceStore,
           ...(approvalRequiredStepIds ? { approvalRequiredStepIds } : {}),
+          ...(terminalOnlyTools ? { terminalOnlyTools } : {}),
         });
       if (validation.valid) {
         if (validation.parsed.kind === 'answer') {
@@ -1483,7 +1693,8 @@ export class AIPlanner {
       }),
     );
 
-    const gathered = await this.measure('gather', input, () => this.gather(input, tracker));
+    const acceptedAsyncState = { tripped: false };
+    const gathered = await this.measure('gather', input, () => this.gather(input, tracker, acceptedAsyncState));
     if (gathered) return this.finalizeTurnResponse(gathered, tracker, input);
     // This planning turn consumes a pending intent even when gather had nothing to resolve.
     memory.deleteEntity('__gatherIntent');
@@ -1504,12 +1715,14 @@ export class AIPlanner {
     ];
 
     const groundingUserTexts = relevantGroundingUserTexts(sanitizedHistory, planningMessage);
+    const terminalOnlyTools = this.resolveTerminalOnlyTools(input);
     const validationOptions = {
       ...(this.requireGroundedResources ? { grounding: {
         memory: groundingMemory(filterHelperSnapshot(memory.getAll(), activeServices), memory.getEntity('__observed')),
         userTexts: groundingUserTexts,
       } } : {}),
       reportEvidenceStore: this.reportEvidenceStore,
+      ...(terminalOnlyTools ? { terminalOnlyTools } : {}),
     };
 
     // 3. Attempt 1: Call LLM provider
@@ -1527,6 +1740,7 @@ export class AIPlanner {
       groundingUserTexts,
       activeTools,
       tracker,
+      acceptedAsyncState,
     );
 
     const firstApprovalRequiredStepIds = this.computeApprovalRequiredStepIds(
@@ -1577,6 +1791,7 @@ export class AIPlanner {
       groundingUserTexts,
       activeTools,
       tracker,
+      acceptedAsyncState,
     );
 
     const retryApprovalRequiredStepIds = this.computeApprovalRequiredStepIds(

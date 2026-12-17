@@ -14,6 +14,7 @@ import { MYSHEETS_TOOLS } from './mysheets.js';
 
 export * from './types.js';
 export * from './plugin.js';
+export * from './external.js';
 export * from './provenance.js';
 export * from './generic-digest.js';
 export * from './schema-value.js';

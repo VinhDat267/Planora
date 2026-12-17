@@ -1,12 +1,37 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { PlanConnections, PlanStep } from '@wap/tool-schemas';
-import type { StepState } from '@wap/executor';
+import {
+  isAcceptedAsync,
+  isStopOnlyUnknownStep,
+  type StepState,
+} from '@wap/executor';
 import type { PlanRow } from '../db/repositories/plan-repo.js';
 import type { ExecutionStepRow } from '../db/repositories/step-repo.js';
 
-export function recoveryConflict(message: string): Error & { status: number } {
-  return Object.assign(new Error(message), { status: 409 });
+export function recoveryConflict(message: string, code?: string): Error & { status: number; code?: string } {
+  return Object.assign(new Error(message), { status: 409, ...(code ? { code } : {}) });
+}
+
+export function findStopOnlyUnknownStep(
+  states: Record<string, StepState>,
+  steps?: readonly PlanStep[],
+): StepState | undefined {
+  const toolByStepId = new Map<string, string>();
+  if (Array.isArray(steps)) {
+    for (const step of steps) {
+      if (step && typeof step.id === 'string' && typeof step.tool === 'string') {
+        toolByStepId.set(step.id, step.tool);
+      }
+    }
+  }
+  for (const state of Object.values(states)) {
+    const tool = toolByStepId.get(state.stepId) ?? (state as { tool?: string }).tool;
+    if (isStopOnlyUnknownStep({ tool, status: state.status, error: state.error })) {
+      return state;
+    }
+  }
+  return undefined;
 }
 
 // Read-only projection: malformed plan data must not hide saved step evidence
@@ -66,7 +91,22 @@ export function restoredProgress(steps: PlanStep[], rows: ExecutionStepRow[]) {
   return { states, dbIds };
 }
 
-export function validateRecoveryAction(status: string, states: Record<string, StepState>, stepId: string, action: 'retry' | 'skip' | 'continue') {
+export function validateRecoveryAction(
+  status: string,
+  states: Record<string, StepState>,
+  stepId: string,
+  action: 'retry' | 'skip' | 'continue',
+  steps?: readonly PlanStep[],
+) {
+  const stopOnlyStep = findStopOnlyUnknownStep(states, steps);
+  if (stopOnlyStep) {
+    throw recoveryConflict(
+      isAcceptedAsync(stopOnlyStep.error)
+        ? `Step '${stopOnlyStep.stepId}' was accepted asynchronously (HTTP 202 Accepted) and can only be stopped`
+        : `External step '${stopOnlyStep.stepId}' has an unknown outcome and can only be stopped`,
+      isAcceptedAsync(stopOnlyStep.error) ? 'ACCEPTED_ASYNC' : 'EXTERNAL_UNKNOWN_STOP_ONLY',
+    );
+  }
   if (action === 'continue') {
     const progress = Object.values(states);
     if (status !== 'reconciliation_required' || !progress.some(state => state.status === 'pending')

@@ -42,8 +42,18 @@ const refundTool: ToolDefinition = {
   },
 };
 
-const runtimeCatalog = new Map<string, ToolDefinition>([[refundTool.name, refundTool]]);
+const nativeRefundTool: ToolDefinition = {
+  ...refundTool,
+  name: 'billing.refund',
+  service: 'billing',
+};
+
+const runtimeCatalog = new Map<string, ToolDefinition>([
+  [refundTool.name, refundTool],
+  [nativeRefundTool.name, nativeRefundTool],
+]);
 const EXT_BILLING_KEY = 'ext:11111111-1111-4111-8111-111111111111';
+const NATIVE_BILLING_KEY = 'native:billing';
 
 function createBillingPluginRegistry(
   executeFn?: AdapterExecutor['execute'],
@@ -75,6 +85,38 @@ function createBillingPluginRegistry(
       },
       approvedDefinitionHashes: {
         'ext.billing.refund': 'c'.repeat(64),
+      },
+      createAdapter: async () => ({
+        execute: executeFn ?? (async () => ({ ok: true })),
+      }),
+    }),
+  });
+  return registry;
+}
+
+function createNativeBillingPluginRegistry(
+  executeFn?: AdapterExecutor['execute'],
+): PluginRegistry {
+  const registry = new PluginRegistry();
+  registry.register({
+    id: 'billing',
+    kind: 'native',
+    displayName: 'Native Billing',
+    description: 'Native billing test plugin',
+    ui: { category: 'native', iconKey: 'billing', connectMode: 'oauth' },
+    resolveRuntime: async () => ({
+      pluginId: 'billing',
+      tools: [nativeRefundTool],
+      bindings: {
+        [NATIVE_BILLING_KEY]: {
+          pluginId: 'billing',
+          bindingKey: NATIVE_BILLING_KEY,
+          credentialId: 'cred-native-billing-1',
+          identityVersion: 1,
+        },
+      },
+      toolBindings: {
+        'billing.refund': NATIVE_BILLING_KEY,
       },
       createAdapter: async () => ({
         execute: executeFn ?? (async () => ({ ok: true })),
@@ -198,7 +240,7 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
     await vi.waitFor(async () => {
       const row = await planRepo.getPlan(plan.id);
       expect(row?.status).toBe('reconciliation_required');
-    });
+    }, { timeout: 5000 });
 
     const rowsBeforeRestart = await stepRepo.listSteps(plan.id);
     const step = rowsBeforeRestart.find((r) => r.step_id === 'step_refund')!;
@@ -254,19 +296,123 @@ describe('0C interrupted write durability on real PostgreSQL', () => {
 
     const snapshot = await service2.getLatestExecutionSnapshot(plan.conv_id, userId);
     expect(snapshot.execution).toEqual({ status: 'reconciliation_required', pausedStepId: 'step_refund' });
-    expect(snapshot.recoveryActions).toEqual(['skip', 'stop']);
+    // P1-01: ext.* unknown steps enforce stop-only recovery across retry/skip/continue
+    expect(snapshot.recoveryActions).toEqual(['stop']);
 
-    // Retry and Continue must both remain blocked after restart with zero extra dispatches
+    // Retry, Skip, and Continue must all remain blocked after restart with zero extra dispatches
     await expect(service2.retryStep(plan.id, 'step_refund', userId)).rejects.toMatchObject({ status: 409 });
+    await expect(service2.skipStep(plan.id, 'step_refund', userId)).rejects.toMatchObject({ status: 409 });
     await expect(service2.continueExecution(plan.id, userId)).rejects.toMatchObject({ status: 409 });
     expect(dispatched).toEqual(['trello.search_boards', 'ext.billing.refund']);
+
+    const stopped = await service2.stop(plan.id, userId);
+    expect(stopped).toEqual({ status: 'stopped' });
+    expect(Object.fromEntries((await stepRepo.listSteps(plan.id)).map((r) => [r.step_id, r.status]))).toEqual({
+      step_lookup: 'succeeded',
+      step_refund: 'unknown',
+      step_notify: 'pending',
+    });
+  });
+
+  it('0C Phân loại write và cho phép skip phục hồi với tool nội bộ (non-ext.*) theo metadata', async () => {
+    const steps: PlanStep[] = [
+      {
+        id: 'step_lookup',
+        tool: 'trello.search_boards',
+        description: 'Read boards first',
+        args: { query: 'billing' },
+        dependsOn: [],
+      },
+      {
+        id: 'step_refund',
+        tool: 'billing.refund',
+        description: 'Refund customer billing (non-external)',
+        args: { invoiceId: { $ref: 'step_lookup.output.0.id' }, amount: 120 },
+        dependsOn: ['step_lookup'],
+      },
+      {
+        id: 'step_notify',
+        tool: 'slack.send_message',
+        description: 'Notify team',
+        args: { channel: 'C123', text: 'Refund processed' },
+        dependsOn: ['step_refund'],
+      },
+    ];
+
+    const dispatched: string[] = [];
+    let wrapperForwardedCatalog: ReadonlyMap<string, ToolDefinition> | undefined;
+    const pluginRegistry1 = createNativeBillingPluginRegistry(async (tool, _args, opts) => {
+      dispatched.push(tool);
+      wrapperForwardedCatalog = opts?.catalog;
+      throw Object.assign(new Error('Upstream HTTP 500'), { status: 500 });
+    });
+    const { plan } = await seedPendingPlan(steps, pluginRegistry1);
+
+    const service1 = new ExecutionService({
+      planRepo,
+      stepRepo,
+      convRepo,
+      pool,
+      toolCatalog: runtimeCatalog,
+      pluginRegistry: pluginRegistry1,
+      enforceReportGrounding: false,
+      adapterFactory: {
+        getAdapterForService: async () => ({
+          execute: async (tool: string) => {
+            dispatched.push(tool);
+            if (tool === 'trello.search_boards') {
+              return [{ id: 'inv_42', name: 'Billing' }];
+            }
+            return { ts: '1.1', channel: 'C123' };
+          },
+        }),
+      },
+    });
+
+    const approved = await service1.approveAndStart(plan.id, userId, { planHash: plan.plan_hash });
+    expect(approved.success).toBe(true);
+    await vi.waitFor(async () => {
+      expect((await planRepo.getPlan(plan.id))?.status).toBe('reconciliation_required');
+    }, { timeout: 5000 });
+    expect(wrapperForwardedCatalog?.get('billing.refund')).toEqual(nativeRefundTool);
+
+    await reconcileInterruptedExecutions(pool);
+    const pluginRegistry2 = createNativeBillingPluginRegistry(async (tool) => {
+      dispatched.push(`after:${tool}`);
+      return { ok: true };
+    });
+    const service2 = new ExecutionService({
+      planRepo,
+      stepRepo,
+      convRepo,
+      pool,
+      toolCatalog: runtimeCatalog,
+      pluginRegistry: pluginRegistry2,
+      enforceReportGrounding: false,
+      adapterFactory: {
+        getAdapterForService: async () => ({
+          execute: async (tool: string) => {
+            dispatched.push(`after:${tool}`);
+            return { ts: '2.2', channel: 'C123' };
+          },
+        }),
+      },
+    });
+
+    const snapshot = await service2.getLatestExecutionSnapshot(plan.conv_id, userId);
+    expect(snapshot.execution).toEqual({ status: 'reconciliation_required', pausedStepId: 'step_refund' });
+    expect(snapshot.recoveryActions).toEqual(['skip', 'stop']);
+
+    await expect(service2.retryStep(plan.id, 'step_refund', userId)).rejects.toMatchObject({ status: 409 });
+    await expect(service2.continueExecution(plan.id, userId)).rejects.toMatchObject({ status: 409 });
+    expect(dispatched).toEqual(['trello.search_boards', 'billing.refund']);
 
     // Skip proceeds ONLY to step_notify without replaying succeeded step_lookup
     const skipped = await service2.skipStep(plan.id, 'step_refund', userId);
     expect(skipped.status).toBe('completed');
     expect(dispatched).toEqual([
       'trello.search_boards',
-      'ext.billing.refund',
+      'billing.refund',
       'after:slack.send_message',
     ]);
     expect(Object.fromEntries((await stepRepo.listSteps(plan.id)).map((r) => [r.step_id, r.status]))).toEqual({

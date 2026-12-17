@@ -1232,4 +1232,388 @@ describe('Task 2C: SafeHttpClient & Address Policy (SSRF / DNS Rebinding)', () =
       expect(capturedBuildOpts[0]?.autoSelectFamily).toBe(false);
     });
   });
+
+  describe('P1-02: SafeHttpClient.requestStream (SSE Streaming)', () => {
+    it('delivers SSE chunks incrementally before server closes connection and aborts stream cleanly', async () => {
+      let releaseSecondChunk: (() => void) | null = null;
+      const secondChunkReady = new Promise<void>((resolve) => {
+        releaseSecondChunk = resolve;
+      });
+      let serverSawClose = false;
+
+      const server = await startLoopbackServer(async (req, res) => {
+        if (req.url === '/sse-incremental') {
+          req.on('close', () => {
+            serverSawClose = true;
+          });
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            Connection: 'keep-alive',
+          });
+          res.write('event: message\ndata: {"seq":1}\n\n');
+          await secondChunkReady;
+          if (!res.destroyed && !res.writableEnded) {
+            res.write('event: message\ndata: {"seq":2}\n\n');
+          }
+          // Intentionally keep stream open to verify client abort() closes cleanly without waiting for EOF
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      cleanupServers.push(server.close);
+
+      let connects = 0;
+      const client = new SafeHttpClient({
+        policy: SANDBOX_LOOPBACK_POLICY,
+        connectObserver: () => {
+          connects++;
+        },
+      });
+      cleanupClients.push(client);
+
+      const received: string[] = [];
+      const result = await client.requestStream(
+        server.url('/sse-incremental'),
+        { method: 'POST', body: '{"jsonrpc":"2.0"}', signal: AbortSignal.timeout(2000), effect: 'read' },
+        async (streamRes) => {
+          expect(streamRes.status).toBe(200);
+          expect(streamRes.headers.get('content-type')).toBe('text/event-stream');
+          const decoder = new TextDecoder();
+          for await (const chunk of streamRes.chunks) {
+            expect(chunk).toBeInstanceOf(Uint8Array);
+            const text = decoder.decode(chunk, { stream: true });
+            received.push(text);
+            if (received.length === 1) {
+              expect(text).toContain('{"seq":1}');
+              releaseSecondChunk?.();
+            }
+            if (received.join('').includes('{"seq":2}')) {
+              streamRes.abort();
+              break;
+            }
+          }
+          return received.join('');
+        },
+      );
+
+      expect(result).toContain('{"seq":1}');
+      expect(result).toContain('{"seq":2}');
+      expect(connects).toBe(1);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(serverSawClose).toBe(true);
+    });
+
+    it('cancels SSE stream mid-flight when raw or gzipped stream exceeds 2 MB and maps write to UNKNOWN', async () => {
+      const TWO_MB = 2 * 1024 * 1024;
+      let rawChunksSent = 0;
+      let rawServerClosedEarly = false;
+
+      const server = await startLoopbackServer((req, res) => {
+        if (req.url === '/sse-over-2mb') {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write('event: message\ndata: {"ok":true}\n\n');
+          let sent = 30;
+          let stopped = false;
+          const chunk = `data: ${'a'.repeat(128 * 1024)}\n\n`;
+          const pump = () => {
+            if (stopped || res.destroyed || res.writableEnded) return;
+            rawChunksSent++;
+            sent += Buffer.byteLength(chunk, 'utf8');
+            res.write(chunk);
+            if (sent >= 5 * 1024 * 1024) {
+              res.end();
+              return;
+            }
+            setImmediate(pump);
+          };
+          req.on('close', () => {
+            stopped = true;
+            if (sent < 5 * 1024 * 1024) {
+              rawServerClosedEarly = true;
+            }
+          });
+          setImmediate(pump);
+          return;
+        }
+
+        if (req.url === '/sse-gzip-bomb') {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Content-Encoding': 'gzip',
+          });
+          const gzip = zlib.createGzip();
+          gzip.pipe(res);
+          gzip.write('event: message\ndata: {"init":1}\n\n', () => {
+            gzip.flush(zlib.constants.Z_SYNC_FLUSH, () => {
+              const bigBlock = `data: ${'b'.repeat(3 * 1024 * 1024)}\n\n`;
+              gzip.end(bigBlock);
+            });
+          });
+          return;
+        }
+
+        if (req.url === '/sse-stacked-encoding') {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Content-Encoding': 'gzip, br' });
+          res.end('data: bad\n\n');
+          return;
+        }
+
+        if (req.url === '/sse-redirect') {
+          res.writeHead(302, { Location: `http://127.0.0.1:${server.port}/never` });
+          res.end();
+          return;
+        }
+
+        res.writeHead(404);
+        res.end();
+      });
+      cleanupServers.push(server.close);
+
+      const client = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanupClients.push(client);
+
+      // 1. Read SSE > 2 MB -> VALIDATION, streamCancelled: true, initial chunk received before abort
+      let readChunksObserved = 0;
+      let rawReadErr: any;
+      try {
+        await client.requestStream(
+          server.url('/sse-over-2mb'),
+          { signal: AbortSignal.timeout(5000), effect: 'read' },
+          async (streamRes) => {
+            for await (const chunk of streamRes.chunks) {
+              if (chunk.byteLength > 0) readChunksObserved++;
+            }
+          },
+        );
+      } catch (err) {
+        rawReadErr = err;
+      }
+      expect(readChunksObserved).toBeGreaterThanOrEqual(1);
+      expect(rawReadErr).toBeInstanceOf(StepError);
+      expect(rawReadErr.category).toBe('VALIDATION');
+      expect(rawReadErr.code).toBe('RESPONSE_TOO_LARGE');
+      expect(rawReadErr.retryable).toBe(false);
+      expect(rawReadErr.details?.requestSent).toBe(true);
+      expect(rawReadErr.details?.streamCancelled).toBe(true);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(rawServerClosedEarly).toBe(true);
+      expect(rawChunksSent).toBeLessThan(40);
+
+      // 2. Write SSE > 2 MB -> UNKNOWN, streamCancelled: true
+      await expect(
+        client.requestStream(
+          server.url('/sse-over-2mb'),
+          { method: 'POST', body: '{"op":"write"}', signal: AbortSignal.timeout(5000), effect: 'write' },
+          async (streamRes) => {
+            for await (const _chunk of streamRes.chunks) {
+              // drain until cap
+            }
+          },
+        ),
+      ).rejects.toMatchObject({
+        category: 'UNKNOWN',
+        code: 'RESPONSE_TOO_LARGE',
+        retryable: false,
+        details: { code: 'RESPONSE_TOO_LARGE', requestSent: true, streamCancelled: true },
+      });
+
+      // 3. Gzip SSE bomb > 2 MB -> decompressed limit enforced incrementally
+      let gzipFirstChunk = '';
+      let gzipErr: any;
+      try {
+        await client.requestStream(
+          server.url('/sse-gzip-bomb'),
+          { method: 'POST', body: '{"op":"write"}', signal: AbortSignal.timeout(5000), effect: 'write' },
+          async (streamRes) => {
+            const decoder = new TextDecoder();
+            for await (const chunk of streamRes.chunks) {
+              if (!gzipFirstChunk) {
+                gzipFirstChunk = decoder.decode(chunk, { stream: true });
+              }
+            }
+          },
+        );
+      } catch (err) {
+        gzipErr = err;
+      }
+      expect(gzipFirstChunk).toContain('{"init":1}');
+      expect(gzipErr).toBeInstanceOf(StepError);
+      expect(gzipErr.category).toBe('UNKNOWN');
+      expect(gzipErr.code).toBe('RESPONSE_TOO_LARGE');
+      expect(gzipErr.details?.requestSent).toBe(true);
+      expect(gzipErr.details?.streamCancelled).toBe(true);
+      expect(gzipErr.details?.kind).toBe('decompressed');
+      expect(gzipErr.details?.observedBytes).toBeGreaterThan(TWO_MB);
+
+      // 4. Stacked encoding & redirect on write stream -> UNKNOWN
+      await expect(
+        client.requestStream(
+          server.url('/sse-stacked-encoding'),
+          { method: 'POST', body: '{}', signal: AbortSignal.timeout(2000), effect: 'write' },
+          async () => {},
+        ),
+      ).rejects.toMatchObject({
+        category: 'UNKNOWN',
+        code: 'UNSUPPORTED_CONTENT_ENCODING',
+        details: { requestSent: true, streamCancelled: true },
+      });
+
+      await expect(
+        client.requestStream(
+          server.url('/sse-redirect'),
+          { method: 'POST', body: '{}', signal: AbortSignal.timeout(2000), effect: 'write' },
+          async () => {},
+        ),
+      ).rejects.toMatchObject({
+        category: 'UNKNOWN',
+        code: 'EGRESS_BLOCKED',
+        details: { requestSent: true, redirectBlocked: true, streamCancelled: true },
+      });
+    });
+
+    it('shares SSRF/rate-limiter/Host guards and mid-stream AbortSignal cleanup with request()', async () => {
+      let streamClosed = false;
+      const server = await startLoopbackServer((req, res) => {
+        if (req.url?.startsWith('/slow-sse')) {
+          req.on('close', () => {
+            streamClosed = true;
+          });
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write('event: message\ndata: {"partial":true}\n\n');
+          return;
+        }
+        res.writeHead(200);
+        res.end('ok');
+      });
+      cleanupServers.push(server.close);
+
+      let connects = 0;
+      const limiter = new GlobalRateLimiter({ maxRequests: 1, windowMs: 10_000 });
+      const client = new SafeHttpClient({
+        policy: SANDBOX_LOOPBACK_POLICY,
+        rateLimiter: limiter,
+        rateLimitKey: createConnectorRateLimiterKey('c-stream', 'u1'),
+        connectObserver: () => {
+          connects++;
+        },
+      });
+      cleanupClients.push(client);
+
+      // Egress block before socket
+      await expect(
+        client.requestStream(
+          new URL('https://169.254.169.254/latest'),
+          { signal: AbortSignal.timeout(1000) },
+          async () => {},
+        ),
+      ).rejects.toMatchObject({
+        category: 'VALIDATION',
+        code: 'EGRESS_BLOCKED',
+        details: { requestSent: false },
+      });
+      expect(connects).toBe(0);
+
+      // Host mismatch blocked before socket
+      await expect(
+        client.requestStream(
+          server.url('/ok'),
+          { signal: AbortSignal.timeout(1000), headers: { Host: '10.0.0.1' } },
+          async () => {},
+        ),
+      ).rejects.toMatchObject({
+        category: 'VALIDATION',
+        code: 'EGRESS_BLOCKED',
+        details: { requestSent: false },
+      });
+      expect(connects).toBe(0);
+
+      // Mid-stream abort on write -> UNKNOWN + requestSent: true + secret redacted + socket destroyed
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(new Error('cancelled mid stream')), 30);
+      let abortErr: any;
+      try {
+        await client.requestStream(
+          server.url('/slow-sse?api_key=super-secret-stream'),
+          {
+            method: 'POST',
+            body: '{}',
+            signal: ac.signal,
+            headers: { Authorization: 'Bearer stream-secret' },
+            effect: 'write',
+          },
+          async (streamRes) => {
+            for await (const _chunk of streamRes.chunks) {
+              // wait for abort
+            }
+          },
+        );
+      } catch (err) {
+        abortErr = err;
+      }
+      expect(abortErr).toBeInstanceOf(StepError);
+      expect(abortErr.category).toBe('UNKNOWN');
+      expect(abortErr.retryable).toBe(false);
+      expect(abortErr.details?.requestSent).toBe(true);
+      expect(JSON.stringify(abortErr)).not.toContain('super-secret-stream');
+      expect(JSON.stringify(abortErr)).not.toContain('stream-secret');
+      await new Promise((r) => setTimeout(r, 30));
+      expect(streamClosed).toBe(true);
+
+      // Second request hits client rate-limit timeout before connect
+      const prevConnects = connects;
+      await expect(
+        client.requestStream(
+          server.url('/ok'),
+          { signal: AbortSignal.timeout(1000), timeoutMs: 80 },
+          async () => {},
+        ),
+      ).rejects.toMatchObject({
+        category: 'RATE_LIMIT',
+        statusCode: 429,
+        details: { requestSent: false },
+      });
+      expect(connects).toBe(prevConnects);
+
+      // Slow SSE timeout on write -> UNKNOWN, requestSent: true, socket closed
+      streamClosed = false;
+      const timeoutClient = new SafeHttpClient({
+        policy: SANDBOX_LOOPBACK_POLICY,
+        writeTimeoutMs: 70,
+      });
+      cleanupClients.push(timeoutClient);
+      await expect(
+        timeoutClient.requestStream(
+          server.url('/slow-sse'),
+          { method: 'POST', body: '{}', signal: AbortSignal.timeout(2000), effect: 'write' },
+          async (streamRes) => {
+            for await (const _chunk of streamRes.chunks) {
+              // block until timeout
+            }
+          },
+        ),
+      ).rejects.toMatchObject({
+        category: 'UNKNOWN',
+        retryable: false,
+        details: { requestSent: true, timedOut: true },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(streamClosed).toBe(true);
+
+      // Consumer error thrown inside onResponse cleans up socket and propagates original error
+      streamClosed = false;
+      await expect(
+        timeoutClient.requestStream(
+          server.url('/slow-sse'),
+          { signal: AbortSignal.timeout(2000), effect: 'read' },
+          async () => {
+            throw new Error('consumer-boom');
+          },
+        ),
+      ).rejects.toThrow('consumer-boom');
+      await new Promise((r) => setTimeout(r, 30));
+      expect(streamClosed).toBe(true);
+    });
+  });
 });

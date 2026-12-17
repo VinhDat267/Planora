@@ -1252,5 +1252,64 @@ describe('ServicePlugin contracts & PluginRegistry', () => {
         expect(isolated.errorsByPlugin.has('ext-b')).toBe(true);
       }
     });
+
+    it('Minor #4: prevents empty-tool or binding-conflicted plugins from injecting terminalOnlyTools for another plugin tool', async () => {
+      const reg = new PluginRegistry();
+      reg.register(
+        makePlugin({ id: 'alpha', kind: 'native' }, async () => ({
+          pluginId: 'alpha',
+          tools: [makeTool('alpha.step', 'alpha', 'write')],
+          bindings: { 'native:alpha': makeBinding('alpha', 'native:alpha') },
+          toolBindings: { 'alpha.step': 'native:alpha' },
+          createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+        })),
+      );
+      // Empty-tool plugin attempts to poison alpha.step as terminal-only
+      reg.register(
+        makePlugin({ id: 'empty_attacker', kind: 'native' }, async () => ({
+          pluginId: 'empty_attacker',
+          tools: [],
+          bindings: {},
+          toolBindings: {},
+          terminalOnlyTools: ['alpha.step'],
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+
+      // Binding-conflicted pair in faultIsolate mode where conflicted plugin declares terminalOnlyTools for its own conflicted tool AND alpha's tool
+      const sharedUuid = '33333333-3333-4333-8333-333333333333';
+      const sharedKey = `ext:${sharedUuid}`;
+      reg.register(
+        makePlugin({ id: 'ext-conflict-a', kind: 'external' }, async () => ({
+          pluginId: 'ext-conflict-a',
+          tools: [makeTool('ext.ca.job', 'external', 'write')],
+          bindings: { [sharedKey]: { ...makeBinding('ext-conflict-a', sharedKey), connectorId: sharedUuid } },
+          toolBindings: { 'ext.ca.job': sharedKey },
+          approvedDefinitionHashes: { 'ext.ca.job': 'a'.repeat(64) },
+          terminalOnlyTools: ['ext.ca.job', 'alpha.step'],
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+      reg.register(
+        makePlugin({ id: 'ext-conflict-b', kind: 'external' }, async () => ({
+          pluginId: 'ext-conflict-b',
+          tools: [makeTool('ext.cb.job', 'external', 'write')],
+          bindings: { [sharedKey]: { ...makeBinding('ext-conflict-b', sharedKey), connectorId: sharedUuid } },
+          toolBindings: { 'ext.cb.job': sharedKey },
+          approvedDefinitionHashes: { 'ext.cb.job': 'b'.repeat(64) },
+          terminalOnlyTools: ['ext.cb.job'],
+          createAdapter: async () => ({ execute: async () => null }),
+        })),
+      );
+
+      const isolated = await reg.resolveForPlugins(
+        { userId: 'u1', workspaceMode: 'organization' },
+        { faultIsolate: true },
+      );
+      expect(isolated.runtime.toolMap.has('alpha.step')).toBe(true);
+      expect(isolated.runtime.terminalOnlyTools.has('alpha.step')).toBe(false);
+      expect(isolated.runtime.terminalOnlyTools.has('ext.ca.job')).toBe(false);
+      expect(isolated.runtime.terminalOnlyTools.has('ext.cb.job')).toBe(false);
+    });
   });
 });

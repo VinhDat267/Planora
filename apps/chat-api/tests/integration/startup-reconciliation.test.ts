@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import pg from 'pg';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { createServer, type AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
@@ -43,13 +43,29 @@ async function stopProcess(child: ChildProcess) {
   await exited;
 }
 
-async function unusedPort() {
+async function tryBindPort(candidate: number): Promise<number> {
   const socket = createServer();
-  socket.listen(0, '127.0.0.1');
-  await once(socket, 'listening');
+  await new Promise<void>((resolve, reject) => {
+    socket.once('error', reject);
+    socket.listen(candidate, '127.0.0.1', () => resolve());
+  });
   const port = (socket.address() as AddressInfo).port;
   await new Promise<void>((resolve, reject) => socket.close(error => error ? reject(error) : resolve()));
   return port;
+}
+
+async function unusedPort() {
+  // Prefer ports outside Linux's default ephemeral range (32768-60999) so
+  // parallel Vitest workers calling listen(0) cannot recycle our port while
+  // tsx is booting server.ts.
+  for (let attempt = 0; attempt < 25; attempt++) {
+    try {
+      return await tryBindPort(randomInt(20_000, 30_000));
+    } catch {
+      // Try another port if already bound.
+    }
+  }
+  return tryBindPort(0);
 }
 
 async function launchApi() {
@@ -65,8 +81,10 @@ async function launchApi() {
   child.stdout!.on('data', chunk => { output += chunk; });
   child.stderr!.on('data', chunk => { output += chunk; });
   const baseUrl = `http://127.0.0.1:${port}`;
+  const listenBanner = `http://127.0.0.1:${port}`;
   const waitForHealth = () => waitUntil(async () => {
     if (child.exitCode !== null) throw new Error(`API exited during startup: ${output}`);
+    if (!output.includes(listenBanner)) return false;
     try { return (await fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(300) })).ok; }
     catch { return false; }
   });

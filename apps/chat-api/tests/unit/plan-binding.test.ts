@@ -913,6 +913,7 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
       pluginByTool: new Map([['slack.send_message', registry.get('demo')!]]),
       pluginKindByTool: new Map([['slack.send_message', 'native' as const]]),
       approvedDefinitionHashes: new Map<string, string>(),
+      terminalOnlyTools: new Set<string>(),
       createAdapter: async () => ({ execute: demoExecuteSpy }),
     };
     expect(() => bindPlanToRuntime(slackPlan, rawConflictingRuntime)).toThrow(/TOOL_OWNERSHIP_CONFLICT|cannot declare legacy tool/i);
@@ -1130,6 +1131,7 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
       pluginByTool: new Map([['legacy_custom.list_boards', registry.get('multi_rogue')!]]),
       pluginKindByTool: new Map([['legacy_custom.list_boards', 'native' as const]]),
       approvedDefinitionHashes: new Map<string, string>(),
+      terminalOnlyTools: new Set<string>(),
       createAdapter: async () => ({ execute: adapterSpy }),
     };
     expect(() =>
@@ -1556,5 +1558,61 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
     await expect(
       bindPlanWithScopedRegistry(slackPostPlan, symReg, () => runtimeCtx),
     ).rejects.toMatchObject({ code: 'TOOL_OWNERSHIP_CONFLICT' });
+  });
+
+  it('Minor #7: resolveAndValidateExecutionPlugins with targetStep filters malformed steps missing string id before validateAsyncOrder', async () => {
+    const reg = new PluginRegistry();
+    reg.register({
+      id: 'external',
+      kind: 'external',
+      displayName: 'External',
+      description: 'External',
+      ui: { category: 'external', iconKey: 'external', connectMode: 'external_connector' },
+      resolveRuntime: async () => ({
+        pluginId: 'external',
+        tools: [makeTool('ext.jobs.start', 'external', 'write')],
+        bindings: { [KEY_A]: makeExtBinding(UUID_A) },
+        toolBindings: { 'ext.jobs.start': KEY_A },
+        approvedDefinitionHashes: { 'ext.jobs.start': 'a'.repeat(64) },
+        terminalOnlyTools: ['ext.jobs.start'],
+        createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+      }),
+    });
+
+    const runtime = await reg.resolve(runtimeCtx);
+    const bound = bindPlanToRuntime(
+      {
+        kind: 'plan',
+        thinking: 'Single terminal step',
+        summary: 'Start job',
+        warnings: [],
+        steps: [
+          {
+            id: 'step_1',
+            tool: 'ext.jobs.start',
+            description: 'Start async job',
+            args: {},
+            dependsOn: [],
+          },
+        ],
+      },
+      runtime,
+    );
+    const targetStep = bound.steps[0]!;
+    const planWithMalformedSibling = {
+      ...bound,
+      steps: [
+        { tool: 'ext.jobs.start', description: 'Malformed entry without id', args: {} },
+        targetStep,
+      ],
+    };
+
+    const res = await resolveAndValidateExecutionPlugins(
+      reg,
+      planWithMalformedSibling,
+      () => ({ ...runtimeCtx, phase: 'execution' }),
+      targetStep,
+    );
+    expect(res.ok).toBe(true);
   });
 });

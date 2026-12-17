@@ -30,6 +30,7 @@ export interface MergedPluginRuntime {
   readonly pluginByTool: ReadonlyMap<string, ServicePlugin>;
   readonly pluginKindByTool: ReadonlyMap<string, PluginKind>;
   readonly approvedDefinitionHashes: ReadonlyMap<string, string>;
+  readonly terminalOnlyTools: ReadonlySet<string>;
   createAdapter(bindingKey: string, execCtx: PluginExecutionContext): Promise<AdapterExecutor>;
 }
 
@@ -54,6 +55,7 @@ interface StagedPluginEntry {
   readonly stagedTools: ToolDefinition[];
   readonly stagedToolBindings: Array<[string, string]>;
   readonly stagedHashes: Array<[string, string]>;
+  readonly stagedTerminalOnlyTools: string[];
 }
 
 function isObjectLike(value: unknown): value is Record<string, unknown> {
@@ -236,6 +238,7 @@ export class PluginRegistry {
     const pluginByTool = new Map<string, ServicePlugin>();
     const pluginKindByTool = new Map<string, PluginKind>();
     const approvedDefinitionHashes = new Map<string, string>();
+    const terminalOnlyTools = new Set<string>();
     const bindingOwners = new Map<
       string,
       { plugin: ServicePlugin; runtime: ResolvedPluginRuntime }
@@ -473,6 +476,19 @@ export class PluginRegistry {
         }
       }
 
+      const stagedTerminalOnlyTools: string[] = [];
+      if (runtime.terminalOnlyTools !== undefined) {
+        if (!(runtime.terminalOnlyTools instanceof Set) && !Array.isArray(runtime.terminalOnlyTools)) {
+          throw new Error(
+            `Plugin '${plugin.id}' runtime.terminalOnlyTools must be a Set or an array of strings`,
+          );
+        }
+        for (const toolName of runtime.terminalOnlyTools) {
+          assertSafeKey(toolName, 'terminalOnlyTools entry');
+          stagedTerminalOnlyTools.push(toolName);
+        }
+      }
+
       return {
         plugin,
         pluginKind,
@@ -481,6 +497,7 @@ export class PluginRegistry {
         stagedTools,
         stagedToolBindings,
         stagedHashes,
+        stagedTerminalOnlyTools,
       };
     };
 
@@ -618,6 +635,11 @@ export class PluginRegistry {
           approvedDefinitionHashes.set(toolName, hash);
         }
       }
+      for (const toolName of staged.stagedTerminalOnlyTools) {
+        if (!hasBindingConflict && survivingToolNames.has(toolName)) {
+          terminalOnlyTools.add(toolName);
+        }
+      }
       if (!hasBindingConflict && (survivingTools.length > 0 || staged.stagedTools.length === 0)) {
         resolvedPluginIds.add(staged.plugin.id);
       }
@@ -631,6 +653,7 @@ export class PluginRegistry {
       pluginByTool,
       pluginKindByTool,
       approvedDefinitionHashes,
+      terminalOnlyTools,
       createAdapter: async (bindingKey: string, execCtx: PluginExecutionContext) => {
         if (typeof bindingKey !== 'string' || !bindingOwners.has(bindingKey)) {
           throw new Error(`Unknown bindingKey '${String(bindingKey)}'`);
