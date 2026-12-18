@@ -677,3 +677,185 @@ export function renderSheetSummaryReport(
     coverage: isPartial ? 'partial' : 'complete',
   };
 }
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function formatExternalRecordSummary(item: unknown): string {
+  if (item === null || item === undefined) return '';
+  if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
+    return sanitizeReportString(String(item));
+  }
+  if (Array.isArray(item)) {
+    return item.map(formatExternalRecordSummary).filter(Boolean).join(', ');
+  }
+  if (!isPlainRecord(item)) return '';
+  const priorityKeys = ['key', 'id', 'number', 'title', 'name', 'email', 'status', 'tier', 'stage', 'amount', 'revenue', 'url', 'html_url'];
+  const entries: string[] = [];
+  const seen = new Set<string>();
+  for (const key of priorityKeys) {
+    if (!Object.hasOwn(item, key) || item[key] === undefined || item[key] === null) continue;
+    seen.add(key);
+    const val = item[key];
+    if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+      const clean = sanitizeReportString(String(val));
+      if (clean) entries.push(`${key}: ${clean}`);
+    }
+  }
+  for (const [key, val] of Object.entries(item)) {
+    if (seen.has(key) || val === undefined || val === null) continue;
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    if (entries.length >= 6) break;
+    if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+      const cleanKey = sanitizeReportString(key);
+      const cleanVal = sanitizeReportString(String(val));
+      if (cleanKey && cleanVal) entries.push(`${cleanKey}: ${cleanVal}`);
+    }
+  }
+  return entries.join(' | ');
+}
+
+function extractItemsFromExternalPayload(payload: unknown): unknown[] | null {
+  if (Array.isArray(payload)) {
+    return payload;
+  }
+  if (isPlainRecord(payload)) {
+    const collectionKeys = ['issues', 'items', 'records', 'results', 'rows', 'data', 'deals', 'contacts', 'customers', 'tickets'];
+    for (const key of collectionKeys) {
+      if (Array.isArray(payload[key])) {
+        return payload[key] as unknown[];
+      }
+    }
+    if (Object.keys(payload).length > 0) {
+      return [payload];
+    }
+    return [];
+  }
+  if (typeof payload === 'string' || typeof payload === 'number' || typeof payload === 'boolean') {
+    const clean = sanitizeReportString(String(payload));
+    return clean ? [clean] : null;
+  }
+  return null;
+}
+
+/**
+ * Deterministically renders an external connector (MCP or OpenAPI) read observation
+ * into a sanitized text report and item list for credential-pinned ReportEvidence.
+ */
+export function renderExternalReport(
+  toolName: string,
+  rawOutput: unknown,
+  options?: {
+    sourceLabel?: string;
+    limit?: number;
+  },
+): RenderedReport & { items: unknown[] } {
+  if (rawOutput === null || rawOutput === undefined) {
+    throw new Error('Invalid external read outcome: missing output');
+  }
+
+  let targetInput: unknown = rawOutput;
+  if (Array.isArray(rawOutput) && rawOutput.length === 1 && isPlainRecord(rawOutput[0])) {
+    const first = rawOutput[0];
+    if (
+      Object.hasOwn(first, 'isError') ||
+      Object.hasOwn(first, 'contentText') ||
+      Object.hasOwn(first, 'structuredContent') ||
+      Object.hasOwn(first, 'statusCode') ||
+      Object.hasOwn(first, 'deliveryState')
+    ) {
+      targetInput = first;
+    }
+  }
+
+  let payload: unknown = targetInput;
+  let sourcePartial = false;
+
+  if (isPlainRecord(targetInput)) {
+    if (targetInput.isError === true) {
+      throw new Error('External read failed (isError=true)');
+    }
+    if (targetInput.deliveryState === 'accepted_async' || targetInput.statusCode === 202) {
+      throw new Error('ACCEPTED_ASYNC: External read returned HTTP 202 Accepted without completed data');
+    }
+    if (typeof targetInput.statusCode === 'number') {
+      if (targetInput.statusCode < 200 || targetInput.statusCode >= 300) {
+        throw new Error(`External read returned non-success status HTTP ${targetInput.statusCode}`);
+      }
+      if (Object.hasOwn(targetInput, 'data')) {
+        payload = targetInput.data;
+      }
+    } else if (Object.hasOwn(targetInput, 'contentText') || Object.hasOwn(targetInput, 'structuredContent')) {
+      if (targetInput.structuredContent !== undefined && targetInput.structuredContent !== null) {
+        payload = targetInput.structuredContent;
+      } else if (typeof targetInput.contentText === 'string') {
+        const trimmed = targetInput.contentText.trim();
+        if (!trimmed) {
+          throw new Error('External read returned empty contentText without structuredContent');
+        }
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+          try {
+            payload = JSON.parse(trimmed);
+          } catch {
+            payload = trimmed;
+          }
+        } else {
+          payload = trimmed;
+        }
+      } else {
+        throw new Error('Invalid MCP external envelope: missing contentText and structuredContent');
+      }
+    }
+
+    if (isPlainRecord(payload)) {
+      if (
+        payload.truncated === true ||
+        payload.hasMore === true ||
+        payload.has_more === true ||
+        payload.wasSliced === true
+      ) {
+        sourcePartial = true;
+      }
+    }
+  }
+
+  const items = extractItemsFromExternalPayload(payload);
+  if (items === null) {
+    throw new Error('Invalid external read outcome: response contains no renderable data');
+  }
+
+  const label = sanitizeReportString(options?.sourceLabel ?? toolName) || sanitizeReportString(toolName) || 'external';
+  if (items.length === 0) {
+    return {
+      text: `Báo cáo dữ liệu (${label}): Hiện không có bản ghi nào.`,
+      itemCount: 0,
+      coverage: sourcePartial ? 'partial' : 'complete',
+      items: [],
+    };
+  }
+
+  const limit = options?.limit ?? 20;
+  const displayed = items.slice(0, limit);
+  const isPartial = sourcePartial || items.length > displayed.length;
+  const lines = [
+    `Báo cáo dữ liệu (${label}): Tổng số ${items.length} mục${isPartial ? ` (hiển thị ${displayed.length} mục đầu)` : ''}:`,
+  ];
+  for (const item of displayed) {
+    const summary = formatExternalRecordSummary(item);
+    if (summary) {
+      lines.push(`- ${summary}`);
+    }
+  }
+
+  if (lines.length === 1) {
+    throw new Error('External read outcome contained no sanitized factual fields');
+  }
+
+  return {
+    text: lines.join('\n'),
+    itemCount: items.length,
+    coverage: isPartial ? 'partial' : 'complete',
+    items,
+  };
+}

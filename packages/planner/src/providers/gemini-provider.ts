@@ -82,4 +82,38 @@ export class GeminiProvider implements LLMProvider {
       retryDelayMs: this.retryDelayMs, signal: input.signal, beforeAttempt: input.beforeModelAttempt,onAttempt:attempt=>metrics.attempts.push(attempt),
     });}finally{metrics.durationMs=performance.now()-started;}
   }
+
+  async generateText(systemPrompt: string, userPrompt: string, signal?: AbortSignal): Promise<string> {
+    const started = performance.now();
+    const metrics: ModelCallMetrics = { durationMs: 0, attempts: [], usage: { promptTokens: null, completionTokens: null, reasoningTokens: null, totalTokens: null } };
+    this.lastCallMetrics = metrics;
+    try {
+      return await callWithRetry(async (abortSignal) => {
+        const response = await this.getClient().models.generateContent({
+          model: this.model,
+          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+          config: { systemInstruction: systemPrompt, abortSignal, maxOutputTokens: 512 },
+        });
+        const count = (v: unknown) => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null);
+        const u = response.usageMetadata;
+        metrics.usage = {
+          promptTokens: count(u?.promptTokenCount),
+          completionTokens: count(u?.candidatesTokenCount),
+          reasoningTokens: count(u?.thoughtsTokenCount),
+          totalTokens: count(u?.totalTokenCount),
+        };
+        return response.text || '';
+      }, {
+        label: 'Gemini',
+        timeoutMs: Math.min(this.timeoutMs, 5_000),
+        maxRetries: 0,
+        timeoutRetries: 0,
+        retryDelayMs: this.retryDelayMs,
+        signal,
+        onAttempt: (attempt) => metrics.attempts.push(attempt),
+      });
+    } finally {
+      metrics.durationMs = performance.now() - started;
+    }
+  }
 }

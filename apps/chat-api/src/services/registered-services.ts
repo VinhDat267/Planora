@@ -18,8 +18,10 @@ import {
   TRELLO_OAUTH_TOOLS,
   SERVICE_REGISTRY,
   getToolsForService,
+  isPlainObject,
   isServiceAccountDefinition,
   type AllowedScope,
+  type ExternalConnectorRoutingEntry,
   type PluginKind,
   type PluginRuntimeContext,
   type ServiceDefinition,
@@ -740,6 +742,7 @@ export async function getConfiguredToolCatalog(
 export interface ToolCatalogOptions {
   userId?: string;
   workspaceMode?: 'legacy' | 'personal' | 'organization';
+  rawWorkspaceMode?: 'legacy' | 'personal' | 'organization';
   workspaceId?: string | null;
   runtimeMode?: 'sandbox' | 'live';
   phase?: 'catalog' | 'planning' | 'execution';
@@ -777,17 +780,22 @@ export interface ToolCatalogOptions {
   pluginRegistry?: PluginRegistry;
 }
 
+export interface ResolvedToolCatalog {
+  tools: ToolDefinition[];
+  terminalOnlyTools: Set<string>;
+  externalConnectors: ExternalConnectorRoutingEntry[];
+}
+
 /**
- * The catalog one caller may plan with: the shared services exactly as
- * getConfiguredToolCatalog, plus Gmail only when Gmail is enabled and this
- * caller has an active connection of their own, plus MyCalendar only when
- * MyCalendar is enabled and this caller has selected at least 1 calendar.
+ * Resolves the caller's tool catalog together with Phase 3 metadata
+ * (`terminalOnlyTools` for HTTP 202 async-order validation and external connector
+ * routing entries for generic prompt/router metadata).
  */
-export async function getToolCatalogFor(
+export async function resolveToolCatalogFor(
   credentialRepo: CredentialRepo,
   encryptionKey: string,
   options: ToolCatalogOptions,
-): Promise<ToolDefinition[]> {
+): Promise<ResolvedToolCatalog> {
   let catalog = (
     await getConfiguredToolCatalog(credentialRepo, encryptionKey, {
       workspaceMode: options.workspaceMode,
@@ -830,6 +838,9 @@ export async function getToolCatalogFor(
     if (myjira) catalog = [...catalog, ...myjira.tools];
   }
 
+  const terminalOnlyTools = new Set<string>();
+  const externalConnectors: ExternalConnectorRoutingEntry[] = [];
+
   if (options.pluginRegistry) {
     const hasNonLegacy = options.pluginRegistry.list().some((plugin) => {
       const kind = plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
@@ -839,6 +850,9 @@ export async function getToolCatalogFor(
       const runtimeCtx: PluginRuntimeContext = {
         userId: options.userId,
         workspaceMode: options.workspaceMode ?? 'legacy',
+        ...(options.rawWorkspaceMode !== undefined
+          ? { rawWorkspaceMode: options.rawWorkspaceMode }
+          : {}),
         workspaceId: options.workspaceId ?? null,
         runtimeMode: options.runtimeMode,
         phase: options.phase ?? 'catalog',
@@ -868,8 +882,50 @@ export async function getToolCatalogFor(
           seenTools.add(tool.name);
         }
       }
+      for (const toolName of resolvedExtra.runtime.terminalOnlyTools) {
+        terminalOnlyTools.add(toolName);
+      }
+      const seenConnectors = new Set<string>();
+      for (const binding of Object.values(resolvedExtra.runtime.bindings)) {
+        if (binding?.pluginId !== 'external') continue;
+        const entry = binding.metadata?.externalConnector;
+        if (
+          isPlainObject(entry) &&
+          typeof entry.connectorId === 'string' &&
+          typeof entry.slug === 'string' &&
+          typeof entry.displayName === 'string' &&
+          Array.isArray(entry.keywords) &&
+          !seenConnectors.has(entry.connectorId)
+        ) {
+          seenConnectors.add(entry.connectorId);
+          externalConnectors.push({
+            connectorId: entry.connectorId,
+            slug: entry.slug,
+            displayName: entry.displayName,
+            keywords: entry.keywords.filter((kw): kw is string => typeof kw === 'string'),
+          });
+        }
+      }
     }
   }
 
-  return catalog;
+  return {
+    tools: catalog,
+    terminalOnlyTools,
+    externalConnectors,
+  };
+}
+
+/**
+ * The catalog one caller may plan with: the shared services exactly as
+ * getConfiguredToolCatalog, plus Gmail only when Gmail is enabled and this
+ * caller has an active connection of their own, plus MyCalendar only when
+ * MyCalendar is enabled and this caller has selected at least 1 calendar.
+ */
+export async function getToolCatalogFor(
+  credentialRepo: CredentialRepo,
+  encryptionKey: string,
+  options: ToolCatalogOptions,
+): Promise<ToolDefinition[]> {
+  return (await resolveToolCatalogFor(credentialRepo, encryptionKey, options)).tools;
 }

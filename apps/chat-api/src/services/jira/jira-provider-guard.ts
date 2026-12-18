@@ -44,10 +44,21 @@ function extractEntitySourceRefs(entity: unknown): JiraSourceRef[] {
  * sees ungrounded or revoked data.
  */
 export class JiraGuardedProvider implements LLMProvider {
+  public readonly generateText?: (
+    systemPrompt: string,
+    userPrompt: string,
+    signal?: AbortSignal,
+  ) => Promise<string>;
+
   constructor(
     private readonly baseProvider: LLMProvider,
     private readonly options: JiraGuardedProviderOptions,
-  ) {}
+  ) {
+    if (typeof baseProvider.generateText === 'function') {
+      this.generateText = (systemPrompt: string, userPrompt: string, signal?: AbortSignal) =>
+        this.baseProvider.generateText!(systemPrompt, userPrompt, signal);
+    }
+  }
 
   get name(): string {
     return this.baseProvider.name;

@@ -26,6 +26,7 @@ export {
 
 export const TURN_PROVENANCE_SYMBOL = Symbol('wap.turnProvenance');
 export const PLAN_APPROVAL_REQUIRED_STEP_IDS_SYMBOL = Symbol('wap.planApprovalRequiredStepIds');
+export const DEFERRED_EXTERNAL_REPORT_SYMBOL = Symbol('wap.deferredExternalReportTarget');
 
 export interface ProvenanceTaggedMessage extends ChatMessage {
   provenance?: SourceKind[] | null;
@@ -607,4 +608,27 @@ export function getPlanApprovalRequiredStepIds(response: unknown): ReadonlySet<s
     return new Set<string>(raw.filter((v): v is string => typeof v === 'string'));
   }
   return undefined;
+}
+
+export function attachDeferredExternalReportTarget<T extends PlannerResponse>(
+  response: T,
+  target: import('@wap/tool-schemas').DeferredExternalReportTarget,
+): T {
+  if (response && typeof response === 'object') {
+    Object.defineProperty(response, DEFERRED_EXTERNAL_REPORT_SYMBOL, {
+      value: structuredClone(target),
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return response;
+}
+
+export function getDeferredExternalReportTarget(
+  response: unknown,
+): import('@wap/tool-schemas').DeferredExternalReportTarget | undefined {
+  if (!response || typeof response !== 'object') return undefined;
+  const raw = (response as Record<PropertyKey, unknown>)[DEFERRED_EXTERNAL_REPORT_SYMBOL];
+  return raw && typeof raw === 'object' ? (structuredClone(raw) as any) : undefined;
 }

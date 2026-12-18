@@ -8,6 +8,7 @@ import { PluginRegistry } from './registry.js';
 export interface CreatePluginRegistryOptions {
   legacyBridgeDeps?: LegacyServiceBridgeDeps;
   extraPlugins?: readonly ServicePlugin[];
+  externalConnectorHost?: ServicePlugin;
   trustedReplacements?: ReadonlyArray<{ pluginId: string; replacesPluginId: string }>;
 }
 
@@ -21,6 +22,9 @@ export function registerServices(
   }
   for (const plugin of options.extraPlugins ?? []) {
     registry.register(plugin);
+  }
+  if (options.externalConnectorHost) {
+    registry.register(options.externalConnectorHost);
   }
   for (const rule of options.trustedReplacements ?? []) {
     registry.allowTrustedReplacement(rule.pluginId, rule.replacesPluginId);

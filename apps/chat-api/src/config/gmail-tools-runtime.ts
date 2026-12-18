@@ -1,10 +1,10 @@
-import { ALL_TOOLS, GMAIL_SERVICE, GMAIL_TOOLS, MYCALENDAR_SERVICE, MYJIRA_SERVICE, MYSHEETS_SERVICE, NOTION_OAUTH_TOOLS, SERVICE_REGISTRY, SHEETS_EXTENDED_TOOLS, SLACK_EXTENDED_TOOLS, type AllowedScope, type ServiceDefinition, type SheetsAppendLeaseStore } from '@wap/tool-schemas';
+import { ALL_TOOLS, GMAIL_SERVICE, GMAIL_TOOLS, MYCALENDAR_SERVICE, MYJIRA_SERVICE, MYSHEETS_SERVICE, NOTION_OAUTH_TOOLS, SERVICE_REGISTRY, SHEETS_EXTENDED_TOOLS, SLACK_EXTENDED_TOOLS, type AllowedScope, type ExternalConnectorRoutingEntry, type ServiceDefinition, type SheetsAppendLeaseStore, type ToolDefinition } from '@wap/tool-schemas';
 import { createGmailToolAdapter, createPersonalCalendarAdapter, createPersonalSheetsAdapter, StepError, type GmailAccessTokenProvider } from '@wap/tool-adapters';
 import { routeIntent, type ProcessMessageInput } from '@wap/planner';
 import type { CredentialRepo } from '../db/repositories/credential-repo.js';
 import type { AdapterContext } from '../services/adapter-factory.js';
 import type { PluginRegistry } from '../services/plugins/registry.js';
-import { getToolCatalogFor, pluginToServiceDefinition } from '../services/registered-services.js';
+import { pluginToServiceDefinition, resolveToolCatalogFor } from '../services/registered-services.js';
 import { createSandboxAdapter } from '../sandbox/index.js';
 import { createRuntimeAdapterFactory, type RuntimeMode } from './runtime-policy.js';
 
@@ -54,53 +54,64 @@ export function runtimePlannerSearchMode(mode: RuntimeMode, configured: 'llm' | 
   return mode === 'sandbox' && (scenario === 'gmail' || scenario === 'schedule' || scenario === 'mycalendar' || scenario === 'mysheets' || scenario === 'nine_service' || scenario === 'five_service' || scenario === 'four_service') ? 'llm' : configured;
 }
 
-export async function runtimeToolCatalog(
+export interface RuntimeToolCatalogResult {
+  tools: ToolDefinition[];
+  terminalOnlyTools: Set<string>;
+  externalConnectors: ExternalConnectorRoutingEntry[];
+}
+
+export interface RuntimeToolCatalogOptions {
+  userId?: string;
+  workspaceMode?: 'legacy' | 'personal' | 'organization';
+  rawWorkspaceMode?: 'legacy' | 'personal' | 'organization';
+  workspaceId?: string | null;
+  gmailEnabled: boolean;
+  gmailOAuthClientId?: string;
+  mycalendarEnabled?: boolean;
+  mycalendarOAuthClientId?: string;
+  mycalendarConnection?: (userId: string) => Promise<any>;
+  mysheetsEnabled?: boolean;
+  mysheetsOAuthClientId?: string;
+  enableMySheetsDriveWriteTools?: boolean;
+  trelloEnabled?: boolean;
+  trelloTeamRepo?: any;
+  trelloOAuthClient?: any;
+  trelloTokens?: any;
+  trelloConnection?: (userId: string, scopeId?: string) => Promise<any>;
+  githubEnabled?: boolean;
+  githubTeamRepo?: any;
+  githubOAuthClient?: any;
+  githubTokens?: any;
+  githubConnection?: (userId: string, scopeId?: string) => Promise<any>;
+  telegramEnabled?: boolean;
+  telegramConnection?: (userId: string) => Promise<any>;
+  notionEnabled?: boolean;
+  notionConnection?: (userId: string) => Promise<any>;
+  myjiraEnabled?: boolean;
+  jiraWorkspaceRepo?: {
+    getCapabilities: (workspaceId: string, userId: string) => Promise<{ sites?: unknown[] } | null>;
+  };
+  myjiraConnection?: (userId: string, workspaceId?: string | null) => Promise<any>;
+  pluginRegistry?: PluginRegistry;
+}
+
+export async function runtimeToolCatalogWithMetadata(
   mode: RuntimeMode,
   repo: CredentialRepo,
   key: string,
-  options: {
-    userId?: string;
-    workspaceMode?: 'legacy' | 'personal' | 'organization';
-    workspaceId?: string | null;
-    gmailEnabled: boolean;
-    gmailOAuthClientId?: string;
-    mycalendarEnabled?: boolean;
-    mycalendarOAuthClientId?: string;
-    mycalendarConnection?: (userId: string) => Promise<any>;
-    mysheetsEnabled?: boolean;
-    mysheetsOAuthClientId?: string;
-    enableMySheetsDriveWriteTools?: boolean;
-    trelloEnabled?: boolean;
-    trelloTeamRepo?: any;
-    trelloOAuthClient?: any;
-    trelloTokens?: any;
-    trelloConnection?: (userId: string, scopeId?: string) => Promise<any>;
-    githubEnabled?: boolean;
-    githubTeamRepo?: any;
-    githubOAuthClient?: any;
-    githubTokens?: any;
-    githubConnection?: (userId: string, scopeId?: string) => Promise<any>;
-    telegramEnabled?: boolean;
-    telegramConnection?: (userId: string) => Promise<any>;
-    notionEnabled?: boolean;
-    notionConnection?: (userId: string) => Promise<any>;
-    myjiraEnabled?: boolean;
-    jiraWorkspaceRepo?: {
-      getCapabilities: (workspaceId: string, userId: string) => Promise<{ sites?: unknown[] } | null>;
-    };
-    myjiraConnection?: (userId: string, workspaceId?: string | null) => Promise<any>;
-    pluginRegistry?: PluginRegistry;
-  },
-) {
-  const personal = await getToolCatalogFor(repo, key, {
+  options: RuntimeToolCatalogOptions,
+): Promise<RuntimeToolCatalogResult> {
+  const resolved = await resolveToolCatalogFor(repo, key, {
     ...options,
     runtimeMode: mode,
   });
+  const personal = resolved.tools;
   const hasMyCalendar = personal.some((t) => t.service === 'mycalendar');
   const hasMySheetsSpreadsheets = personal.some((t) => t.name === 'mysheets.read_range');
   const isOrgMode = options.workspaceMode === 'organization' && Boolean(options.workspaceId);
   const stripSharedCalendar = hasMyCalendar && !isOrgMode;
   const stripSharedSheets = hasMySheetsSpreadsheets && !isOrgMode;
+  let finalTools: ToolDefinition[];
   if (mode === 'live') {
     const hasSlack = personal.some((t) => t.service === 'slack');
     const hasSheets = personal.some((t) => t.service === 'sheets');
@@ -113,46 +124,65 @@ export async function runtimeToolCatalog(
       ...(hasSlack ? SLACK_EXTENDED_TOOLS : []),
       ...(hasSheets && !stripSharedSheets ? SHEETS_EXTENDED_TOOLS : []),
     ];
-    return Array.from(new Map(unified.map((t) => [t.name, t])).values());
+    finalTools = Array.from(new Map(unified.map((t) => [t.name, t])).values());
+  } else {
+    const keepSharedJira = sandboxKeepsSharedJira(process.env.SANDBOX_SCENARIO, mode);
+    const baseTools = [
+      ...ALL_TOOLS.filter(
+        (t) =>
+          t.service !== 'trello' &&
+          t.service !== 'github' &&
+          t.service !== 'telegram' &&
+          (keepSharedJira || t.service !== 'jira') &&
+          (!stripSharedCalendar || t.service !== 'calendar') &&
+          (!stripSharedSheets || t.service !== 'sheets')
+      ),
+      ...SLACK_EXTENDED_TOOLS,
+      ...(!stripSharedSheets ? SHEETS_EXTENDED_TOOLS : []),
+      ...NOTION_OAUTH_TOOLS,
+      ...(process.env.SANDBOX_SCENARIO === 'nine_service' ? GMAIL_TOOLS : []),
+    ];
+    const nonLegacyPluginIds = new Set<string>(
+      (options.pluginRegistry?.list() ?? [])
+        .filter((plugin) => (plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native')) !== 'legacy_bridge')
+        .map((plugin) => plugin.id),
+    );
+    const tools = [
+      ...baseTools,
+      ...personal.filter(
+        (t) =>
+          t.service === 'gmail' ||
+          t.service === 'mycalendar' ||
+          t.service === 'mysheets' ||
+          t.service === 'trello' ||
+          t.service === 'github' ||
+          t.service === 'telegram' ||
+          t.service === 'notion' ||
+          t.service === 'myjira' ||
+          nonLegacyPluginIds.has(t.service) ||
+          (nonLegacyPluginIds.has('external') && t.name.startsWith('ext.'))
+      ),
+    ];
+    finalTools = Array.from(new Map(tools.map((t) => [t.name, t])).values());
   }
-  const keepSharedJira = sandboxKeepsSharedJira(process.env.SANDBOX_SCENARIO, mode);
-  const baseTools = [
-    ...ALL_TOOLS.filter(
-      (t) =>
-        t.service !== 'trello' &&
-        t.service !== 'github' &&
-        t.service !== 'telegram' &&
-        (keepSharedJira || t.service !== 'jira') &&
-        (!stripSharedCalendar || t.service !== 'calendar') &&
-        (!stripSharedSheets || t.service !== 'sheets')
-    ),
-    ...SLACK_EXTENDED_TOOLS,
-    ...(!stripSharedSheets ? SHEETS_EXTENDED_TOOLS : []),
-    ...NOTION_OAUTH_TOOLS,
-    ...(process.env.SANDBOX_SCENARIO === 'nine_service' ? GMAIL_TOOLS : []),
-  ];
-  const nonLegacyPluginIds = new Set<string>(
-    (options.pluginRegistry?.list() ?? [])
-      .filter((plugin) => (plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native')) !== 'legacy_bridge')
-      .map((plugin) => plugin.id),
+  const activeToolNames = new Set(finalTools.map((t) => t.name));
+  const terminalOnlyTools = new Set(
+    [...resolved.terminalOnlyTools].filter((name) => activeToolNames.has(name)),
   );
-  const tools = [
-    ...baseTools,
-    ...personal.filter(
-      (t) =>
-        t.service === 'gmail' ||
-        t.service === 'mycalendar' ||
-        t.service === 'mysheets' ||
-        t.service === 'trello' ||
-        t.service === 'github' ||
-        t.service === 'telegram' ||
-        t.service === 'notion' ||
-        t.service === 'myjira' ||
-        nonLegacyPluginIds.has(t.service) ||
-        (nonLegacyPluginIds.has('external') && t.name.startsWith('ext.'))
-    ),
-  ];
-  return Array.from(new Map(tools.map((t) => [t.name, t])).values());
+  return {
+    tools: finalTools,
+    terminalOnlyTools,
+    externalConnectors: resolved.externalConnectors,
+  };
+}
+
+export async function runtimeToolCatalog(
+  mode: RuntimeMode,
+  repo: CredentialRepo,
+  key: string,
+  options: RuntimeToolCatalogOptions,
+) {
+  return (await runtimeToolCatalogWithMetadata(mode, repo, key, options)).tools;
 }
 
 export function runtimeGmailAdapter(mode: RuntimeMode, tokens: GmailAccessTokenProvider, baseUrl?: string) {

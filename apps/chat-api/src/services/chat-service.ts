@@ -15,6 +15,7 @@ import {
   classifyToolSourceKind,
   collectInitialTurnSources,
   findUnresolvedExternalApprovalRefs,
+  getDeferredExternalReportTarget,
   getPlanApprovalRequiredStepIds,
   getTurnProvenance,
   isExternalToolName,
@@ -33,12 +34,15 @@ import {
   MYJIRA_SERVICE,
   NOTION_OAUTH_TOOLS,
   type CalendarDigestCandidate,
+  type DeferredExternalReportTarget,
+  type ExternalReportAuthorityBinding,
   type GmailWriteSource,
   type PersonalSpreadsheetItem,
   type PlanConnections,
   type PlannerResponse,
   type PlanResponse,
   type PlanStep,
+  type PluginKind,
   type ScheduleProposalMetadata,
   type ScheduleResponse,
   type ScheduleView,
@@ -46,9 +50,13 @@ import {
   type TelegramDigestConfig,
   type ToolDefinition,
   type WorkflowContext,
+  type WorkspaceMode,
 } from '@wap/tool-schemas';
 import { filterPermittedWorkflowDefaults } from './workflow-context-guard.js';
-import { validateReportEvidenceBinding } from './report-evidence-guard.js';
+import {
+  extractLiveExternalReportAuthority,
+  validateReportEvidenceBinding,
+} from './report-evidence-guard.js';
 import { resourceLabels } from './resource-labels.js';
 import { nextRuns } from './schedules/next-occurrence.js';
 import { runMessage, type PreparedRun, type RunToPlan } from './schedules/schedule-runner.js';
@@ -209,7 +217,7 @@ export interface ChatPlanner {
   /** The services a schedule's task needs, among those the member can use. */
   routeSchedule(
     request: string,
-    actor: { userId: string; workspaceId?: string | null; workspaceMode?: 'legacy' | 'personal' | 'organization'; jiraContext?: boolean }
+    actor: { userId: string; workspaceId?: string | null; workspaceMode?: 'legacy' | 'personal' | 'organization'; rawWorkspaceMode?: 'legacy' | 'personal' | 'organization'; jiraContext?: boolean }
   ): RoutedIntent | Promise<RoutedIntent>;
 }
 
@@ -1766,7 +1774,7 @@ export class ChatService {
    */
   private async prepareProposal(
     rawProposal: ScheduleResponse,
-    actor: { userId: string; workspaceId?: string | null; workspaceMode?: 'legacy' | 'personal' | 'organization'; jiraContext?: boolean },
+    actor: { userId: string; workspaceId?: string | null; workspaceMode?: 'legacy' | 'personal' | 'organization'; rawWorkspaceMode?: 'legacy' | 'personal' | 'organization'; jiraContext?: boolean },
     schedule: ScheduleView | null,
     userTexts: string[],
     conv?: { workspace_mode?: string | null; workspace_id?: string | null; jira_context?: boolean | null } | null
@@ -1791,6 +1799,7 @@ export class ChatService {
       userId: actor.userId,
       workspaceId: trustedScope.workspaceId,
       workspaceMode: trustedScope.workspaceMode,
+      ...(actor.rawWorkspaceMode !== undefined ? { rawWorkspaceMode: actor.rawWorkspaceMode } : {}),
       ...(jiraContext ? { jiraContext: true } : {}),
     };
     let services: string[];
@@ -2242,16 +2251,107 @@ export class ChatService {
   private actorForConversation(
     conv: ConversationRow | null,
     userId: string
-  ): { userId: string; workspaceId?: string | null; workspaceMode?: 'legacy' | 'personal' | 'organization'; jiraContext?: boolean } {
+  ): {
+    userId: string;
+    workspaceId?: string | null;
+    workspaceMode?: 'legacy' | 'personal' | 'organization';
+    rawWorkspaceMode?: 'legacy' | 'personal' | 'organization';
+    jiraContext?: boolean;
+  } {
+    const rawWorkspaceMode =
+      conv?.workspace_mode === 'personal' ||
+      conv?.workspace_mode === 'organization' ||
+      conv?.workspace_mode === 'legacy'
+        ? conv.workspace_mode
+        : undefined;
     if (conv?.workspace_mode && conv.workspace_mode !== 'legacy') {
       return {
         userId,
         workspaceId: conv.workspace_id ?? null,
         workspaceMode: conv.workspace_mode,
+        rawWorkspaceMode,
         jiraContext: conv.jira_context === true,
       };
     }
-    return this.workspaceRepo ? { userId, workspaceMode: 'personal' } : { userId };
+    return this.workspaceRepo
+      ? { userId, workspaceMode: 'personal', rawWorkspaceMode }
+      : { userId };
+  }
+
+  private async resolveActorTerminalOnlyTools(
+    actor: {
+      userId: string;
+      workspaceId?: string | null;
+      workspaceMode?: WorkspaceMode;
+      rawWorkspaceMode?: WorkspaceMode;
+    },
+    conv: ConversationRow | null,
+    signal?: AbortSignal,
+  ): Promise<ReadonlySet<string> | undefined> {
+    if (!this.pluginRegistry) return undefined;
+    const hasNonLegacy = this.pluginRegistry.list().some((plugin) => {
+      const kind = plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
+      return kind !== 'legacy_bridge';
+    });
+    if (!hasNonLegacy) return undefined;
+    const resolved = await this.pluginRegistry.resolveForPlugins(
+      {
+        userId: actor.userId,
+        workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
+        ...(actor.rawWorkspaceMode !== undefined ? { rawWorkspaceMode: actor.rawWorkspaceMode } : {}),
+        workspaceId: actor.workspaceId ?? null,
+        phase: 'planning',
+        actorId: actor.userId,
+        conversationId: conv?.id,
+        signal,
+        isFeatureEnabled: (flag: string) =>
+          flag === 'jiraContext' || flag === 'jiraPlanningAllowed'
+            ? Boolean(conv?.jira_context)
+            : false,
+      },
+      { kinds: new Set<PluginKind>(['native', 'external']), faultIsolate: true },
+    );
+    return resolved.runtime.terminalOnlyTools.size > 0
+      ? resolved.runtime.terminalOnlyTools
+      : undefined;
+  }
+
+  private async resolveLiveExternalAuthorityForTool(
+    sourceTool: string,
+    expectedConnectorId: string | undefined,
+    actor: {
+      userId: string;
+      workspaceId?: string | null;
+      workspaceMode?: WorkspaceMode;
+      rawWorkspaceMode?: WorkspaceMode;
+    },
+    conv: ConversationRow | null,
+    signal?: AbortSignal,
+  ): Promise<ExternalReportAuthorityBinding | undefined> {
+    if (!this.pluginRegistry || !isExternalToolName(sourceTool)) {
+      return undefined;
+    }
+    const hasExternalPlugin = this.pluginRegistry
+      .list()
+      .some((plugin) => (plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native')) === 'external');
+    if (!hasExternalPlugin) {
+      return undefined;
+    }
+    const resolved = await this.pluginRegistry.resolveForPlugins(
+      {
+        userId: actor.userId,
+        workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
+        ...(actor.rawWorkspaceMode !== undefined ? { rawWorkspaceMode: actor.rawWorkspaceMode } : {}),
+        workspaceId: actor.workspaceId ?? null,
+        phase: 'planning',
+        actorId: actor.userId,
+        conversationId: conv?.id,
+        signal,
+        isFeatureEnabled: () => false,
+      },
+      { kinds: new Set<PluginKind>(['external']), faultIsolate: false },
+    );
+    return extractLiveExternalReportAuthority(resolved.runtime, sourceTool, expectedConnectorId);
   }
 
   /**
@@ -2299,6 +2399,11 @@ export class ChatService {
     const plannerApprovalRequiredStepIds =
       target.approvalRequiredStepIds ??
       (planned.kind === 'plan' ? getPlanApprovalRequiredStepIds(planned) : undefined);
+    const deferredReportTarget =
+      planned.kind === 'plan' && !target.slackReadPlan && !target.slackWritePlan
+        ? getDeferredExternalReportTarget(planned)
+        : undefined;
+    let persistedDeferredTarget: DeferredExternalReportTarget | undefined;
     let response = planned.kind === 'plan' && !target.slackReadPlan && !target.slackWritePlan
       ? await this.bindConnections(
           planned,
@@ -2444,30 +2549,6 @@ export class ChatService {
       }
     }
     if (response.kind === 'plan') {
-      const store = this.reportEvidenceStore ?? (this.planner as any)?.getReportEvidenceStore?.();
-      const art = response.reportEvidence ? store?.getArtifact?.(response.reportEvidence.artifactId) : undefined;
-      const evidenceCheck = await validateReportEvidenceBinding(response, {
-        userId: target.userId,
-        workspaceId: actor.workspaceId ?? 'default',
-        requestTexts: userTexts,
-        enforceReportGrounding: true,
-        observedArtifact: art
-          ? {
-              id: art.id,
-              ownerUserId: art.actorUserId,
-              workspaceId: art.workspaceId ?? 'default',
-              contentHash: art.contentHash,
-            }
-          : undefined,
-      });
-      if (!evidenceCheck.valid) {
-        response = {
-          kind: 'refusal',
-          reason: `Báo cáo chưa được xác minh từ nguồn dữ liệu đọc thực tế: ${evidenceCheck.error}`,
-        };
-      }
-    }
-    if (response.kind === 'plan') {
       response = stripForgedPluginBindings(response);
       const preBindTurnSources = this.resolveTurnSourcesForPlan(target, response, maskedMetadata);
       const nativeIds = resolveNativePluginIds(this.nativePluginIds, this.pluginRegistry);
@@ -2512,6 +2593,7 @@ export class ChatService {
           () => ({
             userId: target.userId,
             workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
+            ...(actor.rawWorkspaceMode !== undefined ? { rawWorkspaceMode: actor.rawWorkspaceMode } : {}),
             workspaceId: actor.workspaceId ?? null,
             phase: 'planning',
             actorId: target.userId,
@@ -2569,6 +2651,141 @@ export class ChatService {
           kind: 'refusal',
           reason: `Không thể ràng buộc kết nối plugin cho kế hoạch: ${err?.message || 'Lỗi xác thực kết nối'}`,
         };
+      }
+
+      if (response.kind === 'plan') {
+        const store = this.reportEvidenceStore ?? (this.planner as any)?.getReportEvidenceStore?.();
+        const art = response.reportEvidence ? store?.getArtifact?.(response.reportEvidence.artifactId) : undefined;
+        const needsLiveExternalAuth = Boolean(
+          response.reportEvidence &&
+            (response.reportEvidence.kind === 'external_report' ||
+              isExternalToolName(response.reportEvidence.sourceTool) ||
+              response.reportEvidence.externalAuthority ||
+              response.reportEvidence.externalAuthorityHash),
+        );
+        const liveExternalAuthority = needsLiveExternalAuth
+          ? await this.resolveLiveExternalAuthorityForTool(
+              response.reportEvidence!.sourceTool,
+              response.reportEvidence!.externalAuthority?.connectorId,
+              actor,
+              conv,
+              signal,
+            )
+          : undefined;
+        const evidenceCheck = await validateReportEvidenceBinding(response, {
+          userId: target.userId,
+          workspaceId: actor.workspaceId ?? 'default',
+          requestTexts: userTexts,
+          enforceReportGrounding: true,
+          toolCatalog: boundCatalog,
+          ...(deferredReportTarget
+            ? { readStepIds: new Set([deferredReportTarget.sourceStepId]) }
+            : {}),
+          observedArtifact: art
+            ? {
+                id: art.id,
+                kind: art.kind,
+                ownerUserId: art.actorUserId,
+                workspaceId: art.workspaceId ?? 'default',
+                contentHash: art.contentHash,
+                externalAuthority: art.externalAuthority,
+                externalAuthorityHash: art.externalAuthorityHash,
+              }
+            : undefined,
+          ...(needsLiveExternalAuth
+            ? {
+                liveExternalAuthority,
+                requireLiveExternalAuthority: true,
+              }
+            : {}),
+        });
+        if (!evidenceCheck.valid) {
+          response = {
+            kind: 'refusal',
+            reason: `Báo cáo chưa được xác minh từ nguồn dữ liệu đọc thực tế: ${evidenceCheck.error}`,
+          };
+        }
+      }
+
+      if (response.kind === 'plan' && deferredReportTarget) {
+        try {
+          const stage2Template: PlanResponse = {
+            kind: 'plan',
+            thinking: deferredReportTarget.stage2Thinking,
+            summary: deferredReportTarget.stage2Summary,
+            steps: structuredClone(deferredReportTarget.stage2Steps),
+            warnings: [],
+          };
+          let s2Boards: Array<{ boardId: string; boardName: string }> | undefined;
+          let s2Repos: Array<{ repoId: string; fullName: string; name: string }> | undefined;
+          let s2Chats: Array<{ chatId: string; title: string }> | undefined;
+          let s2Databases: Array<{ id: string; title: string }> | undefined;
+          let boundStage2: PlannerResponse = await this.bindConnections(
+            stage2Template,
+            target.userId,
+            signal,
+            memory,
+            (boards) => { s2Boards = boards; },
+            scopeId,
+            (repos) => { s2Repos = repos; },
+            (chats) => { s2Chats = chats; },
+            (databases) => { s2Databases = databases; },
+            { id: conversationId, row: conv },
+          );
+          if (boundStage2.kind === 'plan') {
+            boundStage2 = await bindPlanWithScopedRegistry(
+              boundStage2,
+              this.pluginRegistry,
+              () => ({
+                userId: target.userId,
+                workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
+                ...(actor.rawWorkspaceMode !== undefined ? { rawWorkspaceMode: actor.rawWorkspaceMode } : {}),
+                workspaceId: actor.workspaceId ?? null,
+                phase: 'planning',
+                actorId: target.userId,
+                conversationId,
+                signal,
+                isFeatureEnabled: (flag: string) =>
+                  flag === 'jiraContext' || flag === 'jiraPlanningAllowed'
+                    ? Boolean(conv?.jira_context)
+                    : false,
+              }),
+              {
+                computeApprovalRequiredStepIds: (_tools, runtimeToolMap, runtime) =>
+                  computeApprovalsForCatalog(
+                    boundStage2.kind === 'plan' ? boundStage2.steps : [],
+                    runtimeToolMap,
+                    runtime,
+                  ),
+              },
+            );
+          }
+          if (boundStage2.kind !== 'plan') {
+            response = boundStage2;
+          } else {
+            const s2LabelOptions =
+              s2Boards || s2Repos || s2Chats || s2Databases
+                ? {
+                    ...(s2Boards ? { teamBoards: s2Boards } : {}),
+                    ...(s2Repos ? { teamRepos: s2Repos } : {}),
+                    ...(s2Chats ? { telegramChats: s2Chats } : {}),
+                    ...(s2Databases ? { notionDatabases: s2Databases } : {}),
+                  }
+                : undefined;
+            persistedDeferredTarget = {
+              ...deferredReportTarget,
+              stage2Steps: boundStage2.steps,
+              ...(boundStage2.connections ? { stage2Connections: boundStage2.connections } : {}),
+              stage2ResourceLabels: resourceLabels(boundStage2, memory, userTexts, s2LabelOptions),
+            };
+          }
+        } catch (err: any) {
+          if (signal?.aborted) throw err;
+          response = {
+            kind: 'refusal',
+            reason: `Không thể ràng buộc kết nối plugin cho kế hoạch: ${err?.message || 'Lỗi xác thực kết nối'}`,
+          };
+        }
       }
     }
     let proposal: ScheduleProposalMetadata | null = null;
@@ -2656,6 +2873,14 @@ export class ChatService {
           plan: target.slackReadPlan || target.slackWritePlan ? withoutConnections(response) : response,
           resourceLabels: labels,
           provenance: persistedTurnProvenance,
+          ...(persistedDeferredTarget
+            ? {
+                deferredReportTarget: {
+                  ...persistedDeferredTarget,
+                  ...(planHash ? { sourcePlanHash: planHash } : {}),
+                },
+              }
+            : {}),
           ...(sourceRefs ? { sourceRefs } : {}),
           ...correlation,
         });
@@ -2734,7 +2959,7 @@ export class ChatService {
 
   private async loadActiveConnections(
     userId: string,
-    actor?: { userId: string; workspaceId?: string | null; workspaceMode?: 'legacy' | 'personal' | 'organization' },
+    actor?: { userId: string; workspaceId?: string | null; workspaceMode?: 'legacy' | 'personal' | 'organization'; rawWorkspaceMode?: 'legacy' | 'personal' | 'organization' },
   ): Promise<PlanConnections> {
     const scopeId =
       actor?.workspaceMode === 'organization' && actor.workspaceId
@@ -2882,7 +3107,8 @@ export class ChatService {
     }
     const previousState = structuredClone(memory.toCleanJSON());
     if (slackContext) await this.msgRepo.inSlackTransaction(conversationId, slackContext, async () => undefined, undefined, 'planning');
-    const actor = this.actorForConversation(await this.requirePlanningConversation(conversationId, userId), userId);
+    const planningConv = await this.requirePlanningConversation(conversationId, userId);
+    const actor = this.actorForConversation(planningConv, userId);
 
     // FLOW-04: Validate workflowContext defaults against user's actual connections and seed into memory
     if (workflowContext) {
@@ -2892,6 +3118,7 @@ export class ChatService {
         memory.setEntity('workflow_resource_defaults', filtered.resourceDefaults, ['native']);
       }
     }
+    const terminalOnlyTools = await this.resolveActorTerminalOnlyTools(actor, planningConv);
     const gatheredJiraSourceRefs: any[] = [];
     let plannerReportedProvenance: SourceKind[] | undefined;
     const gatheredToolSources = new Set<SourceKind>();
@@ -2901,6 +3128,7 @@ export class ChatService {
       historyProvenance,
       memory,
       actor,
+      ...(terminalOnlyTools ? { terminalOnlyTools } : {}),
       onTurnProvenance: (sources) => {
         plannerReportedProvenance = sanitizeMetadataProvenance([...sources]) ?? undefined;
       },
@@ -3003,9 +3231,18 @@ export class ChatService {
       throw new Error('Scheduled runs do not support personal Jira (myjira)');
     }
     const convForRun = await this.requirePlanningConversation(convId, run.userId);
+    const convActor = this.actorForConversation(convForRun, run.userId);
     const actor = run.workspaceMode && run.workspaceMode !== 'legacy'
-      ? { userId: run.userId, workspaceId: run.workspaceId ?? null, workspaceMode: run.workspaceMode }
-      : this.actorForConversation(convForRun, run.userId);
+      ? {
+          userId: run.userId,
+          workspaceId: run.workspaceId ?? null,
+          workspaceMode: run.workspaceMode,
+          rawWorkspaceMode: run.workspaceMode,
+        }
+      : {
+          ...convActor,
+          ...(run.workspaceMode === 'legacy' ? { rawWorkspaceMode: 'legacy' as const } : {}),
+        };
     if (!actor.userId || (actor.workspaceMode === 'organization' && !actor.workspaceId)) {
       throw new Error('Scheduler execution requires valid actor and workspace');
     }
@@ -3040,6 +3277,7 @@ export class ChatService {
     }
     let plannerReportedProvenance: SourceKind[] | undefined;
     const gatheredToolSources = new Set<SourceKind>();
+    const terminalOnlyTools = await this.resolveActorTerminalOnlyTools(actor, convForRun, signal);
     const response = await this.planner.processMessage({
       userMessage,
       history: [],
@@ -3047,6 +3285,7 @@ export class ChatService {
       memory,
       signal,
       actor,
+      ...(terminalOnlyTools ? { terminalOnlyTools } : {}),
       scheduledRun: true,
       onTurnProvenance: (sources) => {
         plannerReportedProvenance = sanitizeMetadataProvenance([...sources]) ?? undefined;
