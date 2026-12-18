@@ -272,6 +272,14 @@ function mapStoreErrorToStepError(err: unknown): StepError {
   });
 }
 
+async function withMappedStoreErrors<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    throw mapStoreErrorToStepError(err);
+  }
+}
+
 function isTerminalOAuthError(err: unknown): err is PluginOAuthError {
   if (!(err instanceof PluginOAuthError)) {
     return false;
@@ -655,11 +663,13 @@ export class ExternalVaultLeaseStore implements TokenLeaseStore {
       throw mapStoreErrorToStepError(err);
     }
 
-    if (
+    const configChanged =
       snapshot.boundAuthConfigHash !== dispatch.authConfigHash ||
       snapshot.authConfigVersion !== dispatch.authConfigVersion ||
-      snapshot.boundEndpointOrigin !== dispatch.endpointOrigin
-    ) {
+      snapshot.boundEndpointOrigin !== dispatch.endpointOrigin;
+    const identityVersionChanged = snapshot.identityVersion !== dispatch.identityVersion;
+
+    if (configChanged || identityVersionChanged) {
       await this.vault
         .releaseOrInvalidateExpiredRefresh({
           connectorId: snapshot.connectorId,
@@ -668,11 +678,18 @@ export class ExternalVaultLeaseStore implements TokenLeaseStore {
           identityVersion: snapshot.identityVersion,
           rotatingRefreshTokens: false,
           actorUserId: snapshot.actorUserId,
-          reason: 'auth_config_changed_during_lease_acquire',
+          reason: configChanged
+            ? 'auth_config_changed_during_lease_acquire'
+            : 'identity_version_changed_during_lease_acquire',
         })
         .catch(() => {});
+      if (!configChanged && !scope.expectedBinding) {
+        return { kind: 'inactive_or_missing' };
+      }
       throw new StepError({
-        message: 'Connector configuration changed during refresh lease acquisition.',
+        message: configChanged
+          ? 'Connector configuration changed during refresh lease acquisition.'
+          : 'Credential identity changed during refresh lease acquisition.',
         category: 'AUTH_ERROR',
         code: 'CREDENTIAL_BINDING_MISMATCH',
         statusCode: 401,
@@ -726,7 +743,9 @@ export class ExternalVaultLeaseStore implements TokenLeaseStore {
     tokenExpiresAt: Date | null,
   ): Promise<{ committed: boolean }> {
     const snapshot = lease.opaque as RefreshLeaseSnapshot;
-    return this.vault.commitConditionalRefresh(snapshot, nextPayload, tokenExpiresAt);
+    return withMappedStoreErrors(() =>
+      this.vault.commitConditionalRefresh(snapshot, nextPayload, tokenExpiresAt),
+    );
   }
 
   async invalidateOnAuthError(
@@ -735,7 +754,9 @@ export class ExternalVaultLeaseStore implements TokenLeaseStore {
     reason?: string,
   ): Promise<{ action: 'invalidated' | 'noop' }> {
     const snapshot = lease.opaque as RefreshLeaseSnapshot;
-    return this.vault.invalidateRefreshAttemptOnAuthError(snapshot, reason);
+    return withMappedStoreErrors(() =>
+      this.vault.invalidateRefreshAttemptOnAuthError(snapshot, reason),
+    );
   }
 
   async releaseOrInvalidateOnFailure(
@@ -744,15 +765,17 @@ export class ExternalVaultLeaseStore implements TokenLeaseStore {
     options: { rotatingRefreshTokens: boolean; reason: string },
   ): Promise<{ action: 'invalidated' | 'released' | 'noop' }> {
     const snapshot = lease.opaque as RefreshLeaseSnapshot;
-    return this.vault.releaseOrInvalidateExpiredRefresh({
-      connectorId: snapshot.connectorId,
-      credentialId: snapshot.credentialId,
-      refreshAttemptId: snapshot.refreshAttemptId,
-      identityVersion: snapshot.identityVersion,
-      rotatingRefreshTokens: options.rotatingRefreshTokens,
-      actorUserId: snapshot.actorUserId,
-      reason: options.reason,
-    });
+    return withMappedStoreErrors(() =>
+      this.vault.releaseOrInvalidateExpiredRefresh({
+        connectorId: snapshot.connectorId,
+        credentialId: snapshot.credentialId,
+        refreshAttemptId: snapshot.refreshAttemptId,
+        identityVersion: snapshot.identityVersion,
+        rotatingRefreshTokens: options.rotatingRefreshTokens,
+        actorUserId: snapshot.actorUserId,
+        reason: options.reason,
+      }),
+    );
   }
 
   async cleanupExpiredLease(
@@ -762,19 +785,21 @@ export class ExternalVaultLeaseStore implements TokenLeaseStore {
     if (scope.kind !== 'external') {
       throw new Error('ExternalVaultLeaseStore requires an external scope.');
     }
-    let targetCredentialId = credentialId;
-    if (!targetCredentialId) {
-      const current = await this.readCurrent(scope);
-      if (current.status !== 'active' || !current.credentialId) {
-        return { action: 'noop' };
+    return withMappedStoreErrors(async () => {
+      let targetCredentialId = credentialId;
+      if (!targetCredentialId) {
+        const current = await this.readCurrent(scope);
+        if (current.status !== 'active' || !current.credentialId) {
+          return { action: 'noop' };
+        }
+        targetCredentialId = current.credentialId;
       }
-      targetCredentialId = current.credentialId;
-    }
-    return this.vault.cleanupExpiredRefreshLease({
-      connectorId: scope.connectorId,
-      credentialId: targetCredentialId,
-      actorUserId: scope.actor.userId,
-      reason: 'refresh_lease_expired',
+      return this.vault.cleanupExpiredRefreshLease({
+        connectorId: scope.connectorId,
+        credentialId: targetCredentialId,
+        actorUserId: scope.actor.userId,
+        reason: 'refresh_lease_expired',
+      });
     });
   }
 }
@@ -823,27 +848,29 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
     if (scope.kind !== 'native') {
       throw new Error('NativeServiceCredentialLeaseStore requires a native scope.');
     }
-    const snap = await this.credentialRepo.readNativeCredentialSnapshot(this.toLookup(scope));
-    if (!snap) {
+    return withMappedStoreErrors(async () => {
+      const snap = await this.credentialRepo.readNativeCredentialSnapshot(this.toLookup(scope));
+      if (!snap) {
+        return {
+          credentialId: '',
+          identityVersion: 1,
+          status: 'missing',
+          accessToken: null,
+          refreshToken: null,
+          tokenExpiresAt: null,
+        };
+      }
       return {
-        credentialId: '',
+        credentialId: snap.credentialId,
         identityVersion: 1,
-        status: 'missing',
-        accessToken: null,
-        refreshToken: null,
-        tokenExpiresAt: null,
+        status: snap.status,
+        accessToken: readTokenString(snap.decryptedConfig, ['accessToken', 'access_token']),
+        refreshToken: readTokenString(snap.decryptedConfig, ['refreshToken', 'refresh_token']),
+        tokenExpiresAt: readNativeExpiry(snap.decryptedConfig),
+        refreshState: snap.refreshState,
+        leaseExpired: snap.leaseExpired,
       };
-    }
-    return {
-      credentialId: snap.credentialId,
-      identityVersion: 1,
-      status: snap.status,
-      accessToken: readTokenString(snap.decryptedConfig, ['accessToken', 'access_token']),
-      refreshToken: readTokenString(snap.decryptedConfig, ['refreshToken', 'refresh_token']),
-      tokenExpiresAt: readNativeExpiry(snap.decryptedConfig),
-      refreshState: snap.refreshState,
-      leaseExpired: snap.leaseExpired,
-    };
+    });
   }
 
   async acquireLease(
@@ -853,48 +880,50 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
     if (scope.kind !== 'native') {
       throw new Error('NativeServiceCredentialLeaseStore requires a native scope.');
     }
-    const cfg = await this.resolveOAuthConfig(scope);
-    const res = await this.credentialRepo.acquireNativeRefreshLease(this.toLookup(scope), leaseTtlMs);
-    if (res.kind !== 'acquired') {
-      if (res.kind === 'lease_expired') {
-        const current = await this.credentialRepo.readNativeCredentialSnapshot(this.toLookup(scope));
-        return { kind: 'lease_expired', ...(current ? { credentialId: current.credentialId } : {}) };
+    return withMappedStoreErrors(async () => {
+      const cfg = await this.resolveOAuthConfig(scope);
+      const res = await this.credentialRepo.acquireNativeRefreshLease(this.toLookup(scope), leaseTtlMs);
+      if (res.kind !== 'acquired') {
+        if (res.kind === 'lease_expired') {
+          const current = await this.credentialRepo.readNativeCredentialSnapshot(this.toLookup(scope));
+          return { kind: 'lease_expired', ...(current ? { credentialId: current.credentialId } : {}) };
+        }
+        return res;
       }
-      return res;
-    }
 
-    const refreshToken = readTokenString(res.snapshot.decryptedConfig, [
-      'refreshToken',
-      'refresh_token',
-    ]);
-    if (!refreshToken) {
-      await this.credentialRepo
-        .releaseOrInvalidateNativeRefreshLease({
+      const refreshToken = readTokenString(res.snapshot.decryptedConfig, [
+        'refreshToken',
+        'refresh_token',
+      ]);
+      if (!refreshToken) {
+        await this.credentialRepo
+          .releaseOrInvalidateNativeRefreshLease({
+            credentialId: res.snapshot.credentialId,
+            refreshAttemptId: res.snapshot.refreshAttemptId,
+            rotatingRefreshTokens: false,
+          })
+          .catch(() => {});
+        throw createReconnectRequiredError('OAuth refresh token is missing; reconnection required.');
+      }
+
+      return {
+        kind: 'acquired',
+        lease: {
           credentialId: res.snapshot.credentialId,
+          identityVersion: 1,
           refreshAttemptId: res.snapshot.refreshAttemptId,
-          rotatingRefreshTokens: false,
-        })
-        .catch(() => {});
-      throw createReconnectRequiredError('OAuth refresh token is missing; reconnection required.');
-    }
-
-    return {
-      kind: 'acquired',
-      lease: {
-        credentialId: res.snapshot.credentialId,
-        identityVersion: 1,
-        refreshAttemptId: res.snapshot.refreshAttemptId,
-        leaseExpiresAt: res.snapshot.leaseExpiresAt,
-        tokenUrl: cfg.tokenUrl,
-        clientId: cfg.clientId,
-        ...(cfg.clientSecret !== undefined ? { clientSecret: cfg.clientSecret } : {}),
-        tokenEndpointAuthMethod: cfg.tokenEndpointAuthMethod,
-        rotatingRefreshTokens: cfg.rotatingRefreshTokens !== false,
-        refreshToken,
-        existingPayload: res.snapshot.decryptedConfig,
-        opaque: res.snapshot,
-      },
-    };
+          leaseExpiresAt: res.snapshot.leaseExpiresAt,
+          tokenUrl: cfg.tokenUrl,
+          clientId: cfg.clientId,
+          ...(cfg.clientSecret !== undefined ? { clientSecret: cfg.clientSecret } : {}),
+          tokenEndpointAuthMethod: cfg.tokenEndpointAuthMethod,
+          rotatingRefreshTokens: cfg.rotatingRefreshTokens !== false,
+          refreshToken,
+          existingPayload: res.snapshot.decryptedConfig,
+          opaque: res.snapshot,
+        },
+      };
+    });
   }
 
   async commitRefresh(
@@ -905,19 +934,23 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
   ): Promise<{ committed: boolean }> {
     const nativeSnapshot = lease.opaque as NativeRefreshLeaseSnapshot;
     const payloadWithExpiry = buildNextNativeConfigPayload(nextPayload, tokenExpiresAt);
-    return this.credentialRepo.commitNativeConditionalRefresh(nativeSnapshot, payloadWithExpiry);
+    return withMappedStoreErrors(() =>
+      this.credentialRepo.commitNativeConditionalRefresh(nativeSnapshot, payloadWithExpiry),
+    );
   }
 
   async invalidateOnAuthError(
     _scope: AcquireAccessTokenScope,
     lease: AcquiredRefreshLease,
   ): Promise<{ action: 'invalidated' | 'noop' }> {
-    const res = await this.credentialRepo.releaseOrInvalidateNativeRefreshLease({
-      credentialId: lease.credentialId,
-      refreshAttemptId: lease.refreshAttemptId,
-      rotatingRefreshTokens: true,
+    return withMappedStoreErrors(async () => {
+      const res = await this.credentialRepo.releaseOrInvalidateNativeRefreshLease({
+        credentialId: lease.credentialId,
+        refreshAttemptId: lease.refreshAttemptId,
+        rotatingRefreshTokens: true,
+      });
+      return { action: res.action === 'invalidated' ? 'invalidated' : 'noop' };
     });
-    return { action: res.action === 'invalidated' ? 'invalidated' : 'noop' };
   }
 
   async releaseOrInvalidateOnFailure(
@@ -925,14 +958,16 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
     lease: AcquiredRefreshLease,
     options: { rotatingRefreshTokens: boolean; reason: string },
   ): Promise<{ action: 'invalidated' | 'released' | 'noop' }> {
-    const res = await this.credentialRepo.releaseOrInvalidateNativeRefreshLease({
-      credentialId: lease.credentialId,
-      refreshAttemptId: lease.refreshAttemptId,
-      rotatingRefreshTokens: options.rotatingRefreshTokens,
+    return withMappedStoreErrors(async () => {
+      const res = await this.credentialRepo.releaseOrInvalidateNativeRefreshLease({
+        credentialId: lease.credentialId,
+        refreshAttemptId: lease.refreshAttemptId,
+        rotatingRefreshTokens: options.rotatingRefreshTokens,
+      });
+      return {
+        action: res.action === 'invalidated' || res.action === 'released' ? res.action : 'noop',
+      };
     });
-    return {
-      action: res.action === 'invalidated' || res.action === 'released' ? res.action : 'noop',
-    };
   }
 
   async cleanupExpiredLease(
@@ -942,32 +977,40 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
     if (scope.kind !== 'native') {
       throw new Error('NativeServiceCredentialLeaseStore requires a native scope.');
     }
-    const cfg = await this.nativeOAuthConfig?.({
-      service: scope.service,
-      userId: scope.userId,
-      workspaceId: scope.workspaceId,
-    });
-    const rotatingRefreshTokens = cfg?.rotatingRefreshTokens !== false;
+    return withMappedStoreErrors(async () => {
+      const cfg = await this.nativeOAuthConfig?.({
+        service: scope.service,
+        userId: scope.userId,
+        workspaceId: scope.workspaceId,
+      });
+      const rotatingRefreshTokens = cfg?.rotatingRefreshTokens !== false;
 
-    let targetCredentialId = credentialId;
-    if (!targetCredentialId) {
-      const snap = await this.credentialRepo.readNativeCredentialSnapshot(this.toLookup(scope));
-      if (!snap || snap.status !== 'active') {
-        return { action: 'noop' };
+      let targetCredentialId = credentialId;
+      if (!targetCredentialId) {
+        const snap = await this.credentialRepo.readNativeCredentialSnapshot(this.toLookup(scope));
+        if (!snap || snap.status !== 'active') {
+          return { action: 'noop' };
+        }
+        targetCredentialId = snap.credentialId;
       }
-      targetCredentialId = snap.credentialId;
-    }
 
-    return this.credentialRepo.releaseOrInvalidateNativeRefreshLease({
-      credentialId: targetCredentialId,
-      onlyIfExpired: true,
-      rotatingRefreshTokens,
+      return this.credentialRepo.releaseOrInvalidateNativeRefreshLease({
+        credentialId: targetCredentialId,
+        onlyIfExpired: true,
+        rotatingRefreshTokens,
+      });
     });
   }
 }
 
+interface LeaderOutcome {
+  ranRefresh: boolean;
+  committed: boolean;
+  peerUpdated: boolean;
+}
+
 interface SingleflightEntry {
-  promise: Promise<{ ranRefresh: boolean; committed: boolean }>;
+  promise: Promise<LeaderOutcome>;
   waiters: Set<symbol>;
   leaderController: AbortController;
 }
@@ -1095,9 +1138,12 @@ export class LeaseTokenManager {
     }
 
     const initialAccessHash = initial.accessToken ? computeSha256Hex(initial.accessToken) : null;
-    const sfKey = `${computeScopeKey(req.scope)}:${initial.credentialId}:${initial.identityVersion}`;
+    const scopeKey = computeScopeKey(req.scope);
+    let currentCredentialId = initial.credentialId;
+    let currentIdentityVersion = initial.identityVersion;
 
     for (let pass = 0; pass < 2; pass++) {
+      const sfKey = `${scopeKey}:${currentCredentialId}:${currentIdentityVersion}`;
       let entry = this.inflight.get(sfKey);
       if (entry && entry.leaderController.signal.aborted) {
         entry = undefined;
@@ -1113,6 +1159,7 @@ export class LeaseTokenManager {
             forceRefresh: Boolean(req.forceRefresh),
             failedAccessTokenHash: req.failedAccessTokenHash,
             initialAccessHash,
+            initialIdentityVersion: currentIdentityVersion,
           },
           leaderController.signal,
         ).finally(() => {
@@ -1128,7 +1175,7 @@ export class LeaseTokenManager {
 
       const waiterToken = Symbol('waiter');
       entry.waiters.add(waiterToken);
-      let leaderOutcome: { ranRefresh: boolean; committed: boolean };
+      let leaderOutcome: LeaderOutcome;
       try {
         leaderOutcome = await raceWithSignal(entry.promise, req.signal);
       } catch (err) {
@@ -1146,23 +1193,48 @@ export class LeaseTokenManager {
       const post = await store.readCurrent(req.scope);
       this.assertActiveSnapshot(post);
 
+      const postHash = post.accessToken ? computeSha256Hex(post.accessToken) : null;
+      const rotatedFromInitial =
+        (postHash !== null && postHash !== initialAccessHash) ||
+        post.identityVersion !== initial.identityVersion;
       const ignoreForceRefresh =
-        leaderOutcome.ranRefresh && leaderOutcome.committed && !req.failedAccessTokenHash;
+        !req.failedAccessTokenHash &&
+        ((leaderOutcome.ranRefresh && leaderOutcome.committed) ||
+          leaderOutcome.peerUpdated ||
+          rotatedFromInitial);
       const verified = this.tryExtractUsableToken(
         post,
         req,
         ignoreForceRefresh,
-        !leaderOutcome.committed,
+        !(leaderOutcome.ranRefresh && leaderOutcome.committed),
       );
       if (verified) {
         return verified;
       }
 
-      if (req.forceRefresh && !req.failedAccessTokenHash && !leaderOutcome.committed) {
-        // Another caller was refreshing or peer updated token; allow 1 direct refresh pass if token is still identical
-        if (joinedExisting && pass === 0 && post.refreshToken) {
-          continue;
-        }
+      if (
+        joinedExisting &&
+        pass === 0 &&
+        !leaderOutcome.committed &&
+        post.status === 'active' &&
+        post.refreshToken
+      ) {
+        currentCredentialId = post.credentialId;
+        currentIdentityVersion = post.identityVersion;
+        continue;
+      }
+
+      if (
+        !joinedExisting &&
+        pass === 0 &&
+        !leaderOutcome.committed &&
+        post.status === 'active' &&
+        post.refreshToken &&
+        post.identityVersion !== currentIdentityVersion
+      ) {
+        currentCredentialId = post.credentialId;
+        currentIdentityVersion = post.identityVersion;
+        continue;
       }
 
       if (
@@ -1173,6 +1245,8 @@ export class LeaseTokenManager {
         computeSha256Hex(post.accessToken) === req.failedAccessTokenHash &&
         post.refreshToken
       ) {
+        currentCredentialId = post.credentialId;
+        currentIdentityVersion = post.identityVersion;
         continue;
       }
 
@@ -1191,15 +1265,16 @@ export class LeaseTokenManager {
       forceRefresh: boolean;
       failedAccessTokenHash?: string;
       initialAccessHash: string | null;
+      initialIdentityVersion: number;
     },
     leaderSignal: AbortSignal,
-  ): Promise<{ ranRefresh: boolean; committed: boolean }> {
+  ): Promise<LeaderOutcome> {
     let acquireRes = await store.acquireLease(scope, this.leaseTtlMs);
 
     if (acquireRes.kind === 'lease_expired') {
       const handled = await this.handleExpiredLease(scope, store, acquireRes.credentialId);
       if (handled.kind === 'done') {
-        return { ranRefresh: false, committed: false };
+        return { ranRefresh: false, committed: false, peerUpdated: false };
       }
       acquireRes = handled.nextAcquire;
     }
@@ -1207,13 +1282,13 @@ export class LeaseTokenManager {
     if (acquireRes.kind === 'lease_active') {
       const waited = await this.waitForPeerLease(scope, store, ctx, leaderSignal);
       if (waited.kind === 'done') {
-        return { ranRefresh: false, committed: false };
+        return { ranRefresh: false, committed: false, peerUpdated: waited.peerUpdated };
       }
       acquireRes = { kind: 'acquired', lease: waited.lease };
     }
 
     if (acquireRes.kind === 'inactive_or_missing') {
-      return { ranRefresh: false, committed: false };
+      return { ranRefresh: false, committed: false, peerUpdated: false };
     }
 
     if (acquireRes.kind !== 'acquired') {
@@ -1255,9 +1330,12 @@ export class LeaseTokenManager {
       forceRefresh: boolean;
       failedAccessTokenHash?: string;
       initialAccessHash: string | null;
+      initialIdentityVersion: number;
     },
     leaderSignal: AbortSignal,
-  ): Promise<{ kind: 'done' } | { kind: 'acquired'; lease: AcquiredRefreshLease }> {
+  ): Promise<
+    { kind: 'done'; peerUpdated: boolean } | { kind: 'acquired'; lease: AcquiredRefreshLease }
+  > {
     const waitStartedAt = this.clock();
     const wallStartedAt = Date.now();
     const elapsedMs = () => Math.max(this.clock() - waitStartedAt, Date.now() - wallStartedAt);
@@ -1281,8 +1359,8 @@ export class LeaseTokenManager {
 
       const currentHash = current.accessToken ? computeSha256Hex(current.accessToken) : null;
       const tokenChanged =
-        currentHash !== null &&
-        currentHash !== ctx.initialAccessHash &&
+        ((currentHash !== null && currentHash !== ctx.initialAccessHash) ||
+          current.identityVersion !== ctx.initialIdentityVersion) &&
         (!ctx.failedAccessTokenHash || currentHash !== ctx.failedAccessTokenHash);
 
       const isFresh = this.tryExtractUsableToken(
@@ -1295,7 +1373,7 @@ export class LeaseTokenManager {
         true,
       );
       if (isFresh) {
-        return { kind: 'done' };
+        return { kind: 'done', peerUpdated: tokenChanged };
       }
       if (!current.refreshToken) {
         throw createReconnectRequiredError('OAuth refresh token is missing; reconnection required.');
@@ -1305,7 +1383,7 @@ export class LeaseTokenManager {
       if (nextAcquire.kind === 'lease_expired') {
         const handled = await this.handleExpiredLease(scope, store, nextAcquire.credentialId);
         if (handled.kind === 'done') {
-          return { kind: 'done' };
+          return { kind: 'done', peerUpdated: false };
         }
         nextAcquire = handled.nextAcquire;
       }
@@ -1314,7 +1392,7 @@ export class LeaseTokenManager {
         return { kind: 'acquired', lease: nextAcquire.lease };
       }
       if (nextAcquire.kind === 'inactive_or_missing') {
-        return { kind: 'done' };
+        return { kind: 'done', peerUpdated: false };
       }
     }
 
@@ -1329,7 +1407,7 @@ export class LeaseTokenManager {
     store: TokenLeaseStore,
     lease: AcquiredRefreshLease,
     leaderSignal: AbortSignal,
-  ): Promise<{ ranRefresh: boolean; committed: boolean }> {
+  ): Promise<LeaderOutcome> {
     const refreshController = new AbortController();
     const onAbort = () => refreshController.abort();
     if (leaderSignal.aborted) {
@@ -1405,6 +1483,6 @@ export class LeaseTokenManager {
       nextPayload,
       tokenRes.tokenExpiresAt,
     );
-    return { ranRefresh: true, committed: commitRes.committed };
+    return { ranRefresh: true, committed: commitRes.committed, peerUpdated: false };
   }
 }

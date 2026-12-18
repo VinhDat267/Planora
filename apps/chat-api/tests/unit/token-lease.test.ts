@@ -12,10 +12,11 @@ import {
 import type { CredentialBinding, TokenEndpointAuthMethod } from '@wap/tool-schemas';
 import { CredentialRepo } from '../../src/db/repositories/credential-repo.js';
 import type { ConnectorActor } from '../../src/services/external/policy.js';
-import type {
-  ActiveDispatchSecret,
-  ExternalCredentialVault,
-  RefreshLeaseSnapshot,
+import {
+  ConnectorCredentialError,
+  type ActiveDispatchSecret,
+  type ExternalCredentialVault,
+  type RefreshLeaseSnapshot,
 } from '../../src/services/external/credentials.js';
 import { computeSha256Hex } from '../../src/services/plugins/oauth-engine.js';
 import {
@@ -1402,5 +1403,425 @@ describe('Task 4B: LeaseTokenManager unit + loopback HTTP tests', () => {
       email: 'demo@example.test',
       accessTokenExpiresAt: nowMs + 3600 * 1000,
     });
+  });
+
+  it('12. ExternalVaultLeaseStore.acquireLease guards identityVersion TOCTOU: releases lease, 0 HTTP calls, pinned gets mismatch and unpinned gets fresh v2', async () => {
+    let httpHits = 0;
+    const server = await startLoopbackServer((_req, res) => {
+      httpHits++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ access_token: 'unexpected-http', token_type: 'Bearer' }));
+    });
+    cleanups.push(() => server.close());
+
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+
+    const nowMs = 1_700_000_000_000;
+    const connectorId = '44444444-4444-4444-8444-444444444444';
+    const credentialId = '11111111-1111-4111-8111-111111111111';
+    const authConfigHash = 'h'.repeat(64);
+    const endpointOrigin = 'https://api.example.com';
+
+    let currentVersion = 1;
+    let currentSecret = { accessToken: 'at-v1-expired', refreshToken: 'rt-v1' };
+    let currentExpiry = new Date(nowMs - 10_000);
+    let bumpOnAcquire = true;
+
+    const releaseOrInvalidateExpiredRefresh = vi.fn(async () => ({ action: 'released' as const }));
+    const getActiveSecretForDispatch = vi.fn(
+      async (_actor: ConnectorActor, _connId: string, expectedBinding?: CredentialBinding): Promise<ActiveDispatchSecret> => {
+        if (expectedBinding && expectedBinding.identityVersion !== currentVersion) {
+          throw new StepError({
+            message: 'Pinned binding mismatch',
+            category: 'AUTH_ERROR',
+            code: 'CREDENTIAL_BINDING_MISMATCH',
+            statusCode: 401,
+            retryable: false,
+            details: { code: 'CREDENTIAL_BINDING_MISMATCH', reason: 'pinned_binding_mismatch', requestSent: false },
+          });
+        }
+        return {
+          connectorId,
+          credentialId,
+          credentialKind: 'shared_secret',
+          identityVersion: currentVersion,
+          endpointOrigin,
+          authConfigHash,
+          authConfigVersion: 1,
+          authType: 'oauth2_pkce',
+          authConfig: {
+            tokenUrl: `${server.baseUrl}/token`,
+            clientId: 'ext-client-1',
+            tokenEndpointAuthMethod: 'none',
+            rotatingRefreshTokens: true,
+          },
+          tokenExpiresAt: currentExpiry,
+          secret: { ...currentSecret },
+        };
+      },
+    );
+
+    const acquireRefreshLease = vi.fn(async (): Promise<RefreshLeaseSnapshot> => {
+      if (bumpOnAcquire) {
+        bumpOnAcquire = false;
+        currentVersion = 2;
+        currentSecret = { accessToken: 'at-v2-fresh', refreshToken: 'rt-v2' };
+        currentExpiry = new Date(nowMs + 3_600_000);
+      }
+      return {
+        credentialId,
+        connectorId,
+        refreshAttemptId: randomUUID(),
+        identityVersion: currentVersion,
+        boundAuthConfigHash: authConfigHash,
+        authConfigVersion: 1,
+        boundEndpointOrigin: endpointOrigin,
+        leaseExpiresAt: new Date(nowMs + 30_000),
+        decryptedSecret: { ...currentSecret },
+        actorUserId: '33333333-3333-4333-8333-333333333333',
+        refreshIntent: 'runtime_use',
+      };
+    });
+
+    const vault = {
+      getActiveSecretForDispatch,
+      acquireRefreshLease,
+      commitConditionalRefresh: vi.fn(),
+      cleanupExpiredRefreshLease: vi.fn(),
+      invalidateRefreshAttemptOnAuthError: vi.fn(),
+      releaseOrInvalidateExpiredRefresh,
+    } as unknown as ExternalCredentialVault;
+
+    const manager = new LeaseTokenManager({
+      externalVault: vault,
+      httpClient,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      clock: () => nowMs,
+    });
+
+    // Case A: Pinned caller at identityVersion 1 -> lease released, 0 HTTP calls, throws CREDENTIAL_BINDING_MISMATCH
+    const pinnedScope: Extract<AcquireAccessTokenScope, { kind: 'external' }> = {
+      ...makeExternalScope(),
+      expectedBinding: {
+        connectorId,
+        credentialId,
+        identityVersion: 1,
+        endpointOrigin,
+        authConfigHash,
+        authConfigVersion: 1,
+      },
+    };
+    await expect(
+      manager.access({ scope: pinnedScope, signal: AbortSignal.timeout(3000) }),
+    ).rejects.toMatchObject({
+      category: 'AUTH_ERROR',
+      code: 'CREDENTIAL_BINDING_MISMATCH',
+      details: { requestSent: false },
+    });
+    expect(httpHits).toBe(0);
+    expect(releaseOrInvalidateExpiredRefresh).toHaveBeenCalledTimes(1);
+    expect(releaseOrInvalidateExpiredRefresh).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        rotatingRefreshTokens: false,
+        reason: 'identity_version_changed_during_lease_acquire',
+        identityVersion: 2,
+      }),
+    );
+
+    // Case B: Unpinned caller sees v1 -> reconnect bumps to v2 before acquireRefreshLease -> releases lease and re-reads fresh v2 with 0 HTTP calls
+    currentVersion = 1;
+    currentSecret = { accessToken: 'at-v1-expired', refreshToken: 'rt-v1' };
+    currentExpiry = new Date(nowMs - 10_000);
+    bumpOnAcquire = true;
+    releaseOrInvalidateExpiredRefresh.mockClear();
+
+    const unpinnedResult = await manager.access({
+      scope: makeExternalScope(),
+      signal: AbortSignal.timeout(3000),
+    });
+    expect(unpinnedResult.accessToken).toBe('at-v2-fresh');
+    expect(unpinnedResult.identityVersion).toBe(2);
+    expect(httpHits).toBe(0);
+    expect(releaseOrInvalidateExpiredRefresh).toHaveBeenCalledTimes(1);
+    expect(releaseOrInvalidateExpiredRefresh).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        rotatingRefreshTokens: false,
+        reason: 'identity_version_changed_during_lease_acquire',
+        identityVersion: 2,
+      }),
+    );
+  });
+
+  it('13. forceRefresh without failedAccessTokenHash waiting on cross-process lease_active resolves with peer-committed T2 and 0 HTTP calls', async () => {
+    let httpHits = 0;
+    const server = await startLoopbackServer((_req, res) => {
+      httpHits++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ access_token: 'unexpected-local-http', token_type: 'Bearer' }));
+    });
+    cleanups.push(() => server.close());
+
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+
+    const nowMs = 1_700_000_000_000;
+    let pollCount = 0;
+    const { store } = createFakeLeaseStore(
+      {
+        tokenUrl: `${server.baseUrl}/token`,
+        payload: { accessToken: 'T1-old', refreshToken: 'rt-1' },
+        tokenExpiresAt: new Date(nowMs + 300_000),
+        refreshState: 'refreshing',
+        refreshAttemptId: randomUUID(),
+        leaseExpiresAt: new Date(nowMs + 30_000),
+      },
+      {
+        nowMs: () => nowMs,
+        onReadCurrent(_scope, rec) {
+          pollCount++;
+          if (pollCount >= 3) {
+            rec.payload = { accessToken: 'T2-peer-committed', refreshToken: 'rt-2' };
+            rec.tokenExpiresAt = new Date(nowMs + 3_600_000);
+            rec.refreshState = 'idle';
+            rec.refreshAttemptId = null;
+            rec.leaseExpiresAt = null;
+          }
+        },
+      },
+    );
+
+    const manager = new LeaseTokenManager({
+      nativeStore: store,
+      httpClient,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      clock: () => nowMs,
+      waitScheduleMs: [10, 10],
+      maxWaitMs: 2_000,
+    });
+
+    const token = await manager.access({
+      scope: makeNativeScope(),
+      signal: AbortSignal.timeout(3000),
+      forceRefresh: true,
+    });
+    expect(token.accessToken).toBe('T2-peer-committed');
+    expect(httpHits).toBe(0);
+    expect(pollCount).toBeGreaterThanOrEqual(3);
+  });
+
+  it('14. non-rotating Org shared_secret singleflight waiter retries once as leader when disabled leader fails commit', async () => {
+    let httpHits = 0;
+    let signalFirstArrived!: () => void;
+    const firstArrived = new Promise<void>((resolve) => {
+      signalFirstArrived = resolve;
+    });
+    let releaseFirstHttp!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirstHttp = resolve;
+    });
+
+    const server = await startLoopbackServer(async (_req, res) => {
+      httpHits++;
+      if (httpHits === 1) {
+        signalFirstArrived();
+        await firstGate;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          access_token: `at-attempt-${httpHits}`,
+          token_type: 'Bearer',
+          expires_in: 3600,
+        }),
+      );
+    });
+    cleanups.push(() => server.close());
+
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+
+    const nowMs = 1_700_000_000_000;
+    const disabledLeaderId = '99999999-9999-4999-8999-999999999991';
+    const activeWaiterId = '33333333-3333-4333-8333-333333333392';
+    let leaderDisabled = false;
+
+    const { store: baseStore, record } = createFakeLeaseStore(
+      {
+        tokenUrl: `${server.baseUrl}/token`,
+        rotatingRefreshTokens: false,
+        payload: { accessToken: 'at-expired', refreshToken: 'rt-nonrot' },
+        tokenExpiresAt: new Date(nowMs - 5_000),
+      },
+      {
+        nowMs: () => nowMs,
+        onReadCurrent(scope) {
+          if (scope.kind === 'external' && scope.actor.userId === disabledLeaderId && leaderDisabled) {
+            throw new StepError({
+              message: 'Actor permission denied',
+              category: 'AUTH_ERROR',
+              code: 'CREDENTIAL_BINDING_MISMATCH',
+              statusCode: 401,
+              retryable: false,
+              details: { reason: 'actor_permission_denied', requestSent: false },
+            });
+          }
+        },
+      },
+    );
+
+    const store: TokenLeaseStore = {
+      ...baseStore,
+      async acquireLease(scope, leaseTtlMs) {
+        const res = await baseStore.acquireLease(scope, leaseTtlMs);
+        if (res.kind === 'acquired' && scope.kind === 'external') {
+          res.lease.opaque = scope.actor.userId;
+        }
+        return res;
+      },
+      async commitRefresh(scope, lease, nextPayload, tokenExpiresAt) {
+        if (lease.opaque === disabledLeaderId && leaderDisabled) {
+          // Non-rotating shared_secret: reset lease to idle leaving original token active, return committed: false
+          record.refreshState = 'idle';
+          record.refreshAttemptId = null;
+          record.leaseExpiresAt = null;
+          return { committed: false };
+        }
+        return baseStore.commitRefresh(scope, lease, nextPayload, tokenExpiresAt);
+      },
+    };
+
+    const manager = new LeaseTokenManager({
+      externalStore: store,
+      httpClient,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      clock: () => nowMs,
+    });
+
+    const leaderPromise = manager.access({
+      scope: makeExternalScope(disabledLeaderId),
+      signal: AbortSignal.timeout(5000),
+    });
+    const waiterPromise = manager.access({
+      scope: makeExternalScope(activeWaiterId),
+      signal: AbortSignal.timeout(5000),
+    });
+
+    await firstArrived;
+    leaderDisabled = true;
+    releaseFirstHttp();
+
+    await expect(leaderPromise).rejects.toMatchObject({
+      category: 'AUTH_ERROR',
+      code: 'CREDENTIAL_BINDING_MISMATCH',
+    });
+    const waiterToken = await waiterPromise;
+    expect(waiterToken.accessToken).toBe('at-attempt-2');
+    expect(httpHits).toBe(2);
+  });
+
+  it('15. ExternalVaultLeaseStore and NativeServiceCredentialLeaseStore wrap store boundaries into structured StepError instances', async () => {
+    const extScope = makeExternalScope();
+    const natScope = makeNativeScope();
+    const dummyLease: AcquiredRefreshLease = {
+      credentialId: '11111111-1111-4111-8111-111111111111',
+      identityVersion: 1,
+      refreshAttemptId: randomUUID(),
+      leaseExpiresAt: new Date(Date.now() + 30_000),
+      tokenUrl: 'https://idp.example.com/token',
+      clientId: 'c1',
+      tokenEndpointAuthMethod: 'none',
+      rotatingRefreshTokens: true,
+      refreshToken: 'rt-1',
+      existingPayload: {},
+      opaque: {
+        credentialId: '11111111-1111-4111-8111-111111111111',
+        connectorId: extScope.connectorId,
+        refreshAttemptId: randomUUID(),
+        identityVersion: 1,
+        boundAuthConfigHash: 'h'.repeat(64),
+        authConfigVersion: 1,
+        boundEndpointOrigin: 'https://api.example.com',
+        leaseExpiresAt: new Date(Date.now() + 30_000),
+        decryptedSecret: {},
+      } satisfies RefreshLeaseSnapshot,
+    };
+
+    const failingVault = {
+      getActiveSecretForDispatch: vi.fn(async () => {
+        throw new ConnectorCredentialError(409, 'VAULT_CONFLICT', 'Raw vault conflict');
+      }),
+      acquireRefreshLease: vi.fn(async () => {
+        throw new Error('pg connection lost');
+      }),
+      commitConditionalRefresh: vi.fn(async () => {
+        throw new ConnectorCredentialError(400, 'INVALID_SECRET_PAYLOAD', 'Bad payload');
+      }),
+      invalidateRefreshAttemptOnAuthError: vi.fn(async () => {
+        throw new Error('pg error on invalidate');
+      }),
+      releaseOrInvalidateExpiredRefresh: vi.fn(async () => {
+        throw new Error('pg error on release');
+      }),
+      cleanupExpiredRefreshLease: vi.fn(async () => {
+        throw new ConnectorCredentialError(400, 'INVALID_ID', 'Bad id');
+      }),
+    } as unknown as ExternalCredentialVault;
+
+    const extStore = new ExternalVaultLeaseStore(failingVault);
+    await expect(extStore.readCurrent(extScope)).rejects.toBeInstanceOf(StepError);
+    await expect(extStore.commitRefresh(extScope, dummyLease, { accessToken: 'x' }, null)).rejects.toMatchObject({
+      category: 'VALIDATION',
+      code: 'INVALID_SECRET_PAYLOAD',
+      details: { requestSent: false },
+    });
+    await expect(extStore.invalidateOnAuthError(extScope, dummyLease)).rejects.toBeInstanceOf(StepError);
+    await expect(
+      extStore.releaseOrInvalidateOnFailure(extScope, dummyLease, {
+        rotatingRefreshTokens: false,
+        reason: 'test',
+      }),
+    ).rejects.toBeInstanceOf(StepError);
+    await expect(
+      extStore.cleanupExpiredLease(extScope, '11111111-1111-4111-8111-111111111111'),
+    ).rejects.toMatchObject({
+      category: 'VALIDATION',
+      code: 'INVALID_ID',
+      details: { requestSent: false },
+    });
+
+    const failingRepo = {
+      readNativeCredentialSnapshot: vi.fn(async () => {
+        throw new Error('pg read error');
+      }),
+      acquireNativeRefreshLease: vi.fn(async () => {
+        throw new Error('pg acquire error');
+      }),
+      commitNativeConditionalRefresh: vi.fn(async () => {
+        throw new Error('pg commit error');
+      }),
+      releaseOrInvalidateNativeRefreshLease: vi.fn(async () => {
+        throw new Error('pg release error');
+      }),
+    } as unknown as CredentialRepo;
+
+    const natStore = new NativeServiceCredentialLeaseStore(failingRepo, () => ({
+      tokenUrl: 'https://idp.example.com/token',
+      clientId: 'c1',
+      tokenEndpointAuthMethod: 'none',
+    }));
+    await expect(natStore.readCurrent(natScope)).rejects.toBeInstanceOf(StepError);
+    await expect(natStore.acquireLease(natScope, 30_000)).rejects.toBeInstanceOf(StepError);
+    await expect(natStore.commitRefresh(natScope, dummyLease, { accessToken: 'x' }, null)).rejects.toBeInstanceOf(StepError);
+    await expect(natStore.invalidateOnAuthError(natScope, dummyLease)).rejects.toBeInstanceOf(StepError);
+    await expect(
+      natStore.releaseOrInvalidateOnFailure(natScope, dummyLease, {
+        rotatingRefreshTokens: false,
+        reason: 'test',
+      }),
+    ).rejects.toBeInstanceOf(StepError);
+    await expect(
+      natStore.cleanupExpiredLease(natScope, '11111111-1111-4111-8111-111111111111'),
+    ).rejects.toBeInstanceOf(StepError);
   });
 });

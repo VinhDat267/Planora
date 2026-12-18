@@ -592,7 +592,8 @@ describe.skipIf(!process.env.DATABASE_URL)(
       }
 
       {
-        // Case ii: Org shared_secret (non-rotating) -> disabled member rejected, shared grant stays active for admin
+        // Case ii: Org shared_secret (non-rotating) -> disabled member rejected, active waiter retries and shared grant stays active
+        let caseIiHits = 0;
         let arrivedB!: () => void;
         const pArrivedB = new Promise<void>((r) => {
           arrivedB = r;
@@ -602,10 +603,20 @@ describe.skipIf(!process.env.DATABASE_URL)(
           releaseB = r;
         });
         const srv = await startLoopbackServer(async (_req, res) => {
-          arrivedB();
-          await gateB;
+          caseIiHits++;
+          if (caseIiHits === 1) {
+            arrivedB();
+            await gateB;
+          }
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ access_token: 'at-disabled-shared-leak', token_type: 'Bearer', expires_in: 3600 }));
+          res.end(
+            JSON.stringify({
+              access_token:
+                caseIiHits === 1 ? 'at-disabled-shared-leak' : 'at-admin-retry-recovered',
+              token_type: 'Bearer',
+              expires_in: 3600,
+            }),
+          );
         });
         cleanups.push(() => srv.close());
 
@@ -632,6 +643,10 @@ describe.skipIf(!process.env.DATABASE_URL)(
           signal: AbortSignal.timeout(10_000),
         });
         await pArrivedB;
+        const adminWaiterPromise = mgr.access({
+          scope: { kind: 'external', actor: adminActor, connectorId: connector.id },
+          signal: AbortSignal.timeout(10_000),
+        });
         await db.query(
           `UPDATE workspace_members SET status = 'disabled', updated_at = now()
            WHERE workspace_id = $1 AND user_id = $2`,
@@ -643,6 +658,10 @@ describe.skipIf(!process.env.DATABASE_URL)(
           category: 'AUTH_ERROR',
           code: 'CREDENTIAL_BINDING_MISMATCH',
         });
+        const adminRecovered = await adminWaiterPromise;
+        expect(adminRecovered.accessToken).toBe('at-admin-retry-recovered');
+        expect(caseIiHits).toBe(2);
+
         const row = await db.query<{ status: string; refresh_state: string }>(
           `SELECT status, refresh_state FROM external_connector_credentials WHERE id = $1`,
           [sharedCred.id],
