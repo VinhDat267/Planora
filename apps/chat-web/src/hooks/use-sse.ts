@@ -351,7 +351,7 @@ export function handleSSEEvent(
       }
       if (data.stepStatuses) {
         for (const [sId, st] of Object.entries(data.stepStatuses)) {
-          store.updateStepStatus(sId, st as StepState);
+          store.updateStepStatus(sId, st as StepState, null);
         }
       }
       break;

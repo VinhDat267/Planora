@@ -4,6 +4,7 @@ import { type JSONSchema } from '@wap/tool-schemas';
 import { toolDefinition } from '../services/tool-definitions';
 import { ServiceLogo } from './ServiceLogo';
 import { SlackReadResult } from './SlackReadResult';
+import { isExternalTool, sanitizeTechPreviewString, sanitizeTechPreviewValue } from '../pages/Cockpit/presentation';
 
 export interface ExecutionStepInfo {
   id: string;
@@ -56,7 +57,9 @@ function FieldList({ value }: { value: Record<string, unknown> }) {
         ? <time dateTime={field}>{new Date(field).toLocaleString('vi-VN', { hour12: false })}</time>
         : typeof field === 'number' && timeFields.has(key) && field > 1_000_000_000 && field < 10_000_000_000
           ? <time dateTime={new Date(field * 1000).toISOString()}>{new Date(field * 1000).toLocaleString('vi-VN', { hour12: false })}</time>
-          : String(field)}</dd></div>)}
+          : typeof field === 'string' && field.includes('://')
+            ? sanitizeTechPreviewString(field)
+            : String(field)}</dd></div>)}
     {typeof value.dueComplete === 'boolean' && (
       <div className="flex gap-2 min-w-0"><dt className="shrink-0">Hoàn thành hạn:</dt><dd className="min-w-0 flex-1">{value.dueComplete ? 'Đã xong' : 'Chưa xong'}</dd></div>
     )}
@@ -70,7 +73,7 @@ function FieldList({ value }: { value: Record<string, unknown> }) {
       <div className="flex gap-2 min-w-0"><dt className="shrink-0">Bình luận:</dt><dd className="min-w-0 flex-1 [overflow-wrap:anywhere]">{value.comments.length} bình luận</dd></div>
     )}
     {recordEntries.map(([colKey, colVal]) => (
-      <div key={`rec-${colKey}`} className="flex gap-2 min-w-0"><dt className="shrink-0 font-medium">{colKey}:</dt><dd className="min-w-0 flex-1 [overflow-wrap:anywhere]">{String(colVal)}</dd></div>
+      <div key={`rec-${colKey}`} className="flex gap-2 min-w-0"><dt className="shrink-0 font-medium">{colKey}:</dt><dd className="min-w-0 flex-1 [overflow-wrap:anywhere]">{typeof colVal === 'string' && colVal.includes('://') ? sanitizeTechPreviewString(colVal) : String(colVal)}</dd></div>
     ))}
     {notionPropEntries.length > 0 && (
       <div data-testid="notion-result-properties" className="flex flex-wrap items-center gap-1.5 pt-1">
@@ -102,6 +105,9 @@ function collectionRows(value: unknown, tool: string): unknown[] | undefined {
 export function ResultFields({ output, tool }: { output: unknown; tool: string }) {
   let value = output;
   if (typeof output === 'string') { try { value = JSON.parse(output); } catch { /* Plain text remains visible. */ } }
+  if (isExternalTool(tool)) {
+    value = sanitizeTechPreviewValue(value);
+  }
   if(tool==='myslack.chat_postMessage'&&isRecord(value))return <div className="mt-2 text-sm"><p>Đã xác nhận gửi trên Slack</p><p>Kênh: {String(value.channel??'')}</p><p>Mã tin: {String(value.ts??'')}</p></div>;
   if (tool.startsWith('myslack.')) return <SlackReadResult value={value} />;
   const rows = collectionRows(value, tool);

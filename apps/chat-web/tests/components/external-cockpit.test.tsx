@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import type { GenericConnectionBinding, PinnedStepPolicy } from '@wap/tool-schemas';
 import { Cockpit, resourceDestination } from '../../src/components/Cockpit';
+import { ResultFields } from '../../src/components/ExecutionProgress';
 import { ExecutionMoment } from '../../src/pages/Cockpit/ExecutionMoment';
 import { PlanMoment, sanitizePlanForTechPreview } from '../../src/pages/Cockpit/PlanMoment';
 import { PreviewContents } from '../../src/pages/Cockpit/PreviewContents';
@@ -11,12 +12,15 @@ import { PreviewModal } from '../../src/pages/Cockpit/PreviewModal';
 import { ReceiptMoment } from '../../src/pages/Cockpit/ReceiptMoment';
 import { RecoveryMoment } from '../../src/pages/Cockpit/RecoveryMoment';
 import {
+  SECRET_ARG_KEY_RE,
   externalTargetSummary,
   extractAcceptedAsyncReceipt,
   isAcceptedAsyncStepError,
   isExternalTool,
   operation,
   sanitizeReceiptLocationUrl,
+  sanitizeTechPreviewString,
+  sanitizeTechPreviewValue,
   serviceId,
   serviceName,
 } from '../../src/pages/Cockpit/presentation';
@@ -1469,5 +1473,412 @@ describe('Subtask 3G-2: Cockpit external preview, HTTP 202 receipt, and stop-onl
     ]) {
       expect(text).not.toContain(leaked);
     }
+  });
+
+  it('P2-02: prevents __proto__/constructor/prototype mutation, scrubs multi-scheme URIs & parenthesized URLs, masks cookie/bearer, and preserves prose under *Url keys', () => {
+    expect(SECRET_ARG_KEY_RE.test('cookie')).toBe(true);
+    expect(SECRET_ARG_KEY_RE.test('sessionCookie')).toBe(true);
+    expect(SECRET_ARG_KEY_RE.test('bearer')).toBe(true);
+    expect(SECRET_ARG_KEY_RE.test('bearerHeader')).toBe(true);
+
+    expect(sanitizeTechPreviewString('(https://u:p@a.test?token=1)')).toBe('(https://a.test/)');
+    expect(sanitizeTechPreviewString('See (https://u:p@a.test/foo_(bar)?token=1).')).toBe(
+      'See (https://a.test/foo_(bar)).',
+    );
+    expect(sanitizeTechPreviewString('postgres://user:PG_SECRET@db.example/prod?token=PG_TOK#frag')).toBe(
+      'postgres://db.example/prod',
+    );
+    expect(sanitizeTechPreviewString('redis://:REDIS_SECRET@redis.internal:6379/0')).toBe(
+      'redis://redis.internal:6379/0',
+    );
+    expect(sanitizeTechPreviewString('wss://u:WS_PASS@ws.example/stream?api_key=WS_KEY#h')).toBe(
+      'wss://ws.example/stream',
+    );
+    expect(sanitizeTechPreviewString('ftp://u:FTP_PASS@ftp.example/pub?password=123')).toBe(
+      'ftp://ftp.example/pub',
+    );
+    expect(sanitizeTechPreviewString('mongodb+srv://u:MONGO_PASS@cluster.example/db?bearer=MONGO_TOK')).toBe(
+      'mongodb+srv://cluster.example/db',
+    );
+    expect(sanitizeTechPreviewString('custom://u:RAW_SEC@[invalid/path')).toBe('[redacted]');
+
+    const protoPayload = JSON.parse(
+      '{"__proto__":{"polluted":"yes"},"constructor":{"evil":1},"prototype":{"evil":2},"cookie":"RAW_COOKIE","bearer":"RAW_BEARER","dsn":"postgres://user:PG_SECRET@db.example/prod","multiUrl":"Call https://u:p@a.test?token=1 then https://b.test?api_key=2","badSingleUrl":"postgres://u:BAD_PG@db.example/prod","safe":"ok"}',
+    );
+
+    const sanitizedOmit = sanitizeTechPreviewValue(protoPayload) as Record<string, unknown>;
+    expect(Object.getPrototypeOf(sanitizedOmit)).toBe(Object.prototype);
+    expect(sanitizedOmit.polluted).toBeUndefined();
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(Object.hasOwn(sanitizedOmit, 'cookie')).toBe(false);
+    expect(Object.hasOwn(sanitizedOmit, 'bearer')).toBe(false);
+    expect(sanitizedOmit.dsn).toBe('postgres://db.example/prod');
+    expect(sanitizedOmit.multiUrl).toBe('Call https://a.test/ then https://b.test/');
+    expect(sanitizedOmit.badSingleUrl).toBe('[redacted]');
+    expect(sanitizedOmit.safe).toBe('ok');
+    expect(JSON.stringify(sanitizedOmit)).not.toContain('PG_SECRET');
+    expect(JSON.stringify(sanitizedOmit)).not.toContain('RAW_COOKIE');
+    expect(JSON.stringify(sanitizedOmit)).not.toContain('RAW_BEARER');
+
+    const sanitizedMask = (sanitizeTechPreviewValue as (v: unknown, opts?: { maskSecretKeys?: boolean }) => unknown)(
+      protoPayload,
+      { maskSecretKeys: true },
+    ) as Record<string, unknown>;
+    expect(sanitizedMask.cookie).toBe('***');
+    expect(sanitizedMask.bearer).toBe('***');
+    expect(sanitizedMask.dsn).toBe('postgres://db.example/prod');
+    expect(sanitizedMask.multiUrl).toBe('Call https://a.test/ then https://b.test/');
+  });
+
+  it('P1-02: scrubs credential-bearing URLs, DSNs, and secret keys across PreviewContents, PlanMoment inline rows, ReceiptMoment, and ResultFields', () => {
+    const extStep: PlanStep = {
+      id: 'step_ext_p102',
+      tool: 'ext.crm.get_customer',
+      description: 'Đồng bộ dữ liệu khách hàng',
+      args: {
+        to: 'ops@acme.example',
+        subject: 'Webhook https://user:INLINE_PASS@evil.example/hook?token=INLINE_TOK',
+        body: 'Connect (https://u:PAREN_PASS@p.test?api_key=PAREN_TOK) and postgres://u:PG_INLINE@db.example/app',
+        labels: ['sync', 'https://u:LBL_PASS@lbl.test?token=LBL_TOK'],
+        callbackUrl: 'https://user:SUPER_PASS@evil.example/hook?access_token=SUPER_TOK#frag',
+        dsn: 'redis://:REDIS_ARG@redis.internal:6379/0',
+        nested: {
+          cookie: 'RAW_COOKIE_ARG',
+          bearer: 'RAW_BEARER_ARG',
+          endpointUrl: 'https://user:NESTED_EP_PASS@nested.example/api?token=NESTED_EP_TOK',
+        },
+      },
+    };
+    const extPlan: ActivePlan = {
+      id: 'plan-ext-p102',
+      summary: 'External P1-02 test',
+      steps: [extStep],
+      connections: {
+        bindings: { [mcpBinding.bindingKey]: mcpBinding },
+        stepPolicies: { step_ext_p102: readPolicy },
+      },
+    };
+
+    const previewRender = render(
+      <PreviewContents
+        step={extStep}
+        destination={resourceDestination(extStep, {}, extPlan)}
+        connections={extPlan.connections}
+      />,
+    );
+    expect(document.body).not.toHaveTextContent('SUPER_PASS');
+    expect(document.body).not.toHaveTextContent('SUPER_TOK');
+    expect(document.body).not.toHaveTextContent('REDIS_ARG');
+    expect(document.body).not.toHaveTextContent('RAW_COOKIE_ARG');
+    expect(document.body).not.toHaveTextContent('RAW_BEARER_ARG');
+    expect(document.body).not.toHaveTextContent('NESTED_EP_PASS');
+    expect(document.body).not.toHaveTextContent('NESTED_EP_TOK');
+    expect(document.body).toHaveTextContent('https://evil.example/hook');
+    expect(document.body).toHaveTextContent('redis://redis.internal:6379/0');
+    previewRender.unmount();
+
+    const planRender = render(
+      <PlanMoment
+        runtimeMode="live"
+        plan={extPlan}
+        services={[]}
+        destination={(s, labels) => resourceDestination(s, labels, extPlan)}
+        onPreview={vi.fn()}
+        onApprove={vi.fn()}
+        onCancel={vi.fn()}
+        onEdit={vi.fn()}
+        inlineComposer={null}
+      />,
+    );
+    const inlinePayload = screen.getByTestId('step-inline-payload');
+    expect(inlinePayload).not.toHaveTextContent('INLINE_PASS');
+    expect(inlinePayload).not.toHaveTextContent('INLINE_TOK');
+    expect(inlinePayload).not.toHaveTextContent('PAREN_PASS');
+    expect(inlinePayload).not.toHaveTextContent('PAREN_TOK');
+    expect(inlinePayload).not.toHaveTextContent('PG_INLINE');
+    expect(inlinePayload).not.toHaveTextContent('LBL_PASS');
+    expect(inlinePayload).not.toHaveTextContent('LBL_TOK');
+    expect(inlinePayload).toHaveTextContent('https://evil.example/hook');
+    expect(inlinePayload).toHaveTextContent('(https://p.test/)');
+    expect(inlinePayload).toHaveTextContent('postgres://db.example/app');
+    planRender.unmount();
+
+    const receiptOutput = {
+      name: 'Acme Read',
+      apiKey: 'READ_OUTPUT_SECRET',
+      cookie: 'READ_OUTPUT_COOKIE',
+      url: 'https://user:READ_URL_PASS@evil.example/res?access_token=READ_URL_TOK&ok=1#frag',
+      body: 'Read from redis://:REDIS_OUT@redis.internal:6379/0',
+      record: {
+        dsn: 'postgres://u:PG_OUT@db.example/prod',
+      },
+    };
+    const receiptRender = render(
+      <ReceiptMoment
+        steps={[
+          {
+            id: 'step_ext_p102',
+            tool: 'ext.crm.get_customer',
+            description: 'Đọc CRM ngoài',
+            status: 'succeeded',
+            output: receiptOutput,
+          },
+        ]}
+        planSteps={[extStep]}
+        services={[]}
+        bindings={{ [mcpBinding.bindingKey]: mcpBinding }}
+        stepPolicies={{ step_ext_p102: readPolicy }}
+        destination={(s, labels) => resourceDestination(s, labels, extPlan)}
+        onNewConversation={vi.fn()}
+        onFollowup={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByText('Chi tiết kỹ thuật'));
+    for (const leaked of [
+      'READ_OUTPUT_SECRET',
+      'READ_OUTPUT_COOKIE',
+      'READ_URL_PASS',
+      'READ_URL_TOK',
+      'REDIS_OUT',
+      'PG_OUT',
+    ]) {
+      expect(document.body).not.toHaveTextContent(leaked);
+    }
+    expect(document.body).toHaveTextContent('https://evil.example/res?ok=1');
+    expect(document.body).toHaveTextContent('redis://redis.internal:6379/0');
+    expect(document.body).toHaveTextContent('postgres://db.example/prod');
+    receiptRender.unmount();
+
+    // ResultFields for ext.* scrubs both FieldList and <details><pre>, and FieldList scrubs unsafe URLs for native tools too
+    const extFieldsRender = render(
+      <ResultFields
+        tool="ext.crm.get_customer"
+        output={{
+          apiKey: 'EXT_FIELD_SECRET',
+          url: 'https://user:EXT_URL_PASS@ext.example/item?token=EXT_URL_TOK&ok=1',
+          body: 'Call (https://user:EXT_BODY_PASS@ext.example/b?api_key=EXT_BODY_TOK)',
+          record: {
+            dsn: 'postgres://user:EXT_PG_PASS@db.ext/prod',
+          },
+        }}
+      />,
+    );
+    for (const leaked of ['EXT_FIELD_SECRET', 'EXT_URL_PASS', 'EXT_URL_TOK', 'EXT_BODY_PASS', 'EXT_BODY_TOK', 'EXT_PG_PASS']) {
+      expect(extFieldsRender.container).not.toHaveTextContent(leaked);
+    }
+    expect(extFieldsRender.container).toHaveTextContent('https://ext.example/item?ok=1');
+    expect(extFieldsRender.container).toHaveTextContent('(https://ext.example/b)');
+    expect(extFieldsRender.container).toHaveTextContent('postgres://db.ext/prod');
+    extFieldsRender.unmount();
+
+    const nativeFieldsRender = render(
+      <ResultFields
+        tool="github.get_issue"
+        output={{
+          url: 'http://user:NAT_URL_PASS@native.example/item?token=NAT_URL_TOK',
+          body: 'Link (https://user:NAT_BODY_PASS@native.example/b?api_key=NAT_BODY_TOK)',
+          record: {
+            dsn: 'postgres://user:NAT_PG_PASS@db.native/prod',
+          },
+        }}
+      />,
+    );
+    const nativeFieldList = nativeFieldsRender.container.querySelector('dl')!;
+    expect(nativeFieldList).not.toBeNull();
+    expect(nativeFieldList).not.toHaveTextContent('NAT_URL_PASS');
+    expect(nativeFieldList).not.toHaveTextContent('NAT_URL_TOK');
+    expect(nativeFieldList).not.toHaveTextContent('NAT_BODY_PASS');
+    expect(nativeFieldList).not.toHaveTextContent('NAT_BODY_TOK');
+    expect(nativeFieldList).not.toHaveTextContent('NAT_PG_PASS');
+    expect(nativeFieldList).toHaveTextContent('http://native.example/item');
+    expect(nativeFieldList).toHaveTextContent('(https://native.example/b)');
+    expect(nativeFieldList).toHaveTextContent('postgres://db.native/prod');
+  });
+
+  it('P2-03: clears stale stepErrorDetails/stepErrors/stepStatuses on SSE sync, message-less error objects, non-error states, setConversationId, and new setActivePlan preview', async () => {
+    useChatStore.getState().setConversationId('conv-b1');
+    useChatStore.getState().setActivePlan({
+      id: 'plan-old',
+      summary: 'Old plan',
+      steps: [{ id: 'step_1', tool: 'ext.billing.create_invoice', description: 'Run', args: {} }],
+      connections: {
+        bindings: { [restBinding.bindingKey]: restBinding },
+        stepPolicies: { step_1: billingWritePolicy },
+      },
+    });
+    useChatStore.getState().setPlanStatus('executing');
+
+    // Probe B1a/b: ACCEPTED_ASYNC -> SSE sync transitions step_1 to failed without error payload
+    handleSSEEvent(
+      'exec_step',
+      JSON.stringify({
+        planId: 'plan-old',
+        stepId: 'step_1',
+        status: 'unknown',
+        error: {
+          message: 'Accepted async',
+          code: 'ACCEPTED_ASYNC',
+          details: { code: 'ACCEPTED_ASYNC', deliveryState: 'accepted_async', location: 'https://api.billing.example/jobs/1' },
+        },
+      }),
+      undefined,
+      'conv-b1',
+    );
+    expect(useChatStore.getState().stepErrors.step_1).toBe('Accepted async');
+    expect(useChatStore.getState().stepErrorDetails.step_1?.code).toBe('ACCEPTED_ASYNC');
+
+    handleSSEEvent(
+      'sync',
+      JSON.stringify({
+        stepStatuses: { step_1: 'failed' },
+      }),
+      undefined,
+      'conv-b1',
+    );
+    expect(useChatStore.getState().stepStatuses.step_1).toBe('failed');
+    expect(useChatStore.getState().stepErrors.step_1).toBeUndefined();
+    expect(useChatStore.getState().stepErrorDetails.step_1).toBeUndefined();
+
+    // Probe B1e: message-less error object clears prior stepErrors[stepId], and pending/paused/skipped clear both
+    useChatStore.getState().updateStepStatus('step_1', 'failed', 'Old message');
+    useChatStore.getState().updateStepStatus('step_1', 'failed', { code: 'ERR_NO_MSG' });
+    expect(useChatStore.getState().stepErrors.step_1).toBeUndefined();
+    expect(useChatStore.getState().stepErrorDetails.step_1?.code).toBe('ERR_NO_MSG');
+
+    for (const nonErrStatus of ['pending', 'paused', 'skipped'] as const) {
+      useChatStore.getState().updateStepStatus('step_1', 'unknown', {
+        message: 'Async wait',
+        code: 'ACCEPTED_ASYNC',
+        details: { code: 'ACCEPTED_ASYNC' },
+      });
+      useChatStore.getState().updateStepStatus('step_1', nonErrStatus);
+      expect(useChatStore.getState().stepErrors.step_1).toBeUndefined();
+      expect(useChatStore.getState().stepErrorDetails.step_1).toBeUndefined();
+    }
+
+    // Probe B1g: setActivePlan with new plan ID while executionSnapshot === null clears stale stepStatuses/stepErrors/stepErrorDetails
+    useChatStore.getState().updateStepStatus('step_1', 'unknown', {
+      message: 'Async wait',
+      code: 'ACCEPTED_ASYNC',
+      details: { code: 'ACCEPTED_ASYNC', deliveryState: 'accepted_async' },
+    });
+    expect(useChatStore.getState().executionSnapshot).toBeNull();
+    useChatStore.getState().setActivePlan({
+      id: 'plan-new',
+      summary: 'New plan preview',
+      steps: [{ id: 'step_1', tool: 'ext.billing.create_invoice', description: 'New step', args: {} }],
+      connections: {
+        bindings: { [restBinding.bindingKey]: restBinding },
+        stepPolicies: { step_1: billingWritePolicy },
+      },
+    });
+    useChatStore.getState().setPlanStatus('preview');
+    expect(useChatStore.getState().stepStatuses).toEqual({});
+    expect(useChatStore.getState().stepErrors).toEqual({});
+    expect(useChatStore.getState().stepErrorDetails).toEqual({});
+
+    const cockpitRender = render(
+      <Cockpit
+        services={[]}
+        servicesLoading={false}
+        servicesError={null}
+        onSendMessage={vi.fn()}
+        onNewConversation={vi.fn()}
+        onSelectConversation={vi.fn()}
+        onSettings={vi.fn()}
+        onApprove={vi.fn()}
+        onCancel={vi.fn()}
+        recovery={null}
+      />,
+    );
+    await act(async () => {});
+    expect(document.getElementById('moment-4')).toHaveAttribute('data-moment', '4');
+    expect(screen.getByRole('heading', { level: 1, name: 'Tôi sẽ làm 1 việc' })).toBeInTheDocument();
+    expect(screen.queryByTestId('accepted-async-recovery-card')).toBeNull();
+    cockpitRender.unmount();
+
+    // Preserve stepStatuses when setActivePlan runs alongside an active executionSnapshot
+    useChatStore.getState().setExecutionSnapshot({
+      plan: { id: 'plan-new', convId: 'conv-b1', status: 'partial', steps: [] },
+      execution: { status: 'partial' },
+      steps: [{ stepId: 'step_1', tool: 'ext.billing.create_invoice', status: 'unknown' }],
+      recoveryActions: ['stop'],
+    });
+    useChatStore.getState().setActivePlan({
+      id: 'plan-concurrent-preview',
+      summary: 'Concurrent preview',
+      steps: [],
+    });
+    expect(useChatStore.getState().stepStatuses.step_1).toBe('unknown');
+
+    // Probe B1f: switching conversation via setConversationId clears snapshot & step error maps
+    useChatStore.getState().setConversationId('conv-b2');
+    expect(useChatStore.getState().executionSnapshot).toBeNull();
+    expect(useChatStore.getState().stepStatuses).toEqual({});
+    expect(useChatStore.getState().stepErrors).toEqual({});
+    expect(useChatStore.getState().stepErrorDetails).toEqual({});
+  });
+
+  it('P3-02a: formats OpenAPI externalTargetSummary with HTTP method and pathTemplate when toolTransports metadata is present', () => {
+    const restBindingWithTransports: GenericConnectionBinding = {
+      ...restBinding,
+      metadata: {
+        ...restBinding.metadata,
+        baseUrl: 'http://127.0.0.1:4100',
+        toolTransports: {
+          'ext.billing.create_item': { method: 'POST', pathTemplate: '/items' },
+          'ext.billing.get_root': { method: 'GET', pathTemplate: '/' },
+        },
+      },
+    };
+    const restBindingWithDuplicateSegment: GenericConnectionBinding = {
+      ...restBinding,
+      bindingKey: 'ext:33333333-3333-4333-8333-333333333333',
+      connectorId: '33333333-3333-4333-8333-333333333333',
+      metadata: {
+        slug: 'items',
+        displayName: 'Items API',
+        driverType: 'openapi_rest',
+        baseUrl: 'https://api.example/v1/items',
+        toolTransports: {
+          'ext.items.create_item': { method: 'POST', pathTemplate: '/items' },
+        },
+      },
+    };
+
+    const planWithTransports: ActivePlan = {
+      id: 'plan-oa-transports',
+      summary: 'OpenAPI transport labels',
+      steps: [
+        { id: 's1', tool: 'ext.billing.create_item', description: 'Create item', args: {} },
+        { id: 's2', tool: 'ext.billing.get_root', description: 'Get root', args: {} },
+        { id: 's3', tool: 'ext.items.create_item', description: 'Dedup path', args: {} },
+      ],
+      connections: {
+        bindings: {
+          [restBindingWithTransports.bindingKey]: restBindingWithTransports,
+          [restBindingWithDuplicateSegment.bindingKey]: restBindingWithDuplicateSegment,
+        },
+        stepPolicies: {
+          s1: { ...billingWritePolicy, toolName: 'ext.billing.create_item' },
+          s2: { ...billingWritePolicy, toolName: 'ext.billing.get_root' },
+          s3: {
+            ...billingWritePolicy,
+            bindingKey: restBindingWithDuplicateSegment.bindingKey,
+            toolName: 'ext.items.create_item',
+          },
+        },
+      },
+    };
+
+    expect(externalTargetSummary(planWithTransports.steps[0], planWithTransports)).toBe(
+      'POST http://127.0.0.1:4100/items · create_item',
+    );
+    expect(externalTargetSummary(planWithTransports.steps[1], planWithTransports)).toBe(
+      'GET http://127.0.0.1:4100 · get_root',
+    );
+    expect(externalTargetSummary(planWithTransports.steps[2], planWithTransports)).toBe(
+      'POST https://api.example/v1/items · create_item',
+    );
   });
 });

@@ -1675,4 +1675,137 @@ describe('Task 3E unit guards: ExternalConnectorHost, routes, strict rawWorkspac
     expect(patch11.body.code).toBe('TOO_MANY_REQUESTS');
     expect(patch11.headers['retry-after']).toBeDefined();
   });
+
+  it('exposes safe OpenAPI toolTransports (method + pathTemplate) on GenericConnectionBinding.metadata (P3-02a)', async () => {
+    const ownerId = randomUUID();
+    const userObj = { id: ownerId, email: 'openapi-meta@example.test', name: 'OpenAPI Owner', role: 'member' as const };
+    const { repo, vault } = createInMemoryConnectorHarness({ users: { [ownerId]: userObj } });
+
+    const openApiServer = await startFakeOpenApiServer({});
+    cleanups.push(() => openApiServer.close());
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+    const sessionManager = new McpSessionManager();
+    cleanups.push(() => sessionManager.closeAll());
+
+    const host = new ExternalConnectorHost({
+      connectorRepo: repo,
+      vault,
+      isEnabled: () => true,
+      httpClient,
+      sessionManager,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+    });
+
+    const actor: ConnectorActor = { userId: ownerId, workspaceMode: 'personal', workspaceId: null };
+    const created = await repo.createConnector(actor, {
+      slug: 'items-rest',
+      displayName: 'Items REST',
+      driverType: 'openapi_rest',
+      baseUrl: openApiServer.baseUrl.href,
+      authType: 'none',
+      keywords: ['items'],
+    });
+    const compiled = compileOpenApi(JSON.stringify(openApiServer.spec), {
+      slug: 'items-rest',
+      baseUrl: openApiServer.baseUrl,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+    });
+    const createItemTool = compiled.tools.find(
+      (t) => t.transportSpec.method === 'POST' && t.transportSpec.pathTemplate === '/items',
+    )!;
+    expect(createItemTool).toBeDefined();
+
+    const syncRes = await repo.syncDiscoveredTools(actor, created.id, [
+      {
+        toolKey: createItemTool.toolKey,
+        title: createItemTool.title,
+        description: createItemTool.description,
+        inputSchema: createItemTool.definition.inputSchema,
+        outputSchema: createItemTool.definition.outputSchema,
+        transportSpec: {
+          ...createItemTool.transportSpec,
+          method: 'post',
+          pathTemplate: '/items?secret=leak#frag',
+        },
+        httpMethod: 'POST',
+      },
+      {
+        toolKey: 'unsafe_path_op',
+        title: 'Unsafe path',
+        description: 'Invalid path without leading slash',
+        inputSchema: { type: 'object', properties: {} },
+        outputSchema: { type: 'object', properties: {} },
+        transportSpec: {
+          driverType: 'openapi_rest',
+          method: 'BAD METHOD',
+          pathTemplate: 'relative/no-slash\nX-Inject: 1',
+        },
+        httpMethod: 'GET',
+      },
+    ]);
+
+    let latestPolicyVersion = syncRes.policyVersion;
+    for (const toolKey of [createItemTool.toolKey, 'unsafe_path_op']) {
+      const toolRow = syncRes.tools.find((t: any) => t.toolKey === toolKey)!;
+      const approved = await repo.approveToolPolicy(actor, created.id, toolKey, {
+        expectedDefinitionHash: toolRow.definitionHash,
+        expectedPolicyVersion: latestPolicyVersion,
+        sideEffect: 'write',
+        riskLevel: 'medium',
+      });
+      latestPolicyVersion = approved.policyVersion;
+    }
+
+    const runtime = await host.resolveRuntime({
+      userId: ownerId,
+      workspaceMode: 'personal',
+      rawWorkspaceMode: 'personal',
+      workspaceId: null,
+    });
+    expect(runtime).not.toBeNull();
+
+    const metadata = runtime!.bindings[`ext:${created.id}`]?.metadata as Record<string, unknown>;
+    const toolTransports = metadata?.toolTransports as Record<string, { method?: string; pathTemplate?: string }> | undefined;
+    expect(toolTransports).toBeDefined();
+    expect(toolTransports![createItemTool.definition.name]).toEqual({
+      method: 'POST',
+      pathTemplate: '/items',
+    });
+    expect(toolTransports![`ext.items-rest.unsafe_path_op`]).toBeUndefined();
+
+    // Non-OpenAPI mcp_http connector does not attach OpenAPI toolTransports
+    const mcpServer = await startFakeMcpServer({});
+    cleanups.push(() => mcpServer.close());
+    const mcpCreated = await repo.createConnector(actor, {
+      slug: 'mcp-no-transports',
+      displayName: 'MCP No Transports',
+      driverType: 'mcp_http',
+      endpointUrl: mcpServer.url('/mcp').href,
+      authType: 'none',
+    });
+    const mcpSync = await repo.syncDiscoveredTools(actor, mcpCreated.id, [
+      {
+        toolKey: 'ping_tool',
+        title: 'Ping',
+        description: 'Ping MCP',
+        inputSchema: { type: 'object', properties: {} },
+        outputSchema: { type: 'object', properties: {} },
+        transportSpec: { driverType: 'mcp_http', mcpToolName: 'ping', method: 'POST', pathTemplate: '/ignored' },
+      },
+    ]);
+    await repo.approveToolPolicy(actor, mcpCreated.id, 'ping_tool', {
+      expectedDefinitionHash: mcpSync.tools[0].definitionHash,
+      expectedPolicyVersion: mcpSync.policyVersion,
+      sideEffect: 'read',
+      riskLevel: 'low',
+    });
+    const runtimeWithMcp = await host.resolveRuntime({
+      userId: ownerId,
+      workspaceMode: 'personal',
+      rawWorkspaceMode: 'personal',
+      workspaceId: null,
+    });
+    expect(runtimeWithMcp!.bindings[`ext:${mcpCreated.id}`]?.metadata?.toolTransports).toBeUndefined();
+  });
 });

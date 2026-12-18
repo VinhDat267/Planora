@@ -12,6 +12,7 @@ import {
   friendlyFieldLabel,
   isExternalTool,
   operation,
+  sanitizeTechPreviewValue,
   serviceId,
   serviceName,
   servicePalette,
@@ -769,7 +770,7 @@ function ReceiptCard({
                 </div>
                 {step.status === 'succeeded' && step.output != null && (
                   <pre className="p-2.5 overflow-x-auto whitespace-pre font-mono text-[11px] leading-relaxed text-[#262626]">
-                    {JSON.stringify(step.output, null, 2)}
+                    {JSON.stringify(isExternalTool(step.tool) ? sanitizeTechPreviewValue(step.output) : step.output, null, 2)}
                   </pre>
                 )}
               </div>

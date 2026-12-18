@@ -328,6 +328,7 @@ export class ExternalConnectorHost implements ServicePlugin {
 
       const bindingKey = `ext:${conn.id}`;
       const definitionHashes: Record<string, string> = {};
+      const toolTransports: Record<string, { method?: string; pathTemplate?: string }> = {};
 
       for (const tool of eligibleTools) {
         const def: ToolDefinition = {
@@ -346,6 +347,28 @@ export class ExternalConnectorHost implements ServicePlugin {
 
         if (isPlainObject(tool.transportSpec) && tool.transportSpec.supports202 === true) {
           terminalOnlyTools.add(tool.fullToolName);
+        }
+
+        if (conn.driverType === 'openapi_rest' && isPlainObject(tool.transportSpec)) {
+          const rawMethod =
+            typeof tool.transportSpec.method === 'string'
+              ? tool.transportSpec.method.trim().toUpperCase()
+              : undefined;
+          const method = rawMethod && /^[A-Z]+$/.test(rawMethod) ? rawMethod : undefined;
+          const rawPath =
+            typeof tool.transportSpec.pathTemplate === 'string'
+              ? tool.transportSpec.pathTemplate.trim().split(/[?#]/, 1)[0]
+              : undefined;
+          const pathTemplate =
+            rawPath && rawPath.startsWith('/') && !/[\u0000-\u001F\u007F]/.test(rawPath)
+              ? rawPath
+              : undefined;
+          if (method || pathTemplate) {
+            toolTransports[tool.fullToolName] = {
+              ...(method ? { method } : {}),
+              ...(pathTemplate ? { pathTemplate } : {}),
+            };
+          }
         }
       }
 
@@ -393,6 +416,7 @@ export class ExternalConnectorHost implements ServicePlugin {
           keywords: [...conn.keywords],
           oauthEnabled: EXTERNAL_OAUTH_ENABLED_IN_PHASE_3,
           externalConnector: routingEntry,
+          ...(Object.keys(toolTransports).length > 0 ? { toolTransports } : {}),
         },
       };
     }

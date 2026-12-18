@@ -59,47 +59,184 @@ export function friendlyFieldLabel(field: string): string {
 }
 
 export const SECRET_ARG_KEY_RE =
-  /(?:secret|token|password|passwd|pwd|api[_-]?key|private[_-]?key|authorization|auth[_-]?header|credential)/i;
+  /(?:secret|token|password|passwd|pwd|api[_-]?key|private[_-]?key|authorization|auth[_-]?header|credential|cookie|bearer)/i;
 
-const URL_STRING_IN_TEXT_RE = /\b(?:https?|ftp|wss?):\/\/[^\s"'`<>]+/gi;
+const URL_STRING_IN_TEXT_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>]+/gi;
+const STANDALONE_URI_RE = /^[a-z][a-z0-9+.-]*:\/\/\S+$/i;
+const URI_SCHEME_PREFIX_RE = /^([a-z][a-z0-9+.-]*):\/\//i;
+const PREVIEW_CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+const NON_HTTP_SECRET_QUERY_NAMES = new Set([
+  'key',
+  'apikey',
+  'xapikey',
+  'token',
+  'accesstoken',
+  'refreshtoken',
+  'idtoken',
+  'authtoken',
+  'bearertoken',
+  'auth',
+  'authorization',
+  'secret',
+  'secretkey',
+  'privatekey',
+  'password',
+  'passwd',
+  'pwd',
+  'signature',
+  'sig',
+  'bearer',
+  'clientsecret',
+  'sessiontoken',
+  'oauthtoken',
+  'cookie',
+  'credential',
+]);
+const NON_HTTP_SECRET_QUERY_SUFFIX_RE =
+  /(?:secret|token|password|passwd|pwd|apikey|key|signature|sig|auth|cookie|bearer|credential)$/;
 
-function sanitizeTechPreviewString(value: string): string {
-  const trimmed = value.trim();
-  if (/^(?:https?|ftp|wss?):\/\/\S+$/i.test(trimmed)) {
-    return sanitizeReceiptLocationUrl(trimmed) ?? '[redacted]';
+function splitTrailingUriPunctuation(raw: string): { candidate: string; suffix: string } {
+  let candidate = raw;
+  let suffix = '';
+  while (candidate.length > 0) {
+    const last = candidate[candidate.length - 1];
+    if (last === '.' || last === ',' || last === ';' || last === '!' || last === '?') {
+      suffix = last + suffix;
+      candidate = candidate.slice(0, -1);
+      continue;
+    }
+    if (last === ')') {
+      const openCount = (candidate.match(/\(/g) ?? []).length;
+      const closeCount = (candidate.match(/\)/g) ?? []).length;
+      if (closeCount > openCount) {
+        suffix = ')' + suffix;
+        candidate = candidate.slice(0, -1);
+        continue;
+      }
+    }
+    break;
   }
-  return value.replace(
-    URL_STRING_IN_TEXT_RE,
-    (match) => sanitizeReceiptLocationUrl(match) ?? '[redacted]',
-  );
+  return { candidate, suffix };
+}
+
+function sanitizeHttpUri(candidate: string): string {
+  const sanitized = sanitizeReceiptLocationUrl(candidate);
+  if (!sanitized) return '[redacted]';
+  try {
+    const parsed = new URL(sanitized);
+    let changed = false;
+    for (const key of [...parsed.searchParams.keys()]) {
+      if (SECRET_ARG_KEY_RE.test(key)) {
+        parsed.searchParams.delete(key);
+        changed = true;
+      }
+    }
+    return changed ? parsed.href : sanitized;
+  } catch {
+    return '[redacted]';
+  }
+}
+
+function sanitizeSingleUri(candidate: string): string {
+  if (!candidate || PREVIEW_CONTROL_CHAR_RE.test(candidate)) {
+    return '[redacted]';
+  }
+  const schemeMatch = URI_SCHEME_PREFIX_RE.exec(candidate);
+  if (!schemeMatch) {
+    return '[redacted]';
+  }
+  const scheme = schemeMatch[1].toLowerCase();
+  if (scheme === 'http' || scheme === 'https') {
+    return sanitizeHttpUri(candidate);
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol.toLowerCase() !== `${scheme}:`) {
+      return '[redacted]';
+    }
+    parsed.username = '';
+    parsed.password = '';
+    parsed.hash = '';
+    for (const key of [...parsed.searchParams.keys()]) {
+      const normalized = key.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+      if (
+        (normalized &&
+          (NON_HTTP_SECRET_QUERY_NAMES.has(normalized) ||
+            NON_HTTP_SECRET_QUERY_SUFFIX_RE.test(normalized))) ||
+        SECRET_ARG_KEY_RE.test(key)
+      ) {
+        parsed.searchParams.delete(key);
+      }
+    }
+    if (parsed.username || parsed.password) {
+      return '[redacted]';
+    }
+    const afterScheme = parsed.href.slice(parsed.protocol.length + 2);
+    const authority = afterScheme.split(/[/?#]/, 1)[0];
+    if (authority.includes('@')) {
+      return '[redacted]';
+    }
+    return parsed.href;
+  } catch {
+    return '[redacted]';
+  }
+}
+
+/**
+ * Scrubs embedded and standalone credential-bearing URIs across RFC 3986 schemes while preserving surrounding punctuation.
+ */
+export function sanitizeTechPreviewString(value: string): string {
+  const trimmed = value.trim();
+  if (STANDALONE_URI_RE.test(trimmed)) {
+    return sanitizeSingleUri(trimmed);
+  }
+  return value.replace(URL_STRING_IN_TEXT_RE, (match) => {
+    const { candidate, suffix } = splitTrailingUriPunctuation(match);
+    if (!candidate) return match;
+    return `${sanitizeSingleUri(candidate)}${suffix}`;
+  });
 }
 
 /**
  * Recursively redacts secret-named keys and sanitizes URLs before rendering technical JSON previews.
  */
-export function sanitizeTechPreviewValue(value: unknown): unknown {
+export function sanitizeTechPreviewValue(
+  value: unknown,
+  options?: { maskSecretKeys?: boolean },
+): unknown {
   if (Array.isArray(value)) {
-    return value.map(sanitizeTechPreviewValue);
+    return value.map((item) => sanitizeTechPreviewValue(item, options));
   }
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      if (SECRET_ARG_KEY_RE.test(key)) continue;
-      if (
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      let nextValue: unknown;
+      if (SECRET_ARG_KEY_RE.test(key)) {
+        if (options?.maskSecretKeys !== true) continue;
+        nextValue = '***';
+      } else if (
         (key === 'endpointUrl' || key === 'baseUrl' || key === 'endpointOrigin' || key === 'targetUrl') &&
         typeof item === 'string'
       ) {
-        out[key] = redactExternalTargetUrl(item) ?? '[redacted]';
-        continue;
-      }
-      if (
+        nextValue = redactExternalTargetUrl(item) ?? '[redacted]';
+      } else if (
         typeof item === 'string' &&
         (key === 'url' || (/(?:Url|Uri|Href|_url|_uri|_href)$/.test(key) && item.trim().length > 0))
       ) {
-        out[key] = sanitizeReceiptLocationUrl(item) ?? '[redacted]';
-        continue;
+        const trimmedItem = item.trim();
+        nextValue = /\s/.test(trimmedItem)
+          ? sanitizeTechPreviewString(item)
+          : sanitizeHttpUri(item);
+      } else {
+        nextValue = sanitizeTechPreviewValue(item, options);
       }
-      out[key] = sanitizeTechPreviewValue(item);
+      Object.defineProperty(out, key, {
+        value: nextValue,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
     }
     return out;
   }
@@ -246,6 +383,30 @@ export function externalTargetSummary(
       : slug && resourceLabels?.[`ext.${slug}`]
         ? resourceLabels[`ext.${slug}`]
         : undefined;
+
+  const toolTransports = isPlainRecord(meta?.toolTransports) ? meta.toolTransports : undefined;
+  const rawTransportEntry =
+    toolTransports && Object.hasOwn(toolTransports, step.tool) ? toolTransports[step.tool] : undefined;
+  const transportEntry = isPlainRecord(rawTransportEntry) ? rawTransportEntry : undefined;
+  if (
+    driverType === 'openapi_rest' &&
+    safeTarget &&
+    typeof transportEntry?.method === 'string' &&
+    /^[A-Z]+$/.test(transportEntry.method)
+  ) {
+    const rawPath = transportEntry.pathTemplate;
+    const cleanPath =
+      typeof rawPath === 'string' &&
+      rawPath.startsWith('/') &&
+      rawPath !== '/' &&
+      !/[?#\u0000-\u001F\u007F]/.test(rawPath)
+        ? rawPath
+        : '';
+    const baseTarget = safeTarget.replace(/\/+$/, '');
+    const combinedTarget =
+      cleanPath && !baseTarget.endsWith(cleanPath) ? `${baseTarget}${cleanPath}` : baseTarget;
+    return `${transportEntry.method} ${combinedTarget} · ${toolKey}`;
+  }
 
   if (driverLabel && safeTarget) {
     return `${driverLabel} ${safeTarget} · ${toolKey}`;

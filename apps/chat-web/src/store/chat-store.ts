@@ -141,7 +141,14 @@ const planningKey = (id: string | null) => id ?? '__draft__';
 export const useChatStore = create<ChatStoreState>((set, get) => ({
   ...initialState,
 
-  setConversationId: (id) => set(state => ({ conversationId: id, isPlanning: !!state.planningByConversation[planningKey(id)] })),
+  setConversationId: (id) =>
+    set((state) => ({
+      conversationId: id,
+      isPlanning: !!state.planningByConversation[planningKey(id)],
+      ...(id !== state.conversationId
+        ? { executionSnapshot: null, stepStatuses: {}, stepErrors: {}, stepErrorDetails: {} }
+        : {}),
+    })),
   setConversations: (conversations) => set({ conversations }),
   applyConversationRename: (conversation) => set(state => ({
     conversations: state.conversations.map(row => row.id === conversation.id ? conversation : row),
@@ -242,7 +249,19 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
   }),
 
   // A read-only execution snapshot may hydrate activePlan, but cannot supersede a pending-plan read.
-  setActivePlan: (plan) => set(state => ({ activePlan: plan, ...(plan ? { planLoadError: null } : {}), planRevision: state.planRevision + 1, executionRevision: state.executionRevision + 1 })),
+  setActivePlan: (plan) =>
+    set((state) => {
+      const shouldClearSteps =
+        state.executionSnapshot === null &&
+        (plan?.id ?? null) !== (state.activePlan?.id ?? null);
+      return {
+        activePlan: plan,
+        ...(plan ? { planLoadError: null } : {}),
+        ...(shouldClearSteps ? { stepStatuses: {}, stepErrors: {}, stepErrorDetails: {} } : {}),
+        planRevision: state.planRevision + 1,
+        executionRevision: state.executionRevision + 1,
+      };
+    }),
 
   setPlanStatus: (status) => set(state => ({ planStatus: status, executionRevision: state.executionRevision + 1 })),
 
@@ -310,17 +329,27 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
       const message = parsed.message;
       const errorCode = meta?.errorCode ?? parsed.code;
       const errorDetails = meta?.errorDetails ?? parsed.details;
+      const clearErrorState =
+        status === 'running' ||
+        status === 'succeeded' ||
+        status === 'pending' ||
+        status === 'paused' ||
+        status === 'skipped' ||
+        error === null;
       if (message) stepErrors[stepId] = message;
-      else if (status === 'running' || status === 'succeeded' || error === null) delete stepErrors[stepId];
+      else if (
+        clearErrorState ||
+        ((status === 'failed' || status === 'unknown') && error !== undefined)
+      ) {
+        delete stepErrors[stepId];
+      }
       if (errorCode || errorDetails) {
         stepErrorDetails[stepId] = {
           ...(errorCode ? { code: errorCode } : {}),
           ...(errorDetails ? { details: errorDetails } : {}),
         };
       } else if (
-        status === 'running' ||
-        status === 'succeeded' ||
-        error === null ||
+        clearErrorState ||
         ((status === 'failed' || status === 'unknown') && error !== undefined)
       ) {
         delete stepErrorDetails[stepId];

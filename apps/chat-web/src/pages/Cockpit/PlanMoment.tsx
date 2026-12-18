@@ -13,6 +13,7 @@ import {
   operation,
   planStepDataFlows,
   redactExternalTargetUrl,
+  sanitizeTechPreviewString,
   sanitizeTechPreviewValue,
   serviceId,
   serviceName,
@@ -54,7 +55,7 @@ function extractInlinePreviewRows(step: PlanStep): Array<{ label: string; value:
 
   const recipient = cleanPreviewValue(step.args.to);
   if (recipient) {
-    rows.push({ label: 'Người nhận', value: recipient });
+    rows.push({ label: 'Người nhận', value: sanitizeTechPreviewString(recipient) });
   }
 
   const title =
@@ -63,7 +64,7 @@ function extractInlinePreviewRows(step: PlanStep): Array<{ label: string; value:
     cleanPreviewValue(step.args.name) ??
     cleanPreviewValue(step.args.summary);
   if (title) {
-    rows.push({ label: 'Tiêu đề', value: title });
+    rows.push({ label: 'Tiêu đề', value: sanitizeTechPreviewString(title) });
   }
 
   if ((service === 'mycalendar' || service === 'calendar') && typeof step.args.start === 'string' && step.args.start.trim()) {
@@ -82,12 +83,12 @@ function extractInlinePreviewRows(step: PlanStep): Array<{ label: string; value:
     cleanPreviewValue(step.args.content) ??
     cleanPreviewValue(step.args.text);
   if (body) {
-    rows.push({ label: 'Nội dung', value: body });
+    rows.push({ label: 'Nội dung', value: sanitizeTechPreviewString(body) });
   }
 
   const labels = cleanPreviewValue(step.args.labels);
   if (labels) {
-    rows.push({ label: 'Nhãn', value: labels });
+    rows.push({ label: 'Nhãn', value: sanitizeTechPreviewString(labels) });
   }
 
   if (

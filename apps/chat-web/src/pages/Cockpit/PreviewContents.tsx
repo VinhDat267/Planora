@@ -3,20 +3,11 @@ import type { GenericConnectionBinding, PinnedStepPolicy } from '@wap/tool-schem
 import { toolDefinition } from '../../services/tool-definitions';
 import type { ActivePlan, PlanStep } from '../../types';
 import { formatArgValue } from '../../components/PlanStepItem';
-import { SECRET_ARG_KEY_RE, externalTargetSummary, isExternalTool, operation } from './presentation';
+import { externalTargetSummary, isExternalTool, operation, sanitizeTechPreviewValue } from './presentation';
 import { GmailPreview } from './GmailPreview';
 
-function sanitizePreviewArg(value: unknown, key?: string): unknown {
-  if (key && SECRET_ARG_KEY_RE.test(key)) return '***';
-  if (Array.isArray(value)) return value.map((item) => sanitizePreviewArg(item));
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = sanitizePreviewArg(v, k);
-    }
-    return out;
-  }
-  return value;
+function sanitizePreviewArg(value: unknown): unknown {
+  return sanitizeTechPreviewValue(value, { maskSecretKeys: true });
 }
 
 const names: Record<string,string> = {
@@ -174,7 +165,18 @@ export function PreviewContents({
         ? externalTargetSummary(step, { connections: mergedConnections }, labels)
         : destination;
     const op = operation(step.tool, effectivePolicy);
-    const argEntries = Object.entries(step.args ?? {}).filter(([, value]) => value !== undefined);
+    const rawArgs = Object.fromEntries(
+      Object.entries(step.args ?? {}).filter(
+        ([key, value]) =>
+          value !== undefined && key !== '__proto__' && key !== 'constructor' && key !== 'prototype',
+      ),
+    );
+    const sanitizedArgs = sanitizePreviewArg(rawArgs);
+    const argEntries = Object.entries(
+      sanitizedArgs && typeof sanitizedArgs === 'object' && !Array.isArray(sanitizedArgs)
+        ? (sanitizedArgs as Record<string, unknown>)
+        : {},
+    );
     const needsReadApprovalBanner =
       effectivePolicy?.sideEffect === 'read' && effectivePolicy?.requiresApproval === true;
     return (
@@ -201,17 +203,14 @@ export function PreviewContents({
         )}
         {argEntries.length > 0 ? (
           <div className="v3-space-y-2">
-            {argEntries.map(([key, value]) => {
-              const safeValue = sanitizePreviewArg(value, key);
-              return (
+            {argEntries.map(([key, safeValue]) => (
                 <div key={key}>
                   <span className="text-[11px] text-neutral-500 uppercase font-semibold">{names[key] ?? key}:</span>
                   <div className="text-xs text-neutral-800 bg-white p-2.5 rounded-lg border border-neutral-200 mt-1 leading-relaxed whitespace-pre-wrap break-words">
                     {text(safeValue)}
                   </div>
                 </div>
-              );
-            })}
+              ))}
           </div>
         ) : (
           <p className="text-xs text-neutral-600">Không có tham số bổ sung.</p>
