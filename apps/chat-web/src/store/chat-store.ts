@@ -11,6 +11,40 @@ import type {
   ExecutionSnapshot,
 } from '../types';
 
+export interface StepErrorDetailsState {
+  code?: string;
+  details?: Record<string, unknown>;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function extractStepErrorInfo(rawError: unknown): {
+  message?: string;
+  code?: string;
+  details?: Record<string, unknown>;
+} {
+  if (typeof rawError === 'string') {
+    return rawError ? { message: rawError } : {};
+  }
+  if (!isPlainRecord(rawError)) return {};
+  const details = isPlainRecord(rawError.details) ? rawError.details : undefined;
+  const code =
+    typeof rawError.code === 'string' && rawError.code.trim()
+      ? rawError.code.trim()
+      : typeof details?.code === 'string' && details.code.trim()
+        ? details.code.trim()
+        : undefined;
+  const message =
+    typeof rawError.message === 'string' && rawError.message ? rawError.message : undefined;
+  return {
+    ...(message !== undefined ? { message } : {}),
+    ...(code !== undefined ? { code } : {}),
+    ...(details !== undefined ? { details } : {}),
+  };
+}
+
 export interface ChatStoreState {
   conversationId: string | null;
   conversations: Conversation[];
@@ -31,6 +65,7 @@ export interface ChatStoreState {
   gatherState: GatherState | null;
   stepStatuses: Record<string, StepState>;
   stepErrors: Record<string, string>;
+  stepErrorDetails: Record<string, StepErrorDetailsState>;
   executionSnapshot: ExecutionSnapshot | null;
   retiredExecutionPlanId: string | null;
   settledPlanIds: Record<string, true>;
@@ -66,7 +101,12 @@ export interface ChatStoreState {
       | null
       | ((prev: GatherState | null) => GatherState | null)
   ) => void;
-  updateStepStatus: (stepId: string, status: StepState, error?: string) => void;
+  updateStepStatus: (
+    stepId: string,
+    status: StepState,
+    error?: string | { message?: string; code?: string; category?: string; details?: Record<string, unknown> } | null,
+    meta?: { errorCode?: string; errorDetails?: Record<string, unknown> },
+  ) => void;
   reset: (options?: { preservePlanning?: boolean }) => void;
 }
 
@@ -86,6 +126,7 @@ const initialState = {
   gatherState: null,
   stepStatuses: {},
   stepErrors: {},
+  stepErrorDetails: {},
   executionSnapshot: null,
   retiredExecutionPlanId: null,
   settledPlanIds: {},
@@ -100,7 +141,14 @@ const planningKey = (id: string | null) => id ?? '__draft__';
 export const useChatStore = create<ChatStoreState>((set, get) => ({
   ...initialState,
 
-  setConversationId: (id) => set(state => ({ conversationId: id, isPlanning: !!state.planningByConversation[planningKey(id)] })),
+  setConversationId: (id) =>
+    set((state) => ({
+      conversationId: id,
+      isPlanning: !!state.planningByConversation[planningKey(id)],
+      ...(id !== state.conversationId
+        ? { executionSnapshot: null, stepStatuses: {}, stepErrors: {}, stepErrorDetails: {} }
+        : {}),
+    })),
   setConversations: (conversations) => set({ conversations }),
   applyConversationRename: (conversation) => set(state => ({
     conversations: state.conversations.map(row => row.id === conversation.id ? conversation : row),
@@ -182,7 +230,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
       // The new request owns planning. Keep the saved receipt as history, not its active plan.
       return { activePlan: null, planStatus: 'idle', activeClarification: null, gatherState: null,
         retiredExecutionPlanId: state.executionSnapshot?.plan.id ?? state.activePlan?.id ?? state.retiredExecutionPlanId,
-        stepStatuses: {}, stepErrors: {}, planRevision: state.planRevision + 1,
+        stepStatuses: {}, stepErrors: {}, stepErrorDetails: {}, planRevision: state.planRevision + 1,
         executionRevision: state.executionRevision + 1 };
     });
     get().setIsPlanning(true, id, requestId); return true;
@@ -201,7 +249,19 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
   }),
 
   // A read-only execution snapshot may hydrate activePlan, but cannot supersede a pending-plan read.
-  setActivePlan: (plan) => set(state => ({ activePlan: plan, ...(plan ? { planLoadError: null } : {}), planRevision: state.planRevision + 1, executionRevision: state.executionRevision + 1 })),
+  setActivePlan: (plan) =>
+    set((state) => {
+      const shouldClearSteps =
+        state.executionSnapshot === null &&
+        (plan?.id ?? null) !== (state.activePlan?.id ?? null);
+      return {
+        activePlan: plan,
+        ...(plan ? { planLoadError: null } : {}),
+        ...(shouldClearSteps ? { stepStatuses: {}, stepErrors: {}, stepErrorDetails: {} } : {}),
+        planRevision: state.planRevision + 1,
+        executionRevision: state.executionRevision + 1,
+      };
+    }),
 
   setPlanStatus: (status) => set(state => ({ planStatus: status, executionRevision: state.executionRevision + 1 })),
 
@@ -211,7 +271,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
   markPlanSettled: (planId) =>
     set((state) => (planId ? { settledPlanIds: { ...state.settledPlanIds, [planId]: true } } : {})),
   setExecutionSnapshot: (snapshot) => set(state => {
-    if (!snapshot) return { executionSnapshot: null, stepStatuses: {}, stepErrors: {}, executionRevision: state.executionRevision + 1 };
+    if (!snapshot) return { executionSnapshot: null, stepStatuses: {}, stepErrors: {}, stepErrorDetails: {}, executionRevision: state.executionRevision + 1 };
     const hasNewPreview = state.activePlan?.id !== snapshot.plan.id && ['preview', 'approving'].includes(state.planStatus);
     const latest = state.messages.filter(message => message.metadata?.type !== 'working_memory').at(-1);
     // On reload there is no in-memory retired owner. A newer planner response still
@@ -239,8 +299,14 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
       ...(hasNewRequest ? {} : {
         stepStatuses: Object.fromEntries(snapshot.steps.map(row => [row.stepId, row.status])),
         stepErrors: Object.fromEntries(snapshot.steps.flatMap(row => {
-          const error = typeof row.error === 'string' ? row.error : row.error?.message;
-          return error ? [[row.stepId, error]] : [];
+          const info = extractStepErrorInfo(row.error);
+          return info.message ? [[row.stepId, info.message]] : [];
+        })),
+        stepErrorDetails: Object.fromEntries(snapshot.steps.flatMap(row => {
+          const info = extractStepErrorInfo(row.error);
+          return info.code || info.details
+            ? [[row.stepId, { ...(info.code ? { code: info.code } : {}), ...(info.details ? { details: info.details } : {}) }]]
+            : [];
         })),
       }),
     };
@@ -255,12 +321,45 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
         typeof gather === 'function' ? gather(state.gatherState) : gather,
     })),
 
-  updateStepStatus: (stepId, status, error) =>
+  updateStepStatus: (stepId, status, error, meta) =>
     set((state) => {
       const stepErrors = { ...state.stepErrors };
-      if (error) stepErrors[stepId] = error;
-      else if (status === 'running' || status === 'succeeded') delete stepErrors[stepId];
-      return { stepStatuses: { ...state.stepStatuses, [stepId]: status }, stepErrors, executionRevision: state.executionRevision + 1 };
+      const stepErrorDetails = { ...state.stepErrorDetails };
+      const parsed = extractStepErrorInfo(error);
+      const message = parsed.message;
+      const errorCode = meta?.errorCode ?? parsed.code;
+      const errorDetails = meta?.errorDetails ?? parsed.details;
+      const clearErrorState =
+        status === 'running' ||
+        status === 'succeeded' ||
+        status === 'pending' ||
+        status === 'paused' ||
+        status === 'skipped' ||
+        error === null;
+      if (message) stepErrors[stepId] = message;
+      else if (
+        clearErrorState ||
+        ((status === 'failed' || status === 'unknown') && error !== undefined)
+      ) {
+        delete stepErrors[stepId];
+      }
+      if (errorCode || errorDetails) {
+        stepErrorDetails[stepId] = {
+          ...(errorCode ? { code: errorCode } : {}),
+          ...(errorDetails ? { details: errorDetails } : {}),
+        };
+      } else if (
+        clearErrorState ||
+        ((status === 'failed' || status === 'unknown') && error !== undefined)
+      ) {
+        delete stepErrorDetails[stepId];
+      }
+      return {
+        stepStatuses: { ...state.stepStatuses, [stepId]: status },
+        stepErrors,
+        stepErrorDetails,
+        executionRevision: state.executionRevision + 1,
+      };
     }),
 
   reset: (options) =>
@@ -277,6 +376,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
       gatherState: null,
       stepStatuses: {},
       stepErrors: {},
+      stepErrorDetails: {},
       executionSnapshot: null,
       retiredExecutionPlanId: null,
       settledPlanIds: {},

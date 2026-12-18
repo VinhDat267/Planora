@@ -51,7 +51,18 @@ export const gmailServiceRegistry = (enabled: boolean) => serviceRegistryForRunt
  * sandbox Slack that has no channels, asking back before the model runs.
  */
 export function runtimePlannerSearchMode(mode: RuntimeMode, configured: 'llm' | 'regex', scenario?: string): 'llm' | 'regex' {
-  return mode === 'sandbox' && (scenario === 'gmail' || scenario === 'schedule' || scenario === 'mycalendar' || scenario === 'mysheets' || scenario === 'nine_service' || scenario === 'five_service' || scenario === 'four_service') ? 'llm' : configured;
+  return mode === 'sandbox' && (
+    scenario === 'gmail' ||
+    scenario === 'schedule' ||
+    scenario === 'mycalendar' ||
+    scenario === 'mysheets' ||
+    scenario === 'nine_service' ||
+    scenario === 'five_service' ||
+    scenario === 'four_service' ||
+    scenario === 'external_connectors'
+  )
+    ? 'llm'
+    : configured;
 }
 
 export interface RuntimeToolCatalogResult {
@@ -296,14 +307,18 @@ export function createToolRuntimeFactory(
     (name, context) => (name === 'gmail' || name === 'mycalendar' || name === 'mysheets' || name === 'myslack' || name === 'trello' || name === 'github' || name === 'telegram' || name === 'myjira' || (name === 'jira' && !sandboxKeepsSharedJira())) ? personal(name, context) : sandbox(name));
 }
 
-/** A failed Gmail, MyCalendar, MySheets, Trello, GitHub, Telegram or MyJira request must not become a canned shared-service write. */
+/** A failed Gmail, MyCalendar, MySheets, Trello, GitHub, Telegram, MyJira or external-connector request must not become a canned shared-service write. */
 export function mayFallbackToShared(
   input: ProcessMessageInput,
   gmailEnabled: boolean,
   mycalendarEnabled: boolean = false,
   mysheetsEnabled: boolean = false,
   myjiraEnabled: boolean = false,
+  sandboxScenario: string | undefined = process.env.SANDBOX_SCENARIO,
 ): boolean {
+  if (sandboxScenario === 'external_connectors') {
+    return false;
+  }
   const texts = [...(input.history ?? []).filter((m) => m.role === 'user').map((m) => m.content), input.userMessage];
   const joined = texts.join('\n');
   if (!sandboxKeepsSharedJira() && /\b(myjira|jira)\b/i.test(joined)) {

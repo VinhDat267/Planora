@@ -1,10 +1,11 @@
 // Source: AppStagePage.tsx moment-5 and execution state classes. No demo timer or simulated progress.
 import { useState } from 'react';
+import type { GenericConnectionBinding, PinnedStepPolicy } from '@wap/tool-schemas';
 import type { PlanStep } from '../../types';
 import type { ExecutionStepInfo } from '../../components/ExecutionProgress';
 import { ServiceLogo } from '../../components/ServiceLogo';
 import { WorkflowFlowCanvas } from '../../components/WorkflowFlowCanvas';
-import { operation, planStepDataFlows, serviceId, servicePalette, statusLabel, OutcomeLink } from './presentation';
+import { extractAcceptedAsyncReceipt, operation, planStepDataFlows, serviceId, servicePalette, statusLabel, OutcomeLink } from './presentation';
 import { RequestEcho } from './RequestEcho';
 
 const ITEM_DONE = 'p-3.5 bg-white rounded-lg border border-[#E5E5E3] flex items-center justify-between gap-3';
@@ -13,6 +14,7 @@ const ITEM_SKIPPED = 'p-3.5 bg-[#F8F8F7] rounded-lg border border-[#E5E5E3] flex
 const ITEM_PENDING = 'p-3.5 bg-[#F9F9F8] rounded-lg border border-[#ECECE9] flex items-center justify-between gap-3 opacity-80';
 const BADGE_DONE = 'text-[11px] bg-[#DCFAE5] text-[#04250E] px-2 py-0.5 rounded-[6px] font-medium';
 const BADGE_RUNNING = 'text-[11px] bg-[#1A0E08] text-white px-2 py-0.5 rounded-[6px] font-medium';
+const BADGE_ASYNC = 'text-[11px] bg-[#FEF8EC] text-[#8A5300] border border-[#F2DFB6] px-2 py-0.5 rounded-[6px] font-medium';
 const BADGE_PENDING = 'text-[11px] text-[#5F6368] bg-[#F4F4F3] border border-[#E5E5E3] px-2 py-0.5 rounded-[6px] font-medium';
 
 export function ExecutionMoment({
@@ -20,12 +22,16 @@ export function ExecutionMoment({
   steps,
   planSteps,
   labels,
+  stepPolicies,
+  bindings,
   destination,
 }: {
   request?: string;
   steps: ExecutionStepInfo[];
   planSteps: PlanStep[];
   labels?: Record<string, string>;
+  stepPolicies?: Record<string, PinnedStepPolicy>;
+  bindings?: Record<string, GenericConnectionBinding>;
   destination: (step: PlanStep, labels?: Record<string, string>) => string;
 }) {
   const [selectedService, setSelectedService] = useState<string | null>(null);
@@ -103,6 +109,8 @@ export function ExecutionMoment({
               compact
               steps={canvasSteps}
               stepStatuses={stepStatuses}
+              stepPolicies={stepPolicies}
+              bindings={bindings}
               resourceLabels={labels}
               selectedService={selectedService}
               onSelectService={setSelectedService}
@@ -116,6 +124,8 @@ export function ExecutionMoment({
               const service = serviceId(step.tool);
               const palette = servicePalette(service);
               const isHighlighted = selectedService === service;
+              const stepPolicy = stepPolicies?.[step.id];
+              const asyncReceipt = extractAcceptedAsyncReceipt(undefined, step.errorCode, step.errorDetails);
               return (
                 <div
                   key={step.id}
@@ -154,10 +164,16 @@ export function ExecutionMoment({
                               ? BADGE_DONE
                               : step.status === 'running'
                                 ? BADGE_RUNNING
-                                : BADGE_PENDING
+                                : asyncReceipt.isAcceptedAsync
+                                  ? BADGE_ASYNC
+                                  : BADGE_PENDING
                           } flex-shrink-0`}
                         >
-                          {step.status === 'succeeded' ? `✓ ${operation(step.tool).done}` : statusLabel(step.status)}
+                          {step.status === 'succeeded'
+                            ? `✓ ${operation(step.tool, stepPolicy).done}`
+                            : asyncReceipt.isAcceptedAsync
+                              ? 'Đã tiếp nhận, chờ đối chiếu'
+                              : statusLabel(step.status)}
                         </span>
                       </div>
                       <div
@@ -179,7 +195,7 @@ export function ExecutionMoment({
                           labels,
                         )}
                         {step.status === 'succeeded' && (
-                          <OutcomeLink step={step} className={`ml-2 font-medium ${palette.name} hover:underline`} />
+                          <OutcomeLink step={step} stepPolicy={stepPolicy} className={`ml-2 font-medium ${palette.name} hover:underline`} />
                         )}
                       </div>
                     </div>
@@ -194,7 +210,11 @@ export function ExecutionMoment({
                           : 'text-xs text-[#5F6368] tabular-nums flex-shrink-0'
                     }
                   >
-                    {step.status === 'succeeded' ? step.duration : statusLabel(step.status)}
+                    {step.status === 'succeeded'
+                      ? step.duration
+                      : asyncReceipt.isAcceptedAsync
+                        ? 'Đã tiếp nhận, chờ đối chiếu'
+                        : statusLabel(step.status)}
                   </span>
                 </div>
               );

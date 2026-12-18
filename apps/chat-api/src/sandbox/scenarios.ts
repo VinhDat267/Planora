@@ -1,6 +1,504 @@
 import { MockLLMProvider } from '@wap/planner';
+import {
+  isPlainObject,
+  isUnsafeObjectKey,
+  validateSchemaValue,
+  type JSONSchema,
+  type ToolDefinition,
+} from '@wap/tool-schemas';
+
+const FAULT_OR_DESTRUCTIVE_TOOL_RE = /^(?:trigger_|delete_)/i;
+const WRITE_TOOL_KEY_RE = /^(?:create_|add_|post_|update_|send_|append_|write_)/i;
+
+function extractExternalSlug(tool: Pick<ToolDefinition, 'name' | 'service'>): string {
+  if (tool.name.startsWith('ext.')) {
+    const parts = tool.name.split('.');
+    if (parts[1]?.trim()) return parts[1].trim();
+  }
+  if (tool.service.startsWith('ext.')) {
+    return tool.service.slice('ext.'.length).trim();
+  }
+  return tool.service;
+}
+
+function extractExternalToolKey(tool: Pick<ToolDefinition, 'name'>): string {
+  if (tool.name.startsWith('ext.')) {
+    const parts = tool.name.split('.');
+    if (parts.length >= 3) return parts.slice(2).join('.');
+  }
+  return tool.name;
+}
+
+function synthesizeStringValue(schema: JSONSchema, propName: string): string {
+  const minLength =
+    typeof schema.minLength === 'number' && Number.isFinite(schema.minLength) && schema.minLength > 0
+      ? Math.floor(schema.minLength)
+      : 0;
+  const maxLength =
+    typeof schema.maxLength === 'number' && Number.isFinite(schema.maxLength) && schema.maxLength >= 0
+      ? Math.floor(schema.maxLength)
+      : undefined;
+
+  const fitLength = (raw: string, padChar = 'x'): string => {
+    let out = raw;
+    if (Array.from(out).length < minLength) {
+      out = out.padEnd(minLength, padChar);
+    }
+    if (maxLength !== undefined && Array.from(out).length > maxLength) {
+      out = Array.from(out).slice(0, maxLength).join('');
+    }
+    return out;
+  };
+
+  const lower = propName.toLowerCase();
+  const base = lower.includes('email')
+    ? 'sandbox-contact@example.test'
+    : lower === 'id' || lower.endsWith('id')
+      ? 'item-1'
+      : lower === 'name' || lower.includes('title')
+        ? 'Mục đồng bộ từ kết nối ngoài'
+        : 'sandbox-value';
+
+  const initial = fitLength(base);
+
+  if (typeof schema.pattern === 'string') {
+    let regex: RegExp | null = null;
+    try {
+      regex = new RegExp(schema.pattern, 'u');
+    } catch {
+      try {
+        regex = new RegExp(schema.pattern);
+      } catch {
+        regex = null;
+      }
+    }
+    if (regex && !regex.test(initial)) {
+      const targetLen =
+        maxLength !== undefined ? Math.min(Math.max(1, minLength), maxLength) : Math.max(1, minLength);
+      const braceLengths: number[] = [];
+      for (const m of schema.pattern.matchAll(/\{(\d+)(?:,\s*(\d*))?\}/g)) {
+        const n = Number.parseInt(m[1]!, 10);
+        if (Number.isFinite(n) && n > 0 && n <= 64) {
+          braceLengths.push(n);
+        }
+      }
+      const lengths = Array.from(new Set([targetLen, ...braceLengths, 1, 2, 3, 4])).filter(
+        (len) => len >= minLength && (maxLength === undefined || len <= maxLength),
+      );
+      const candidates: Array<[string, string]> = [
+        ['ABC', 'A'],
+        ['abc', 'a'],
+        ['123', '0'],
+        ['A1', '1'],
+        ['a1', '1'],
+        ['item-1', '1'],
+        ['AAA', 'A'],
+        ['aaa', 'a'],
+        ['000', '0'],
+        ['a', 'a'],
+        ['A', 'A'],
+        ['0', '0'],
+        ['2026-01-01', '0'],
+        ['sandbox-value', 'x'],
+      ];
+      for (const len of lengths) {
+        candidates.push(['A'.repeat(len), 'A']);
+        candidates.push(['a'.repeat(len), 'a']);
+        candidates.push(['0'.repeat(len), '0']);
+        candidates.push(['A1'.repeat(Math.ceil(len / 2)).slice(0, len), '1']);
+        candidates.push(['a1'.repeat(Math.ceil(len / 2)).slice(0, len), '1']);
+      }
+      for (const [raw, padChar] of candidates) {
+        const candidate = fitLength(raw, padChar);
+        const charLen = Array.from(candidate).length;
+        if (
+          charLen >= minLength &&
+          (maxLength === undefined || charLen <= maxLength) &&
+          regex.test(candidate)
+        ) {
+          return candidate;
+        }
+      }
+    }
+  }
+
+  return initial;
+}
+
+function synthesizeSchemaValue(
+  schema: JSONSchema | undefined,
+  propName: string,
+  depth: number = 0,
+): unknown {
+  if (!schema || typeof schema !== 'object' || depth > 4) {
+    return 'sandbox-value';
+  }
+  if (schema.const !== undefined) {
+    return schema.const;
+  }
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    const validEnum = schema.enum.find(
+      (entry: unknown) => validateSchemaValue(entry, schema, propName, 'resolved') === null,
+    );
+    return validEnum !== undefined ? validEnum : schema.enum[0];
+  }
+  if (
+    schema.default !== undefined &&
+    validateSchemaValue(schema.default, schema, propName, 'resolved') === null
+  ) {
+    return schema.default;
+  }
+
+  const unionBranches =
+    Array.isArray(schema.anyOf) && schema.anyOf.length > 0
+      ? schema.anyOf
+      : Array.isArray(schema.oneOf) && schema.oneOf.length > 0
+        ? schema.oneOf
+        : null;
+
+  if (unionBranches) {
+    const isNullBranch = (branch: unknown): boolean =>
+      isPlainObject(branch) &&
+      (branch.type === 'null' ||
+        (Array.isArray(branch.type) && branch.type.length === 1 && branch.type[0] === 'null'));
+
+    const orderedBranches = [
+      ...unionBranches.filter((branch: unknown) => isPlainObject(branch) && !isNullBranch(branch)),
+      ...unionBranches.filter((branch: unknown) => isPlainObject(branch) && isNullBranch(branch)),
+    ];
+
+    let firstNonNullCandidate: unknown;
+    let hasFirstNonNull = false;
+
+    for (const branch of orderedBranches) {
+      const mergedBranch: JSONSchema = {
+        ...(isPlainObject(schema.properties) && !isPlainObject(branch.properties)
+          ? { properties: schema.properties }
+          : {}),
+        ...(schema.type !== undefined && branch.type === undefined ? { type: schema.type } : {}),
+        ...(schema.additionalProperties !== undefined && branch.additionalProperties === undefined
+          ? { additionalProperties: schema.additionalProperties }
+          : {}),
+        ...branch,
+      };
+      const candidate = synthesizeSchemaValue(mergedBranch, propName, depth + 1);
+      if (!isNullBranch(branch) && !hasFirstNonNull) {
+        firstNonNullCandidate = candidate;
+        hasFirstNonNull = true;
+      }
+      if (validateSchemaValue(candidate, schema, propName, 'resolved') === null) {
+        return candidate;
+      }
+    }
+    if (hasFirstNonNull) {
+      return firstNonNullCandidate;
+    }
+  }
+
+  const type = Array.isArray(schema.type)
+    ? (schema.type.find((t: unknown) => t !== 'null') ?? schema.type[0])
+    : schema.type;
+
+  if (type === 'null') {
+    return null;
+  }
+  if (type === 'integer' || type === 'number') {
+    const min = typeof schema.minimum === 'number' ? schema.minimum : 1;
+    const max = typeof schema.maximum === 'number' ? schema.maximum : min + 10;
+    const base = Math.min(Math.max(1, min), max);
+    return type === 'integer' ? Math.ceil(base) : base;
+  }
+  if (type === 'boolean') {
+    return true;
+  }
+  if (type === 'array') {
+    if (typeof schema.maxItems === 'number' && schema.maxItems <= 0) {
+      return [];
+    }
+    const minItems = typeof schema.minItems === 'number' ? Math.floor(schema.minItems) : 1;
+    const rawCount = Math.min(10, Math.max(1, minItems));
+    const count =
+      typeof schema.maxItems === 'number' && schema.maxItems >= 0
+        ? Math.min(rawCount, Math.floor(schema.maxItems))
+        : rawCount;
+    return Array.from({ length: count }, (_, idx) => {
+      const itemSchema = Array.isArray(schema.items)
+        ? (schema.items[idx] ?? schema.items[0])
+        : schema.items;
+      return synthesizeSchemaValue(itemSchema, propName, depth + 1);
+    });
+  }
+  if (
+    type === 'object' ||
+    (!type && (schema.properties !== undefined || Array.isArray(schema.required)))
+  ) {
+    const obj: Record<string, unknown> = {};
+    const props: Record<string, JSONSchema | undefined> = isPlainObject(schema.properties)
+      ? (schema.properties as Record<string, JSONSchema | undefined>)
+      : {};
+    const req = Array.isArray(schema.required) ? schema.required : [];
+    for (const key of req) {
+      if (typeof key !== 'string' || isUnsafeObjectKey(key)) continue;
+      obj[key] = synthesizeSchemaValue(
+        isPlainObject(props[key]) ? props[key] : undefined,
+        key,
+        depth + 1,
+      );
+    }
+    if (typeof schema.minProperties === 'number' && Object.keys(obj).length < schema.minProperties) {
+      for (const key of Object.keys(props)) {
+        if (isUnsafeObjectKey(key) || Object.hasOwn(obj, key)) continue;
+        obj[key] = synthesizeSchemaValue(
+          isPlainObject(props[key]) ? props[key] : undefined,
+          key,
+          depth + 1,
+        );
+        if (Object.keys(obj).length >= schema.minProperties) break;
+      }
+    }
+    return obj;
+  }
+
+  return synthesizeStringValue(schema, propName);
+}
+
+function buildExternalStepArgs(
+  tool: ToolDefinition,
+  preferredValues: Record<string, unknown>,
+): Record<string, unknown> {
+  const schema = tool.inputSchema;
+  const props = schema?.properties;
+  const required = Array.isArray(schema?.required) ? schema.required : [];
+  const args: Record<string, unknown> = {};
+
+  if (props && typeof props === 'object') {
+    for (const [key, val] of Object.entries(preferredValues)) {
+      if (isUnsafeObjectKey(key)) continue;
+      if (Object.hasOwn(props, key) && val !== undefined) {
+        const propSchema = props[key];
+        if (
+          !propSchema ||
+          typeof propSchema !== 'object' ||
+          validateSchemaValue(val, propSchema, key, 'resolved') === null
+        ) {
+          args[key] = val;
+        } else {
+          args[key] = synthesizeSchemaValue(propSchema, key);
+        }
+      }
+    }
+    for (const reqKey of required) {
+      if (typeof reqKey !== 'string' || isUnsafeObjectKey(reqKey)) continue;
+      if (!Object.hasOwn(args, reqKey)) {
+        args[reqKey] = synthesizeSchemaValue(props[reqKey], reqKey);
+      }
+    }
+  } else if (schema?.additionalProperties !== false) {
+    for (const [key, val] of Object.entries(preferredValues)) {
+      if (isUnsafeObjectKey(key)) continue;
+      if (val !== undefined) {
+        args[key] = val;
+      }
+    }
+    for (const reqKey of required) {
+      if (typeof reqKey !== 'string' || isUnsafeObjectKey(reqKey)) continue;
+      if (!Object.hasOwn(args, reqKey)) {
+        args[reqKey] = synthesizeSchemaValue(undefined, reqKey);
+      }
+    }
+  }
+
+  if (
+    schema &&
+    (Array.isArray(schema.anyOf) || Array.isArray(schema.oneOf)) &&
+    validateSchemaValue(args, schema, 'input', 'resolved') !== null
+  ) {
+    const synthesized = synthesizeSchemaValue(schema, 'input');
+    if (isPlainObject(synthesized)) {
+      for (const [k, v] of Object.entries(synthesized)) {
+        if (!isUnsafeObjectKey(k) && !Object.hasOwn(args, k)) {
+          args[k] = v;
+        }
+      }
+    }
+  }
+
+  return args;
+}
+
+function pickPreferredExternalTool(tools: readonly ToolDefinition[], promptText: string): ToolDefinition {
+  const normalizedPrompt = promptText.toLowerCase();
+  const safeTools = tools.filter((t) => !FAULT_OR_DESTRUCTIVE_TOOL_RE.test(extractExternalToolKey(t)));
+  const candidates = safeTools.length > 0 ? safeTools : [...tools];
+
+  const explicitlyNamed = tools.find((tool) => {
+    const key = extractExternalToolKey(tool).toLowerCase();
+    return normalizedPrompt.includes(tool.name.toLowerCase()) || normalizedPrompt.includes(key);
+  });
+  if (explicitlyNamed) return explicitlyNamed;
+
+  const createContact = candidates.find((t) => /^create_contact$/i.test(extractExternalToolKey(t)));
+  if (createContact) return createContact;
+
+  const createItem = candidates.find((t) => /^create_?item$/i.test(extractExternalToolKey(t)));
+  if (createItem) return createItem;
+
+  const writeTool = candidates.find((t) => WRITE_TOOL_KEY_RE.test(extractExternalToolKey(t)));
+  if (writeTool) return writeTool;
+
+  return candidates[0]!;
+}
+
+function createExternalConnectorsSandboxProvider(): MockLLMProvider {
+  const mockProvider = new MockLLMProvider();
+  mockProvider.generatePlan = async (input) => {
+    const extTools = (input.toolCatalog ?? []).filter(
+      (tool) => tool.name.startsWith('ext.') || tool.service.startsWith('ext.'),
+    );
+
+    if (extTools.length === 0) {
+      return JSON.stringify({
+        kind: 'clarification',
+        question: 'Chưa có công cụ từ kết nối ngoài nào khả dụng trong không gian làm việc này.',
+      });
+    }
+
+    const rawUserMessage = (input as { userMessage?: unknown }).userMessage;
+    const userTexts = [
+      ...(input.conversationHistory ?? [])
+        .filter(
+          (message) =>
+            message.role === 'user' &&
+            !message.content.includes('<search_results>') &&
+            !message.content.startsWith('Your previous response failed validation'),
+        )
+        .map((message) => message.content),
+      ...(typeof rawUserMessage === 'string' ? [rawUserMessage] : []),
+    ];
+    const latestUserText = userTexts.at(-1) ?? '';
+
+    // (a) OpenAPI HTTP 202 async job -> 1-step terminal plan (no downstream dependencies)
+    if (/\b202\b|async|startAsyncJob|start_async_job|tác vụ bất đồng bộ/i.test(latestUserText)) {
+      const asyncTool =
+        extTools.find((t) => /^start_?async_?job$/i.test(extractExternalToolKey(t))) ??
+        extTools.find((t) => /async|job/i.test(extractExternalToolKey(t)));
+      if (asyncTool) {
+        const slug = extractExternalSlug(asyncTool);
+        const toolKey = extractExternalToolKey(asyncTool);
+        return JSON.stringify({
+          kind: 'plan',
+          thinking: 'Khởi tạo tác vụ bất đồng bộ trên kết nối ngoài để chờ đối chiếu HTTP 202.',
+          summary: `Khởi tạo tác vụ bất đồng bộ (${slug})`,
+          warnings: [],
+          steps: [
+            {
+              id: 'step_1',
+              tool: asyncTool.name,
+              description: `Chạy tác vụ bất đồng bộ (${toolKey}) qua ${slug}`,
+              args: buildExternalStepArgs(asyncTool, { jobKind: 'reconcile_demo' }),
+              dependsOn: [],
+            },
+          ],
+        });
+      }
+    }
+
+    // Group active ext.* tools cleanly by connector slug without hardcoding any slug name
+    const bySlug = new Map<string, ToolDefinition[]>();
+    for (const tool of extTools) {
+      const slug = extractExternalSlug(tool);
+      const list = bySlug.get(slug) ?? [];
+      list.push(tool);
+      bySlug.set(slug, list);
+    }
+
+    // (b) 2-connector workflow (MCP + OpenAPI, or any 2 distinct external connectors)
+    const slugEntries = [...bySlug.entries()];
+    if (slugEntries.length >= 2) {
+      const mcpGroup =
+        slugEntries.find(([, group]) =>
+          group.some((t) => /^create_contact$/i.test(extractExternalToolKey(t))),
+        ) ?? slugEntries[0]!;
+      const restGroup =
+        slugEntries.find(
+          ([slug, group]) =>
+            slug !== mcpGroup[0] &&
+            group.some((t) => /^create_?item$/i.test(extractExternalToolKey(t))),
+        ) ?? slugEntries.find(([slug]) => slug !== mcpGroup[0])!;
+
+      const step1Tool = pickPreferredExternalTool(mcpGroup[1], latestUserText);
+      const step2Tool = pickPreferredExternalTool(restGroup[1], latestUserText);
+
+      // Concrete schema-valid arguments satisfy AIPlanner & strict Task 3F approval validator
+      // (unresolved $ref/$template values on approval-required ext.* steps are rejected pre-approval).
+      const step1Args = buildExternalStepArgs(step1Tool, {
+        email: 'sandbox-contact@example.test',
+        name: 'Liên hệ Sandbox',
+        text: 'Ghi chú từ kết nối ngoài',
+      });
+      const step2Args = buildExternalStepArgs(step2Tool, {
+        name: 'Mục đồng bộ giữa 2 kết nối ngoài',
+        email: 'sandbox-item@example.test',
+        jobKind: 'reconcile_demo',
+        text: 'Đồng bộ từ bước 1',
+      });
+
+      return JSON.stringify({
+        kind: 'plan',
+        thinking: 'Thực hiện quy trình liên kết 2 kết nối ngoài qua công cụ đã được duyệt.',
+        summary: `Đồng bộ dữ liệu giữa ${mcpGroup[0]} và ${restGroup[0]}`,
+        warnings: [],
+        steps: [
+          {
+            id: 'step_1',
+            tool: step1Tool.name,
+            description: `Thực hiện ${extractExternalToolKey(step1Tool)} trên ${mcpGroup[0]}`,
+            args: step1Args,
+            dependsOn: [],
+          },
+          {
+            id: 'step_2',
+            tool: step2Tool.name,
+            description: `Thực hiện ${extractExternalToolKey(step2Tool)} trên ${restGroup[0]}`,
+            args: step2Args,
+            dependsOn: ['step_1'],
+          },
+        ],
+      });
+    }
+
+    // (c) Single external connector fallback
+    const [singleSlug, singleTools] = slugEntries[0]!;
+    const chosen = pickPreferredExternalTool(singleTools, latestUserText);
+    const chosenKey = extractExternalToolKey(chosen);
+    return JSON.stringify({
+      kind: 'plan',
+      thinking: 'Thực thi thao tác trên kết nối ngoài khả dụng trong không gian làm việc.',
+      summary: `Thực hiện ${chosenKey} trên ${singleSlug}`,
+      warnings: [],
+      steps: [
+        {
+          id: 'step_1',
+          tool: chosen.name,
+          description: `Thực hiện ${chosenKey} trên ${singleSlug}`,
+          args: buildExternalStepArgs(chosen, {
+            email: 'sandbox-contact@example.test',
+            name: 'Mục từ kết nối ngoài',
+            jobKind: 'reconcile_demo',
+            text: 'Ghi chú từ kết nối ngoài',
+          }),
+          dependsOn: [],
+        },
+      ],
+    });
+  };
+  return mockProvider;
+}
 
 export function createSandboxProvider(scenario?: string) {
+  if (scenario === 'external_connectors') {
+    return createExternalConnectorsSandboxProvider();
+  }
   const mockProvider = new MockLLMProvider();
   if(scenario==='slack_read'){
     mockProvider.generatePlan=async input=>{

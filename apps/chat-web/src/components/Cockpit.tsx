@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { toolDefinition } from '../services/tool-definitions';
 import presentation from '../assets/cockpit-services.json';
-import { useChatStore } from '../store/chat-store';
+import { extractStepErrorInfo, useChatStore } from '../store/chat-store';
 import { selectMoment } from '../services/cockpit-moment';
-import type { PlanStep, ServiceInfo, User } from '../types';
+import type { ActivePlan, PlanStep, ServiceInfo, User } from '../types';
 import { RecoveryMoment, type RecoveryControls } from '../pages/Cockpit/RecoveryMoment';
 import { apiClient } from '../services/api-client';
 import { ScheduleMoment } from '../pages/Cockpit/ScheduleMoment';
@@ -14,7 +14,7 @@ import { meta } from '../pages/Cockpit/meta';
 import { CockpitHeader } from '../pages/Cockpit/CockpitHeader';
 import { RequestMoment, DiscoveryMoment } from '../pages/Cockpit/RequestMoments';
 import { ClarificationMoment } from '../pages/Cockpit/ClarificationMoment';
-import { PlanMoment } from '../pages/Cockpit/PlanMoment';
+import { PlanMoment, sanitizePlanForTechPreview } from '../pages/Cockpit/PlanMoment';
 import { ExecutionMoment } from '../pages/Cockpit/ExecutionMoment';
 import { ReceiptMoment } from '../pages/Cockpit/ReceiptMoment';
 import { ChatComposer } from '../pages/Cockpit/ChatComposer';
@@ -25,7 +25,7 @@ import { HistoryDrawer } from '../pages/Cockpit/HistoryDrawer';
 import { HomeQueue } from '../pages/Cockpit/HomeQueue';
 import { PreviewModal } from '../pages/Cockpit/PreviewModal';
 import { DrawerBackdrop } from '../pages/Cockpit/DrawerBackdrop';
-import { formatDuration } from '../pages/Cockpit/presentation';
+import { externalTargetSummary, formatDuration, isExternalTool } from '../pages/Cockpit/presentation';
 import { RefusalMoment, ExpandedClarificationMoment, clarificationVariant, AnswerMoment } from '../pages/Responses/ResponseMoment';
 import { SlowPlanningMoment, PlanningErrorMoment, latePlanNotice } from '../pages/Errors/PlanningErrors';
 import { usePlanningWait } from '../hooks/use-planning-wait';
@@ -47,7 +47,8 @@ interface Props {
   contentOverride?: ReactNode; canConfigureServices?: boolean;
 }
 const prompts: Record<string,string> = Object.fromEntries(Object.entries(presentation.services).map(([id, asset]) => [id, asset.prompt]));
-export function resourceDestination(step: PlanStep, labels: Record<string, string> = {}): string {
+export function resourceDestination(step: PlanStep, labels: Record<string, string> = {}, plan?: { connections?: ActivePlan['connections'] } | null): string {
+  if (isExternalTool(step.tool)) return externalTargetSummary(step, plan, labels);
   if (step.chatId && Object.hasOwn(labels, String(step.chatId))) return labels[String(step.chatId)];
   if (step.databaseId && Object.hasOwn(labels, String(step.databaseId))) return labels[String(step.databaseId)];
   const definition = toolDefinition(step.tool);
@@ -217,11 +218,27 @@ export function Cockpit(props: Props) {
     (!state.activePlan && !state.isPlanning && state.planStatus === state.executionSnapshot?.execution.status)
     ? state.executionSnapshot : null;
   const plan = snapshot?.plan ?? state.activePlan;
+  const stepDestination = (step: PlanStep, labels?: Record<string, string>) => resourceDestination(step, labels, plan);
   const executionSteps = (plan?.steps ?? snapshot?.steps.map(step => ({ id: step.stepId, tool: step.tool, description: step.stepId, args: {} })) ?? []).map(step => {
     const saved = snapshot?.steps.find(row => row.stepId === step.id);
     const elapsed = saved?.durationMs ?? (saved?.startedAt ? Math.max(0, (saved.completedAt ? Date.parse(saved.completedAt) : Date.now()) - Date.parse(saved.startedAt)) : null);
     const liveStatus = state.executionSnapshot && !snapshot ? undefined : state.stepStatuses[step.id];
-    return { id: step.id, tool: step.tool, description: step.description, status: saved?.status ?? liveStatus ?? 'pending', output: saved?.output, completedAt: saved?.completedAt, error: typeof saved?.error==='string' ? saved.error : saved?.error?.message ?? (liveStatus ? state.stepErrors[step.id] : undefined), duration: elapsed != null && Number.isFinite(elapsed) ? formatDuration(elapsed) : undefined };
+    const savedError = extractStepErrorInfo(saved?.error);
+    const liveErrorDetails = liveStatus ? state.stepErrorDetails[step.id] : undefined;
+    const errorCode = savedError.code ?? liveErrorDetails?.code;
+    const errorDetails = savedError.details ?? liveErrorDetails?.details;
+    return {
+      id: step.id,
+      tool: step.tool,
+      description: step.description,
+      status: saved?.status ?? liveStatus ?? 'pending',
+      output: saved?.output,
+      completedAt: saved?.completedAt,
+      error: savedError.message ?? (liveStatus ? state.stepErrors[step.id] : undefined),
+      ...(errorCode !== undefined ? { errorCode } : {}),
+      ...(errorDetails !== undefined ? { errorDetails } : {}),
+      duration: elapsed != null && Number.isFinite(elapsed) ? formatDuration(elapsed) : undefined,
+    };
   });
   const started = snapshot?.steps.flatMap(row => row.startedAt && Number.isFinite(Date.parse(row.startedAt)) ? [Date.parse(row.startedAt)] : []) ?? [];
   const ended = snapshot?.steps.flatMap(row => row.completedAt && Number.isFinite(Date.parse(row.completedAt)) ? [Date.parse(row.completedAt)] : []) ?? [];
@@ -293,14 +310,14 @@ export function Cockpit(props: Props) {
         {state.isPlanning && <span role="status" className="sr-only">Đang lập kế hoạch…</span>}
         {schedulesEnabled && runMessage && <ScheduleRunRecovery key={`${state.conversationId}:${runMessage.id}`} message={runMessage} navigate={navigate} />}
         {moment === 6 && <span role="status" className="sr-only">Quy trình đã hoàn thành.</span>}
-        {props.contentOverride ?? response ?? (moment === 1 ? <RequestMoment key={requestVersion} feedback={dismissedWait === waitingKey && waitingKey ? <p role="status" className="text-sm text-brand-muted">{latePlanNotice}</p> : terminalError?.metadata?.type !== 'planning_error' && terminalError && <p role="alert" className="text-danger-text mb-4">{terminalError.content}</p>} resume={savedRequest ? <SavedConversation messages={state.messages} request={savedRequest} statusLoadError={statusLoadError} onOpenConversation={() => setDrawer('conversation')} onResend={text => { setDraft(text); queueMicrotask(() => { input.current?.focus(); input.current?.setSelectionRange(text.length, text.length); }); }} /> : undefined} queue={savedRequest ? undefined : <HomeQueue user={props.user ?? null} navigate={navigate} onOpenConversation={id => props.onSelectConversation(id)}/>} services={props.services} loading={props.servicesLoading} error={props.servicesError} draft={draft} planning={state.isPlanning} input={input} inputHidden={drawer === 'conversation'} onDraft={setDraft} onSend={send} onKeyDown={onKeyDown} onSettings={props.onSettings} navigate={navigate} servicePrompt={servicePrompt} /> : moment === 2 ? <DiscoveryMoment request={request ?? ''} gather={state.gatherState} services={props.services} onCancelWait={waitingKey ? () => { setDraft(request ?? ''); setDismissedWait(waitingKey); } : undefined} /> : moment === 3 && state.activeClarification ? <ClarificationMoment request={request} question={state.activeClarification.question} context={state.activeClarification.context} options={state.activeClarification.options} selected={selected} onSelect={setSelected} draft={draft} onDraft={setDraft} planning={state.isPlanning} input={input} inputHidden={drawer === 'conversation'} onSend={send} onKeyDown={event => onKeyDown(event, selected && draft.trim() ? `${selected}\n${draft.trim()}` : (selected ?? draft))} onBack={() => { setDraft(request ?? ''); state.setClarification(null); }} /> : moment === 4 && state.activePlan ? <PlanMoment request={request} runtimeMode={runtimeMode} key={state.activePlan.id} plan={state.activePlan} services={props.services} destination={resourceDestination} onPreview={setPreview} onApprove={props.onApprove} onCancel={props.onCancel} onEdit={editPlan} inlineComposer={editOpen && drawer !== 'conversation' ? <ChatComposer variant="inline" {...composerProps} onClose={()=>{setEditOpen(false);document.getElementById('btn-edit-plan')?.focus();}}/> : null}/> : moment === 5 ? <ExecutionMoment request={request} steps={executionSteps} planSteps={plan?.steps ?? []} labels={plan?.resourceLabels} destination={resourceDestination}/> : moment === 6 || moment === 'unsuccessful' ? <ReceiptMoment request={request} terminalStatus={moment === 'unsuccessful' ? state.planStatus : undefined} steps={executionSteps} planSteps={plan?.steps ?? []} labels={plan?.resourceLabels} gmailConnection={plan?.connections?.gmail} mycalendarConnection={plan?.connections?.mycalendar} mysheetsConnection={plan?.connections?.mysheets} trelloConnection={plan?.connections?.trello} githubConnection={plan?.connections?.github} notionConnection={plan?.connections?.notion} telegramConnection={plan?.connections?.telegram} myjiraConnection={plan?.connections?.myjira} services={props.services} destination={resourceDestination} totalDuration={total===null ? undefined : formatDuration(total*1000)} onNewConversation={startNewConversation} onFollowup={text=>{setDraft(text);input.current?.focus();}} servicePrompt={servicePrompt} onSettings={props.onSettings} servicesLoading={props.servicesLoading} servicesError={props.servicesError}/> : [7,8,9].includes(moment as number) ? <RecoveryMoment request={request} key={`${state.conversationId}:${snapshot?.plan.id}:${moment}`} moment={moment as 7|8|9} snapshot={snapshot} steps={executionSteps} services={props.services} controls={props.recovery}/> : <section id={`moment-${String(moment)}`} aria-label="Cockpit" data-moment={String(moment)} className="max-w-3xl mx-auto min-w-0">
+        {props.contentOverride ?? response ?? (moment === 1 ? <RequestMoment key={requestVersion} feedback={dismissedWait === waitingKey && waitingKey ? <p role="status" className="text-sm text-brand-muted">{latePlanNotice}</p> : terminalError?.metadata?.type !== 'planning_error' && terminalError && <p role="alert" className="text-danger-text mb-4">{terminalError.content}</p>} resume={savedRequest ? <SavedConversation messages={state.messages} request={savedRequest} statusLoadError={statusLoadError} onOpenConversation={() => setDrawer('conversation')} onResend={text => { setDraft(text); queueMicrotask(() => { input.current?.focus(); input.current?.setSelectionRange(text.length, text.length); }); }} /> : undefined} queue={savedRequest ? undefined : <HomeQueue user={props.user ?? null} navigate={navigate} onOpenConversation={id => props.onSelectConversation(id)}/>} services={props.services} loading={props.servicesLoading} error={props.servicesError} draft={draft} planning={state.isPlanning} input={input} inputHidden={drawer === 'conversation'} onDraft={setDraft} onSend={send} onKeyDown={onKeyDown} onSettings={props.onSettings} navigate={navigate} servicePrompt={servicePrompt} /> : moment === 2 ? <DiscoveryMoment request={request ?? ''} gather={state.gatherState} services={props.services} onCancelWait={waitingKey ? () => { setDraft(request ?? ''); setDismissedWait(waitingKey); } : undefined} /> : moment === 3 && state.activeClarification ? <ClarificationMoment request={request} question={state.activeClarification.question} context={state.activeClarification.context} options={state.activeClarification.options} selected={selected} onSelect={setSelected} draft={draft} onDraft={setDraft} planning={state.isPlanning} input={input} inputHidden={drawer === 'conversation'} onSend={send} onKeyDown={event => onKeyDown(event, selected && draft.trim() ? `${selected}\n${draft.trim()}` : (selected ?? draft))} onBack={() => { setDraft(request ?? ''); state.setClarification(null); }} /> : moment === 4 && state.activePlan ? <PlanMoment request={request} runtimeMode={runtimeMode} key={state.activePlan.id} plan={state.activePlan} services={props.services} destination={stepDestination} onPreview={setPreview} onApprove={props.onApprove} onCancel={props.onCancel} onEdit={editPlan} inlineComposer={editOpen && drawer !== 'conversation' ? <ChatComposer variant="inline" {...composerProps} onClose={()=>{setEditOpen(false);document.getElementById('btn-edit-plan')?.focus();}}/> : null}/> : moment === 5 ? <ExecutionMoment request={request} steps={executionSteps} planSteps={plan?.steps ?? []} labels={plan?.resourceLabels} stepPolicies={plan?.connections?.stepPolicies} bindings={plan?.connections?.bindings} destination={stepDestination}/> : moment === 6 || moment === 'unsuccessful' ? <ReceiptMoment request={request} terminalStatus={moment === 'unsuccessful' ? state.planStatus : undefined} steps={executionSteps} planSteps={plan?.steps ?? []} labels={plan?.resourceLabels} bindings={plan?.connections?.bindings} stepPolicies={plan?.connections?.stepPolicies} gmailConnection={plan?.connections?.gmail} mycalendarConnection={plan?.connections?.mycalendar} mysheetsConnection={plan?.connections?.mysheets} trelloConnection={plan?.connections?.trello} githubConnection={plan?.connections?.github} notionConnection={plan?.connections?.notion} telegramConnection={plan?.connections?.telegram} myjiraConnection={plan?.connections?.myjira} services={props.services} destination={stepDestination} totalDuration={total===null ? undefined : formatDuration(total*1000)} onNewConversation={startNewConversation} onFollowup={text=>{setDraft(text);input.current?.focus();}} servicePrompt={servicePrompt} onSettings={props.onSettings} servicesLoading={props.servicesLoading} servicesError={props.servicesError}/> : [7,8,9].includes(moment as number) ? <RecoveryMoment request={request} key={`${state.conversationId}:${plan?.id ?? snapshot?.plan.id}:${moment}`} moment={moment as 7|8|9} snapshot={snapshot} plan={plan} steps={executionSteps} services={props.services} controls={props.recovery}/> : <section id={`moment-${String(moment)}`} aria-label="Cockpit" data-moment={String(moment)} className="max-w-3xl mx-auto min-w-0">
           <p className="text-sm uppercase tracking-widest text-text-secondary mb-3">Planora · Điều phối công việc</p>
           <h1 id={`heading-moment-${String(moment)}`} tabIndex={-1} className="text-3xl sm:text-4xl mb-6">{title}</h1>
           {terminalError && <p role="alert" className="text-danger-text mb-4">{terminalError.content}</p>}
           {moment === 'refusal' && <div role="status" className="rounded-2xl border border-border bg-warning-tint p-5 whitespace-pre-wrap">{state.messages.at(-1)?.content}<button type="button" onClick={props.onSettings} className="block mt-4 underline">Kết nối dịch vụ</button></div>}
           {state.executionSnapshot?.execution.status === 'completed' && state.activePlan?.id !== state.executionSnapshot.plan.id && <details className="mt-5"><summary>Kết quả kế hoạch trước: {state.executionSnapshot.plan.summary}</summary><p role="status">Quy trình đã hoàn thành.</p></details>}
           {state.executionSnapshot?.execution.status === 'stopped' && <p role="status">Quy trình đã dừng.</p>}
-          {moment !== 4 && state.activePlan && <details className="mt-5"><summary>Kế hoạch {state.planStatus === 'preview' ? 'đang chờ' : 'đã duyệt'}: <span>{state.activePlan.summary}</span></summary><pre className="whitespace-pre-wrap break-all">{JSON.stringify(state.activePlan.connections?.myslack ? {summary:state.activePlan.summary,steps:state.activePlan.steps} : state.activePlan, null, 2)}</pre></details>}
+          {moment !== 4 && state.activePlan && <details className="mt-5"><summary>Kế hoạch {state.planStatus === 'preview' ? 'đang chờ' : 'đã duyệt'}: <span>{state.activePlan.summary}</span></summary><pre className="whitespace-pre-wrap break-all">{JSON.stringify(sanitizePlanForTechPreview(state.activePlan), null, 2)}</pre></details>}
           {state.executionLoadError && <p role="alert">Không tải được trạng thái thực thi: {state.executionLoadError}. Hãy mở lại hội thoại.</p>}
         </section>)}
         {state.executionSnapshot && state.activePlan && state.activePlan.id !== state.executionSnapshot.plan.id && moment!==6 && <details className="mt-5 text-xs text-brand-muted"><summary>Kế hoạch đang chờ: <span>{state.activePlan?.summary}</span></summary>{state.executionSnapshot.execution.status==='stopped' && <p role="status">Quy trình đã dừng.</p>}{state.executionSnapshot.execution.status==='completed' && <p role="status">Quy trình đã hoàn thành.</p>}</details>}
@@ -312,7 +329,7 @@ export function Cockpit(props: Props) {
     {drawer && <DrawerBackdrop onClose={()=>setDrawer(null)}/>}
     {drawer === 'history' && <HistoryDrawer conversationId={state.conversationId} onClose={()=>setDrawer(null)} onNewConversation={startNewConversation} onSelectConversation={props.onSelectConversation}/>}
     {drawer === 'conversation' && <ConversationDrawer messages={state.messages} streamingText={state.streamingText} isStreaming={state.isStreaming} onClose={()=>setDrawer(null)} composer={<ChatComposer variant="drawer" {...composerProps}/>}/>}
-    {preview && <PreviewModal sender={state.activePlan?.connections?.gmail?.email} step={preview} services={props.services} labels={state.activePlan?.resourceLabels} destination={resourceDestination} onClose={()=>setPreview(null)}/>}
+    {preview && <PreviewModal sender={state.activePlan?.connections?.gmail?.email} step={preview} services={props.services} labels={state.activePlan?.resourceLabels} plan={state.activePlan} destination={(step, labels) => resourceDestination(step, labels, state.activePlan)} onClose={()=>setPreview(null)}/>}
 
   </>;
 }

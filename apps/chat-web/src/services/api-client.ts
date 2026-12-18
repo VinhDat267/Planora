@@ -22,6 +22,18 @@ import type {
   AccountProfile, AccountSession,
   PersonalSpreadsheetItem, MySheetsPickerSession,
   WorkspaceSummary, WorkspacesListResponse,
+  ConnectorSummary,
+  CreateExternalConnectorRequest,
+  UpdateExternalConnectorRequest,
+  UpdateExternalToolPolicyRequest,
+  SaveExternalCredentialRequest,
+  ExternalConnectorListResponse,
+  ExternalConnectorDetailResponse,
+  ExternalConnectorSyncResponse,
+  ExternalConnectorImportResponse,
+  ExternalConnectorPolicyResponse,
+  ExternalCredentialMetadataDto,
+  ExternalConnectorAuditLogDto,
 } from '../types';
 
 interface MyCalendarTriggerDestination {
@@ -847,7 +859,7 @@ export class ApiClient {
     return this.request('/api/auth/logout-all', { method: 'POST' });
   }
 
-  async getRuntime(): Promise<{ runtimeMode: 'sandbox' | 'live'; gmailEnabled?: boolean; mycalendarEnabled?: boolean; mysheetsEnabled?: boolean; myslackEnabled?: boolean;myslackWritesEnabled?:boolean; schedulesEnabled?: boolean }> {
+  async getRuntime(): Promise<{ runtimeMode: 'sandbox' | 'live'; gmailEnabled?: boolean; mycalendarEnabled?: boolean; mysheetsEnabled?: boolean; myslackEnabled?: boolean; myslackWritesEnabled?: boolean; schedulesEnabled?: boolean; externalConnectorsEnabled?: boolean }> {
     return this.request('/api/health');
   }
 
@@ -1208,6 +1220,185 @@ export class ApiClient {
     return this.request<{ success: true; message: string }>(`/api/services/${encodeURIComponent(service)}`, {
       method: 'DELETE',
     });
+  }
+
+  // --- External Connectors (Phase 3) ---
+  private externalConnectorHeaders(workspaceId: string): Record<string, string> {
+    return { 'X-Workspace-Id': workspaceId || 'personal' };
+  }
+
+  listExternalConnectors(
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<ExternalConnectorListResponse> {
+    return this.request<ExternalConnectorListResponse>('/api/external-connectors', {
+      headers: this.externalConnectorHeaders(workspaceId),
+      signal,
+    });
+  }
+
+  getExternalConnector(
+    connectorId: string,
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<ExternalConnectorDetailResponse> {
+    return this.request<ExternalConnectorDetailResponse>(
+      `/api/external-connectors/${encodeURIComponent(connectorId)}`,
+      {
+        headers: this.externalConnectorHeaders(workspaceId),
+        signal,
+      },
+    );
+  }
+
+  createExternalConnector(
+    input: CreateExternalConnectorRequest,
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<{ connector: ConnectorSummary }> {
+    return this.request<{ connector: ConnectorSummary }>('/api/external-connectors', {
+      method: 'POST',
+      headers: this.externalConnectorHeaders(workspaceId),
+      body: JSON.stringify(input),
+      signal,
+    });
+  }
+
+  updateExternalConnector(
+    connectorId: string,
+    patch: UpdateExternalConnectorRequest,
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<{ connector: ConnectorSummary }> {
+    return this.request<{ connector: ConnectorSummary }>(
+      `/api/external-connectors/${encodeURIComponent(connectorId)}`,
+      {
+        method: 'PATCH',
+        headers: this.externalConnectorHeaders(workspaceId),
+        body: JSON.stringify(patch),
+        signal,
+      },
+    );
+  }
+
+  deleteExternalConnector(
+    connectorId: string,
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<{ ok: true; deletedConnectorId: string }> {
+    return this.request<{ ok: true; deletedConnectorId: string }>(
+      `/api/external-connectors/${encodeURIComponent(connectorId)}`,
+      {
+        method: 'DELETE',
+        headers: this.externalConnectorHeaders(workspaceId),
+        signal,
+      },
+    );
+  }
+
+  syncExternalConnector(
+    connectorId: string,
+    body: Record<string, unknown> | undefined,
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<ExternalConnectorSyncResponse> {
+    return this.request<ExternalConnectorSyncResponse>(
+      `/api/external-connectors/${encodeURIComponent(connectorId)}/sync`,
+      {
+        method: 'POST',
+        headers: this.externalConnectorHeaders(workspaceId),
+        body: JSON.stringify(body ?? {}),
+        signal,
+      },
+    );
+  }
+
+  importExternalConnectorSpec(
+    connectorId: string,
+    body: {
+      specText: string;
+      expectedPolicyVersion?: number;
+      expectedAuthConfigVersion?: number;
+      expectedSyncEpoch?: string | null;
+    },
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<ExternalConnectorImportResponse> {
+    return this.request<ExternalConnectorImportResponse>(
+      `/api/external-connectors/${encodeURIComponent(connectorId)}/import`,
+      {
+        method: 'POST',
+        headers: this.externalConnectorHeaders(workspaceId),
+        body: JSON.stringify(body),
+        signal,
+      },
+    );
+  }
+
+  updateExternalToolPolicy(
+    connectorId: string,
+    toolKey: string,
+    body: UpdateExternalToolPolicyRequest,
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<ExternalConnectorPolicyResponse> {
+    return this.request<ExternalConnectorPolicyResponse>(
+      `/api/external-connectors/${encodeURIComponent(connectorId)}/tools/${encodeURIComponent(toolKey)}/policy`,
+      {
+        method: 'PUT',
+        headers: this.externalConnectorHeaders(workspaceId),
+        body: JSON.stringify(body),
+        signal,
+      },
+    );
+  }
+
+  saveExternalConnectorCredential(
+    connectorId: string,
+    body: SaveExternalCredentialRequest,
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<{ credential: ExternalCredentialMetadataDto }> {
+    return this.request<{ credential: ExternalCredentialMetadataDto }>(
+      `/api/external-connectors/${encodeURIComponent(connectorId)}/credential`,
+      {
+        method: 'PUT',
+        headers: this.externalConnectorHeaders(workspaceId),
+        body: JSON.stringify(body),
+        signal,
+      },
+    );
+  }
+
+  deleteExternalConnectorCredential(
+    connectorId: string,
+    body: { credentialKind?: 'shared_secret' | 'member_grant'; userId?: string } | undefined,
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<{ ok: true; revokedCount: number }> {
+    return this.request<{ ok: true; revokedCount: number }>(
+      `/api/external-connectors/${encodeURIComponent(connectorId)}/credential`,
+      {
+        method: 'DELETE',
+        headers: this.externalConnectorHeaders(workspaceId),
+        ...(body ? { body: JSON.stringify(body) } : {}),
+        signal,
+      },
+    );
+  }
+
+  listExternalConnectorAudit(
+    connectorId: string,
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<{ auditLogs: ExternalConnectorAuditLogDto[] }> {
+    return this.request<{ auditLogs: ExternalConnectorAuditLogDto[] }>(
+      `/api/external-connectors/${encodeURIComponent(connectorId)}/audit`,
+      {
+        headers: this.externalConnectorHeaders(workspaceId),
+        signal,
+      },
+    );
   }
 }
 

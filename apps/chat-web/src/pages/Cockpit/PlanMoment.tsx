@@ -1,30 +1,30 @@
 // Source: AppStagePage.tsx moment-4. Demo actions replaced with the approved-plan API callbacks.
 import { useState, type ReactNode } from 'react';
+import type { GenericConnectionBinding } from '@wap/tool-schemas';
 import type { ActivePlan, PlanStep, ServiceInfo } from '../../types';
 import { toolDefinition } from '../../services/tool-definitions';
 import { getActiveWorkspaceSummary } from '../../services/workspace-storage';
 import { ServiceLogo } from '../../components/ServiceLogo';
 import { WorkflowFlowCanvas } from '../../components/WorkflowFlowCanvas';
-import { friendlyFieldLabel, operation, planStepDataFlows, serviceId, servicePalette, serviceName } from './presentation';
+import {
+  externalTargetSummary,
+  friendlyFieldLabel,
+  isExternalTool,
+  operation,
+  planStepDataFlows,
+  redactExternalTargetUrl,
+  sanitizeTechPreviewString,
+  sanitizeTechPreviewValue,
+  serviceId,
+  serviceName,
+  servicePalette,
+} from './presentation';
 import { formatCalendarDateTime, formatRecurrenceLabel } from './PreviewContents';
 import { GmailPreview } from './GmailPreview';
 import { RequestEcho } from './RequestEcho';
 
-function sanitizePlanForTechPreview(plan: ActivePlan): Record<string, unknown> {
-  if (!plan.connections) return { ...plan };
-  const sanitizedConnections: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(plan.connections)) {
-    if (value && typeof value === 'object' && !Array.isArray(value)) {
-      const copy = { ...(value as Record<string, unknown>) };
-      delete copy.credentialId;
-      delete copy.accessToken;
-      delete copy.refreshToken;
-      sanitizedConnections[key] = copy;
-    } else {
-      sanitizedConnections[key] = value;
-    }
-  }
-  return { ...plan, connections: sanitizedConnections };
+export function sanitizePlanForTechPreview(plan: ActivePlan): Record<string, unknown> {
+  return sanitizeTechPreviewValue(plan) as Record<string, unknown>;
 }
 
 function extractSuggestedFreeSlots(warning: string): string[] {
@@ -55,7 +55,7 @@ function extractInlinePreviewRows(step: PlanStep): Array<{ label: string; value:
 
   const recipient = cleanPreviewValue(step.args.to);
   if (recipient) {
-    rows.push({ label: 'Người nhận', value: recipient });
+    rows.push({ label: 'Người nhận', value: sanitizeTechPreviewString(recipient) });
   }
 
   const title =
@@ -64,7 +64,7 @@ function extractInlinePreviewRows(step: PlanStep): Array<{ label: string; value:
     cleanPreviewValue(step.args.name) ??
     cleanPreviewValue(step.args.summary);
   if (title) {
-    rows.push({ label: 'Tiêu đề', value: title });
+    rows.push({ label: 'Tiêu đề', value: sanitizeTechPreviewString(title) });
   }
 
   if ((service === 'mycalendar' || service === 'calendar') && typeof step.args.start === 'string' && step.args.start.trim()) {
@@ -83,12 +83,12 @@ function extractInlinePreviewRows(step: PlanStep): Array<{ label: string; value:
     cleanPreviewValue(step.args.content) ??
     cleanPreviewValue(step.args.text);
   if (body) {
-    rows.push({ label: 'Nội dung', value: body });
+    rows.push({ label: 'Nội dung', value: sanitizeTechPreviewString(body) });
   }
 
   const labels = cleanPreviewValue(step.args.labels);
   if (labels) {
-    rows.push({ label: 'Nhãn', value: labels });
+    rows.push({ label: 'Nhãn', value: sanitizeTechPreviewString(labels) });
   }
 
   if (
@@ -126,14 +126,31 @@ export function PlanMoment({
   inlineComposer: ReactNode;
 }) {
   const [techOpen, setTechOpen] = useState(false);
-  const slackRead = !!plan.connections?.myslack && plan.steps.every((s) => s.tool !== 'myslack.chat_postMessage');
   const slackPost = plan.steps.some((s) => s.tool === 'myslack.chat_postMessage');
   const [selectedService, setSelectedService] = useState<string | null>(null);
   const dataFlows = planStepDataFlows(plan.steps);
   const uniqueServicesCount = new Set(plan.steps.map((step) => serviceId(step.tool))).size;
   const showFlowDiagram = uniqueServicesCount >= 2 || dataFlows.length > 0;
-  const writeCount = plan.steps.filter((step) => toolDefinition(step.tool)?.sideEffect !== 'read').length;
+  const stepSideEffect = (step: PlanStep): 'read' | 'write' => {
+    const pinned = plan.connections?.stepPolicies?.[step.id]?.sideEffect;
+    if (pinned === 'read' || pinned === 'write') return pinned;
+    if (isExternalTool(step.tool)) return 'write';
+    return toolDefinition(step.tool)?.sideEffect === 'read' ? 'read' : 'write';
+  };
+  const writeCount = plan.steps.filter((step) => stepSideEffect(step) !== 'read').length;
   const isReadOnlyPlan = plan.steps.length > 0 && writeCount === 0;
+  const hasApprovalGatedExternalRead = plan.steps.some((step) => {
+    const policy = plan.connections?.stepPolicies?.[step.id];
+    return (isExternalTool(step.tool) || policy?.pluginId === 'external') && policy?.sideEffect === 'read' && policy?.requiresApproval === true;
+  });
+  const slackRead = Boolean(
+    plan.connections?.myslack &&
+      plan.steps.length > 0 &&
+      isReadOnlyPlan &&
+      !hasApprovalGatedExternalRead &&
+      !plan.steps.some((s) => isExternalTool(s.tool)) &&
+      plan.steps.every((s) => s.tool.startsWith('myslack.') && s.tool !== 'myslack.chat_postMessage'),
+  );
   const isPersonalWorkspace = (getActiveWorkspaceSummary()?.id || 'personal') === 'personal';
 
   const accountChips: Array<{ key: string; service: string; text: string }> = [];
@@ -199,7 +216,29 @@ export function PlanMoment({
         service: svcKey,
         text: `Tài khoản: @${conn.username} (${displayLabel} của bạn)`,
       });
-    } else if (typeof conn.atlassianAccountId === 'string' && typeof conn.workspaceId === 'string') {
+    } else if (svcKey === 'bindings' && rawConn && typeof rawConn === 'object' && !Array.isArray(rawConn)) {
+      for (const binding of Object.values(rawConn as Record<string, GenericConnectionBinding>)) {
+        if (!binding || typeof binding !== 'object') continue;
+        const meta = binding.metadata && typeof binding.metadata === 'object' ? binding.metadata : undefined;
+        const isExt = binding.bindingKey?.startsWith('ext:') || binding.pluginId === 'external' || typeof meta?.slug === 'string';
+        if (!isExt) continue;
+        const slug = typeof meta?.slug === 'string' && meta.slug.trim() ? meta.slug.trim() : '';
+        const displayLabel =
+          typeof meta?.displayName === 'string' && meta.displayName.trim()
+            ? meta.displayName.trim()
+            : slug || 'Kết nối ngoài';
+        const safeOrigin =
+          redactExternalTargetUrl(binding.endpointOrigin) ??
+          redactExternalTargetUrl(meta?.endpointOrigin) ??
+          redactExternalTargetUrl(meta?.endpointUrl) ??
+          redactExternalTargetUrl(meta?.baseUrl);
+        accountChips.push({
+          key: `binding-${binding.bindingKey}`,
+          service: slug ? `ext.${slug}` : 'external',
+          text: safeOrigin ? `${displayLabel} · ${safeOrigin}` : displayLabel,
+        });
+      }
+    } else if (svcKey !== 'stepPolicies' && typeof conn.atlassianAccountId === 'string' && typeof conn.workspaceId === 'string') {
       accountChips.push({
         key: svcKey,
         service: svcKey,
@@ -216,13 +255,18 @@ export function PlanMoment({
         ? 'Các thao tác này chỉ chạy trong chế độ thử nghiệm, không ghi lên công cụ thật.'
         : runtimeMode === 'live'
           ? isReadOnlyPlan
-            ? 'Kế hoạch chỉ tra cứu dữ liệu, không tạo hay sửa nội dung trên công cụ của bạn.'
+            ? hasApprovalGatedExternalRead
+              ? 'Kế hoạch chỉ đọc nhưng có bước gửi dữ liệu nội bộ hoặc ngữ cảnh hội thoại sang kết nối ngoài, cần bạn duyệt trước khi chạy.'
+              : 'Kế hoạch chỉ tra cứu dữ liệu, không tạo hay sửa nội dung trên công cụ của bạn.'
             : isPersonalWorkspace
               ? 'Các thao tác này ghi thật vào công cụ bạn đã kết nối và không tự hoàn tác.'
               : 'Các thao tác này ghi thật vào công cụ của không gian làm việc và không tự hoàn tác.'
           : 'Hãy kiểm tra chế độ máy chủ trước khi duyệt các thao tác ghi.';
 
-  const isSafeTone = runtimeMode === 'sandbox' || slackRead || (runtimeMode === 'live' && isReadOnlyPlan && !slackPost);
+  const isSafeTone =
+    runtimeMode === 'sandbox' ||
+    slackRead ||
+    (runtimeMode === 'live' && isReadOnlyPlan && !slackPost && !hasApprovalGatedExternalRead);
   // Cổng duyệt: tóm tắt điều sắp xảy ra ngay cạnh nút duyệt, sau khi người dùng đã đọc hết các bước.
   const gateSummary = [
     writeCount > 0 ? `${writeCount} thao tác ghi` : 'Chỉ đọc',
@@ -320,10 +364,26 @@ export function PlanMoment({
               </div>
             )}
 
+          {hasApprovalGatedExternalRead && (
+            <div
+              data-testid="external-read-approval-banner"
+              className="flex items-start gap-2.5 p-3 bg-[#FEF8EC] border border-[#F2DFB6] rounded-xl text-[#6E3B00] text-xs leading-relaxed"
+            >
+              <svg aria-hidden="true" className="w-4 h-4 text-[#7A4100] flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+              </svg>
+              <div>
+                <strong>Xác nhận trước khi đọc kết nối ngoài:</strong> Thao tác chỉ đọc này sẽ gửi tham số chứa dữ liệu nội bộ hoặc ngữ cảnh hội thoại sang dịch vụ ngoài nên cần bạn kiểm tra và duyệt trước khi chạy.
+              </div>
+            </div>
+          )}
+
           {showFlowDiagram && (
             <WorkflowFlowCanvas
               steps={plan.steps}
               mode="preview"
+              stepPolicies={plan.connections?.stepPolicies}
+              bindings={plan.connections?.bindings}
               resourceLabels={plan.resourceLabels}
               selectedService={selectedService}
               onSelectService={setSelectedService}
@@ -339,6 +399,12 @@ export function PlanMoment({
               const isHighlighted = selectedService === service;
               const incomingFlows = dataFlows.filter((edge) => edge.toStepId === step.id);
               const previewRows = extractInlinePreviewRows(step);
+              const stepPolicy = plan.connections?.stepPolicies?.[step.id];
+              const rawDest = destination(step, plan.resourceLabels);
+              const stepDestination =
+                isExternalTool(step.tool) && (!rawDest || rawDest === 'Trong phạm vi dịch vụ đã thiết lập')
+                  ? externalTargetSummary(step, plan, plan.resourceLabels)
+                  : rawDest;
 
               return (
                 <article
@@ -358,12 +424,17 @@ export function PlanMoment({
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className={`text-xs font-semibold px-2 py-0.5 ${palette.badge} rounded-md`}>
-                            {serviceName(service, services)}
+                            {serviceName(service, services, plan.connections?.bindings)}
                           </span>
                           <span className="text-xs font-medium px-2 py-0.5 bg-[#F4F4F1] text-[#4a4038] rounded-md">
-                            {operation(step.tool).action}
+                            {operation(step.tool, stepPolicy).action}
                           </span>
                           <span className="text-xs text-[#6A5F56] font-medium">Việc {index + 1}</span>
+                          {isExternalTool(step.tool) && stepPolicy?.sideEffect === 'read' && stepPolicy?.requiresApproval === true && (
+                            <span className="text-[11px] font-medium px-2 py-0.5 bg-[#FEF8EC] text-[#7A4100] border border-[#F2DFB6] rounded-full">
+                              Cần duyệt gửi ngữ cảnh ra ngoài
+                            </span>
+                          )}
                           {incomingFlows.map((edge) => (
                             <span
                               key={`${edge.fromStepId}-${edge.field}`}
@@ -380,7 +451,7 @@ export function PlanMoment({
                             : step.description}
                         </h2>
                         <p className="text-xs text-[#6A5F56] mt-1 break-words [overflow-wrap:anywhere]">
-                          Đích đến: {destination(step, plan.resourceLabels)}
+                          Đích đến: {stepDestination}
                         </p>
                         {service === 'myjira' &&
                           plan.connections?.myjira?.siteSteps?.[step.id] &&
@@ -910,7 +981,7 @@ export function PlanMoment({
               className="p-4 rounded-xl bg-neutral-900 text-neutral-200 font-mono text-xs v3-space-y-3 border border-neutral-800"
             >
               <pre className="whitespace-pre-wrap break-all">
-                {JSON.stringify(slackRead ? { summary: plan.summary, steps: plan.steps } : sanitizePlanForTechPreview(plan), null, 2)}
+                {JSON.stringify(sanitizePlanForTechPreview(plan), null, 2)}
               </pre>
             </div>
           )}

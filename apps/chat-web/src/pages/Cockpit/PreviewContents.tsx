@@ -1,9 +1,14 @@
 // Source: AppStagePage.tsx PREVIEW.card/issue/rows/message content, with actual plan arguments.
+import type { GenericConnectionBinding, PinnedStepPolicy } from '@wap/tool-schemas';
 import { toolDefinition } from '../../services/tool-definitions';
-import type { PlanStep } from '../../types';
+import type { ActivePlan, PlanStep } from '../../types';
 import { formatArgValue } from '../../components/PlanStepItem';
-import { operation } from './presentation';
+import { externalTargetSummary, isExternalTool, operation, sanitizeTechPreviewValue } from './presentation';
 import { GmailPreview } from './GmailPreview';
+
+function sanitizePreviewArg(value: unknown): unknown {
+  return sanitizeTechPreviewValue(value, { maskSecretKeys: true });
+}
 
 const names: Record<string,string> = {
   title:'Tiêu đề', name:'Tên', summary:'Tiêu đề', body:'Nội dung', text:'Nội dung',
@@ -133,7 +138,86 @@ function OtherArguments({step,except}:{step:PlanStep;except:string[]}) {
   </div>);
 }
 
-export function PreviewContents({step,destination,labels}:{step:PlanStep;destination:string;labels?:Record<string,string>}) {
+export function PreviewContents({
+  step,
+  destination,
+  labels,
+  connections,
+  stepPolicy,
+  binding,
+}: {
+  step: PlanStep;
+  destination: string;
+  labels?: Record<string, string>;
+  connections?: ActivePlan['connections'];
+  stepPolicy?: PinnedStepPolicy;
+  binding?: GenericConnectionBinding;
+}) {
+  if (isExternalTool(step.tool)) {
+    const effectivePolicy = stepPolicy ?? connections?.stepPolicies?.[step.id];
+    const mergedConnections: ActivePlan['connections'] = {
+      ...(connections ?? {}),
+      ...(binding ? { bindings: { ...(connections?.bindings ?? {}), [binding.bindingKey]: binding } } : {}),
+      ...(effectivePolicy ? { stepPolicies: { ...(connections?.stepPolicies ?? {}), [step.id]: effectivePolicy } } : {}),
+    };
+    const resolvedDestination =
+      !destination || destination === 'Trong phạm vi dịch vụ đã thiết lập'
+        ? externalTargetSummary(step, { connections: mergedConnections }, labels)
+        : destination;
+    const op = operation(step.tool, effectivePolicy);
+    const rawArgs = Object.fromEntries(
+      Object.entries(step.args ?? {}).filter(
+        ([key, value]) =>
+          value !== undefined && key !== '__proto__' && key !== 'constructor' && key !== 'prototype',
+      ),
+    );
+    const sanitizedArgs = sanitizePreviewArg(rawArgs);
+    const argEntries = Object.entries(
+      sanitizedArgs && typeof sanitizedArgs === 'object' && !Array.isArray(sanitizedArgs)
+        ? (sanitizedArgs as Record<string, unknown>)
+        : {},
+    );
+    const needsReadApprovalBanner =
+      effectivePolicy?.sideEffect === 'read' && effectivePolicy?.requiresApproval === true;
+    return (
+      <div data-testid="external-tool-preview" className="p-4 bg-neutral-50 rounded-xl border border-neutral-200 v3-space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-600">
+          <span className="[overflow-wrap:anywhere]">
+            {'Đích: '}
+            <strong>{resolvedDestination}</strong>
+          </span>
+          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-neutral-100 text-neutral-800 border border-neutral-200">
+            {op.action}
+          </span>
+        </div>
+        {needsReadApprovalBanner && (
+          <div
+            data-testid="external-read-approval-banner"
+            className="flex items-start gap-2 p-3 bg-[#FEF8EC] border border-[#F2DFB6] rounded-lg text-[#6E3B00] text-xs leading-relaxed"
+          >
+            <strong>Xác nhận gửi tham số sang kết nối ngoài:</strong>{' '}
+            <span>
+              Dữ liệu nội bộ hoặc ngữ cảnh hội thoại trong tham số dưới đây chỉ được gửi đi sau khi bạn duyệt.
+            </span>
+          </div>
+        )}
+        {argEntries.length > 0 ? (
+          <div className="v3-space-y-2">
+            {argEntries.map(([key, safeValue]) => (
+                <div key={key}>
+                  <span className="text-[11px] text-neutral-500 uppercase font-semibold">{names[key] ?? key}:</span>
+                  <div className="text-xs text-neutral-800 bg-white p-2.5 rounded-lg border border-neutral-200 mt-1 leading-relaxed whitespace-pre-wrap break-words">
+                    {text(safeValue)}
+                  </div>
+                </div>
+              ))}
+          </div>
+        ) : (
+          <p className="text-xs text-neutral-600">Không có tham số bổ sung.</p>
+        )}
+      </div>
+    );
+  }
   if (step.tool.startsWith('gmail.')) return <GmailPreview step={step} labels={labels} />;
   const style=operation(step.tool).previewStyle;
   if(style==='calendar_event') {

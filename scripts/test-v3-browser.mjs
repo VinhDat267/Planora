@@ -80,6 +80,13 @@ export const scenarios = [
     grep: 'Browser UI E2E \\(Mocked API\\): Sheets Digest V2 Preview',
     executionMode: 'mocked_browser_routes',
   },
+  {
+    name: 'external_connectors',
+    sandboxScenario: 'external_connectors',
+    externalConnectorsEnabled: true,
+    grep: 'EXT-03:',
+    executionMode: 'real_backend_sandbox',
+  },
 ];
 
 export function resolveActiveScenarios(passArgs = process.argv.slice(2), envVars = process.env) {
@@ -89,11 +96,29 @@ export function resolveActiveScenarios(passArgs = process.argv.slice(2), envVars
         arg
       )
     );
+    const needsExternal = passArgs.some((arg) => /external-connectors|EXT-03:/.test(arg));
+    const schedulesEnabled = needsSchedule
+      ? (envVars.SCHEDULES_ENABLED || 'on') === 'on'
+      : envVars.SCHEDULES_ENABLED === 'on';
+    const sandboxScenario =
+      envVars.SANDBOX_SCENARIO ||
+      (needsExternal ? 'external_connectors' : needsSchedule ? 'schedule' : undefined);
+    if (needsExternal) {
+      return [
+        {
+          name: 'external_connectors',
+          sandboxScenario,
+          schedulesEnabled,
+          externalConnectorsEnabled: true,
+          passArgs,
+        },
+      ];
+    }
     return [
       {
         name: needsSchedule ? 'schedule' : 'default',
-        sandboxScenario: needsSchedule ? (envVars.SANDBOX_SCENARIO || 'schedule') : undefined,
-        schedulesEnabled: needsSchedule ? true : envVars.SCHEDULES_ENABLED === 'on',
+        sandboxScenario,
+        schedulesEnabled,
         passArgs,
       },
     ];
@@ -128,11 +153,20 @@ if (isMainModule) {
   const passArgs = process.argv.slice(2);
   if (passArgs.length > 0) {
     process.stdout.write(`Running v3 browser targeting: ${passArgs.join(' ')}\n`);
+    const [activeTarget] = resolveActiveScenarios(passArgs, browserEnv);
     const env = { ...browserEnv, JWT_SECRET: process.env.JWT_SECRET || randomBytes(32).toString('hex') };
-    if (passArgs.some(arg => /sched-03|github-oauth-and-digest|telegram-oauth-and-digest|trello-oauth|sheets-digest-v2-recovery|TRELLO:|TRELLO-E2E:|TELEGRAM-E2E-1:|TELEGRAM-E2E-2:/.test(arg))) {
-      env.SANDBOX_SCENARIO = env.SANDBOX_SCENARIO || 'schedule';
-      env.SCHEDULES_ENABLED = env.SCHEDULES_ENABLED || 'on';
+    if (activeTarget?.sandboxScenario) {
+      env.SANDBOX_SCENARIO = activeTarget.sandboxScenario;
     }
+    if (activeTarget?.schedulesEnabled) {
+      env.SCHEDULES_ENABLED = 'on';
+    }
+    env.EXTERNAL_CONNECTORS_ENABLED = activeTarget?.externalConnectorsEnabled
+      ? 'on'
+      : (browserEnv.EXTERNAL_CONNECTORS_ENABLED || 'off');
+    env.EXTERNAL_CONNECTOR_SANDBOX_ALLOW_LOOPBACK = activeTarget?.externalConnectorsEnabled
+      ? 'true'
+      : (browserEnv.EXTERNAL_CONNECTOR_SANDBOX_ALLOW_LOOPBACK || 'false');
     let stopPassFixture;
     try {
       if (passArgs.some(arg => /github-oauth-and-digest/.test(arg))) {
@@ -177,6 +211,8 @@ if (isMainModule) {
     env.MYSLACK_ENABLED = ['slack_oauth','slack_read','slack_write','slack_assistant'].includes(scenario.name) ? 'on' : 'off';
     env.MYSLACK_AUTOMATION_ENABLED='off';
     env.MYSLACK_WRITES_ENABLED=scenario.name==='slack_write'?'on':'off';
+    env.EXTERNAL_CONNECTORS_ENABLED = scenario.name === 'external_connectors' ? 'on' : 'off';
+    env.EXTERNAL_CONNECTOR_SANDBOX_ALLOW_LOOPBACK = scenario.name === 'external_connectors' ? 'true' : 'false';
     if (scenario.name === 'answer') env.PLANNER_SEARCH_MODE = 'llm';
     if (scenario.name === 'auth02') env.AUTH_SIGNUP_ENABLED = 'true';
     let stopFixture;

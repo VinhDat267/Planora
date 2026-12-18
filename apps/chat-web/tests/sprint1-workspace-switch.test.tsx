@@ -29,6 +29,7 @@ beforeEach(() => {
   vi.spyOn(apiClient, 'getWorkspaces').mockResolvedValue({ personal: { id: 'personal', name: 'Không gian Cá nhân', role: 'admin', status: 'active' }, organizations: [shared] });
   vi.spyOn(apiClient, 'getConversations').mockResolvedValue({ conversations: [] });
   vi.spyOn(apiClient, 'getSchedulePendingCount').mockResolvedValue({ count: 0 });
+  vi.spyOn(apiClient, 'listExternalConnectors').mockResolvedValue({ connectors: [], oauthEnabled: false });
   // The catalogue answers for whichever workspace is active when the request is made.
   vi.spyOn(apiClient, 'getServices').mockImplementation(async () => catalogue(getActiveWorkspaceId()) as never);
 });

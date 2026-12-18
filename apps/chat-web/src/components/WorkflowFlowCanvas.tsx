@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import type { GenericConnectionBinding, PinnedStepPolicy } from '@wap/tool-schemas';
 import assets from '../assets/cockpit-services.json';
 import type { PlanStep, StepState } from '../types';
 import { ServiceLogo } from './ServiceLogo';
@@ -20,6 +21,8 @@ export interface WorkflowFlowCanvasProps {
   steps?: WorkflowFlowStep[];
   services?: string[];
   stepStatuses?: Record<string, StepState>;
+  stepPolicies?: Record<string, PinnedStepPolicy>;
+  bindings?: Record<string, GenericConnectionBinding>;
   resourceLabels?: Record<string, string>;
   mode?: WorkflowFlowMode;
   isAutoDigest?: boolean;
@@ -40,11 +43,11 @@ interface OrbitalServiceMeta {
 
 const orbitalAssets = assets.services as Record<string, { orbital?: OrbitalServiceMeta }>;
 
-function getOrbitalMeta(service: string): OrbitalServiceMeta {
+function getOrbitalMeta(service: string, bindings?: Record<string, GenericConnectionBinding>): OrbitalServiceMeta {
   const configured = orbitalAssets[service]?.orbital;
   if (configured) return configured;
   return {
-    label: serviceName(service),
+    label: serviceName(service, [], bindings),
     ringClass: 'ring-[#FF5701]/25 border-[#FF5701]',
     strokeHex: '#FF5701',
     badgeClass: 'bg-orange-50 text-orange-800 border-orange-200',
@@ -61,13 +64,13 @@ interface GroupedServiceNode {
   actionSummary: string;
 }
 
-function resolveAggregateStatus(statuses: StepState[], mode: WorkflowFlowMode): StepState {
-  if (statuses.length === 0) return mode === 'receipt' ? 'succeeded' : 'pending';
+function resolveAggregateStatus(statuses: StepState[]): StepState {
+  if (statuses.length === 0) return 'pending';
   if (statuses.some((s) => s === 'failed' || s === 'unknown')) return 'failed';
   if (statuses.some((s) => s === 'running')) return 'running';
   if (statuses.some((s) => s === 'paused')) return 'paused';
-  if (statuses.every((s) => s === 'succeeded' || s === 'skipped')) return 'succeeded';
-  if (mode === 'receipt') return 'succeeded';
+  if (statuses.every((s) => s === 'succeeded')) return 'succeeded';
+  if (statuses.every((s) => s === 'skipped')) return 'skipped';
   return 'pending';
 }
 
@@ -284,7 +287,7 @@ function OrbitalNodeButton({
 }) {
   const showStatusBubble =
     (mode === 'executing' || mode === 'receipt') &&
-    (node.status === 'succeeded' || node.status === 'running' || node.status === 'failed');
+    (node.status === 'succeeded' || node.status === 'running' || node.status === 'failed' || node.status === 'skipped');
 
   if (compact) {
     return (
@@ -321,7 +324,9 @@ function OrbitalNodeButton({
                       ? 'bg-[#1D1F20] text-white border-[#1D1F20]'
                       : showStatusBubble && node.status === 'failed'
                         ? 'bg-[#FEE2E2] text-[#7F1D1D] border-[#FECACA]'
-                        : 'bg-white dark:bg-[#131B2F] text-[#111827] dark:text-[#F1F5F9] border-[#DFDFDC] dark:border-[#2C3B5E]'
+                        : showStatusBubble && node.status === 'skipped'
+                          ? 'bg-[#F4F4F3] text-[#5F6368] border-[#DFDFDC] dark:bg-[#1E293B] dark:text-[#94A3B8] dark:border-[#334155]'
+                          : 'bg-white dark:bg-[#131B2F] text-[#111827] dark:text-[#F1F5F9] border-[#DFDFDC] dark:border-[#2C3B5E]'
                 }`}
               >
                 {showStatusBubble && node.status === 'succeeded' ? (
@@ -333,6 +338,8 @@ function OrbitalNodeButton({
                   </svg>
                 ) : showStatusBubble && node.status === 'failed' ? (
                   '!'
+                ) : showStatusBubble && node.status === 'skipped' ? (
+                  '–'
                 ) : (
                   node.stepCount
                 )}
@@ -425,7 +432,9 @@ function OrbitalNodeButton({
                 ? 'bg-[#1D1F20] text-white border-[#1D1F20]'
                 : showStatusBubble && node.status === 'failed'
                   ? 'bg-[#FEE2E2] text-[#7F1D1D] border-[#FECACA]'
-                  : 'bg-white dark:bg-[#131B2F] text-[#111827] dark:text-[#F1F5F9] border-[#DFDFDC] dark:border-[#2C3B5E]'
+                  : showStatusBubble && node.status === 'skipped'
+                    ? 'bg-[#F4F4F3] text-[#5F6368] border-[#DFDFDC] dark:bg-[#1E293B] dark:text-[#94A3B8] dark:border-[#334155]'
+                    : 'bg-white dark:bg-[#131B2F] text-[#111827] dark:text-[#F1F5F9] border-[#DFDFDC] dark:border-[#2C3B5E]'
           }`}
         >
           {showStatusBubble && node.status === 'succeeded' ? (
@@ -437,6 +446,8 @@ function OrbitalNodeButton({
             </svg>
           ) : showStatusBubble && node.status === 'failed' ? (
             '!'
+          ) : showStatusBubble && node.status === 'skipped' ? (
+            '–'
           ) : (
             node.stepCount
           )}
@@ -489,6 +500,8 @@ export function WorkflowFlowCanvas({
   steps = [],
   services = [],
   stepStatuses = {},
+  stepPolicies,
+  bindings,
   resourceLabels,
   mode = 'preview',
   isAutoDigest = false,
@@ -524,14 +537,14 @@ export function WorkflowFlowCanvas({
     }
 
     for (const [svc, svcSteps] of byService.entries()) {
-      const meta = getOrbitalMeta(svc);
+      const meta = getOrbitalMeta(svc, bindings);
       const resolvedStatuses = svcSteps.map(
-        (st) => stepStatuses[st.id] ?? st.status ?? (mode === 'receipt' ? 'succeeded' : 'pending')
+        (st) => stepStatuses[st.id] ?? st.status ?? 'pending'
       );
-      const status = resolveAggregateStatus(resolvedStatuses, mode);
+      const status = resolveAggregateStatus(resolvedStatuses);
       const actionSummary =
         svcSteps.length === 1
-          ? operation(svcSteps[0].tool).action
+          ? operation(svcSteps[0].tool, stepPolicies?.[svcSteps[0].id]).action
           : `${svcSteps.length} thao tác`;
 
       serviceNodes.push({
@@ -547,7 +560,7 @@ export function WorkflowFlowCanvas({
   } else if (services.length > 0) {
     const uniqueServices = [...new Set(services.filter(Boolean))];
     uniqueServices.forEach((svc, idx) => {
-      const meta = getOrbitalMeta(svc);
+      const meta = getOrbitalMeta(svc, bindings);
       const actionSummary =
         mode === 'schedule'
           ? idx === 0
@@ -572,7 +585,7 @@ export function WorkflowFlowCanvas({
           },
         ],
         stepCount: 1,
-        status: mode === 'receipt' ? 'succeeded' : 'pending',
+        status: 'pending',
         actionSummary,
       });
     });
@@ -651,7 +664,7 @@ export function WorkflowFlowCanvas({
             <span
               aria-hidden="true"
               className={`w-1.5 h-1.5 rounded-full ${
-                mode === 'receipt'
+                mode === 'receipt' && serviceNodes.every((n) => n.status === 'succeeded')
                   ? 'bg-[#047857]'
                   : mode === 'executing'
                     ? 'bg-[#1D1F20] animate-ping'
@@ -664,7 +677,9 @@ export function WorkflowFlowCanvas({
                 : mode === 'executing'
                   ? 'Luồng dữ liệu đang chạy trực tiếp'
                   : mode === 'receipt'
-                    ? 'Luồng thực thi hoàn tất'
+                    ? serviceNodes.every((n) => n.status === 'succeeded')
+                      ? 'Luồng thực thi hoàn tất'
+                      : 'Luồng thực thi'
                     : mode === 'schedule'
                       ? 'Chuỗi dịch vụ chạy theo lịch'
                       : 'Mô hình luồng mẫu'}
@@ -994,7 +1009,7 @@ export function WorkflowFlowCanvas({
 
           <ul className="v3-space-y-1.5">
             {inspectedNode.steps.map((step, sIdx) => {
-              const op = operation(step.tool);
+              const op = operation(step.tool, stepPolicies?.[step.id]);
               const scopes = extractScopeBadges(step, resourceLabels);
               return (
                 <li

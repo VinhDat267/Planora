@@ -18,6 +18,7 @@ import { GitHubConnection } from './GitHubConnection';
 import { NotionConnection } from './NotionConnection';
 import { TelegramConnection } from './TelegramConnection';
 import { JiraConnection } from './JiraConnection';
+import { ExternalConnectors } from './ExternalConnectors';
 import {
   gmailConnectionNotice,
   mycalendarConnectionNotice,
@@ -285,6 +286,11 @@ export function SettingsPage({ user, navigate, onLogout }: SettingsPageProps) {
             </div>
           </section>
         </div>}
+        <ExternalConnectors
+          key={`ext-${user?.id ?? 'anon'}`}
+          workspaceId={workspace.id}
+          canManageShared={workspace.id === 'personal' || workspace.role === 'admin'}
+        />
         {/* Chú thích chân trang */}
         <div className="mt-12 pt-6 border-t border-[#E8E0D6] flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-[#6A5F56]">
           <div>

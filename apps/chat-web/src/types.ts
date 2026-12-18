@@ -1,4 +1,4 @@
-import type { AnswerLookup, CalendarDigestDelivery, JiraPlanConnection, PluginUiManifest, ReportEvidence, ScheduleResponse, ScheduleView, ScheduleProposalMetadata, SlackPlanBindings } from '@wap/tool-schemas';
+import type { AnswerLookup, CalendarDigestDelivery, GenericConnectionBinding, JiraPlanConnection, PinnedStepPolicy, PluginUiManifest, ReportEvidence, ScheduleResponse, ScheduleView, ScheduleProposalMetadata, SlackPlanBindings } from '@wap/tool-schemas';
 export type MessageRole = 'user' | 'assistant' | 'system';
 export interface AuthMessageResponse {
   message: string;
@@ -117,6 +117,8 @@ export interface ActivePlan {
       databases?: Array<{ id: string; title: string; url?: string }>;
     };
     myjira?: JiraPlanConnection;
+    bindings?: Record<string, GenericConnectionBinding>;
+    stepPolicies?: Record<string, PinnedStepPolicy>;
   };
   resourceLabels?: Record<string, string>;
   id?: string;
@@ -196,7 +198,7 @@ export interface ExecutionSnapshot {
     tool: string;
     status: StepState;
     output?: unknown;
-    error?: { message?: string } | string | null;
+    error?: { message?: string; code?: string; category?: string; details?: Record<string, unknown> } | string | null;
     startedAt?: string | null;
     completedAt?: string | null;
     durationMs?: number | null;
@@ -254,3 +256,206 @@ export interface ServiceInfo {
 }
 
 export type ServiceStatus = ServiceInfo;
+
+// --- External Connectors (Phase 3 metadata DTOs — zero secrets) ---
+
+export type ExternalConnectorDriverType = 'mcp_http' | 'openapi_rest';
+export type ExternalConnectorAuthType = 'none' | 'api_key' | 'bearer' | 'basic';
+export type ExternalConnectorAuthOwnership = 'shared' | 'per_member';
+export type ExternalConnectorStatus = 'active' | 'paused' | 'error';
+export type ExternalToolPolicyStatus = 'pending_review' | 'enabled' | 'disabled' | 'needs_reapproval';
+export type ExternalToolDiscoveryStatus = 'present' | 'disappeared';
+export type ExternalToolSideEffect = 'read' | 'write';
+export type ExternalToolRiskLevel = 'low' | 'medium' | 'high';
+
+export interface PublicExternalAuthSummary {
+  authType: ExternalConnectorAuthType | string;
+  authConfig: Record<string, unknown>;
+  oauthEnabled: false;
+  targetUrl?: string;
+}
+
+export interface ExternalConnectorDto {
+  id: string;
+  ownerType: 'personal' | 'organization';
+  workspaceId: string | null;
+  ownerUserId: string | null;
+  slug: string;
+  displayName: string;
+  description: string;
+  driverType: ExternalConnectorDriverType;
+  status: ExternalConnectorStatus;
+  endpointUrl: string | null;
+  baseUrl: string | null;
+  endpointOrigin: string;
+  authType: ExternalConnectorAuthType;
+  authOwnership: ExternalConnectorAuthOwnership;
+  authConfig: Record<string, unknown>;
+  authConfigHash: string;
+  authConfigVersion: number;
+  keywords: string[];
+  specSha256: string | null;
+  policyVersion: number;
+  lastSyncedAt: string | null;
+  syncEpoch?: string | null;
+  lastError: string | null;
+  createdBy?: string;
+  createdAt: string;
+  updatedAt: string;
+  authSummary?: PublicExternalAuthSummary;
+}
+
+export type ConnectorSummary = ExternalConnectorDto;
+
+export type ExternalPrimitiveAllowlistValue = string | number | boolean | null;
+
+export interface ExternalParamAllowlistRuleObject {
+  values?: readonly ExternalPrimitiveAllowlistValue[];
+  allowedValues?: readonly ExternalPrimitiveAllowlistValue[];
+  enum?: readonly ExternalPrimitiveAllowlistValue[];
+  prefixes?: readonly string[];
+  prefix?: string;
+  patterns?: readonly string[];
+  pattern?: string;
+  regex?: string;
+}
+
+export type ExternalParamAllowlistRule =
+  | readonly ExternalPrimitiveAllowlistValue[]
+  | ExternalParamAllowlistRuleObject;
+
+export type ExternalParamAllowlists = Record<string, ExternalParamAllowlistRule>;
+
+export interface ExternalConnectorToolDto {
+  id: string;
+  connectorId: string;
+  toolKey: string;
+  toolName?: string;
+  fullToolName?: string;
+  title: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  outputSchema: Record<string, unknown>;
+  transportSpec: Record<string, unknown>;
+  serverHints: Record<string, unknown>;
+  definitionHash: string;
+  approvedDefinitionHash: string | null;
+  approvedBy: string | null;
+  approvedAt: string | null;
+  policyStatus: ExternalToolPolicyStatus;
+  discoveryStatus: ExternalToolDiscoveryStatus;
+  sideEffect: ExternalToolSideEffect;
+  riskLevel: ExternalToolRiskLevel;
+  allowPostRead: boolean;
+  paramAllowlists: ExternalParamAllowlists;
+  createdAt?: string;
+  updatedAt: string;
+}
+
+export interface ExternalCredentialMetadataDto {
+  id: string;
+  connectorId: string;
+  userId?: string | null;
+  ownerUserId?: string | null;
+  credentialKind: 'shared_secret' | 'member_grant' | 'client_secret';
+  status: 'active' | 'revoked' | 'reconnect_required';
+  statusReason?: string | null;
+  identityVersion: number;
+  boundEndpointOrigin: string;
+  boundAuthConfigHash: string;
+  authConfigVersion?: number;
+  tokenExpiresAt: string | null;
+  refreshState?: 'idle' | 'refreshing';
+  createdAt?: string;
+  updatedAt: string;
+}
+
+export interface ExternalConnectorAuditLogDto {
+  id: string;
+  connectorId: string | null;
+  actorUserId: string;
+  action: string;
+  details: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface CreateExternalConnectorRequest {
+  slug: string;
+  displayName: string;
+  description?: string;
+  driverType: ExternalConnectorDriverType;
+  endpointUrl?: string;
+  baseUrl?: string;
+  authType: ExternalConnectorAuthType;
+  authOwnership?: ExternalConnectorAuthOwnership;
+  authConfig?: Record<string, unknown>;
+  keywords?: string[];
+}
+
+export interface UpdateExternalConnectorRequest {
+  displayName?: string;
+  description?: string;
+  status?: ExternalConnectorStatus;
+  endpointUrl?: string;
+  baseUrl?: string;
+  authType?: ExternalConnectorAuthType;
+  authOwnership?: ExternalConnectorAuthOwnership;
+  authConfig?: Record<string, unknown>;
+  keywords?: string[];
+}
+
+export interface UpdateExternalToolPolicyRequest {
+  policyStatus?: 'enabled' | 'disabled' | 'needs_reapproval';
+  expectedDefinitionHash?: string;
+  expectedPolicyVersion?: number;
+  sideEffect?: ExternalToolSideEffect;
+  riskLevel?: ExternalToolRiskLevel;
+  allowPostRead?: boolean;
+  paramAllowlists?: ExternalParamAllowlists;
+}
+
+export interface SaveExternalCredentialRequest {
+  credentialKind?: 'shared_secret' | 'member_grant';
+  secretPayload: Record<string, unknown>;
+  tokenExpiresAt?: string | null;
+  expectedAuthConfigHash?: string;
+  expectedAuthConfigVersion?: number;
+  expectedEndpointOrigin?: string;
+}
+
+export interface ExternalConnectorListResponse {
+  connectors: ConnectorSummary[];
+  oauthEnabled: boolean;
+}
+
+export interface ExternalConnectorDetailResponse {
+  connector: ConnectorSummary;
+  tools: ExternalConnectorToolDto[];
+  credentials: ExternalCredentialMetadataDto[];
+  oauthEnabled: boolean;
+}
+
+export interface ExternalConnectorSyncResponse {
+  policyVersion: number;
+  tools: ExternalConnectorToolDto[];
+  rugPulledTools: string[];
+  disappearedTools: string[];
+  syncEpoch: string;
+  truncated?: boolean;
+}
+
+export interface ExternalConnectorImportResponse {
+  policyVersion: number;
+  tools: ExternalConnectorToolDto[];
+  rugPulledTools: string[];
+  disappearedTools: string[];
+  syncEpoch: string;
+  truncated?: boolean;
+  skippedOperations?: Array<{ path?: string; method?: string; reason?: string }>;
+  specSha256: string;
+}
+
+export interface ExternalConnectorPolicyResponse {
+  policyVersion: number;
+  tool: ExternalConnectorToolDto;
+}
