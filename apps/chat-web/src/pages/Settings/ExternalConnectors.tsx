@@ -333,8 +333,16 @@ function defaultStep1State(workspaceId: string): Step1FormState {
 
 function step1FromConnector(connector: ConnectorSummary): Step1FormState {
   const cfg = connector.authConfig ?? {};
+  const paramNameFromCfg =
+    typeof cfg.paramName === 'string' ? cfg.paramName.trim() : '';
+  const queryParamFromCfg =
+    typeof cfg.queryParam === 'string' ? cfg.queryParam.trim() : '';
   const placement =
-    cfg.in === 'query' || cfg.location === 'query' || cfg.placement === 'query' || cfg.paramName
+    cfg.in === 'query' ||
+    cfg.location === 'query' ||
+    cfg.placement === 'query' ||
+    (cfg.in !== 'header' &&
+      (paramNameFromCfg.length > 0 || queryParamFromCfg.length > 0))
       ? 'query'
       : 'header';
   const defaultHeader =
@@ -353,12 +361,7 @@ function step1FromConnector(connector: ConnectorSummary): Step1FormState {
     authOwnership: connector.authOwnership,
     apiKeyPlacement: placement,
     headerName: typeof cfg.headerName === 'string' ? cfg.headerName : defaultHeader,
-    paramName:
-      typeof cfg.paramName === 'string'
-        ? cfg.paramName
-        : typeof cfg.queryParam === 'string'
-          ? cfg.queryParam
-          : 'api_key',
+    paramName: paramNameFromCfg || queryParamFromCfg || 'api_key',
     prefix: typeof cfg.prefix === 'string' ? cfg.prefix : defaultPrefix,
     basicUsername: typeof cfg.username === 'string' ? cfg.username : '',
     keywordsText: Array.isArray(connector.keywords) ? connector.keywords.join(', ') : '',
@@ -642,6 +645,60 @@ function isOpenApiPostTool(
   return connector.driverType === 'openapi_rest' && getToolMethod(tool) === 'POST';
 }
 
+const DIALOG_FOCUSABLE_SELECTOR =
+  'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+
+function getDialogFocusables(dialog: HTMLDialogElement): HTMLElement[] {
+  return Array.from(
+    dialog.querySelectorAll<HTMLElement>(DIALOG_FOCUSABLE_SELECTOR),
+  ).filter((el) => !el.hidden && !el.closest('[hidden]'));
+}
+
+function policyDraftKey(connectorId: string, toolKey: string): string {
+  return `${connectorId}:${toolKey}`;
+}
+
+function ReapprovalAlertBanner({
+  count,
+  onOpenWizard,
+}: {
+  count: number;
+  onOpenWizard?: () => void;
+}) {
+  if (count <= 0) return null;
+  return (
+    <div
+      role="alert"
+      className="ext-banner ext-banner-danger flex flex-wrap items-center justify-between gap-3"
+    >
+      <div>
+        <strong>{`Có ${count} công cụ thay đổi định nghĩa`}</strong>
+        <p className="text-xs mt-0.5">
+          Các công cụ này đã bị tạm khóa tự động (needs_reapproval). Hãy kiểm tra lại bảng bên dưới trước khi bật lại.
+        </p>
+      </div>
+      {onOpenWizard ? (
+        <button
+          type="button"
+          className="ps-btn-quiet text-xs"
+          onClick={onOpenWizard}
+        >
+          Mở bước Duyệt Policy
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+function DisappearedToolsBanner({ count }: { count: number }) {
+  if (count <= 0) return null;
+  return (
+    <div className="ext-banner ext-banner-warning">
+      {`Có ${count} công cụ không còn xuất hiện trên máy chủ ở lần đồng bộ gần nhất (đã tự động vô hiệu hoá).`}
+    </div>
+  );
+}
+
 function initPolicyDraft(tool: ExternalConnectorToolDto): ToolPolicyDraft {
   const hasAllowlists =
     tool.paramAllowlists && Object.keys(tool.paramAllowlists).length > 0;
@@ -762,7 +819,8 @@ function PolicyReviewTable({
         </thead>
         <tbody>
           {tools.map((tool) => {
-            const draft = drafts[tool.toolKey] ?? initPolicyDraft(tool);
+            const draft =
+              drafts[policyDraftKey(connector.id, tool.toolKey)] ?? initPolicyDraft(tool);
             const badge = policyBadgeMeta(tool.policyStatus);
             const disappeared = tool.discoveryStatus === 'disappeared';
             const readBlocked = isMutatingReadForbidden(connector, tool);
@@ -1060,35 +1118,43 @@ export function ExternalConnectors({
     controllersRef.current.clear();
   }, []);
 
+  const clearCredentialInputs = useCallback(() => {
+    setReconnectSecret('');
+    setReconnectUsername('');
+    setMemberSecret('');
+    setMemberUsername('');
+  }, []);
+
   const clearSelectedConnectorState = useCallback(() => {
     setDetail(null);
     setAuditLogs([]);
     setPolicyDrafts({});
     setSyncTruncationWarning(false);
     setReconnectOpen(false);
-    setReconnectSecret('');
-    setReconnectUsername('');
-    setMemberSecret('');
-    setMemberUsername('');
+    clearCredentialInputs();
     setBusyToolKey(null);
-  }, []);
+  }, [clearCredentialInputs]);
 
-  const syncPolicyDraftsFromTools = useCallback((tools: ExternalConnectorToolDto[]) => {
-    setPolicyDrafts((prev) => {
-      const next: Record<string, ToolPolicyDraft> = {};
-      for (const tool of tools) {
-        next[tool.toolKey] = prev[tool.toolKey]
-          ? {
-              ...prev[tool.toolKey],
-              sideEffect: tool.sideEffect,
-              riskLevel: tool.riskLevel,
-              allowPostRead: tool.allowPostRead,
-            }
-          : initPolicyDraft(tool);
-      }
-      return next;
-    });
-  }, []);
+  const syncPolicyDraftsFromTools = useCallback(
+    (connectorId: string, tools: ExternalConnectorToolDto[]) => {
+      setPolicyDrafts((prev) => {
+        const next: Record<string, ToolPolicyDraft> = {};
+        for (const tool of tools) {
+          const key = policyDraftKey(connectorId, tool.toolKey);
+          next[key] = prev[key]
+            ? {
+                ...prev[key],
+                sideEffect: tool.sideEffect,
+                riskLevel: tool.riskLevel,
+                allowPostRead: tool.allowPostRead,
+              }
+            : initPolicyDraft(tool);
+        }
+        return next;
+      });
+    },
+    [],
+  );
 
   const loadDetail = useCallback(
     async (connectorId: string, wsId: string, epoch: number) => {
@@ -1118,7 +1184,7 @@ export function ExternalConnectors({
             ? prev.map((c) => (c.id === res.connector.id ? res.connector : c))
             : prev,
         );
-        syncPolicyDraftsFromTools(res.tools ?? []);
+        syncPolicyDraftsFromTools(res.connector.id, res.tools ?? []);
 
         if (canManageShared) {
           try {
@@ -1252,6 +1318,9 @@ export function ExternalConnectors({
     setWizardError('');
     setWizardNotice('');
     setSpecText('');
+    setWizardBusy(false);
+    setLoadingDetail(false);
+    setBusyToolKey(null);
     setBusyAction(null);
     setDeleteTarget(null);
     setBannerError('');
@@ -1288,6 +1357,17 @@ export function ExternalConnectors({
         );
         focusTarget?.focus();
       }
+      const handleFocusIn = (event: FocusEvent) => {
+        const target = event.target as Node | null;
+        if (target && !dialog.contains(target)) {
+          const first = getDialogFocusables(dialog)[0];
+          (first ?? dialog).focus();
+        }
+      };
+      document.addEventListener('focusin', handleFocusIn);
+      return () => {
+        document.removeEventListener('focusin', handleFocusIn);
+      };
     } else if (dialog.open || dialog.hasAttribute('open')) {
       if (typeof dialog.close === 'function' && dialog.open) {
         dialog.close();
@@ -1331,10 +1411,13 @@ export function ExternalConnectors({
 
   const closeWizard = () => {
     setWizardOpen(false);
+    setWizardBusy(false);
     setEditingConnectorId(null);
     editBaselineRef.current = null;
     setWizardError('');
     setWizardNotice('');
+    setPolicyDrafts({});
+    clearCredentialInputs();
   };
 
   const openCreateWizard = () => {
@@ -1342,6 +1425,7 @@ export function ExternalConnectors({
     wizardOpenerRef.current = document.activeElement as HTMLElement | null;
     editBaselineRef.current = null;
     setEditingConnectorId(null);
+    setWizardBusy(false);
     setStep1Form(defaultStep1State(workspaceId));
     setTouchedFields({});
     setSubmittedStep1(false);
@@ -1349,6 +1433,8 @@ export function ExternalConnectors({
     setWizardNotice('');
     setSpecText('');
     setSyncTruncationWarning(false);
+    setPolicyDrafts({});
+    clearCredentialInputs();
     setWizardStep(1);
     setWizardOpen(true);
   };
@@ -1359,6 +1445,7 @@ export function ExternalConnectors({
     const baseline = step1FromConnector(connector);
     editBaselineRef.current = baseline;
     setEditingConnectorId(connector.id);
+    setWizardBusy(false);
     setStep1Form(baseline);
     setTouchedFields({});
     setSubmittedStep1(false);
@@ -1478,6 +1565,8 @@ export function ExternalConnectors({
         };
         setEditingConnectorId(savedConnector.id);
         setSelectedId(savedConnector.id);
+        setPolicyDrafts({});
+        clearCredentialInputs();
         setConnectors((prev) => {
           const exists = prev.some((c) => c.id === savedConnector!.id);
           return exists
@@ -1594,7 +1683,7 @@ export function ExternalConnectors({
             : c,
         ),
       );
-      syncPolicyDraftsFromTools(res.tools);
+      syncPolicyDraftsFromTools(activeConnector.id, res.tools);
       const notice =
         res.rugPulledTools.length > 0
           ? `Đã đồng bộ ${res.tools.length} công cụ; phát hiện ${res.rugPulledTools.length} công cụ thay đổi định nghĩa cần duyệt lại.`
@@ -1670,7 +1759,7 @@ export function ExternalConnectors({
             : c,
         ),
       );
-      syncPolicyDraftsFromTools(res.tools);
+      syncPolicyDraftsFromTools(activeConnector.id, res.tools);
       const notice = `Đã nhập đặc tả OpenAPI (${res.tools.length} công cụ).`;
       setWizardNotice(notice);
       setBannerNotice(notice);
@@ -1693,7 +1782,8 @@ export function ExternalConnectors({
     if (!activeConnector || !canManageShared) return;
     if (tool.discoveryStatus === 'disappeared') return;
 
-    const draft = policyDrafts[tool.toolKey] ?? initPolicyDraft(tool);
+    const draftKey = policyDraftKey(activeConnector.id, tool.toolKey);
+    const draft = policyDrafts[draftKey] ?? initPolicyDraft(tool);
     if (isOpenApiPostTool(activeConnector, tool) && draft.sideEffect === 'read' && !draft.allowPostRead) {
       const msg = 'Thao tác POST cần tích chọn "Cho phép coi POST là thao tác Đọc" trước khi duyệt.';
       setWizardError(msg);
@@ -1706,7 +1796,7 @@ export function ExternalConnectors({
     if (!parsedAllowlist.ok) {
       setPolicyDrafts((prev) => ({
         ...prev,
-        [tool.toolKey]: { ...draft, allowlistError: parsedAllowlist.error },
+        [draftKey]: { ...draft, allowlistError: parsedAllowlist.error },
       }));
       setLiveAnnouncement(parsedAllowlist.error);
       return;
@@ -1806,6 +1896,11 @@ export function ExternalConnectors({
           c.id === activeConnector.id ? { ...c, policyVersion: res.policyVersion } : c,
         ),
       );
+      const draftKey = policyDraftKey(activeConnector.id, tool.toolKey);
+      setPolicyDrafts((prev) => ({
+        ...prev,
+        [draftKey]: initPolicyDraft(res.tool),
+      }));
       setWizardNotice(`Đã tắt công cụ ${tool.toolKey}.`);
     } catch (err) {
       if (isAbortError(err) || epoch !== requestEpochRef.current) return;
@@ -2281,31 +2376,14 @@ export function ExternalConnectors({
                 </p>
               ) : null}
 
-              {reapprovalTools.length > 0 ? (
-                <div className="ext-banner ext-banner-warning flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <strong>{`Có ${reapprovalTools.length} công cụ thay đổi định nghĩa`}</strong>
-                    <p className="text-xs mt-0.5">
-                      Các công cụ này đã bị tạm khóa tự động (needs_reapproval). Hãy kiểm tra lại bảng bên dưới trước khi bật lại.
-                    </p>
-                  </div>
-                  {canManageShared ? (
-                    <button
-                      type="button"
-                      className="ps-btn-quiet text-xs"
-                      onClick={() => openEditWizard(activeConnector, 2)}
-                    >
-                      Mở bước Duyệt Policy
-                    </button>
-                  ) : null}
-                </div>
-              ) : null}
+              <ReapprovalAlertBanner
+                count={reapprovalTools.length}
+                onOpenWizard={
+                  canManageShared ? () => openEditWizard(activeConnector, 2) : undefined
+                }
+              />
 
-              {disappearedTools.length > 0 ? (
-                <div className="ext-banner ext-banner-warning">
-                  {`Có ${disappearedTools.length} công cụ không còn xuất hiện trên máy chủ ở lần đồng bộ gần nhất (đã tự động vô hiệu hoá).`}
-                </div>
-              ) : null}
+              <DisappearedToolsBanner count={disappearedTools.length} />
 
               {reconnectCreds.length > 0 ? (
                 <div className="ext-banner ext-banner-danger space-y-3">
@@ -2534,7 +2612,10 @@ export function ExternalConnectors({
                   captionId={`${uid}-detail-policy-caption`}
                   prefixId={`${uid}-detail`}
                   onDraftChange={(toolKey, next) =>
-                    setPolicyDrafts((prev) => ({ ...prev, [toolKey]: next }))
+                    setPolicyDrafts((prev) => ({
+                      ...prev,
+                      [policyDraftKey(activeConnector.id, toolKey)]: next,
+                    }))
                   }
                   onApprove={(tool) => void handleApproveTool(tool)}
                   onDisable={(tool) => void handleDisableTool(tool)}
@@ -2589,8 +2670,11 @@ export function ExternalConnectors({
             wizardDialogRef.current.returnValue = '';
           }
           setWizardOpen(false);
+          setWizardBusy(false);
           setEditingConnectorId(null);
           editBaselineRef.current = null;
+          setPolicyDrafts({});
+          clearCredentialInputs();
         }}
         onKeyDown={(e) => {
           if (
@@ -2599,6 +2683,28 @@ export function ExternalConnectors({
           ) {
             e.preventDefault();
             closeWizard();
+            return;
+          }
+          if (e.key === 'Tab' && wizardDialogRef.current) {
+            const dialog = wizardDialogRef.current;
+            const focusables = getDialogFocusables(dialog);
+            if (focusables.length === 0) return;
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            const active = document.activeElement as HTMLElement | null;
+            if (
+              e.shiftKey &&
+              (active === first || active === dialog || !active || !dialog.contains(active))
+            ) {
+              e.preventDefault();
+              last.focus();
+            } else if (
+              !e.shiftKey &&
+              (active === last || active === dialog || !active || !dialog.contains(active))
+            ) {
+              e.preventDefault();
+              first.focus();
+            }
           }
         }}
       >
@@ -3251,6 +3357,10 @@ export function ExternalConnectors({
                     </div>
                   ) : null}
 
+                  <ReapprovalAlertBanner count={reapprovalTools.length} />
+
+                  <DisappearedToolsBanner count={disappearedTools.length} />
+
                   <PolicyReviewTable
                     connector={activeConnector}
                     tools={tools}
@@ -3260,7 +3370,10 @@ export function ExternalConnectors({
                     captionId={`${uid}-wizard-policy-caption`}
                     prefixId={`${uid}-wizard`}
                     onDraftChange={(toolKey, next) =>
-                      setPolicyDrafts((prev) => ({ ...prev, [toolKey]: next }))
+                      setPolicyDrafts((prev) => ({
+                        ...prev,
+                        [policyDraftKey(activeConnector.id, toolKey)]: next,
+                      }))
                     }
                     onApprove={(tool) => void handleApproveTool(tool)}
                     onDisable={(tool) => void handleDisableTool(tool)}

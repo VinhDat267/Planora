@@ -1329,4 +1329,410 @@ describe('ExternalConnectors API client, 3-step wizard, accessibility & isolatio
     expect(urlInput.value).toBe('https://edited.northwind.example/mcp');
     expect(kwInput.value).toBe('edited, preserved');
   });
+
+  it('resets wizardBusy and loadingDetail when workspaceId changes while Step 1 create request or getExternalConnector is in flight (P1-01)', async () => {
+    let resolvePendingCreate!: (v: { connector: ConnectorSummary }) => void;
+    const pendingCreate = new Promise<{ connector: ConnectorSummary }>((resolve) => {
+      resolvePendingCreate = resolve;
+    });
+    const createdOrg1 = makeConnector({
+      id: 'c1111111-1111-4111-8111-111111111111',
+      ownerType: 'organization',
+      workspaceId: 'org-1',
+      ownerUserId: null,
+      slug: 'org1-mcp',
+      displayName: 'Org 1 MCP',
+      authType: 'none',
+      authConfig: {},
+    });
+
+    vi.spyOn(apiClient, 'listExternalConnectors').mockResolvedValue({
+      connectors: [],
+      oauthEnabled: false,
+    });
+    const createSpy = vi
+      .spyOn(apiClient, 'createExternalConnector')
+      .mockImplementationOnce(() => pendingCreate);
+    vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs: [] });
+
+    const { rerender } = render(<ExternalConnectors workspaceId="org-1" canManageShared={true} />);
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /Thêm kết nối mở rộng/i })).toBeInTheDocument(),
+    );
+
+    // 1. Submit Step 1 while createExternalConnector stays pending -> submit button is disabled / "Đang lưu..."
+    fireEvent.click(screen.getByRole('button', { name: /Thêm kết nối mở rộng/i }));
+    const dialog1 = screen.getByRole('dialog');
+    fireEvent.change(within(dialog1).getByLabelText(/Mã định danh \(slug\)/i), {
+      target: { value: 'org1-mcp' },
+    });
+    fireEvent.change(within(dialog1).getByLabelText(/Tên hiển thị/i), {
+      target: { value: 'Org 1 MCP' },
+    });
+    fireEvent.change(within(dialog1).getByLabelText(/Endpoint URL/i), {
+      target: { value: 'https://mcp.org1.example/stream' },
+    });
+    fireEvent.click(within(dialog1).getByRole('button', { name: /Lưu & Tiếp tục sang Bước 2/i }));
+
+    await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(within(dialog1).getByRole('button', { name: /Đang lưu.../i })).toBeDisabled(),
+    );
+
+    // 2. Switch workspaceId to org-2 while request is still in flight, then resolve old promise
+    rerender(<ExternalConnectors workspaceId="org-2" canManageShared={true} />);
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /Thêm kết nối mở rộng/i })).toBeInTheDocument(),
+    );
+
+    await act(async () => {
+      resolvePendingCreate({ connector: createdOrg1 });
+      await pendingCreate;
+    });
+
+    // Open Create Wizard in org-2 -> submit button must NOT be stuck disabled ("Đang lưu...")
+    fireEvent.click(screen.getByRole('button', { name: /Thêm kết nối mở rộng/i }));
+    const dialog2 = screen.getByRole('dialog');
+    const submitBtn = within(dialog2).getByRole('button', {
+      name: /Lưu & Tiếp tục sang Bước 2/i,
+    });
+    expect(submitBtn).toHaveTextContent('Lưu & Tiếp tục sang Bước 2');
+    expect(submitBtn).toBeEnabled();
+    fireEvent.click(within(dialog2).getByRole('button', { name: /Đóng trình hướng dẫn/i }));
+
+    // 3. Also verify loadingDetail resets when workspaceId switches mid-getExternalConnector
+    const connWs3 = makeConnector({
+      id: 'c3333333-3333-4333-8333-333333333333',
+      ownerType: 'organization',
+      workspaceId: 'org-3',
+      ownerUserId: null,
+      slug: 'org3-mcp',
+      displayName: 'Org 3 MCP',
+    });
+    const connWs4 = makeConnector({
+      id: 'c4444444-4444-4444-8444-444444444444',
+      ownerType: 'organization',
+      workspaceId: 'org-4',
+      ownerUserId: null,
+      slug: 'org4-mcp',
+      displayName: 'Org 4 MCP',
+      authType: 'bearer',
+    });
+
+    let resolvePendingDetail!: (v: {
+      connector: ConnectorSummary;
+      tools: ExternalConnectorToolDto[];
+      credentials: ExternalCredentialMetadataDto[];
+      oauthEnabled: boolean;
+    }) => void;
+    const pendingDetail = new Promise<{
+      connector: ConnectorSummary;
+      tools: ExternalConnectorToolDto[];
+      credentials: ExternalCredentialMetadataDto[];
+      oauthEnabled: boolean;
+    }>((resolve) => {
+      resolvePendingDetail = resolve;
+    });
+
+    vi.spyOn(apiClient, 'listExternalConnectors').mockImplementation(async (wsId) => ({
+      connectors: wsId === 'org-3' ? [connWs3] : [],
+      oauthEnabled: false,
+    }));
+    const getDetailSpy = vi
+      .spyOn(apiClient, 'getExternalConnector')
+      .mockImplementationOnce(() => pendingDetail);
+    createSpy.mockResolvedValueOnce({ connector: connWs4 });
+    vi.spyOn(apiClient, 'saveExternalConnectorCredential').mockRejectedValueOnce(
+      Object.assign(new Error('INVALID_SECRET_PAYLOAD'), {
+        status: 400,
+        code: 'INVALID_SECRET_PAYLOAD',
+      }),
+    );
+
+    rerender(<ExternalConnectors workspaceId="org-3" canManageShared={true} />);
+    const detailWs3 = await screen.findByTestId('external-connector-detail');
+    await waitFor(() => expect(getDetailSpy).toHaveBeenCalledTimes(1));
+    expect(within(detailWs3).getByText(/Đang tải chi tiết kết nối/i)).toBeInTheDocument();
+
+    // Switch to org-4 while getExternalConnector for org-3 is still pending
+    rerender(<ExternalConnectors workspaceId="org-4" canManageShared={true} />);
+    await waitFor(() =>
+      expect(screen.queryByTestId('external-connector-detail')).not.toBeInTheDocument(),
+    );
+
+    // Create connector in org-4 where credential fails before loadDetail runs -> detail must NOT inherit stale loadingDetail=true
+    fireEvent.click(screen.getByRole('button', { name: /Thêm kết nối mở rộng/i }));
+    const dialog4 = screen.getByRole('dialog');
+    fireEvent.change(within(dialog4).getByLabelText(/Mã định danh \(slug\)/i), {
+      target: { value: 'org4-mcp' },
+    });
+    fireEvent.change(within(dialog4).getByLabelText(/Tên hiển thị/i), {
+      target: { value: 'Org 4 MCP' },
+    });
+    fireEvent.change(within(dialog4).getByLabelText(/Endpoint URL/i), {
+      target: { value: 'https://mcp.org4.example/stream' },
+    });
+    fireEvent.change(within(dialog4).getByLabelText(/Kiểu xác thực/i), {
+      target: { value: 'bearer' },
+    });
+    fireEvent.change(within(dialog4).getByLabelText(/Bearer Token/i), {
+      target: { value: 'bad-tok' },
+    });
+    fireEvent.click(within(dialog4).getByRole('button', { name: /Lưu & Tiếp tục sang Bước 2/i }));
+    await waitFor(() => expect(within(dialog4).getByRole('alert')).toBeInTheDocument());
+
+    fireEvent.click(within(dialog4).getByRole('button', { name: /Đóng trình hướng dẫn/i }));
+    const detailWs4 = await screen.findByTestId('external-connector-detail');
+    expect(within(detailWs4).queryByText(/Đang tải chi tiết kết nối/i)).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolvePendingDetail({
+        connector: connWs3,
+        tools: [],
+        credentials: [],
+        oauthEnabled: false,
+      });
+      await pendingDetail;
+    });
+    expect(within(detailWs4).queryByText(/Đang tải chi tiết kết nối/i)).not.toBeInTheDocument();
+  });
+
+  it('isolates policyDrafts across connectors with identical toolKey and clears credential inputs on closeWizard (P2-01, P3-01b)', async () => {
+    const connA = makeConnector({
+      id: 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa',
+      slug: 'conn-alpha',
+      displayName: 'Connector Alpha',
+      authType: 'basic',
+      authConfig: { headerName: 'Authorization' },
+    });
+    const connB = makeConnector({
+      id: 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb',
+      slug: 'conn-beta',
+      displayName: 'Connector Beta',
+      authType: 'basic',
+      authConfig: { headerName: 'Authorization' },
+    });
+    const searchToolA = makeTool({
+      id: 'tool-search-a',
+      connectorId: connA.id,
+      toolKey: 'search',
+      fullToolName: 'ext.conn-alpha.search',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      paramAllowlists: { tenant: ['ONLY_CONNECTOR_A'] },
+    });
+    const searchToolB = makeTool({
+      id: 'tool-search-b',
+      connectorId: connB.id,
+      toolKey: 'search',
+      fullToolName: 'ext.conn-beta.search',
+      sideEffect: 'write',
+      riskLevel: 'high',
+      paramAllowlists: {},
+    });
+
+    let connectorsList = [connA];
+
+    vi.spyOn(apiClient, 'listExternalConnectors').mockImplementation(async () => ({
+      connectors: connectorsList,
+      oauthEnabled: false,
+    }));
+    vi.spyOn(apiClient, 'getExternalConnector').mockImplementation(async (id) => {
+      if (id === connA.id) {
+        return { connector: connA, tools: [searchToolA], credentials: [], oauthEnabled: false };
+      }
+      return {
+        connector: connB,
+        tools: [searchToolB],
+        credentials: [],
+        oauthEnabled: false,
+      };
+    });
+    vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs: [] });
+    vi.spyOn(apiClient, 'createExternalConnector').mockImplementation(async () => {
+      connectorsList = [connA, connB];
+      return { connector: connB };
+    });
+    vi.spyOn(apiClient, 'syncExternalConnector').mockImplementation(async () => {
+      return {
+        policyVersion: 1,
+        tools: [searchToolB],
+        rugPulledTools: [],
+        disappearedTools: [],
+        syncEpoch: 'epoch-b',
+      };
+    });
+
+    render(<ExternalConnectors workspaceId="personal" canManageShared={true} />);
+    const detailA = await screen.findByTestId('external-connector-detail');
+    await within(detailA).findByText('ext.conn-alpha.search');
+    expect(
+      (within(detailA).getByLabelText(/Giới hạn tham số.*search/i) as HTMLTextAreaElement).value,
+    ).toContain('ONLY_CONNECTOR_A');
+
+    // Type secret & username into Connector A's Detail credential inputs
+    const detailUserInput = within(detailA).getByLabelText(/Tên đăng nhập Basic Auth/i) as HTMLInputElement;
+    const detailSecretInput = within(detailA).getByLabelText(/Mật khẩu Basic Auth/i) as HTMLInputElement;
+    fireEvent.change(detailUserInput, { target: { value: 'detail-user-a' } });
+    fireEvent.change(detailSecretInput, { target: { value: 'detail-secret-a' } });
+
+    // Open Create Wizard and create Connector B (also has toolKey 'search' with paramAllowlists: {})
+    fireEvent.click(screen.getByRole('button', { name: /Thêm kết nối mở rộng/i }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText(/Mã định danh \(slug\)/i), {
+      target: { value: 'conn-beta' },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/Tên hiển thị/i), {
+      target: { value: 'Connector Beta' },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/Endpoint URL/i), {
+      target: { value: 'https://mcp.beta.example/stream' },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/Kiểu xác thực/i), {
+      target: { value: 'basic' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: /Lưu & Tiếp tục sang Bước 2/i }));
+
+    const syncBtn = await within(dialog).findByRole('button', { name: /Đồng bộ công cụ MCP/i });
+    fireEvent.click(syncBtn);
+    await within(dialog).findByText('ext.conn-beta.search');
+
+    // Connector B's Step 2 allowlist & policy fields must NOT inherit Connector A's 'search' draft
+    const step2Allowlist = within(dialog).getByLabelText(/Giới hạn tham số.*search/i) as HTMLTextAreaElement;
+    const step2SideEffect = within(dialog).getByLabelText(/Loại tác động.*search/i) as HTMLSelectElement;
+    const step2Risk = within(dialog).getByLabelText(/Mức rủi ro.*search/i) as HTMLSelectElement;
+    expect(step2Allowlist.value).toBe('');
+    expect(step2SideEffect.value).toBe('write');
+    expect(step2Risk.value).toBe('high');
+
+    // Advance to Step 3: Detail's memberSecret/memberUsername must NOT bleed into Step 3
+    fireEvent.click(within(dialog).getByRole('button', { name: /Tiếp tục sang Bước 3/i }));
+    const step3User = await within(dialog).findByLabelText(/Tên đăng nhập Basic Auth/i) as HTMLInputElement;
+    const step3Secret = within(dialog).getByLabelText(/Mật khẩu Basic Auth/i) as HTMLInputElement;
+    expect(step3User.value).toBe('');
+    expect(step3Secret.value).toBe('');
+
+    // Type into Step 3 inputs, then closeWizard -> Detail must NOT inherit Step 3 unsaved credential inputs
+    fireEvent.change(step3User, { target: { value: 'unsaved-step3-user' } });
+    fireEvent.change(step3Secret, { target: { value: 'unsaved-step3-secret' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: /Đóng trình hướng dẫn/i }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    const detailB = await screen.findByTestId('external-connector-detail');
+    expect(
+      (within(detailB).getByLabelText(/Tên đăng nhập Basic Auth/i) as HTMLInputElement).value,
+    ).toBe('');
+    expect(
+      (within(detailB).getByLabelText(/Mật khẩu Basic Auth/i) as HTMLInputElement).value,
+    ).toBe('');
+  });
+
+  it('renders red ext-banner-danger for needs_reapproval in both Wizard Step 2 and Detail panel, and cycles focus across interactive controls inside modal dialog on Tab (P2-04a)', async () => {
+    const connector = makeConnector();
+    const reapprovalTool = makeTool({
+      toolKey: 'create_ticket',
+      fullToolName: 'ext.crm-mcp.create_ticket',
+      policyStatus: 'needs_reapproval',
+      discoveryStatus: 'present',
+      approvedDefinitionHash: 'e'.repeat(64),
+    });
+    const disappearedTool = makeTool({
+      id: 'tool-disappeared',
+      toolKey: 'legacy_export',
+      fullToolName: 'ext.crm-mcp.legacy_export',
+      policyStatus: 'disabled',
+      discoveryStatus: 'disappeared',
+    });
+
+    vi.spyOn(apiClient, 'listExternalConnectors').mockResolvedValue({
+      connectors: [connector],
+      oauthEnabled: false,
+    });
+    vi.spyOn(apiClient, 'getExternalConnector').mockResolvedValue({
+      connector,
+      tools: [reapprovalTool, disappearedTool],
+      credentials: [],
+      oauthEnabled: false,
+    });
+    vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs: [] });
+
+    render(
+      <>
+        <button type="button">Outside trigger</button>
+        <ExternalConnectors workspaceId="personal" canManageShared={true} />
+      </>,
+    );
+
+    const detail = await screen.findByTestId('external-connector-detail');
+    const detailAlert = within(detail).getByRole('alert');
+    expect(detailAlert).toHaveTextContent(/Có 1 công cụ thay đổi định nghĩa/i);
+    expect(detailAlert).toHaveClass('ext-banner', 'ext-banner-danger');
+    expect(detailAlert).not.toHaveClass('ext-banner-warning');
+
+    // Open Wizard Step 2 -> red needs_reapproval banner & disappeared warning banner both appear inside Step 2
+    fireEvent.click(within(detail).getByRole('button', { name: /Đồng bộ & Duyệt Policy/i }));
+    const dialog = screen.getByRole('dialog');
+    const step2Alert = within(dialog).getByRole('alert');
+    expect(step2Alert).toHaveTextContent(/Có 1 công cụ thay đổi định nghĩa/i);
+    expect(step2Alert).toHaveClass('ext-banner', 'ext-banner-danger');
+    expect(
+      within(dialog).getByText(/không còn xuất hiện trên máy chủ/i).closest('.ext-banner'),
+    ).toHaveClass('ext-banner-warning');
+
+    // Verify Tab & Shift+Tab focus cycling + modal containment inside Wizard <dialog>
+    const first = within(dialog).getByRole('button', { name: /Đóng trình hướng dẫn/i });
+    const last = within(dialog).getByRole('button', { name: /Tiếp tục sang Bước 3/i });
+    first.focus();
+    expect(first).toHaveFocus();
+    fireEvent.keyDown(first, { key: 'Tab', shiftKey: true });
+    expect(last).toHaveFocus();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    fireEvent.keyDown(last, { key: 'Tab' });
+    expect(first).toHaveFocus();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    // Focus escaping to background page is pulled back into the open modal dialog
+    screen.getByRole('button', { name: 'Outside trigger' }).focus();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+  });
+
+  it('hydrates api_key query placement from legacy authConfig.queryParam in step1FromConnector (P3-01a)', async () => {
+    const legacyConnector = makeConnector({
+      id: 'd1111111-1111-4111-8111-111111111111',
+      slug: 'legacy-qparam',
+      displayName: 'Legacy QueryParam Connector',
+      authType: 'api_key',
+      authConfig: { queryParam: 'legacy_qparam' },
+      authSummary: {
+        authType: 'api_key',
+        authConfig: { queryParam: 'legacy_qparam' },
+        oauthEnabled: false,
+        targetUrl: 'https://mcp.northwind.example/stream',
+      },
+    });
+
+    vi.spyOn(apiClient, 'listExternalConnectors').mockResolvedValue({
+      connectors: [legacyConnector],
+      oauthEnabled: false,
+    });
+    vi.spyOn(apiClient, 'getExternalConnector').mockResolvedValue({
+      connector: legacyConnector,
+      tools: [],
+      credentials: [],
+      oauthEnabled: false,
+    });
+    vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs: [] });
+
+    render(<ExternalConnectors workspaceId="personal" canManageShared={true} />);
+    const detail = await screen.findByTestId('external-connector-detail');
+
+    fireEvent.click(within(detail).getByRole('button', { name: /Chỉnh sửa cấu hình/i }));
+    const dialog = screen.getByRole('dialog');
+
+    expect((within(dialog).getByLabelText(/Vị trí gửi/i) as HTMLSelectElement).value).toBe('query');
+    expect((within(dialog).getByLabelText(/Tên tham số query/i) as HTMLInputElement).value).toBe(
+      'legacy_qparam',
+    );
+  });
 });
