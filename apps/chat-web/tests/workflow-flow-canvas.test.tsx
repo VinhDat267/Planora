@@ -750,4 +750,87 @@ describe('WorkflowFlowCanvas — Make.com Orbital Workflow Visualizer', () => {
     expect(schedUpstream.className).toContain('w-full');
     expect(screen.getByTestId('workflow-flow-canvas').querySelectorAll('[data-connector-arrow="true"]').length).toBeGreaterThanOrEqual(2);
   });
+
+  it('3G-2: mode="receipt" never renders green checkmark ✓ for pending, skipped, mixed, or missing statuses, and only renders ✓ when all steps succeeded', () => {
+    const multiStepSameService: PlanStep[] = [
+      { id: 's1', tool: 'github.get_issue', description: 'Đọc issue', args: {} },
+      { id: 's2', tool: 'github.create_issue', description: 'Tạo issue', args: {} },
+    ];
+
+    const assertNoGreenCheck = (testId: string) => {
+      const bubble = screen.getByTestId(testId);
+      expect(bubble).not.toHaveTextContent('✓');
+      expect(bubble).not.toHaveAttribute('data-status-icon', 'succeeded');
+      expect(bubble.className).not.toContain('bg-[#DCFAE5]');
+    };
+
+    const { rerender } = render(
+      <WorkflowFlowCanvas
+        steps={multiStepSameService}
+        stepStatuses={{ s1: 'pending', s2: 'pending' }}
+        mode="receipt"
+      />
+    );
+    assertNoGreenCheck('node-bubble-github');
+
+    rerender(
+      <WorkflowFlowCanvas
+        steps={multiStepSameService}
+        stepStatuses={{ s1: 'skipped', s2: 'skipped' }}
+        mode="receipt"
+      />
+    );
+    assertNoGreenCheck('node-bubble-github');
+
+    rerender(
+      <WorkflowFlowCanvas
+        steps={multiStepSameService}
+        stepStatuses={{ s1: 'succeeded', s2: 'pending' }}
+        mode="receipt"
+      />
+    );
+    assertNoGreenCheck('node-bubble-github');
+
+    rerender(
+      <WorkflowFlowCanvas
+        steps={multiStepSameService}
+        stepStatuses={{ s1: 'succeeded', s2: 'skipped' }}
+        mode="receipt"
+      />
+    );
+    assertNoGreenCheck('node-bubble-github');
+
+    // Empty / missing stepStatuses in receipt mode must NOT default to succeeded
+    rerender(
+      <WorkflowFlowCanvas
+        steps={multiStepSameService}
+        stepStatuses={{}}
+        mode="receipt"
+      />
+    );
+    assertNoGreenCheck('node-bubble-github');
+
+    // Services-only fallback without steps in receipt mode must NOT default to succeeded
+    rerender(
+      <WorkflowFlowCanvas
+        services={['github', 'slack']}
+        mode="receipt"
+      />
+    );
+    assertNoGreenCheck('node-bubble-github');
+    assertNoGreenCheck('node-bubble-slack');
+
+    // Only when ALL steps in the node succeeded should the green ✓ badge render
+    rerender(
+      <WorkflowFlowCanvas
+        steps={multiStepSameService}
+        stepStatuses={{ s1: 'succeeded', s2: 'succeeded' }}
+        mode="receipt"
+      />
+    );
+    const okBubble = screen.getByTestId('node-bubble-github');
+    expect(okBubble).toHaveTextContent('✓');
+    expect(okBubble).toHaveAttribute('data-status-icon', 'succeeded');
+    expect(okBubble.className).toContain('bg-[#DCFAE5]');
+  });
 });

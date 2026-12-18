@@ -4,7 +4,17 @@ import { createPortal } from 'react-dom';
 import type { ExecutionSnapshot, PlanStep, ServiceInfo } from '../../types';
 import type { ExecutionStepInfo } from '../../components/ExecutionProgress';
 import { CockpitDialog } from '../../components/CockpitDialog';
-import { OutcomeLink, serviceId, serviceName, serviceRecoveryLink, statusLabel } from './presentation';
+import {
+  OutcomeLink,
+  externalTargetSummary,
+  extractAcceptedAsyncReceipt,
+  isAcceptedAsyncStepError,
+  isExternalTool,
+  serviceId,
+  serviceName,
+  serviceRecoveryLink,
+  statusLabel,
+} from './presentation';
 import { RecoveryEditor } from './RecoveryEditor';
 import { RequestEcho } from './RequestEcho';
 
@@ -87,11 +97,15 @@ function formatThreadIdWithLabel(id: string, labels?: Record<string, string>): s
   const title = typeof labels?.[id] === 'string' ? labels[id]!.trim() : '';
   return title && title !== id ? `${title} (${id})` : id;
 }
-function SavedWork({steps}:{steps:ExecutionStepInfo[]}) { return <div className="v3-space-y-2 pt-2">{steps.map((step,index)=>
-  <div key={step.id} className={step.status==='succeeded' ? 'p-3 rounded-xl bg-white border border-[#E6DED3] flex items-center justify-between text-xs sm:text-sm gap-3' : 'p-3 rounded-xl bg-white/80 border border-dashed border-[#D6D6D0] flex items-center justify-between text-xs sm:text-sm text-[#6A5F56] gap-3'}>
+function SavedWork({steps,snapshot}:{steps:ExecutionStepInfo[];snapshot:ExecutionSnapshot|null}) { return <div className="v3-space-y-2 pt-2">{steps.map((step,index)=>{
+  const savedRow=snapshot?.steps.find(row=>row.stepId===step.id);
+  const isAsync=isAcceptedAsyncStepError(savedRow?.error,step.errorCode,step.errorDetails);
+  const stepPolicy=snapshot?.plan.connections?.stepPolicies?.[step.id];
+  return <div key={step.id} className={step.status==='succeeded' ? 'p-3 rounded-xl bg-white border border-[#E6DED3] flex items-center justify-between text-xs sm:text-sm gap-3' : 'p-3 rounded-xl bg-white/80 border border-dashed border-[#D6D6D0] flex items-center justify-between text-xs sm:text-sm text-[#6A5F56] gap-3'}>
     <div className="flex items-center gap-2.5 min-w-0"><span className={`w-5 h-5 rounded-full ${step.status==='succeeded'?'bg-emerald-100 text-emerald-800':'bg-neutral-200 text-[#51463E]'} flex items-center justify-center font-bold text-xs flex-shrink-0`}>{step.status==='succeeded'?<svg aria-hidden="true" className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7"/></svg>:index+1}</span><span className={step.status==='succeeded'?'font-medium text-[#1a0e08] break-words min-w-0':'break-words min-w-0'}>Việc {index+1}: {step.description}</span></div>
-    <div className="flex-shrink-0">{step.status==='succeeded' && step.duration && <span className="text-xs text-[#6A5F56] mr-2">{step.duration}</span>}<OutcomeLink step={step} className="text-[#B43E00] hover:underline font-medium inline-flex items-center gap-1"/>{step.status!=='succeeded' && <span className="text-[#6A5F56] italic">{step.status==='pending'?'Chưa làm':statusLabel(step.status)}</span>}</div>
-  </div>)}</div>; }
+    <div className="flex-shrink-0">{step.status==='succeeded' && step.duration && <span className="text-xs text-[#6A5F56] mr-2">{step.duration}</span>}<OutcomeLink step={step} stepPolicy={stepPolicy} className="text-[#B43E00] hover:underline font-medium inline-flex items-center gap-1"/>{step.status!=='succeeded' && <span className={isAsync ? 'text-[#7A4100] font-medium' : 'text-[#6A5F56] italic'}>{isAsync ? 'Đã tiếp nhận, chờ đối chiếu' : step.status==='pending'?'Chưa làm':statusLabel(step.status)}</span>}</div>
+  </div>;
+})}</div>; }
 export function RecoveryMoment({request,moment,snapshot,steps,services,controls}:{request?:string;moment:7|8|9;snapshot:ExecutionSnapshot|null;steps:ExecutionStepInfo[];services:ServiceInfo[];controls:RecoveryControls|null}) {
   const [dialog,setDialog]=useState<'stop'|'edit'|null>(null);
   const unknown=steps.filter(step=>step.status==='unknown');
@@ -99,9 +113,23 @@ export function RecoveryMoment({request,moment,snapshot,steps,services,controls}
   const planStep=snapshot?.plan.steps?.find(step=>step.id===paused?.id);
   const actions=snapshot?.recoveryActions ?? [];
   const busy=controls?.busy ?? false;
-  const service=serviceName(serviceId(paused?.tool ?? ''),services);
+  const bindings=snapshot?.plan.connections?.bindings;
+  const service=serviceName(serviceId(paused?.tool ?? ''),services,bindings);
   const destination=recoveryDestination(planStep && snapshot ? {...planStep,args:savedArguments(planStep.args,snapshot) as Record<string,unknown>}:planStep);
   const hasUnknown=unknown.length>0;
+  const pausedSnapshotStep=paused ? snapshot?.steps.find(step=>step.stepId===paused.id) : undefined;
+  const asyncReceipt=paused
+    ? extractAcceptedAsyncReceipt(pausedSnapshotStep?.error, paused.errorCode, paused.errorDetails)
+    : { isAcceptedAsync: false };
+  const hasAcceptedAsync=steps.some(step=>{
+    const savedRow=snapshot?.steps.find(row=>row.stepId===step.id);
+    return isAcceptedAsyncStepError(savedRow?.error, step.errorCode, step.errorDetails);
+  });
+  const hasExternalUnknown=steps.some(step=>step.status==='unknown' && isExternalTool(step.tool));
+  const stopOnlyUnknown=hasAcceptedAsync || hasExternalUnknown || (hasUnknown && !actions.includes('skip'));
+  const externalStepTarget=paused && isExternalTool(paused.tool)
+    ? externalTargetSummary(planStep ?? { id: paused.id, tool: paused.tool, description: paused.description, args: {} }, snapshot?.plan, snapshot?.plan.resourceLabels)
+    : undefined;
   const gmailSender = snapshot?.plan.connections?.gmail?.email;
   const sentFolder = paused?.status === 'unknown' && ['gmail.send_message', 'gmail.reply', 'gmail.forward'].includes(planStep?.tool ?? '') && gmailSender
     ? `https://mail.google.com/mail/?authuser=${encodeURIComponent(gmailSender)}#sent` : undefined;
@@ -120,8 +148,10 @@ export function RecoveryMoment({request,moment,snapshot,steps,services,controls}
   const myjiraAccount = snapshot?.plan.connections?.myjira?.atlassianAccountId;
   const myjiraCheckUrl = moment === 8 && paused?.status === 'unknown' && ['myjira.create_issue', 'myjira.update_issue', 'myjira.transition_issue', 'myjira.add_comment'].includes(planStep?.tool ?? '')
     ? 'https://www.atlassian.com/software/jira' : undefined;
-  const canRetry=moment===7 && !hasUnknown && paused?.status==='failed' && actions.includes('retry');
-  const canContinue=moment===9 && !hasUnknown && !steps.some(step=>['failed','running'].includes(step.status)) && actions.includes('continue');
+  const canRetry=moment===7 && !hasUnknown && !hasAcceptedAsync && paused?.status==='failed' && actions.includes('retry');
+  const canContinue=moment===9 && !hasUnknown && !hasAcceptedAsync && !steps.some(step=>['failed','running'].includes(step.status)) && actions.includes('continue');
+  const canSkip=Boolean(paused) && !hasAcceptedAsync && !hasExternalUnknown && actions.includes('skip');
+  const canSlackReconcile=Boolean(paused) && !hasAcceptedAsync && !hasExternalUnknown && actions.includes('slack-reconcile');
   const error=paused?.error ?? 'Dịch vụ không thể hoàn thành việc này.';
   const batchUnknown = paused?.status === 'unknown'
     ? extractBatchUnknownDetails(snapshot, paused.id, paused.tool)
@@ -129,7 +159,44 @@ export function RecoveryMoment({request,moment,snapshot,steps,services,controls}
   const resourceLabels = snapshot?.plan.resourceLabels;
   const hasPriorSucceededSteps = steps.some(step => step.status === 'succeeded');
   const unknownInstructions=<>
-    <p className="text-base text-brand-text leading-relaxed">Tôi không chắc lệnh đã tới {service || 'dịch vụ'} hay chưa. Hãy kiểm tra trên {service || 'dịch vụ'} trước khi quyết định.</p>
+    {asyncReceipt.isAcceptedAsync ? (
+      <div data-testid="accepted-async-recovery-card" className="v3-space-y-2 p-4 rounded-xl bg-[#FEF8EC] border border-[#F2DFB6] text-xs sm:text-sm text-[#6E3B00]">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="px-2 py-0.5 rounded-[6px] bg-white border border-[#F2DFB6] text-[#7A4100] text-xs font-semibold">
+            Đã tiếp nhận, chờ đối chiếu
+          </span>
+          {externalStepTarget && (
+            <span className="text-xs text-[#6E3B00] font-mono break-all">{externalStepTarget}</span>
+          )}
+        </div>
+        <p className="leading-relaxed text-[#1a0e08]">
+          Dịch vụ ngoài đã tiếp nhận yêu cầu xử lý bất đồng bộ (HTTP 202 Accepted) và chưa có kết quả cuối cùng.
+        </p>
+        {asyncReceipt.location && (
+          <p className="text-xs break-all">
+            Theo dõi trạng thái tại:{' '}
+            <a
+              href={asyncReceipt.location}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-mono underline text-[#B43E00]"
+            >
+              {asyncReceipt.location}
+            </a>
+          </p>
+        )}
+        {asyncReceipt.retryAfter && (
+          <p className="text-xs">
+            Thời gian kiểm tra lại: <span className="font-semibold">{asyncReceipt.retryAfter}</span>
+          </p>
+        )}
+      </div>
+    ) : (
+      <p className="text-base text-brand-text leading-relaxed">
+        Tôi không chắc lệnh đã tới {service || 'dịch vụ'} hay chưa. Hãy kiểm tra trên {service || 'dịch vụ'} trước khi quyết định.
+        {externalStepTarget ? ` (${externalStepTarget})` : ''}
+      </p>
+    )}
     {batchUnknown.isBatchUnknown && (
       <div data-testid="batch-unknown-details" className="v3-space-y-2.5 p-4 rounded-xl bg-amber-50/70 border border-amber-200 text-xs sm:text-sm text-[#1a0e08]">
         <div className="font-semibold text-amber-900">Trạng thái xử lý từng phần của lô luồng thư:</div>
@@ -165,10 +232,16 @@ export function RecoveryMoment({request,moment,snapshot,steps,services,controls}
         )}
       </div>
     )}
-    <div className="v3-space-y-2 p-4 rounded-xl bg-neutral-50 border border-neutral-200 text-xs sm:text-sm"><div className="font-semibold text-neutral-800">Hướng dẫn xử lý:</div><ul className="v3-space-y-1.5 text-neutral-700">
-      <li className="flex items-start gap-2"><span className="text-emerald-600 font-bold">•</span><span>{batchUnknown.isBatchUnknown ? 'Nếu đã kiểm tra trên Gmail và thấy toàn bộ lô đã cập nhật đúng → bỏ qua bước này và làm tiếp.' : 'Nếu đã thấy kết quả → bỏ qua bước này và làm tiếp.'}</span></li>
-      <li className="flex items-start gap-2"><span className="text-red-600 font-bold">•</span><span>{batchUnknown.isBatchUnknown ? 'Nếu chưa có đủ trên Gmail: dừng kế hoạch, kiểm tra nhãn trực tiếp trên Gmail và chỉ tạo yêu cầu mới cho các luồng thư chưa được cập nhật — không chạy lại toàn bộ lô và không lặp lại các bước hay luồng thư đã hoàn tất.' : hasPriorSucceededSteps ? 'Nếu chưa có: dừng kế hoạch và chỉ tạo yêu cầu mới cho phần việc chưa thực hiện (không chạy lại các bước đã hoàn tất).' : 'Nếu chưa có: dừng kế hoạch rồi tạo yêu cầu mới cho bước chưa thực hiện.'}</span></li>
-    </ul></div><div className="text-xs text-neutral-500 italic">* Lưu ý an toàn: Để tránh ghi lặp, hệ thống không thử lại ở bước chưa rõ kết quả.</div>
+    <div className="v3-space-y-2 p-4 rounded-xl bg-neutral-50 border border-neutral-200 text-xs sm:text-sm"><div className="font-semibold text-neutral-800">Hướng dẫn xử lý:</div>{stopOnlyUnknown ? (
+      <p className="text-neutral-700 leading-relaxed">
+        Hệ thống đã gửi yêu cầu nhưng chưa có xác nhận hoàn tất cuối cùng nên không thể thử lại hoặc bỏ qua tự động. Hãy kiểm tra trên dịch vụ ngoài rồi dừng kế hoạch.
+      </p>
+    ) : (
+      <ul className="v3-space-y-1.5 text-neutral-700">
+        <li className="flex items-start gap-2"><span className="text-emerald-600 font-bold">•</span><span>{batchUnknown.isBatchUnknown ? 'Nếu đã kiểm tra trên Gmail và thấy toàn bộ lô đã cập nhật đúng → bỏ qua bước này và làm tiếp.' : 'Nếu đã thấy kết quả → bỏ qua bước này và làm tiếp.'}</span></li>
+        <li className="flex items-start gap-2"><span className="text-red-600 font-bold">•</span><span>{batchUnknown.isBatchUnknown ? 'Nếu chưa có đủ trên Gmail: dừng kế hoạch, kiểm tra nhãn trực tiếp trên Gmail và chỉ tạo yêu cầu mới cho các luồng thư chưa được cập nhật — không chạy lại toàn bộ lô và không lặp lại các bước hay luồng thư đã hoàn tất.' : hasPriorSucceededSteps ? 'Nếu chưa có: dừng kế hoạch và chỉ tạo yêu cầu mới cho phần việc chưa thực hiện (không chạy lại các bước đã hoàn tất).' : 'Nếu chưa có: dừng kế hoạch rồi tạo yêu cầu mới cho bước chưa thực hiện.'}</span></li>
+      </ul>
+    )}</div><div className="text-xs text-neutral-500 italic">* Lưu ý an toàn: Để tránh ghi lặp, hệ thống không thử lại ở bước chưa rõ kết quả.</div>
   </>;
   return <section id={`moment-${moment}`} className="stage-section is-active w-full max-w-3xl mx-auto" aria-label="Cockpit" data-moment={moment} aria-labelledby={`heading-moment-${moment}`} aria-busy={busy}>
     <div className="rounded-2xl border border-[#E6DED3] bg-white shadow-sm overflow-hidden">
@@ -191,7 +264,7 @@ export function RecoveryMoment({request,moment,snapshot,steps,services,controls}
             <div className="p-3.5 rounded-xl bg-white border border-[#E6DED3] text-xs sm:text-sm text-[#1a0e08] v3-space-y-1"><span className="font-semibold text-[#B43E00]">Cần làm gì:</span>{' '}<p className="text-[#51463E]">Kiểm tra quyền truy cập và nội dung của việc chưa làm, rồi chọn cách xử lý dưới đây.</p></div>
           </> : moment===8 ? unknownInstructions : <>
             <p className="text-sm sm:text-base text-[#1a0e08] leading-relaxed">Hệ thống vừa khởi động lại trong lúc đang làm việc của bạn. Các kết quả đã lưu được giữ nguyên; các việc còn chờ chưa từng được gửi tới dịch vụ.</p>
-            <SavedWork steps={steps}/>
+            <SavedWork steps={steps} snapshot={snapshot}/>
             {hasUnknown ? unknownInstructions : !canContinue && <p className="text-xs text-[#6A5F56]">Chưa đủ dữ liệu để làm tiếp an toàn. Bạn chỉ có thể dừng kế hoạch này.</p>}
           </>}
           {paused && <details className="text-xs text-[#6A5F56]"><summary className="cursor-pointer hover:text-[#1a0e08]">Chi tiết để đối chiếu</summary><div className="mt-1.5 p-2.5 rounded-lg bg-white border border-[#E6DED3] v3-space-y-1"><code className="text-[11px] text-[#1a0e08]">{paused.tool}</code><p>{paused.description}</p>{planStep && snapshot && <pre className="whitespace-pre-wrap break-all text-[11px]">{JSON.stringify(savedArguments(planStep.args,snapshot),null,2)}</pre>}{paused.duration && <p>{paused.duration}</p>}</div></details>}
@@ -205,11 +278,11 @@ export function RecoveryMoment({request,moment,snapshot,steps,services,controls}
         {controls?.error && <p role="alert" className="text-sm text-brand-danger">{controls.error}</p>}
       </div>
       <div className="px-4 sm:px-6 py-3 sm:py-4 bg-[#F8F4EE] border-t border-[#EAEAE4] flex flex-wrap items-center gap-2.5">
-        {paused&&actions.includes('slack-reconcile')&&<button type="button" disabled={busy} onClick={()=>controls?.onSlackReconcile?.(paused.id)} className={primary}>Đối soát Slack</button>}
+        {canSlackReconcile&&<button type="button" disabled={busy} onClick={()=>paused&&controls?.onSlackReconcile?.(paused.id)} className={primary}>Đối soát Slack</button>}
         {canRetry && <><button type="button" disabled={busy} onClick={()=>paused && controls?.onRetry(paused.id)} className={primary}>Thử lại việc {steps.findIndex(step=>step.id===paused?.id)+1}</button><button id="btn-recovery-edit" type="button" disabled={busy || !actions.includes('stop')} onClick={()=>setDialog('edit')} className={secondary}>Sửa rồi thử lại</button></>}
         {canContinue && <button type="button" disabled={busy} onClick={()=>controls?.onContinue()} className={primary}>Làm tiếp các việc còn lại</button>}
-        {paused && actions.includes('skip') && <button type="button" disabled={busy} onClick={()=>controls?.onSkip(paused.id)} className={hasUnknown?primary:secondary}>{hasUnknown?'Đã thấy kết quả → Bỏ qua bước này và làm tiếp':'Bỏ qua việc này'}</button>}
-        {actions.includes('stop') && <button id="btn-recovery-stop" type="button" disabled={busy} onClick={()=>setDialog('stop')} className={moment===7?'px-3.5 py-2 text-xs sm:text-sm font-medium text-[#51463E] hover:text-red-700 transition-colors disabled:opacity-50':secondary}>Dừng kế hoạch</button>}
+        {canSkip && <button type="button" disabled={busy} onClick={()=>paused && controls?.onSkip(paused.id)} className={hasUnknown?primary:secondary}>{hasUnknown?'Đã thấy kết quả → Bỏ qua bước này và làm tiếp':'Bỏ qua việc này'}</button>}
+        {(actions.includes('stop') || (hasAcceptedAsync && Boolean(controls))) && <button id="btn-recovery-stop" type="button" disabled={busy} onClick={()=>setDialog('stop')} className={moment===7?'px-3.5 py-2 text-xs sm:text-sm font-medium text-[#51463E] hover:text-red-700 transition-colors disabled:opacity-50':secondary}>Dừng kế hoạch</button>}
         {hasUnknown && destination && <a href={destination} target="_blank" rel="noopener noreferrer" className="px-3.5 py-2 text-xs sm:text-sm font-medium text-[#51463E] hover:text-[#1a0e08] inline-flex items-center gap-1.5 transition-colors">Kiểm tra trên {service}<svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"/></svg></a>}
         {busy && <p role="status" className="text-xs text-[#6A5F56]">Đang gửi yêu cầu và tải lại trạng thái…</p>}
       </div>

@@ -1,12 +1,16 @@
 // Source: AppStagePage.tsx moment-6. Receipt connections come only from approved-plan references.
 import { Fragment, useState } from 'react';
+import type { GenericConnectionBinding, PinnedStepPolicy } from '@wap/tool-schemas';
 import { toolDefinition } from '../../services/tool-definitions';
 import type { ActivePlan, PlanStep, ServiceInfo } from '../../types';
 import { ServiceLogo } from '../../components/ServiceLogo';
 import { WorkflowFlowCanvas } from '../../components/WorkflowFlowCanvas';
 import { ResultFields, type ExecutionStepInfo } from '../../components/ExecutionProgress';
 import {
+  externalTargetSummary,
+  extractAcceptedAsyncReceipt,
   friendlyFieldLabel,
+  isExternalTool,
   operation,
   serviceId,
   serviceName,
@@ -24,6 +28,8 @@ interface CardProps {
   services: ServiceInfo[];
   planSteps: PlanStep[];
   labels?: Record<string, string>;
+  bindings?: Record<string, GenericConnectionBinding>;
+  stepPolicies?: Record<string, PinnedStepPolicy>;
   gmailConnection?: NonNullable<ActivePlan['connections']>['gmail'];
   mycalendarConnection?: NonNullable<ActivePlan['connections']>['mycalendar'];
   mysheetsConnection?: NonNullable<ActivePlan['connections']>['mysheets'];
@@ -472,6 +478,8 @@ function ReceiptCard({
   services,
   planSteps,
   labels,
+  bindings,
+  stepPolicies,
   gmailConnection,
   mycalendarConnection,
   mysheetsConnection,
@@ -489,16 +497,33 @@ function ReceiptCard({
 }) {
   const service = serviceId(step.tool);
   const palette = servicePalette(service);
-  const primaryTitle = resultTitle(step);
+  const stepPolicy = stepPolicies?.[step.id];
+  const op = operation(step.tool, stepPolicy);
+  const primaryTitle = resultTitle(step, stepPolicy);
   const secondaryTitle = resolveSecondaryTitle(step, primaryTitle);
   const directUrl = outcomeURL(step);
   const meetUrl = outcomeMeetURL(step);
   const hasLinks = Boolean(directUrl || meetUrl);
   const hasDetails = !step.tool.startsWith('myslack.');
   const showDuration = step.status === 'succeeded' && Boolean(step.duration);
+  const asyncReceipt = extractAcceptedAsyncReceipt(undefined, step.errorCode, step.errorDetails);
+  const isReadStep = isExternalTool(step.tool)
+    ? (stepPolicy?.sideEffect ?? toolDefinition(step.tool)?.sideEffect) === 'read'
+    : toolDefinition(step.tool)?.sideEffect === 'read';
   const telegramQuery = step.tool === 'telegram.read_messages'
     ? planSteps.find((item) => item.id === step.id)?.args.query
     : undefined;
+  const planStepForDest = planSteps.find((row) => row.id === step.id) ?? {
+    id: step.id,
+    tool: step.tool,
+    description: step.description,
+    args: {},
+  };
+  const rawDest = destination(planStepForDest, labels);
+  const resolvedDest =
+    isExternalTool(step.tool) && (!rawDest || rawDest === 'Trong phạm vi dịch vụ đã thiết lập')
+      ? externalTargetSummary(planStepForDest, { connections: { bindings, stepPolicies } }, labels)
+      : rawDest;
 
   return (
     <div
@@ -506,7 +531,7 @@ function ReceiptCard({
       className={`receipt-stagger-${Math.min(index + 1, 4)} min-w-0 rounded-lg border ${
         highlighted ? 'bg-[#FAFAFA] border-[#1a0e08]' : 'bg-white border-[#E5E5E3]'
       } p-2.5 sm:p-4 flex flex-col hover:border-[#CFCFC9] transition-colors group`}
-      aria-label={serviceName(service, services)}
+      aria-label={serviceName(service, services, bindings)}
     >
       <div className="v3-space-y-2.5 min-w-0">
         {/* Card Header: Service + Kind on left, single pale status pill on right */}
@@ -519,17 +544,23 @@ function ReceiptCard({
               />
             </div>
             <span className="text-xs font-medium text-[#5F6368] truncate">
-              {serviceName(service, services)} · {operation(step.tool).kind}
+              {serviceName(service, services, bindings)} · {op.kind}
             </span>
           </div>
           <span
             className={`text-[11px] font-medium ${
               step.status === 'succeeded'
                 ? 'bg-[#DCFAE5] text-[#04250E]'
-                : 'bg-[#F3F3F1] text-[#51463E]'
+                : asyncReceipt.isAcceptedAsync
+                  ? 'bg-[#FEF8EC] text-[#7A4100] border border-[#F2DFB6]'
+                  : 'bg-[#F3F3F1] text-[#51463E]'
             } px-2 py-0.5 rounded-[6px] flex-shrink-0 whitespace-nowrap`}
           >
-            {step.status === 'succeeded' ? `✓ ${operation(step.tool).receipt}` : statusLabel(step.status)}
+            {step.status === 'succeeded'
+              ? `✓ ${op.receipt}`
+              : asyncReceipt.isAcceptedAsync
+                ? 'Đã tiếp nhận, chờ đối chiếu'
+                : statusLabel(step.status)}
           </span>
         </div>
 
@@ -544,16 +575,36 @@ function ReceiptCard({
             </p>
           )}
           <p className="text-xs text-[#5F6368] mt-1 break-words">
-            {destination(
-              planSteps.find((row) => row.id === step.id) ?? {
-                id: step.id,
-                tool: step.tool,
-                description: step.description,
-                args: {},
-              },
-              labels
-            )}
+            {resolvedDest}
           </p>
+          {asyncReceipt.isAcceptedAsync && (
+            <div
+              data-testid="accepted-async-receipt"
+              className="mt-2 p-2.5 rounded-lg bg-[#FEF8EC] border border-[#F2DFB6] text-xs text-[#6E3B00] space-y-1"
+            >
+              <p>
+                Yêu cầu đã được máy chủ ngoài tiếp nhận bất đồng bộ (HTTP 202 Accepted) và cần đối chiếu trên hệ thống ngoài trước khi tạo yêu cầu mới.
+              </p>
+              {asyncReceipt.location && (
+                <p className="break-all">
+                  Đường dẫn theo dõi:{' '}
+                  <a
+                    href={asyncReceipt.location}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-mono underline text-[#1A0E08]"
+                  >
+                    {asyncReceipt.location}
+                  </a>
+                </p>
+              )}
+              {asyncReceipt.retryAfter && (
+                <p>
+                  Kiểm tra lại sau: <span className="font-medium">{asyncReceipt.retryAfter}</span>
+                </p>
+              )}
+            </div>
+          )}
           {service === 'gmail' && gmailConnection?.email && (
             <p className="text-xs text-[#6A5F56] mt-0.5 break-words">
               Gửi từ: {gmailConnection.email} (Gmail của bạn)
@@ -632,7 +683,7 @@ function ReceiptCard({
       </div>
 
       {step.status === 'succeeded' &&
-        (toolDefinition(step.tool)?.sideEffect === 'read' || step.tool === 'myslack.chat_postMessage') &&
+        (isReadStep || step.tool === 'myslack.chat_postMessage') &&
         step.output != null && <ResultFields output={step.output} tool={step.tool} />}
 
       {/* Unified Card Footer: never leaves an empty left gap or orphan duration */}
@@ -648,7 +699,7 @@ function ReceiptCard({
                     rel="noopener noreferrer"
                     className="text-xs font-semibold text-[#1A0E08] dark:text-[#F3EEE8] underline underline-offset-2 decoration-[#D9D0C4] dark:decoration-[#5C5148] hover:decoration-current inline-flex items-center gap-1"
                   >
-                    <span>{operation(step.tool).link}</span>
+                    <span>{op.link}</span>
                     <svg
                       aria-hidden="true"
                       className="w-3 h-3"
@@ -787,6 +838,8 @@ export function ReceiptMoment({
   planSteps,
   services,
   labels,
+  bindings,
+  stepPolicies,
   gmailConnection,
   mycalendarConnection,
   mysheetsConnection,
@@ -823,6 +876,8 @@ export function ReceiptMoment({
     services,
     planSteps,
     labels,
+    bindings,
+    stepPolicies,
     gmailConnection,
     mycalendarConnection,
     mysheetsConnection,
@@ -978,6 +1033,8 @@ export function ReceiptMoment({
               compact
               steps={canvasSteps}
               stepStatuses={stepStatuses}
+              stepPolicies={stepPolicies}
+              bindings={bindings}
               resourceLabels={labels}
               selectedService={selectedService}
               onSelectService={setSelectedService}
@@ -998,8 +1055,8 @@ export function ReceiptMoment({
                       key={`${edge.from}-${edge.to}-${edge.field}`}
                       from={edge.from}
                       to={edge.to}
-                      sourceLabel={`${serviceName(serviceId(steps.find((s) => s.id === edge.from)!.tool), services)} (việc ${steps.findIndex((s) => s.id === edge.from) + 1})`}
-                      targetLabel={`${serviceName(serviceId(steps.find((s) => s.id === edge.to)!.tool), services)} (việc ${steps.findIndex((s) => s.id === edge.to) + 1})`}
+                      sourceLabel={`${serviceName(serviceId(steps.find((s) => s.id === edge.from)!.tool), services, bindings)} (việc ${steps.findIndex((s) => s.id === edge.from) + 1})`}
+                      targetLabel={`${serviceName(serviceId(steps.find((s) => s.id === edge.to)!.tool), services, bindings)} (việc ${steps.findIndex((s) => s.id === edge.to) + 1})`}
                       field={friendlyFieldLabel(edge.field)}
                     />
                   ))}

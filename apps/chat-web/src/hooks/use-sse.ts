@@ -239,12 +239,35 @@ export function handleSSEEvent(
     case 'exec_step':
     case 'step_status':
       if (data.stepId && data.status) {
+        const hasErrorPayload =
+          Object.hasOwn(data, 'error') ||
+          Object.hasOwn(data, 'errorCode') ||
+          Object.hasOwn(data, 'errorDetails');
+        const normalizedError = hasErrorPayload
+          ? data.error && typeof data.error === 'object' && !Array.isArray(data.error)
+            ? {
+                ...data.error,
+                ...(typeof data.errorCode === 'string' && data.error.code === undefined ? { code: data.errorCode } : {}),
+                ...(data.errorDetails && typeof data.errorDetails === 'object' && !Array.isArray(data.errorDetails) && data.error.details === undefined
+                  ? { details: data.errorDetails }
+                  : {}),
+              }
+            : typeof data.errorCode === 'string' || (data.errorDetails && typeof data.errorDetails === 'object' && !Array.isArray(data.errorDetails))
+              ? {
+                  ...(typeof data.error === 'string' ? { message: data.error } : {}),
+                  ...(typeof data.errorCode === 'string' ? { code: data.errorCode } : {}),
+                  ...(data.errorDetails && typeof data.errorDetails === 'object' && !Array.isArray(data.errorDetails)
+                    ? { details: data.errorDetails }
+                    : {}),
+                }
+              : data.error
+          : undefined;
         if (savedExecution) {
           store.setExecutionSnapshot({ ...savedExecution,
             steps: savedExecution.steps.map(row => row.stepId !== data.stepId ? row : {
               ...row, status: data.status as StepState,
               ...(Object.hasOwn(data, 'output') ? { output: data.output } : {}),
-              ...(Object.hasOwn(data, 'error') ? { error: data.error } :
+              ...(hasErrorPayload ? { error: normalizedError } :
                 ['running', 'succeeded'].includes(data.status) ? { error: undefined } : {}),
             }),
           });
@@ -252,7 +275,13 @@ export function handleSSEEvent(
           store.updateStepStatus(
             data.stepId,
             data.status as StepState,
-            typeof data.error === 'object' ? data.error?.message : data.error
+            hasErrorPayload ? normalizedError : ['running', 'succeeded'].includes(data.status) ? null : undefined,
+            {
+              ...(typeof data.errorCode === 'string' ? { errorCode: data.errorCode } : {}),
+              ...(data.errorDetails && typeof data.errorDetails === 'object' && !Array.isArray(data.errorDetails)
+                ? { errorDetails: data.errorDetails }
+                : {}),
+            },
           );
         }
       }

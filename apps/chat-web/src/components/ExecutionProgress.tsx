@@ -14,6 +14,8 @@ export interface ExecutionStepInfo {
   output?: unknown;
   completedAt?: string | null;
   error?: string;
+  errorCode?: string;
+  errorDetails?: Record<string, unknown>;
 }
 
 export interface ExecutionProgressProps {
@@ -207,7 +209,7 @@ export const ExecutionProgress: React.FC<ExecutionProgressProps> = ({
               <div className="flex-1 pb-4">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-2 flex-wrap">
-                    <ServiceLogo service={toolDefinition(step.tool)?.service ?? step.tool.split('.')[0]} />
+                    <ServiceLogo service={toolDefinition(step.tool)?.service ?? (step.tool.startsWith('ext.') && step.tool.split('.').length >= 3 ? step.tool.split('.').slice(0, 2).join('.') : step.tool.split('.')[0])} />
                     <span className="text-sm font-semibold text-text">
                       {step.description}
                     </span>
