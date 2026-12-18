@@ -85,6 +85,16 @@ export interface UpsertSecretInput {
   expectedEndpointOrigin?: string;
 }
 
+export interface UpsertOAuthGrantFromCallbackInput {
+  actor: ConnectorActor;
+  connectorId: string;
+  secretPayload: Record<string, unknown>;
+  tokenExpiresAt: Date | null;
+  expectedAuthConfigVersion: number;
+  expectedAuthConfigHash: string;
+  expectedEndpointOrigin?: string;
+}
+
 export interface InvalidateGrantsOptions {
   nextStatus?: 'revoked' | 'reconnect_required';
   actorUserId?: string;
@@ -973,6 +983,233 @@ export class ExternalCredentialVault {
     }
   }
 
+  /**
+   * Atomically persists an OAuth2 grant minted by the callback route after locking
+   * `external_connectors FOR UPDATE -> workspace_members FOR SHARE -> users FOR SHARE
+   * -> external_connector_credentials FOR UPDATE`.
+   * Re-verifies live actor permissions plus `status === 'active'`, `auth_type === 'oauth2_pkce'`,
+   * `auth_config_version`, `auth_config_hash`, and optional `endpoint_origin` (C-03 TOCTOU defense).
+   */
+  async upsertOAuthGrantFromCallback(
+    input: UpsertOAuthGrantFromCallbackInput,
+  ): Promise<CredentialMetadataDto> {
+    if (!UUID_REGEX.test(input.connectorId)) {
+      throw new ConnectorCredentialError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
+    }
+    if (
+      !Number.isSafeInteger(input.expectedAuthConfigVersion) ||
+      input.expectedAuthConfigVersion < 1 ||
+      typeof input.expectedAuthConfigHash !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(input.expectedAuthConfigHash)
+    ) {
+      throw new ConnectorCredentialError(
+        400,
+        'INVALID_OAUTH_CONFIG_BINDING',
+        'Valid expectedAuthConfigVersion and expectedAuthConfigHash are required.',
+      );
+    }
+
+    const preScope = await resolveActorMembership(this.pool, input.actor, 'use_in_chat');
+    const tokenExpiresAt = validateOptionalDate(input.tokenExpiresAt, 'tokenExpiresAt');
+    const payload = validateSecretPayload(input.secretPayload);
+    if (typeof payload.accessToken !== 'string' || payload.accessToken.trim().length === 0) {
+      throw new ConnectorCredentialError(
+        400,
+        'INVALID_SECRET_PAYLOAD',
+        'OAuth grant payload must contain a non-empty accessToken.',
+      );
+    }
+    const encrypted = encryptCredentials(payload, this.encryptionKey);
+
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      // Canonical lock order: external_connectors -> workspace_members -> users -> external_connector_credentials
+      const conn = await queryScopedConnector(client, input.connectorId, preScope.ownerScope, true);
+      if (!conn) {
+        await resolveActorMembership(client, input.actor, 'use_in_chat', undefined, {
+          lockMembership: true,
+        });
+        throw new ConnectorCredentialError(404, 'CONNECTOR_NOT_FOUND', 'External connector not found.');
+      }
+
+      const credentialKind: CredentialKind =
+        conn.auth_ownership === 'per_member' ? 'member_grant' : 'shared_secret';
+      const action: ConnectorAction =
+        credentialKind === 'member_grant' ? 'manage_member_grant' : 'manage_shared_secret';
+      const { verifiedActor } = await resolveActorMembership(
+        client,
+        input.actor,
+        action,
+        credentialKind === 'member_grant' ? input.actor.userId : undefined,
+        { lockMembership: true },
+      );
+
+      assertConnectorPermission(
+        verifiedActor,
+        connectorRowToOwnership(conn),
+        action,
+        credentialKind === 'member_grant' ? verifiedActor.userId : undefined,
+      );
+
+      if (
+        conn.status !== 'active' ||
+        conn.auth_type !== 'oauth2_pkce' ||
+        conn.auth_config_version !== input.expectedAuthConfigVersion ||
+        conn.auth_config_hash !== input.expectedAuthConfigHash ||
+        (input.expectedEndpointOrigin !== undefined &&
+          conn.endpoint_origin !== input.expectedEndpointOrigin)
+      ) {
+        throw new ConnectorCredentialError(
+          409,
+          'CONNECTOR_CONFIG_CHANGED',
+          'Connector status or OAuth configuration changed before storing the grant.',
+        );
+      }
+
+      const targetUserId = credentialKind === 'member_grant' ? verifiedActor.userId : null;
+      const existingRes =
+        targetUserId !== null
+          ? await client.query<CredentialRow>(
+              `SELECT * FROM external_connector_credentials
+               WHERE connector_id = $1 AND credential_kind = 'member_grant' AND user_id = $2
+               FOR UPDATE`,
+              [conn.id, targetUserId],
+            )
+          : await client.query<CredentialRow>(
+              `SELECT * FROM external_connector_credentials
+               WHERE connector_id = $1 AND credential_kind = 'shared_secret' AND user_id IS NULL
+               FOR UPDATE`,
+              [conn.id],
+            );
+
+      const existing = existingRes.rows[0];
+      let saved: CredentialRow;
+      if (existing) {
+        const upd = await client.query<CredentialRow>(
+          `UPDATE external_connector_credentials
+           SET status = 'active',
+               identity_version = identity_version + 1,
+               bound_endpoint_origin = $2,
+               bound_auth_config_hash = $3,
+               encrypted_secret = $4,
+               token_expires_at = $5,
+               refresh_state = 'idle',
+               refresh_attempt_id = NULL,
+               refresh_lease_expires_at = NULL,
+               updated_at = now()
+           WHERE id = $1
+           RETURNING *`,
+          [
+            existing.id,
+            conn.endpoint_origin,
+            conn.auth_config_hash,
+            encrypted,
+            tokenExpiresAt,
+          ],
+        );
+        saved = upd.rows[0]!;
+      } else {
+        const ins = await client.query<CredentialRow>(
+          `INSERT INTO external_connector_credentials (
+             connector_id, credential_kind, user_id, status, identity_version,
+             bound_endpoint_origin, bound_auth_config_hash, encrypted_secret,
+             token_expires_at, refresh_state, refresh_attempt_id, refresh_lease_expires_at
+           )
+           VALUES ($1, $2, $3, 'active', 1, $4, $5, $6, $7, 'idle', NULL, NULL)
+           RETURNING *`,
+          [
+            conn.id,
+            credentialKind,
+            targetUserId,
+            conn.endpoint_origin,
+            conn.auth_config_hash,
+            encrypted,
+            tokenExpiresAt,
+          ],
+        );
+        saved = ins.rows[0]!;
+      }
+
+      await client.query(
+        `INSERT INTO external_connector_audit_log (connector_id, actor_user_id, action, details)
+         VALUES ($1, $2, 'credential_connected', $3::jsonb)`,
+        [
+          conn.id,
+          verifiedActor.userId,
+          JSON.stringify(
+            buildConnectorAuditDetails(conn, {
+              credentialKind,
+              via: 'oauth2_pkce',
+              identityVersion: saved.identity_version,
+              boundEndpointOrigin: conn.endpoint_origin,
+              ...(targetUserId ? { targetUserId } : {}),
+            }),
+          ),
+        ],
+      );
+
+      await client.query('COMMIT');
+      return toMetadataDto(saved, conn.auth_config_version);
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Checks whether an active, config-bound `client_secret` exists for an `oauth2_pkce` connector
+   * without ever decrypting or exposing secret material.
+   */
+  async hasActiveClientSecret(actor: ConnectorActor, connectorId: string): Promise<boolean> {
+    if (!UUID_REGEX.test(connectorId)) {
+      throw new ConnectorCredentialError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
+    }
+
+    const client = await this.pool.connect();
+    let inTx = false;
+    try {
+      await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      inTx = true;
+
+      const { verifiedActor, ownerScope } = await resolveActorMembership(client, actor, 'use_in_chat');
+      const conn = await queryScopedConnector(client, connectorId, ownerScope, false);
+      if (!conn || conn.status !== 'active' || conn.auth_type !== 'oauth2_pkce') {
+        await client.query('COMMIT');
+        inTx = false;
+        return false;
+      }
+      assertConnectorPermission(verifiedActor, connectorRowToOwnership(conn), 'use_in_chat');
+
+      const res = await client.query<{ present: number }>(
+        `SELECT 1 AS present
+         FROM external_connector_credentials
+         WHERE connector_id = $1
+           AND credential_kind = 'client_secret'
+           AND user_id IS NULL
+           AND status = 'active'
+           AND encrypted_secret IS NOT NULL
+           AND bound_endpoint_origin = $2
+           AND bound_auth_config_hash = $3
+         LIMIT 1`,
+        [conn.id, conn.endpoint_origin, conn.auth_config_hash],
+      );
+      await client.query('COMMIT');
+      inTx = false;
+      return (res.rowCount ?? 0) > 0;
+    } catch (err) {
+      if (inTx) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
   async revokeGrant(
     client: PoolClient,
     params: {
@@ -1071,7 +1308,9 @@ export class ExternalCredentialVault {
 
       const kinds: CredentialKind[] | undefined = options?.credentialKind
         ? [options.credentialKind]
-        : undefined;
+        : conn.auth_type === 'oauth2_pkce'
+          ? ['shared_secret']
+          : undefined;
       const count = await invalidateGrants(client, conn.id, undefined, {
         nextStatus: 'revoked',
         actorUserId: verifiedActor.userId,
@@ -1576,6 +1815,8 @@ export class ExternalCredentialVault {
       }
       assertConnectorPermission(verifiedActor, connectorRowToOwnership(conn), 'use_in_chat');
 
+      const hideClientSecret =
+        conn.owner_type === 'organization' && verifiedActor.orgRole !== 'admin';
       const credsRes = await client.query<Omit<CredentialRow, 'encrypted_secret'>>(
         `SELECT id, connector_id, credential_kind, user_id, status, identity_version,
                 bound_endpoint_origin, bound_auth_config_hash, token_expires_at,
@@ -1584,6 +1825,7 @@ export class ExternalCredentialVault {
          FROM external_connector_credentials
          WHERE connector_id = $1
            AND (user_id IS NULL OR user_id = $2)
+           ${hideClientSecret ? `AND credential_kind <> 'client_secret'` : ''}
          ORDER BY credential_kind ASC, created_at ASC`,
         [conn.id, verifiedActor.userId],
       );

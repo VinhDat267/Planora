@@ -7,14 +7,16 @@ import {
   StepError,
   applyStaticExternalAuth,
   assertNoSecretQueryParams,
+  assertSupportedExternalAuthType,
   isForbiddenOpenApiQueryParamName,
   toPublicExternalAuthSummary,
+  validateExternalOAuth2AuthConfig,
   type AddressPolicyConfig,
   type ExternalCredentialProvider,
   type ExternalDriver,
   type VerifiedStaticCredential,
 } from '../../src/index.js';
-import type { DiscoveredTool } from '@wap/tool-schemas';
+import type { DiscoveredTool, ExternalOAuthPublicMeta } from '@wap/tool-schemas';
 
 const SANDBOX_LOOPBACK_POLICY: AddressPolicyConfig = {
   mode: 'sandbox',
@@ -727,6 +729,266 @@ describe('Task 3A: ExternalDriver, Static Auth & P2-03 URL Secret Guard', () => 
         retryable: false,
         details: { requestSent: false, aborted: true },
       });
+    });
+  });
+
+  describe('Task 4C-1: External OAuth2 config validation, authType gating & oauthMeta summary', () => {
+    const LIVE_POLICY: AddressPolicyConfig = {
+      mode: 'live',
+      allowedPorts: new Set<number>(),
+      allowSandboxLoopback: false,
+    };
+
+    it('assertSupportedExternalAuthType gates oauth2_pkce by oauthEnabled flag', () => {
+      // Default (false) blocks oauth2_pkce identically to Phase 3
+      expect(() => assertSupportedExternalAuthType('oauth2_pkce')).toThrowError(
+        expect.objectContaining({
+          category: 'VALIDATION',
+          code: 'OAUTH2_NOT_ENABLED_IN_PHASE_3',
+          statusCode: 400,
+          details: expect.objectContaining({ requestSent: false, oauthEnabled: false }),
+        }),
+      );
+      expect(() =>
+        assertSupportedExternalAuthType('oauth2_pkce', { oauthEnabled: false }),
+      ).toThrowError(
+        expect.objectContaining({
+          category: 'VALIDATION',
+          code: 'OAUTH2_NOT_ENABLED_IN_PHASE_3',
+          statusCode: 400,
+        }),
+      );
+
+      // Enabled accepts oauth2_pkce and static auth types, rejects unknown
+      for (const validType of ['none', 'api_key', 'bearer', 'basic', 'oauth2_pkce'] as const) {
+        expect(() =>
+          assertSupportedExternalAuthType(validType, { oauthEnabled: true }),
+        ).not.toThrow();
+      }
+      for (const badType of ['oauth2', 'digest', '', null, 123]) {
+        expect(() =>
+          assertSupportedExternalAuthType(badType, { oauthEnabled: true }),
+        ).toThrowError(
+          expect.objectContaining({
+            category: 'VALIDATION',
+            code: 'UNSUPPORTED_AUTH_TYPE',
+            statusCode: 400,
+            details: expect.objectContaining({ requestSent: false, oauthEnabled: true }),
+          }),
+        );
+      }
+    });
+
+    it('toPublicExternalAuthSummary defaults oauthEnabled to false and attaches oauthMeta only when provided', () => {
+      const phase3 = toPublicExternalAuthSummary({
+        authType: 'bearer',
+        authConfig: { headerName: 'Authorization' },
+      });
+      expect(phase3.oauthEnabled).toBe(false);
+      expect('oauthMeta' in phase3).toBe(false);
+
+      const oauthMeta: ExternalOAuthPublicMeta = {
+        issuerKey: '0123456789abcdef',
+        issuerVerificationMode: 'rfc9207_iss',
+        callbackPath: '/connections/callback',
+        redirectUri: 'https://app.example.com/connections/callback',
+        authorizeHost: 'idp.example.com',
+        tokenHost: 'idp.example.com',
+        resourceHost: 'api.example.com',
+        expectedIssuer: 'https://idp.example.com',
+        tokenEndpointAuthMethod: 'client_secret_post',
+        rotatingRefreshTokens: true,
+        requiresClientSecret: true,
+      };
+      const phase4 = toPublicExternalAuthSummary({
+        authType: 'oauth2_pkce',
+        authConfig: {
+          clientId: 'pub-client',
+          clientSecret: 'never-leak-this',
+        },
+        oauthEnabled: true,
+        oauthMeta,
+      });
+      expect(phase4.oauthEnabled).toBe(true);
+      expect(phase4.oauthMeta).toEqual(oauthMeta);
+      expect(JSON.stringify(phase4)).not.toContain('never-leak-this');
+    });
+
+    it('validateExternalOAuth2AuthConfig normalizes valid config, defaults optional fields, and preserves expectedIssuer verbatim', () => {
+      const normalized = validateExternalOAuth2AuthConfig(
+        {
+          authorizationUrl: '  https://idp.example.com/oauth/authorize?audience=crm  ',
+          tokenUrl: 'https://idp.example.com/oauth/token',
+          revokeUrl: 'https://idp.example.com/oauth/revoke',
+          clientId: '  client-123  ',
+          scopes: ['read:items', 'write:items', 'read:items'],
+          issuerVerificationMode: 'dedicated_redirect_uri',
+          expectedIssuer: 'https://idp.example.com',
+          tokenEndpointAuthMethod: 'client_secret_basic',
+          rotatingRefreshTokens: false,
+        },
+        LIVE_POLICY,
+      );
+
+      expect(normalized).toEqual({
+        authorizationUrl: 'https://idp.example.com/oauth/authorize?audience=crm',
+        tokenUrl: 'https://idp.example.com/oauth/token',
+        revokeUrl: 'https://idp.example.com/oauth/revoke',
+        clientId: 'client-123',
+        scopes: ['read:items', 'write:items'],
+        issuerVerificationMode: 'dedicated_redirect_uri',
+        expectedIssuer: 'https://idp.example.com',
+        tokenEndpointAuthMethod: 'client_secret_basic',
+        rotatingRefreshTokens: false,
+      });
+
+      // Trailing slash in expectedIssuer preserved verbatim; optional defaults applied
+      const withDefaults = validateExternalOAuth2AuthConfig(
+        {
+          authorizationUrl: 'https://idp.example.com/authorize',
+          tokenUrl: 'https://idp.example.com/token',
+          revokeUrl: '',
+          clientId: 'pub-1',
+          expectedIssuer: 'https://idp.example.com/',
+        },
+        LIVE_POLICY,
+      );
+      expect(withDefaults).toEqual({
+        authorizationUrl: 'https://idp.example.com/authorize',
+        tokenUrl: 'https://idp.example.com/token',
+        clientId: 'pub-1',
+        scopes: [],
+        issuerVerificationMode: 'rfc9207_iss',
+        expectedIssuer: 'https://idp.example.com/',
+        tokenEndpointAuthMethod: 'client_secret_post',
+        rotatingRefreshTokens: true,
+      });
+      expect('revokeUrl' in withDefaults).toBe(false);
+    });
+
+    it('validateExternalOAuth2AuthConfig rejects secrets, unsafe prototype keys, query/fragment violations, and SSRF under live policy while allowing sandbox loopback', () => {
+      const base = {
+        authorizationUrl: 'https://idp.example.com/authorize',
+        tokenUrl: 'https://idp.example.com/token',
+        clientId: 'client-1',
+        scopes: ['read'],
+        issuerVerificationMode: 'rfc9207_iss',
+        expectedIssuer: 'https://idp.example.com',
+        tokenEndpointAuthMethod: 'client_secret_post',
+        rotatingRefreshTokens: true,
+      };
+
+      // Secret keys inside authConfig -> CONNECTOR_AUTH_SECRET_FORBIDDEN
+      for (const secretPatch of [
+        { clientSecret: 'cs-1' },
+        { client_secret: 'cs-2' },
+        { accessToken: 'at-1' },
+        { refreshToken: 'rt-1' },
+        { nested: { password: 'pw-1' } },
+      ]) {
+        expect(() =>
+          validateExternalOAuth2AuthConfig({ ...base, ...secretPatch }, LIVE_POLICY),
+        ).toThrowError(
+          expect.objectContaining({
+            category: 'VALIDATION',
+            code: 'CONNECTOR_AUTH_SECRET_FORBIDDEN',
+            statusCode: 400,
+            details: expect.objectContaining({ requestSent: false }),
+          }),
+        );
+      }
+
+      // Unsafe prototype key
+      const polluted = JSON.parse(
+        JSON.stringify(base).replace('{', '{"__proto__":{"polluted":true},'),
+      );
+      expect(() => validateExternalOAuth2AuthConfig(polluted, LIVE_POLICY)).toThrowError(
+        expect.objectContaining({ category: 'VALIDATION', code: 'INVALID_OAUTH_CONFIG', statusCode: 400 }),
+      );
+
+      // Query params forbidden on tokenUrl & revokeUrl; secret query params forbidden on authorizationUrl
+      expect(() =>
+        validateExternalOAuth2AuthConfig(
+          { ...base, tokenUrl: 'https://idp.example.com/token?foo=bar' },
+          LIVE_POLICY,
+        ),
+      ).toThrowError(
+        expect.objectContaining({ category: 'VALIDATION', code: 'CONNECTOR_URL_SECRET_FORBIDDEN', statusCode: 400 }),
+      );
+      expect(() =>
+        validateExternalOAuth2AuthConfig(
+          { ...base, revokeUrl: 'https://idp.example.com/revoke?x=1' },
+          LIVE_POLICY,
+        ),
+      ).toThrowError(
+        expect.objectContaining({ category: 'VALIDATION', code: 'CONNECTOR_URL_SECRET_FORBIDDEN', statusCode: 400 }),
+      );
+      expect(() =>
+        validateExternalOAuth2AuthConfig(
+          { ...base, authorizationUrl: 'https://idp.example.com/authorize?client_secret=leaked' },
+          LIVE_POLICY,
+        ),
+      ).toThrowError(
+        expect.objectContaining({ category: 'VALIDATION', code: 'CONNECTOR_URL_SECRET_FORBIDDEN', statusCode: 400 }),
+      );
+
+      // expectedIssuer rejects query, fragment, userinfo
+      for (const badIssuer of [
+        'https://idp.example.com?foo=1',
+        'https://idp.example.com#frag',
+        'https://user:pass@idp.example.com',
+        'not-a-url',
+      ]) {
+        expect(() =>
+          validateExternalOAuth2AuthConfig({ ...base, expectedIssuer: badIssuer }, LIVE_POLICY),
+        ).toThrowError(StepError);
+      }
+
+      // Invalid scopes (non-array, whitespace inside token, >50)
+      expect(() =>
+        validateExternalOAuth2AuthConfig({ ...base, scopes: 'read write' }, LIVE_POLICY),
+      ).toThrowError(expect.objectContaining({ code: 'INVALID_OAUTH_CONFIG' }));
+      expect(() =>
+        validateExternalOAuth2AuthConfig({ ...base, scopes: ['read write'] }, LIVE_POLICY),
+      ).toThrowError(expect.objectContaining({ code: 'INVALID_OAUTH_CONFIG' }));
+      expect(() =>
+        validateExternalOAuth2AuthConfig(
+          { ...base, scopes: Array.from({ length: 51 }, (_, i) => `s${i}`) },
+          LIVE_POLICY,
+        ),
+      ).toThrowError(expect.objectContaining({ code: 'INVALID_OAUTH_CONFIG' }));
+
+      // Private IP / loopback blocked under live policy
+      expect(() =>
+        validateExternalOAuth2AuthConfig(
+          { ...base, tokenUrl: 'https://169.254.169.254/token' },
+          LIVE_POLICY,
+        ),
+      ).toThrowError(expect.objectContaining({ code: 'EGRESS_BLOCKED' }));
+      expect(() =>
+        validateExternalOAuth2AuthConfig(
+          {
+            ...base,
+            authorizationUrl: 'http://127.0.0.1:4123/authorize',
+            tokenUrl: 'http://127.0.0.1:4123/token',
+            expectedIssuer: 'http://127.0.0.1:4123',
+          },
+          LIVE_POLICY,
+        ),
+      ).toThrowError(expect.objectContaining({ code: 'EGRESS_BLOCKED' }));
+
+      // Loopback accepted under sandbox loopback policy
+      const sandboxCfg = validateExternalOAuth2AuthConfig(
+        {
+          ...base,
+          authorizationUrl: 'http://127.0.0.1:4123/authorize',
+          tokenUrl: 'http://127.0.0.1:4123/token',
+          expectedIssuer: 'http://127.0.0.1:4123',
+        },
+        SANDBOX_LOOPBACK_POLICY,
+      );
+      expect(sandboxCfg.tokenUrl).toBe('http://127.0.0.1:4123/token');
+      expect(sandboxCfg.expectedIssuer).toBe('http://127.0.0.1:4123');
     });
   });
 });

@@ -111,7 +111,10 @@ describe.skipIf(!process.env.DATABASE_URL)(
       db = new pg.Pool({ connectionString: dbUrl, max: 12 });
       db.on('error', () => {});
       workspaceRepo = new WorkspaceRepo(db);
-      connectorRepo = new ExternalConnectorRepo(db, { encryptionKey: ENCRYPTION_KEY });
+      connectorRepo = new ExternalConnectorRepo(db, {
+        encryptionKey: ENCRYPTION_KEY,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
       vault = new ExternalCredentialVault(db, ENCRYPTION_KEY);
       credentialRepo = new CredentialRepo(db, ENCRYPTION_KEY);
     }, 60_000);

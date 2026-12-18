@@ -1,0 +1,873 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { fileURLToPath } from 'node:url';
+import pg from 'pg';
+import request from 'supertest';
+import {
+  McpSessionManager,
+  SafeHttpClient,
+  type AddressPolicyConfig,
+} from '@wap/tool-adapters';
+import { createApp } from '../../src/app.js';
+import { generateAccessToken } from '../../src/auth/jwt.js';
+import { CredentialRepo } from '../../src/db/repositories/credential-repo.js';
+import { ExternalConnectorRepo } from '../../src/db/repositories/external-connector-repo.js';
+import { PluginOAuthStateRepo } from '../../src/db/repositories/plugin-oauth-state-repo.js';
+import { SessionRepo } from '../../src/db/repositories/session-repo.js';
+import { WorkspaceRepo } from '../../src/db/repositories/workspace-repo.js';
+import { ExternalCredentialVault } from '../../src/services/external/credentials.js';
+import { ExternalConnectorHost } from '../../src/services/external/host.js';
+import type { ConnectorActor } from '../../src/services/external/policy.js';
+import { PluginOAuthEngine } from '../../src/services/plugins/oauth-engine.js';
+import { LeaseTokenManager } from '../../src/services/plugins/token-manager.js';
+
+const MIGRATE_SCRIPT = fileURLToPath(new URL('../../../../db/v3/migrate.mjs', import.meta.url));
+const JWT_SECRET = 'pg16-external-oauth-routes-jwt-secret';
+const ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+const APP_BASE_URL = 'http://127.0.0.1:5174';
+
+const SANDBOX_LOOPBACK_POLICY: AddressPolicyConfig = {
+  mode: 'sandbox',
+  allowedPorts: new Set<number>(),
+  allowSandboxLoopback: true,
+};
+
+function runMigrateSync(databaseUrl: string) {
+  return spawnSync(process.execPath, [MIGRATE_SCRIPT], {
+    env: { ...process.env, DATABASE_URL: databaseUrl },
+    encoding: 'utf8',
+  });
+}
+
+async function createUserWithSession(
+  db: pg.Pool,
+  sessionRepo: SessionRepo,
+  label: string,
+): Promise<{ userId: string; sessionId: string; token: string }> {
+  const email = `${label}-${randomUUID()}@example.test`;
+  const res = await db.query<{ id: string }>(
+    `INSERT INTO users (email, name, password, role, status, email_verified)
+     VALUES ($1, $2, 'pbkdf2_sha256$1$00$00', 'member', 'active', true)
+     RETURNING id`,
+    [email, label],
+  );
+  const userId = res.rows[0]!.id;
+  const createdSession = await sessionRepo.create(userId, 'vitest-agent');
+  const { accessToken } = generateAccessToken(
+    { id: userId, email, name: label, role: 'member', status: 'active' },
+    JWT_SECRET,
+    createdSession.sessionId,
+  );
+  return { userId, sessionId: createdSession.sessionId, token: accessToken };
+}
+
+async function startLoopbackServer(
+  handler: (req: IncomingMessage, res: ServerResponse, bodyText: string) => void | Promise<void>,
+): Promise<{ baseUrl: string; host: string; close: () => Promise<void> }> {
+  const sockets = new Set<import('node:net').Socket>();
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    await handler(req, res, Buffer.concat(chunks).toString('utf8'));
+  });
+  server.on('connection', (s) => {
+    sockets.add(s);
+    s.on('close', () => sockets.delete(s));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    host: `127.0.0.1:${port}`,
+    close: async () => {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+describe.skipIf(!process.env.DATABASE_URL)(
+  'Task 4C-1 integration: External OAuth2 routes, C-03 TOCTOU, scopes-only invalidation, org privacy & reactive 401 zero-write-replay (PG16)',
+  () => {
+    let adminPool: pg.Pool;
+    let dbName: string;
+    let dbUrl: string;
+    let db: pg.Pool;
+    let sessionRepo: SessionRepo;
+    let workspaceRepo: WorkspaceRepo;
+    let connectorRepo: ExternalConnectorRepo;
+    let vault: ExternalCredentialVault;
+    let stateRepo: PluginOAuthStateRepo;
+    let credRepo: CredentialRepo;
+    const cleanups: Array<() => Promise<void>> = [];
+
+    beforeAll(async () => {
+      const rawUrl = process.env.DATABASE_URL!;
+      dbName = `ext_oauth_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
+      const adminUrl = new URL(rawUrl);
+      adminUrl.pathname = '/postgres';
+      const targetUrl = new URL(rawUrl);
+      targetUrl.pathname = `/${dbName}`;
+      dbUrl = targetUrl.href;
+
+      adminPool = new pg.Pool({ connectionString: adminUrl.href, max: 1 });
+      adminPool.on('error', () => {});
+      await adminPool.query(`CREATE DATABASE "${dbName}"`);
+
+      const migrated = runMigrateSync(dbUrl);
+      if (migrated.status !== 0) {
+        throw new Error(`migrate.mjs failed in beforeAll: ${migrated.stderr}`);
+      }
+
+      db = new pg.Pool({ connectionString: dbUrl, max: 10 });
+      db.on('error', () => {});
+      sessionRepo = new SessionRepo(db);
+      workspaceRepo = new WorkspaceRepo(db);
+      connectorRepo = new ExternalConnectorRepo(db, {
+        encryptionKey: ENCRYPTION_KEY,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+      vault = new ExternalCredentialVault(db, ENCRYPTION_KEY);
+      stateRepo = new PluginOAuthStateRepo(db);
+      credRepo = new CredentialRepo(db, ENCRYPTION_KEY);
+    }, 60_000);
+
+    afterAll(async () => {
+      while (cleanups.length > 0) {
+        await cleanups.pop()!().catch(() => {});
+      }
+      await db?.end().catch(() => {});
+      if (adminPool) {
+        await adminPool.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`).catch(() => {});
+        await adminPool.end().catch(() => {});
+      }
+    }, 30_000);
+
+    beforeEach(async () => {
+      while (cleanups.length > 0) {
+        await cleanups.pop()!();
+      }
+      await db.query(
+        'TRUNCATE plugin_oauth_states, external_connector_audit_log, external_connector_credentials, external_connector_tools, external_connectors, workspaces, auth_sessions, users CASCADE',
+      );
+    });
+
+    it('1. Full start -> loopback PKCE S256 -> callback (rfc9207_iss & dedicated_redirect_uri) -> upsertOAuthGrantFromCallback -> ExternalConnectorHost auto-refresh on expired token', async () => {
+      let tokenExchangeCalls = 0;
+      let refreshCalls = 0;
+      let resourceCalls = 0;
+      let lastVerifier = '';
+
+      const server = await startLoopbackServer((req, res, bodyText) => {
+        if (req.url === '/token' && req.method === 'POST') {
+          const form = new URLSearchParams(bodyText);
+          const grantType = form.get('grant_type');
+          if (grantType === 'authorization_code') {
+            tokenExchangeCalls++;
+            lastVerifier = form.get('code_verifier') ?? '';
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                access_token: 'pg16-initial-at',
+                token_type: 'Bearer',
+                refresh_token: 'pg16-rt-1',
+                expires_in: 1, // near expiry -> triggers pre-dispatch refresh in LeaseTokenManager
+                scope: 'read:orders',
+              }),
+            );
+            return;
+          }
+          if (grantType === 'refresh_token') {
+            refreshCalls++;
+            expect(form.get('refresh_token')).toBe('pg16-rt-1');
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                access_token: 'pg16-refreshed-at',
+                token_type: 'Bearer',
+                refresh_token: 'pg16-rt-2',
+                expires_in: 3600,
+              }),
+            );
+            return;
+          }
+        }
+        if (req.url === '/api/orders' && req.method === 'GET') {
+          resourceCalls++;
+          expect(req.headers.authorization).toBe('Bearer pg16-refreshed-at');
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ orders: [101, 102] }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      cleanups.push(() => server.close());
+
+      const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanups.push(() => httpClient.close());
+      const sessionManager = new McpSessionManager();
+      const oauthEngine = new PluginOAuthEngine({
+        stateRepo,
+        httpClient,
+        appBaseUrl: APP_BASE_URL,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+      const tokenManager = new LeaseTokenManager({
+        externalVault: vault,
+        credentialRepo: credRepo,
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+
+      const app = createApp({
+        jwtSecret: JWT_SECRET,
+        appBaseUrl: APP_BASE_URL,
+        sessionRepo,
+        workspaceRepo,
+        externalConnectors: {
+          enabled: true,
+          oauthEnabled: true,
+          repo: connectorRepo,
+          vault,
+          oauthEngine,
+          tokenManager,
+          httpClient,
+          sessionManager,
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        },
+      });
+
+      const owner = await createUserWithSession(db, sessionRepo, 'oauth-owner');
+
+      // --- A. rfc9207_iss confidential flow ---
+      const created = await request(app)
+        .post('/api/external-connectors')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({
+          slug: 'orders_api',
+          displayName: 'Orders API',
+          driverType: 'openapi_rest',
+          baseUrl: `${server.baseUrl}/api`,
+          authType: 'oauth2_pkce',
+          authConfig: {
+            authorizationUrl: `${server.baseUrl}/authorize`,
+            tokenUrl: `${server.baseUrl}/token`,
+            clientId: 'orders-client',
+            scopes: ['read:orders'],
+            issuerVerificationMode: 'rfc9207_iss',
+            expectedIssuer: server.baseUrl,
+            tokenEndpointAuthMethod: 'client_secret_post',
+            rotatingRefreshTokens: true,
+          },
+        });
+      expect(created.status).toBe(201);
+      const connectorId = created.body.connector.id as string;
+
+      await request(app)
+        .put(`/api/external-connectors/${connectorId}/credential`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({ credentialKind: 'client_secret', secretPayload: { clientSecret: 'orders-cs-1' } })
+        .expect(200);
+
+      const started = await request(app)
+        .post(`/api/connections/external/${connectorId}/oauth/start`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({
+          confirmedHosts: {
+            authorizeHost: server.host,
+            tokenHost: server.host,
+            resourceHost: server.host,
+          },
+        });
+      expect(started.status).toBe(200);
+      const authUrl = new URL(started.body.authorizationUrl);
+      const state = authUrl.searchParams.get('state')!;
+      const challenge = authUrl.searchParams.get('code_challenge')!;
+      const cookie = (started.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+
+      const cb = await request(app)
+        .post('/api/connections/oauth/callback')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('Cookie', cookie)
+        .send({ code: 'pg16-code-1', state, issValues: [server.baseUrl] });
+      expect(cb.status).toBe(200);
+      expect(cb.body).toMatchObject({ ok: true, status: 'active', connectorId });
+      expect(tokenExchangeCalls).toBe(1);
+      expect(createHash('sha256').update(lastVerifier, 'ascii').digest('base64url')).toBe(challenge);
+
+      // Register and approve a GET tool, then invoke via ExternalConnectorHost -> auto-refreshes expired token via LeaseTokenManager!
+      const actor: ConnectorActor = { userId: owner.userId, workspaceMode: 'personal', workspaceId: null };
+      const synced = await connectorRepo.syncDiscoveredTools(actor, connectorId, [
+        {
+          toolKey: 'list_orders',
+          title: 'List Orders',
+          description: 'Lists orders',
+          inputSchema: { type: 'object', properties: {} },
+          outputSchema: { type: 'object', properties: { statusCode: { type: 'number' }, deliveryState: { type: 'string' }, data: {} } },
+          transportSpec: { driverType: 'openapi_rest', baseUrl: `${server.baseUrl}/api`, method: 'GET', pathTemplate: '/orders', parameters: [] },
+          httpMethod: 'GET',
+        },
+      ]);
+      await connectorRepo.approveToolPolicy(actor, connectorId, 'list_orders', {
+        expectedDefinitionHash: synced.tools[0]!.definitionHash,
+        expectedPolicyVersion: synced.policyVersion,
+        sideEffect: 'read',
+        riskLevel: 'low',
+      });
+
+      const host = new ExternalConnectorHost({
+        connectorRepo,
+        vault,
+        isEnabled: () => true,
+        isOAuthEnabled: () => true,
+        tokenManager,
+        httpClient,
+        sessionManager,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+
+      const runtime = await host.resolveRuntime({
+        userId: owner.userId,
+        workspaceMode: 'personal',
+        rawWorkspaceMode: 'personal',
+        workspaceId: null,
+        phase: 'execution',
+      });
+      expect(runtime).not.toBeNull();
+      const bindingKey = `ext:${connectorId}`;
+      const adapter = await runtime!.createAdapter(bindingKey, {
+        userId: owner.userId,
+        workspaceMode: 'personal',
+        rawWorkspaceMode: 'personal',
+        workspaceId: null,
+        binding: runtime!.bindings[bindingKey],
+        stepPolicy: {
+          pluginId: 'external',
+          toolName: 'ext.orders_api.list_orders',
+          bindingKey,
+          approvedDefinitionHash: synced.tools[0]!.definitionHash,
+          sideEffect: 'read',
+          riskLevel: 'low',
+          requiresApproval: false,
+        },
+      });
+      const out = (await adapter.execute('ext.orders_api.list_orders', {}, { signal: AbortSignal.timeout(5000) })) as any;
+      expect(out.statusCode).toBe(200);
+      expect(out.data).toEqual({ orders: [101, 102] });
+      expect(refreshCalls).toBe(1);
+      expect(resourceCalls).toBe(1);
+
+      // --- B. dedicated_redirect_uri public PKCE flow ---
+      const dedCreated = await request(app)
+        .post('/api/external-connectors')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({
+          slug: 'orders_ded',
+          displayName: 'Orders Dedicated',
+          driverType: 'openapi_rest',
+          baseUrl: `${server.baseUrl}/api`,
+          authType: 'oauth2_pkce',
+          authConfig: {
+            authorizationUrl: `${server.baseUrl}/authorize`,
+            tokenUrl: `${server.baseUrl}/token`,
+            clientId: 'orders-pub-client',
+            scopes: ['read:orders'],
+            issuerVerificationMode: 'dedicated_redirect_uri',
+            expectedIssuer: server.baseUrl,
+            tokenEndpointAuthMethod: 'none',
+            rotatingRefreshTokens: true,
+          },
+        });
+      expect(dedCreated.status).toBe(201);
+      const dedId = dedCreated.body.connector.id as string;
+      const dedIssuerKey = dedCreated.body.connector.authSummary.oauthMeta.issuerKey as string;
+
+      const dedStart = await request(app)
+        .post(`/api/connections/external/${dedId}/oauth/start`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({
+          confirmedHosts: {
+            authorizeHost: server.host,
+            tokenHost: server.host,
+            resourceHost: server.host,
+          },
+        });
+      expect(dedStart.status).toBe(200);
+      const dedState = new URL(dedStart.body.authorizationUrl).searchParams.get('state')!;
+      const dedCookie = (dedStart.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+
+      const dedCb = await request(app)
+        .post(`/api/connections/external/${dedId}/${dedIssuerKey}/callback`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('Cookie', dedCookie)
+        .send({ code: 'pg16-ded-code', state: dedState, issValues: [] });
+      expect(dedCb.status).toBe(200);
+      expect(dedCb.body.ok).toBe(true);
+      expect(tokenExchangeCalls).toBe(2);
+    });
+
+    it('2. C-03 config-drift TOCTOU before AND mid-callback rejects 409 CONNECTOR_CONFIG_CHANGED without storing grant', async () => {
+      let idpHits = 0;
+      let onTokenExchange: (() => Promise<void>) | null = null;
+      const server = await startLoopbackServer(async (req, res) => {
+        if (req.url === '/token' && req.method === 'POST') {
+          idpHits++;
+          if (onTokenExchange) {
+            await onTokenExchange();
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ access_token: 'drifted-at', token_type: 'Bearer', refresh_token: 'drifted-rt', expires_in: 3600 }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      cleanups.push(() => server.close());
+
+      const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanups.push(() => httpClient.close());
+      const oauthEngine = new PluginOAuthEngine({
+        stateRepo,
+        httpClient,
+        appBaseUrl: APP_BASE_URL,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+
+      const app = createApp({
+        jwtSecret: JWT_SECRET,
+        appBaseUrl: APP_BASE_URL,
+        sessionRepo,
+        workspaceRepo,
+        externalConnectors: {
+          enabled: true,
+          oauthEnabled: true,
+          repo: connectorRepo,
+          vault,
+          oauthEngine,
+          httpClient,
+          sessionManager: new McpSessionManager(),
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        },
+      });
+
+      const owner = await createUserWithSession(db, sessionRepo, 'drift-owner');
+      const created = await request(app)
+        .post('/api/external-connectors')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({
+          slug: 'drift_api',
+          displayName: 'Drift API',
+          driverType: 'openapi_rest',
+          baseUrl: `${server.baseUrl}/v1`,
+          authType: 'oauth2_pkce',
+          authConfig: {
+            authorizationUrl: `${server.baseUrl}/authorize`,
+            tokenUrl: `${server.baseUrl}/token`,
+            clientId: 'drift-client',
+            scopes: ['read'],
+            issuerVerificationMode: 'rfc9207_iss',
+            expectedIssuer: server.baseUrl,
+            tokenEndpointAuthMethod: 'none',
+            rotatingRefreshTokens: true,
+          },
+        });
+      expect(created.status).toBe(201);
+      const connectorId = created.body.connector.id as string;
+
+      // Case A: Drift BEFORE token exchange -> 0 IdP hits, 409
+      const s1 = await request(app)
+        .post(`/api/connections/external/${connectorId}/oauth/start`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({ confirmedHosts: { authorizeHost: server.host, tokenHost: server.host, resourceHost: server.host } });
+      const st1 = new URL(s1.body.authorizationUrl).searchParams.get('state')!;
+      const ck1 = (s1.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+
+      await request(app)
+        .patch(`/api/external-connectors/${connectorId}`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({ baseUrl: `${server.baseUrl}/v2` })
+        .expect(200);
+
+      const cbBefore = await request(app)
+        .post('/api/connections/oauth/callback')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('Cookie', ck1)
+        .send({ code: 'c1', state: st1, issValues: [server.baseUrl] });
+      expect(cbBefore.status).toBe(409);
+      expect(cbBefore.body.code).toBe('CONNECTOR_CONFIG_CHANGED');
+      expect(idpHits).toBe(0);
+
+      // Case B: Drift MID-EXCHANGE (inside /token handler before upsertOAuthGrantFromCallback) -> 409, grant NOT stored!
+      const s2 = await request(app)
+        .post(`/api/connections/external/${connectorId}/oauth/start`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({ confirmedHosts: { authorizeHost: server.host, tokenHost: server.host, resourceHost: server.host } });
+      const st2 = new URL(s2.body.authorizationUrl).searchParams.get('state')!;
+      const ck2 = (s2.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+
+      onTokenExchange = async () => {
+        await connectorRepo.updateConnectorConfig(
+          { userId: owner.userId, workspaceMode: 'personal', workspaceId: null },
+          connectorId,
+          { baseUrl: `${server.baseUrl}/v3` },
+        );
+      };
+
+      const cbMid = await request(app)
+        .post('/api/connections/oauth/callback')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('Cookie', ck2)
+        .send({ code: 'c2', state: st2, issValues: [server.baseUrl] });
+      expect(cbMid.status).toBe(409);
+      expect(cbMid.body.code).toBe('CONNECTOR_CONFIG_CHANGED');
+      expect(idpHits).toBe(1);
+
+      const credRows = await db.query(
+        `SELECT id FROM external_connector_credentials WHERE connector_id = $1`,
+        [connectorId],
+      );
+      expect(credRows.rowCount).toBe(0);
+    });
+
+    it('3. Spec §5.2.3 scopes-only invalidation preserves active client_secret with updated hash, while clientId/tokenUrl change invalidates ALL including client_secret', async () => {
+      const owner = await createUserWithSession(db, sessionRepo, 'scopes-owner');
+      const actor: ConnectorActor = { userId: owner.userId, workspaceMode: 'personal', workspaceId: null };
+
+      const conn = await connectorRepo.createConnector(actor, {
+        slug: 'scopes_api',
+        displayName: 'Scopes API',
+        driverType: 'openapi_rest',
+        baseUrl: 'https://api.example.com/v1',
+        authType: 'oauth2_pkce',
+        authConfig: {
+          authorizationUrl: 'https://idp.example.com/authorize',
+          tokenUrl: 'https://idp.example.com/token',
+          clientId: 'client-scopes-1',
+          scopes: ['read'],
+          issuerVerificationMode: 'rfc9207_iss',
+          expectedIssuer: 'https://idp.example.com',
+          tokenEndpointAuthMethod: 'client_secret_post',
+          rotatingRefreshTokens: true,
+        },
+      });
+
+      const cs = await vault.upsertSecret(actor, {
+        connectorId: conn.id,
+        credentialKind: 'client_secret',
+        secretPayload: { clientSecret: 'cs-preserve-me' },
+      });
+      const grant = await vault.upsertOAuthGrantFromCallback({
+        actor,
+        connectorId: conn.id,
+        secretPayload: { accessToken: 'at-1', refreshToken: 'rt-1', tokenType: 'Bearer' },
+        tokenExpiresAt: new Date(Date.now() + 3600_000),
+        expectedAuthConfigVersion: conn.authConfigVersion,
+        expectedAuthConfigHash: conn.authConfigHash,
+        expectedEndpointOrigin: conn.endpointOrigin,
+      });
+
+      // Change ONLY scopes -> shared_secret becomes reconnect_required (wiped), client_secret stays active with rebound hash!
+      const updatedScopes = await connectorRepo.updateConnectorConfig(actor, conn.id, {
+        authConfig: {
+          ...conn.authConfig,
+          scopes: ['read', 'write'],
+        },
+      });
+      expect(updatedScopes.authConfigVersion).toBe(2);
+      expect(updatedScopes.authConfigHash).not.toBe(conn.authConfigHash);
+
+      const rowsAfterScopes = await db.query<{
+        id: string;
+        credential_kind: string;
+        status: string;
+        encrypted_secret: string | null;
+        bound_auth_config_hash: string;
+        identity_version: number;
+      }>(
+        `SELECT id, credential_kind, status, encrypted_secret, bound_auth_config_hash, identity_version
+         FROM external_connector_credentials
+         WHERE connector_id = $1`,
+        [conn.id],
+      );
+      const csRow = rowsAfterScopes.rows.find((r) => r.id === cs.id)!;
+      const grantRow = rowsAfterScopes.rows.find((r) => r.id === grant.id)!;
+      expect(csRow.status).toBe('active');
+      expect(csRow.encrypted_secret).not.toBeNull();
+      expect(csRow.bound_auth_config_hash).toBe(updatedScopes.authConfigHash);
+      expect(grantRow.status).toBe('reconnect_required');
+      expect(grantRow.encrypted_secret).toBeNull();
+      expect(grantRow.identity_version).toBe(2);
+      expect(await vault.hasActiveClientSecret(actor, conn.id)).toBe(true);
+
+      // Now change clientId -> FULL invalidation including client_secret!
+      await connectorRepo.updateConnectorConfig(actor, conn.id, {
+        authConfig: {
+          ...updatedScopes.authConfig,
+          clientId: 'client-scopes-2',
+        },
+      });
+      const csAfterFull = await db.query<{ status: string; encrypted_secret: string | null }>(
+        `SELECT status, encrypted_secret FROM external_connector_credentials WHERE id = $1`,
+        [cs.id],
+      );
+      expect(csAfterFull.rows[0]).toEqual({ status: 'reconnect_required', encrypted_secret: null });
+      expect(await vault.hasActiveClientSecret(actor, conn.id)).toBe(false);
+    });
+
+    it('4. Org Member per_member privacy on PG16: listCredentialsMetadata returns 0 client_secret rows to non-admin Org Member while Admin sees it', async () => {
+      const admin = await createUserWithSession(db, sessionRepo, 'priv-admin');
+      const member = await createUserWithSession(db, sessionRepo, 'priv-member');
+      const org = await workspaceRepo.create(admin.userId, 'Privacy Org', true);
+      await db.query(
+        `INSERT INTO workspace_members (workspace_id, user_id, role, status)
+         VALUES ($1, $2, 'member', 'active')`,
+        [org.id, member.userId],
+      );
+
+      const adminActor: ConnectorActor = {
+        userId: admin.userId,
+        workspaceMode: 'organization',
+        workspaceId: org.id,
+        orgRole: 'admin',
+        membershipStatus: 'active',
+      };
+      const memberActor: ConnectorActor = {
+        userId: member.userId,
+        workspaceMode: 'organization',
+        workspaceId: org.id,
+        orgRole: 'member',
+        membershipStatus: 'active',
+      };
+
+      const conn = await connectorRepo.createConnector(adminActor, {
+        slug: 'org_oauth',
+        displayName: 'Org OAuth',
+        driverType: 'openapi_rest',
+        baseUrl: 'https://api.example.com/v1',
+        authType: 'oauth2_pkce',
+        authOwnership: 'per_member',
+        authConfig: {
+          authorizationUrl: 'https://idp.example.com/authorize',
+          tokenUrl: 'https://idp.example.com/token',
+          clientId: 'org-client-1',
+          scopes: ['read'],
+          issuerVerificationMode: 'rfc9207_iss',
+          expectedIssuer: 'https://idp.example.com',
+          tokenEndpointAuthMethod: 'client_secret_post',
+          rotatingRefreshTokens: true,
+        },
+      });
+      await vault.upsertSecret(adminActor, {
+        connectorId: conn.id,
+        credentialKind: 'client_secret',
+        secretPayload: { clientSecret: 'org-top-secret' },
+      });
+
+      const memberCreds = await vault.listCredentialsMetadata(memberActor, conn.id);
+      expect(memberCreds.filter((c) => c.credentialKind === 'client_secret')).toHaveLength(0);
+
+      const adminCreds = await vault.listCredentialsMetadata(adminActor, conn.id);
+      expect(adminCreds.filter((c) => c.credentialKind === 'client_secret')).toHaveLength(1);
+    });
+
+    it('5. Reactive 401 zero-write-replay on PG16 + loopback server', async () => {
+      let refreshHits = 0;
+      let readHits = 0;
+      let writeHits = 0;
+
+      const server = await startLoopbackServer((req, res, bodyText) => {
+        if (req.url === '/token' && req.method === 'POST') {
+          const form = new URLSearchParams(bodyText);
+          if (form.get('grant_type') === 'refresh_token') {
+            refreshHits++;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                access_token: 'pg16-401-refreshed-at',
+                token_type: 'Bearer',
+                refresh_token: 'pg16-401-rt-2',
+                expires_in: 3600,
+              }),
+            );
+            return;
+          }
+        }
+        if (req.url === '/api/items' && req.method === 'GET') {
+          readHits++;
+          if (req.headers.authorization === 'Bearer pg16-401-stale-at') {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'revoked' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (req.url === '/api/items' && req.method === 'POST') {
+          writeHits++;
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'unauthorized' }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      cleanups.push(() => server.close());
+
+      const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanups.push(() => httpClient.close());
+      const sessionManager = new McpSessionManager();
+      const tokenManager = new LeaseTokenManager({
+        externalVault: vault,
+        credentialRepo: credRepo,
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+
+      const owner = await createUserWithSession(db, sessionRepo, 'replay-owner');
+      const actor: ConnectorActor = { userId: owner.userId, workspaceMode: 'personal', workspaceId: null };
+
+      const conn = await connectorRepo.createConnector(actor, {
+        slug: 'replay_api',
+        displayName: 'Replay API',
+        driverType: 'openapi_rest',
+        baseUrl: `${server.baseUrl}/api`,
+        authType: 'oauth2_pkce',
+        authConfig: {
+          authorizationUrl: `${server.baseUrl}/authorize`,
+          tokenUrl: `${server.baseUrl}/token`,
+          clientId: 'replay-client',
+          scopes: ['read', 'write'],
+          issuerVerificationMode: 'rfc9207_iss',
+          expectedIssuer: server.baseUrl,
+          tokenEndpointAuthMethod: 'none',
+          rotatingRefreshTokens: true,
+        },
+      });
+      await vault.upsertOAuthGrantFromCallback({
+        actor,
+        connectorId: conn.id,
+        secretPayload: { accessToken: 'pg16-401-stale-at', refreshToken: 'pg16-401-rt-1', tokenType: 'Bearer' },
+        tokenExpiresAt: new Date(Date.now() + 3600_000),
+        expectedAuthConfigVersion: conn.authConfigVersion,
+        expectedAuthConfigHash: conn.authConfigHash,
+        expectedEndpointOrigin: conn.endpointOrigin,
+      });
+
+      const synced = await connectorRepo.syncDiscoveredTools(actor, conn.id, [
+        {
+          toolKey: 'get_items',
+          title: 'Get Items',
+          description: 'Reads items',
+          inputSchema: { type: 'object', properties: {} },
+          outputSchema: { type: 'object', properties: { statusCode: { type: 'number' }, deliveryState: { type: 'string' }, data: {} } },
+          transportSpec: { driverType: 'openapi_rest', baseUrl: `${server.baseUrl}/api`, method: 'GET', pathTemplate: '/items', parameters: [] },
+          httpMethod: 'GET',
+        },
+        {
+          toolKey: 'post_item',
+          title: 'Post Item',
+          description: 'Creates item',
+          inputSchema: { type: 'object', properties: {} },
+          outputSchema: { type: 'object', properties: { statusCode: { type: 'number' }, deliveryState: { type: 'string' }, data: {} } },
+          transportSpec: { driverType: 'openapi_rest', baseUrl: `${server.baseUrl}/api`, method: 'POST', pathTemplate: '/items', parameters: [] },
+          httpMethod: 'POST',
+        },
+      ]);
+      const getTool = synced.tools.find((t) => t.toolKey === 'get_items')!;
+      const postTool = synced.tools.find((t) => t.toolKey === 'post_item')!;
+      const p1 = await connectorRepo.approveToolPolicy(actor, conn.id, 'get_items', {
+        expectedDefinitionHash: getTool.definitionHash,
+        expectedPolicyVersion: synced.policyVersion,
+        sideEffect: 'read',
+        riskLevel: 'low',
+      });
+      await connectorRepo.approveToolPolicy(actor, conn.id, 'post_item', {
+        expectedDefinitionHash: postTool.definitionHash,
+        expectedPolicyVersion: p1.policyVersion,
+        sideEffect: 'write',
+        riskLevel: 'medium',
+      });
+
+      const host = new ExternalConnectorHost({
+        connectorRepo,
+        vault,
+        isEnabled: () => true,
+        isOAuthEnabled: () => true,
+        tokenManager,
+        httpClient,
+        sessionManager,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+
+      const runtime = await host.resolveRuntime({
+        userId: owner.userId,
+        workspaceMode: 'personal',
+        rawWorkspaceMode: 'personal',
+        workspaceId: null,
+        phase: 'execution',
+      });
+      const bindingKey = `ext:${conn.id}`;
+
+      // GET read 401 -> 1 refresh + retry succeeds!
+      const readAdapter = await runtime!.createAdapter(bindingKey, {
+        userId: owner.userId,
+        workspaceMode: 'personal',
+        rawWorkspaceMode: 'personal',
+        workspaceId: null,
+        binding: runtime!.bindings[bindingKey],
+        stepPolicy: {
+          pluginId: 'external',
+          toolName: 'ext.replay_api.get_items',
+          bindingKey,
+          approvedDefinitionHash: getTool.definitionHash,
+          sideEffect: 'read',
+          riskLevel: 'low',
+          requiresApproval: false,
+        },
+      });
+      const readOut = (await readAdapter.execute('ext.replay_api.get_items', {}, { signal: AbortSignal.timeout(5000) })) as any;
+      expect(readOut.statusCode).toBe(200);
+      expect(readHits).toBe(2);
+      expect(refreshHits).toBe(1);
+
+      // POST write 401 -> ZERO extra refresh, strictly 1 POST hit!
+      const writeAdapter = await runtime!.createAdapter(bindingKey, {
+        userId: owner.userId,
+        workspaceMode: 'personal',
+        rawWorkspaceMode: 'personal',
+        workspaceId: null,
+        binding: runtime!.bindings[bindingKey],
+        stepPolicy: {
+          pluginId: 'external',
+          toolName: 'ext.replay_api.post_item',
+          bindingKey,
+          approvedDefinitionHash: postTool.definitionHash,
+          sideEffect: 'write',
+          riskLevel: 'medium',
+          requiresApproval: true,
+        },
+      });
+      await expect(
+        writeAdapter.execute('ext.replay_api.post_item', {}, { signal: AbortSignal.timeout(5000) }),
+      ).rejects.toMatchObject({ statusCode: 401 });
+      expect(writeHits).toBe(1);
+      expect(refreshHits).toBe(1);
+    });
+  },
+);

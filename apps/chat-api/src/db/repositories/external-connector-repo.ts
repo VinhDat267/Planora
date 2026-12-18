@@ -6,6 +6,7 @@ import {
   encryptCredentials,
   redactUrlForLog,
   validateConnectorUrl,
+  validateExternalOAuth2AuthConfig,
   type AddressPolicyConfig,
 } from '@wap/tool-adapters';
 import {
@@ -218,6 +219,25 @@ export interface ConnectorForSyncSnapshot {
   policyVersion: number;
   syncEpoch: string | null;
   specSha256: string | null;
+}
+
+export interface ConnectorForOAuthSnapshot {
+  id: string;
+  ownerType: 'personal' | 'organization';
+  workspaceId: string | null;
+  ownerUserId: string | null;
+  slug: string;
+  displayName: string;
+  driverType: ConnectorDriverType;
+  status: 'active' | 'paused' | 'error';
+  endpointUrl: string | null;
+  baseUrl: string | null;
+  endpointOrigin: string;
+  authType: ConnectorAuthType;
+  authOwnership: ConnectorAuthOwnership;
+  authConfig: Record<string, unknown>;
+  authConfigHash: string;
+  authConfigVersion: number;
 }
 
 export interface ExternalRuntimeToolSnapshot {
@@ -576,6 +596,49 @@ function sanitizeAuthConfig(raw: unknown): Record<string, unknown> {
   }
   assertSafeJsonValue(raw, 'authConfig', 0, MAX_AUTH_CONFIG_DEPTH, true);
   return raw;
+}
+
+function normalizeAuthConfigForWrite(
+  authType: ConnectorAuthType,
+  raw: unknown,
+  policy: AddressPolicyConfig | undefined,
+): Record<string, unknown> {
+  if (authType !== 'oauth2_pkce') {
+    return sanitizeAuthConfig(raw);
+  }
+  try {
+    return validateExternalOAuth2AuthConfig(raw, policy) as unknown as Record<string, unknown>;
+  } catch (err) {
+    if (err instanceof StepError) {
+      throw new ExternalConnectorRepoError(
+        typeof err.statusCode === 'number' ? err.statusCode : 400,
+        err.code || 'INVALID_OAUTH_CONFIG',
+        err.message,
+      );
+    }
+    throw err;
+  }
+}
+
+function isScopesOnlyOAuthChange(
+  prev: Record<string, unknown>,
+  next: Record<string, unknown>,
+): boolean {
+  if (!isPlainObject(prev) || !isPlainObject(next)) {
+    return false;
+  }
+  const withoutScopes = (obj: Record<string, unknown>): Record<string, unknown> => {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(obj)) {
+      if (key === 'scopes') continue;
+      out[key] = obj[key];
+    }
+    return out;
+  };
+  if (canonicalJson(withoutScopes(prev)) !== canonicalJson(withoutScopes(next))) {
+    return false;
+  }
+  return canonicalJson(prev.scopes ?? []) !== canonicalJson(next.scopes ?? []);
 }
 
 function validateSafeToolObject(raw: unknown, label: string): Record<string, unknown> {
@@ -989,13 +1052,16 @@ export class ExternalConnectorRepo {
 
   /**
    * Internal-only host snapshot loader executing inside REPEATABLE READ READ ONLY.
-   * Returns unredacted endpoint/base URLs alongside redacted URLs for ExternalConnectorHost
-   * and excludes oauth2_pkce connectors during Phase 3.
+   * Returns unredacted endpoint/base URLs alongside redacted URLs for ExternalConnectorHost.
+   * Excludes `oauth2_pkce` connectors by default unless `options.includeOauth2Pkce === true`.
    */
   async loadRuntimeSnapshotForActor(
     ctx: PluginRuntimeContext,
+    options?: { includeOauth2Pkce?: boolean },
   ): Promise<ExternalRuntimeConnectorSnapshot[]> {
-    const matched = await this.readConsistentRuntimeSnapshot(ctx, { excludeOauth2Pkce: true });
+    const matched = await this.readConsistentRuntimeSnapshot(ctx, {
+      excludeOauth2Pkce: options?.includeOauth2Pkce !== true,
+    });
     return matched.map(({ connector: conn, credentialId, identityVersion, tools }) => ({
       id: conn.id,
       ownerType: conn.owner_type,
@@ -1077,7 +1143,7 @@ export class ExternalConnectorRepo {
       policy,
     );
 
-    const authConfig = sanitizeAuthConfig(input.authConfig);
+    const authConfig = normalizeAuthConfigForWrite(input.authType, input.authConfig, policy);
     const authConfigHash = computeAuthConfigHash({
       authType: input.authType,
       authOwnership,
@@ -1271,9 +1337,16 @@ export class ExternalConnectorRepo {
       }
 
       const nextAuthConfig =
-        patch.authConfig !== undefined
-          ? sanitizeAuthConfig(patch.authConfig)
-          : (existing.auth_config ?? {});
+        nextAuthType === 'oauth2_pkce' &&
+        (patch.authConfig !== undefined || existing.auth_type !== 'oauth2_pkce')
+          ? normalizeAuthConfigForWrite(
+              nextAuthType,
+              patch.authConfig !== undefined ? patch.authConfig : (existing.auth_config ?? {}),
+              policy,
+            )
+          : patch.authConfig !== undefined
+            ? sanitizeAuthConfig(patch.authConfig)
+            : (existing.auth_config ?? {});
       const nextAuthConfigHash = computeAuthConfigHash({
         authType: nextAuthType,
         authOwnership: nextAuthOwnership,
@@ -1288,6 +1361,13 @@ export class ExternalConnectorRepo {
         nextAuthOwnership !== existing.auth_ownership ||
         nextAuthConfigHash !== existing.auth_config_hash;
       const configChanged = endpointChanged || authChanged;
+      const scopesOnlyOAuthChange =
+        !endpointChanged &&
+        existing.auth_type === 'oauth2_pkce' &&
+        nextAuthType === 'oauth2_pkce' &&
+        nextAuthOwnership === existing.auth_ownership &&
+        authChanged &&
+        isScopesOnlyOAuthChange(existing.auth_config ?? {}, nextAuthConfig);
 
       const nextDisplayName =
         patch.displayName !== undefined
@@ -1391,12 +1471,44 @@ export class ExternalConnectorRepo {
           }
         }
 
-        const invalidatedCount = await invalidateGrants(client, connectorId, undefined, {
-          nextStatus: 'reconnect_required',
-          actorUserId: verifiedActor.userId,
-          reason: endpointChanged ? 'endpoint_changed' : 'auth_config_changed',
-          skipAudit: true,
-        });
+        let invalidatedCount = 0;
+        let preservedClientSecret = false;
+        if (scopesOnlyOAuthChange) {
+          // Lock ALL credentials for this connector in canonical order before selective invalidation + client_secret hash rebind.
+          await client.query(
+            `SELECT id FROM external_connector_credentials
+             WHERE connector_id = $1
+             ORDER BY id
+             FOR UPDATE`,
+            [connectorId],
+          );
+          invalidatedCount = await invalidateGrants(client, connectorId, undefined, {
+            nextStatus: 'reconnect_required',
+            actorUserId: verifiedActor.userId,
+            reason: 'oauth_scopes_changed',
+            credentialKinds: ['shared_secret', 'member_grant'],
+            skipAudit: true,
+          });
+          const rebindRes = await client.query(
+            `UPDATE external_connector_credentials
+             SET bound_auth_config_hash = $2,
+                 updated_at = now()
+             WHERE connector_id = $1
+               AND credential_kind = 'client_secret'
+               AND user_id IS NULL
+               AND status = 'active'
+               AND encrypted_secret IS NOT NULL`,
+            [connectorId, nextAuthConfigHash],
+          );
+          preservedClientSecret = (rebindRes.rowCount ?? 0) > 0;
+        } else {
+          invalidatedCount = await invalidateGrants(client, connectorId, undefined, {
+            nextStatus: 'reconnect_required',
+            actorUserId: verifiedActor.userId,
+            reason: endpointChanged ? 'endpoint_changed' : 'auth_config_changed',
+            skipAudit: true,
+          });
+        }
 
         const prevUrl = existing.endpoint_url ?? existing.base_url;
         const nextUrl = nextEndpointUrl ?? nextBaseUrl;
@@ -1410,6 +1522,8 @@ export class ExternalConnectorRepo {
               buildConnectorAuditDetails(updated, {
                 endpointChanged,
                 authChanged,
+                scopesOnlyOAuthChange,
+                preservedClientSecret,
                 previousEndpoint: prevUrl ? redactUrlForLog(prevUrl) : null,
                 nextEndpoint: nextUrl ? redactUrlForLog(nextUrl) : null,
                 invalidatedCredentials: invalidatedCount,
@@ -2210,6 +2324,74 @@ export class ExternalConnectorRepo {
         policyVersion: row.policy_version,
         syncEpoch: row.sync_epoch ?? null,
         specSha256: row.spec_sha256,
+      };
+    } catch (err) {
+      if (inTx) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Internal-only OAuth snapshot loader returning unredacted endpoint/base URLs for
+   * authorized OAuth start/callback verification under REPEATABLE READ READ ONLY.
+   * Never exposes raw secrets.
+   */
+  async getConnectorForOAuth(
+    actor: ConnectorActor,
+    connectorId: string,
+    options?: { requireOAuthConnectPermission?: boolean },
+  ): Promise<ConnectorForOAuthSnapshot | null> {
+    if (!UUID_REGEX.test(connectorId)) {
+      throw new ExternalConnectorRepoError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
+    }
+    const client = await this.pool.connect();
+    let inTx = false;
+    try {
+      await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      inTx = true;
+
+      const { verifiedActor, ownerScope } = await resolveScopedActor(client, actor, 'use_in_chat');
+      const row = await queryScopedConnector(client, connectorId, ownerScope, false);
+      if (!row) {
+        await client.query('COMMIT');
+        inTx = false;
+        return null;
+      }
+      assertConnectorPermission(verifiedActor, rowToOwnership(row), 'use_in_chat');
+      if (options?.requireOAuthConnectPermission) {
+        const connectAction: ConnectorAction =
+          row.auth_ownership === 'per_member' ? 'manage_member_grant' : 'manage_shared_secret';
+        assertConnectorPermission(
+          verifiedActor,
+          rowToOwnership(row),
+          connectAction,
+          connectAction === 'manage_member_grant' ? verifiedActor.userId : undefined,
+        );
+      }
+      await client.query('COMMIT');
+      inTx = false;
+
+      return {
+        id: row.id,
+        ownerType: row.owner_type,
+        workspaceId: row.workspace_id,
+        ownerUserId: row.owner_user_id,
+        slug: row.slug,
+        displayName: row.display_name,
+        driverType: row.driver_type,
+        status: row.status,
+        endpointUrl: row.endpoint_url,
+        baseUrl: row.base_url,
+        endpointOrigin: row.endpoint_origin,
+        authType: row.auth_type,
+        authOwnership: row.auth_ownership,
+        authConfig: row.auth_config ?? {},
+        authConfigHash: row.auth_config_hash,
+        authConfigVersion: row.auth_config_version,
       };
     } catch (err) {
       if (inTx) {

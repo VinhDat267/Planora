@@ -853,13 +853,13 @@ describe.skipIf(!process.env.DATABASE_URL)(
         authType: 'oauth2_pkce',
         authConfig: {
           clientId: 'pub-client-123',
-          authorizeUrl: 'https://idp.example.com/authorize',
+          authorizationUrl: 'https://idp.example.com/authorize',
           tokenUrl: 'https://idp.example.com/token',
+          issuerVerificationMode: 'rfc9207_iss',
+          expectedIssuer: 'https://idp.example.com',
           tokenEndpointAuthMethod: 'client_secret_post',
           rotatingRefreshTokens: true,
           scopes: ['read:items'],
-          headerName: 'Authorization',
-          prefix: 'Bearer',
         },
       });
       expect(valid.authConfig).toMatchObject({ clientId: 'pub-client-123', rotatingRefreshTokens: true });
@@ -1071,7 +1071,16 @@ describe.skipIf(!process.env.DATABASE_URL)(
         baseUrl: 'https://p3-upper.example.com/v1',
         authType: 'oauth2_pkce',
         authOwnership: 'per_member',
-        authConfig: { issuer: 'https://idp.example.com' },
+        authConfig: {
+          authorizationUrl: 'https://idp.example.com/authorize',
+          tokenUrl: 'https://idp.example.com/token',
+          clientId: 'p3-upper-client',
+          scopes: ['read'],
+          issuerVerificationMode: 'rfc9207_iss',
+          expectedIssuer: 'https://idp.example.com',
+          tokenEndpointAuthMethod: 'client_secret_post',
+          rotatingRefreshTokens: true,
+        },
       });
 
       const cred = await vault.upsertSecret(memberUpper, {

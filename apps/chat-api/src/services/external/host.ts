@@ -1,5 +1,4 @@
 import {
-  EXTERNAL_OAUTH_ENABLED_IN_PHASE_3,
   createDiscoveredTool,
   isExternalStaticAuthType,
   isPlainObject,
@@ -34,6 +33,10 @@ import {
   type ExternalRuntimeConnectorSnapshot,
   type ExternalRuntimeToolSnapshot,
 } from '../../db/repositories/external-connector-repo.js';
+import type {
+  LeaseTokenManager,
+  ManagedAccessToken,
+} from '../plugins/token-manager.js';
 import {
   ConnectorCredentialError,
   type ExternalCredentialVault,
@@ -56,6 +59,8 @@ export interface ExternalConnectorHostOptions {
   connectorRepo: Pick<ExternalConnectorRepo, 'loadRuntimeSnapshotForActor'>;
   vault: Pick<ExternalCredentialVault, 'getActiveSecretForDispatch'>;
   isEnabled: () => boolean;
+  isOAuthEnabled?: () => boolean;
+  tokenManager?: Pick<LeaseTokenManager, 'access'>;
   httpClient: SafeHttpClient;
   sessionManager: McpSessionManager;
   rateLimiter?: GlobalRateLimiter;
@@ -271,6 +276,8 @@ export class ExternalConnectorHost implements ServicePlugin {
   private readonly connectorRepo: Pick<ExternalConnectorRepo, 'loadRuntimeSnapshotForActor'>;
   private readonly vault: Pick<ExternalCredentialVault, 'getActiveSecretForDispatch'>;
   private readonly isEnabled: () => boolean;
+  private readonly isOAuthEnabled?: () => boolean;
+  private readonly tokenManager?: Pick<LeaseTokenManager, 'access'>;
   private readonly httpClient: SafeHttpClient;
   private readonly sessionManager: McpSessionManager;
   private readonly rateLimiter: GlobalRateLimiter;
@@ -281,6 +288,8 @@ export class ExternalConnectorHost implements ServicePlugin {
     this.connectorRepo = options.connectorRepo;
     this.vault = options.vault;
     this.isEnabled = options.isEnabled;
+    this.isOAuthEnabled = options.isOAuthEnabled;
+    this.tokenManager = options.tokenManager;
     this.httpClient = options.httpClient;
     this.sessionManager = options.sessionManager;
     this.rateLimiter =
@@ -293,6 +302,10 @@ export class ExternalConnectorHost implements ServicePlugin {
     this.extraReservedSlugs = options.extraReservedSlugs;
   }
 
+  private isOAuthRuntimeEnabled(): boolean {
+    return Boolean(this.isEnabled() && this.isOAuthEnabled?.() && this.tokenManager);
+  }
+
   async resolveRuntime(ctx: PluginRuntimeContext): Promise<ResolvedPluginRuntime | null> {
     if (!this.isEnabled()) {
       return null;
@@ -302,7 +315,10 @@ export class ExternalConnectorHost implements ServicePlugin {
     }
     ctx.signal?.throwIfAborted();
 
-    const snapshots = await this.connectorRepo.loadRuntimeSnapshotForActor(ctx);
+    const oauthEnabled = this.isOAuthRuntimeEnabled();
+    const snapshots = await this.connectorRepo.loadRuntimeSnapshotForActor(ctx, {
+      includeOauth2Pkce: oauthEnabled,
+    });
     ctx.signal?.throwIfAborted();
 
     const tools: ToolDefinition[] = [];
@@ -312,7 +328,10 @@ export class ExternalConnectorHost implements ServicePlugin {
     const terminalOnlyTools = new Set<string>();
 
     for (const conn of snapshots) {
-      if (conn.status !== 'active' || !isExternalStaticAuthType(conn.authType)) {
+      const isSupportedAuth =
+        isExternalStaticAuthType(conn.authType) ||
+        (oauthEnabled && conn.authType === 'oauth2_pkce');
+      if (conn.status !== 'active' || !isSupportedAuth) {
         continue;
       }
 
@@ -414,7 +433,7 @@ export class ExternalConnectorHost implements ServicePlugin {
           endpointUrl: conn.redactedEndpointUrl,
           baseUrl: conn.redactedBaseUrl,
           keywords: [...conn.keywords],
-          oauthEnabled: EXTERNAL_OAUTH_ENABLED_IN_PHASE_3,
+          oauthEnabled,
           externalConnector: routingEntry,
           ...(Object.keys(toolTransports).length > 0 ? { toolTransports } : {}),
         },
@@ -489,17 +508,21 @@ export class ExternalConnectorHost implements ServicePlugin {
             ctx.rawWorkspaceMode === 'organization' ? (ctx.workspaceId ?? null) : null,
         };
 
+        const oauthEnabled = this.isOAuthRuntimeEnabled();
         let liveSnapshots: ExternalRuntimeConnectorSnapshot[];
         try {
-          liveSnapshots = await this.connectorRepo.loadRuntimeSnapshotForActor({
-            userId: ctx.userId,
-            workspaceMode: ctx.workspaceMode,
-            rawWorkspaceMode: ctx.rawWorkspaceMode,
-            workspaceId:
-              ctx.rawWorkspaceMode === 'organization' ? (ctx.workspaceId ?? null) : null,
-            phase: 'execution',
-            signal,
-          });
+          liveSnapshots = await this.connectorRepo.loadRuntimeSnapshotForActor(
+            {
+              userId: ctx.userId,
+              workspaceMode: ctx.workspaceMode,
+              rawWorkspaceMode: ctx.rawWorkspaceMode,
+              workspaceId:
+                ctx.rawWorkspaceMode === 'organization' ? (ctx.workspaceId ?? null) : null,
+              phase: 'execution',
+              signal,
+            },
+            { includeOauth2Pkce: oauthEnabled },
+          );
         } catch (err) {
           throw mapExternalPreDispatchError(err, 'Failed to load external connector snapshot');
         }
@@ -507,7 +530,23 @@ export class ExternalConnectorHost implements ServicePlugin {
         const conn = liveSnapshots.find(
           (candidate) => candidate.id.toLowerCase() === connectorId,
         );
-        if (!conn || conn.status !== 'active' || !isExternalStaticAuthType(conn.authType)) {
+        if (!conn || conn.status !== 'active') {
+          throw createPreDispatchStepError(
+            `External connector '${connectorId}' is unavailable, inactive, or drifted`,
+            'CONNECTOR_DRIFT_DETECTED',
+            'AUTH_ERROR',
+            409,
+          );
+        }
+        if (conn.authType === 'oauth2_pkce' && !oauthEnabled) {
+          throw createPreDispatchStepError(
+            'External OAuth2 is disabled',
+            'EXTERNAL_OAUTH_DISABLED',
+            'AUTH_ERROR',
+            503,
+          );
+        }
+        if (!isExternalStaticAuthType(conn.authType) && conn.authType !== 'oauth2_pkce') {
           throw createPreDispatchStepError(
             `External connector '${connectorId}' is unavailable, inactive, or drifted`,
             'CONNECTOR_DRIFT_DETECTED',
@@ -553,6 +592,7 @@ export class ExternalConnectorHost implements ServicePlugin {
         }
 
         let verifiedCredential: VerifiedStaticCredential;
+        let managedOAuthToken: ManagedAccessToken | undefined;
         let resolvedCredentialId = 'none';
         let resolvedIdentityVersion = 0;
         let resolvedAuthConfigHash = conn.authConfigHash;
@@ -565,6 +605,35 @@ export class ExternalConnectorHost implements ServicePlugin {
             authConfig: conn.authConfig,
             secret: null,
           };
+        } else if (conn.authType === 'oauth2_pkce') {
+          if (!oauthEnabled || !this.tokenManager) {
+            throw createPreDispatchStepError(
+              'External OAuth2 is disabled',
+              'EXTERNAL_OAUTH_DISABLED',
+              'AUTH_ERROR',
+              503,
+            );
+          }
+          try {
+            managedOAuthToken = await this.tokenManager.access({
+              scope: {
+                kind: 'external',
+                actor,
+                connectorId: conn.id,
+                expectedBinding: ctx.binding?.credentialBinding,
+              },
+              signal,
+            });
+          } catch (err) {
+            throw mapExternalPreDispatchError(err, 'Failed to acquire external OAuth2 access token');
+          }
+          verifiedCredential = {
+            authType: 'bearer',
+            authConfig: { headerName: 'Authorization', prefix: 'Bearer' },
+            secret: { token: managedOAuthToken.accessToken },
+          };
+          resolvedCredentialId = managedOAuthToken.credentialId;
+          resolvedIdentityVersion = managedOAuthToken.identityVersion;
         } else {
           try {
             const secretSnap = await this.vault.getActiveSecretForDispatch(
@@ -601,58 +670,131 @@ export class ExternalConnectorHost implements ServicePlugin {
           extraReservedSlugs: this.extraReservedSlugs,
         });
 
-        if (conn.driverType === 'mcp_http') {
-          if (!conn.endpointUrl) {
+        const safeArgs = isPlainObject(args) ? args : {};
+        const invokeDriverOnce = async (
+          cred: VerifiedStaticCredential,
+          credId: string,
+          idVer: number,
+        ) => {
+          if (conn.driverType === 'mcp_http') {
+            if (!conn.endpointUrl) {
+              throw createPreDispatchStepError(
+                `External MCP connector '${conn.slug}' is missing endpointUrl`,
+                'INVALID_CONNECTOR_URL',
+                'VALIDATION',
+                400,
+              );
+            }
+            const workspaceKey =
+              ctx.rawWorkspaceMode === 'organization'
+                ? `org:${ctx.workspaceId!.toLowerCase()}`
+                : `personal:${ctx.userId.toLowerCase()}`;
+            const driver = new McpStreamableHttpDriver({
+              slug: conn.slug,
+              endpointUrl: conn.endpointUrl,
+              connectorId: conn.id,
+              workspaceKey,
+              actorUserId: ctx.userId.toLowerCase(),
+              credentialId: credId,
+              identityVersion: idVer,
+              authConfigHash: resolvedAuthConfigHash,
+              authConfigVersion: resolvedAuthConfigVersion,
+              sessionScope: {
+                endpointUrl: conn.endpointUrl,
+                endpointOrigin: conn.endpointOrigin,
+              },
+              httpClient: this.httpClient,
+              sessionManager: this.sessionManager,
+              addressPolicy: this.addressPolicy,
+              extraReservedSlugs: this.extraReservedSlugs,
+              credentialProvider: async () => cred,
+            });
+            return driver.invoke(discoveredTool, safeArgs, signal);
+          }
+
+          if (!conn.baseUrl) {
             throw createPreDispatchStepError(
-              `External MCP connector '${conn.slug}' is missing endpointUrl`,
+              `External OpenAPI connector '${conn.slug}' is missing baseUrl`,
               'INVALID_CONNECTOR_URL',
               'VALIDATION',
               400,
             );
           }
-          const workspaceKey =
-            ctx.rawWorkspaceMode === 'organization'
-              ? `org:${ctx.workspaceId!.toLowerCase()}`
-              : `personal:${ctx.userId.toLowerCase()}`;
-          const driver = new McpStreamableHttpDriver({
-            slug: conn.slug,
-            endpointUrl: conn.endpointUrl,
-            connectorId: conn.id,
-            workspaceKey,
-            actorUserId: ctx.userId.toLowerCase(),
-            credentialId: resolvedCredentialId,
-            identityVersion: resolvedIdentityVersion,
-            authConfigHash: resolvedAuthConfigHash,
-            authConfigVersion: resolvedAuthConfigVersion,
-            sessionScope: {
-              endpointUrl: conn.endpointUrl,
-              endpointOrigin: conn.endpointOrigin,
-            },
+          const driver = new OpenApiRestDriver({
+            baseUrl: conn.baseUrl,
+            tools: [discoveredTool],
             httpClient: this.httpClient,
-            sessionManager: this.sessionManager,
             addressPolicy: this.addressPolicy,
-            extraReservedSlugs: this.extraReservedSlugs,
-            credentialProvider: async () => verifiedCredential,
+            credentialProvider: async () => cred,
           });
-          return driver.invoke(discoveredTool, isPlainObject(args) ? args : {}, signal);
-        }
+          return driver.invoke(discoveredTool, safeArgs, signal);
+        };
 
-        if (!conn.baseUrl) {
-          throw createPreDispatchStepError(
-            `External OpenAPI connector '${conn.slug}' is missing baseUrl`,
-            'INVALID_CONNECTOR_URL',
-            'VALIDATION',
-            400,
+        const isReadMethod =
+          conn.driverType === 'mcp_http' ||
+          (typeof tool.transportSpec?.method === 'string' &&
+            ['GET', 'HEAD'].includes(tool.transportSpec.method.trim().toUpperCase()));
+        const allowReactive401Refresh =
+          conn.authType === 'oauth2_pkce' &&
+          Boolean(managedOAuthToken && this.tokenManager) &&
+          tool.sideEffect === 'read' &&
+          (!ctx.stepPolicy || ctx.stepPolicy.sideEffect === 'read') &&
+          isReadMethod;
+
+        try {
+          return await invokeDriverOnce(
+            verifiedCredential,
+            resolvedCredentialId,
+            resolvedIdentityVersion,
+          );
+        } catch (err) {
+          const isReactive401 =
+            allowReactive401Refresh &&
+            err instanceof StepError &&
+            err.category === 'AUTH_ERROR' &&
+            err.statusCode === 401;
+          if (!isReactive401 || !managedOAuthToken || !this.tokenManager) {
+            throw err;
+          }
+
+          let refreshed: ManagedAccessToken;
+          try {
+            refreshed = await this.tokenManager.access({
+              scope: {
+                kind: 'external',
+                actor,
+                connectorId: conn.id,
+                expectedBinding: ctx.binding?.credentialBinding,
+              },
+              signal,
+              forceRefresh: true,
+              failedAccessTokenHash: managedOAuthToken.accessTokenHash,
+            });
+          } catch (refreshErr) {
+            if (refreshErr instanceof StepError) {
+              throw refreshErr;
+            }
+            throw mapExternalPreDispatchError(
+              refreshErr,
+              'Failed to refresh external OAuth2 access token after 401',
+            );
+          }
+
+          if (conn.driverType === 'mcp_http') {
+            await this.sessionManager.invalidateConnectorSessions(conn.id);
+          }
+
+          const refreshedCredential: VerifiedStaticCredential = {
+            authType: 'bearer',
+            authConfig: { headerName: 'Authorization', prefix: 'Bearer' },
+            secret: { token: refreshed.accessToken },
+          };
+          return invokeDriverOnce(
+            refreshedCredential,
+            refreshed.credentialId,
+            refreshed.identityVersion,
           );
         }
-        const driver = new OpenApiRestDriver({
-          baseUrl: conn.baseUrl,
-          tools: [discoveredTool],
-          httpClient: this.httpClient,
-          addressPolicy: this.addressPolicy,
-          credentialProvider: async () => verifiedCredential,
-        });
-        return driver.invoke(discoveredTool, isPlainObject(args) ? args : {}, signal);
       },
     };
   }

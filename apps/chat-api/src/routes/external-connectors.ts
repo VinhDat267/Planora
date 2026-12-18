@@ -1,8 +1,8 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import {
-  EXTERNAL_OAUTH_ENABLED_IN_PHASE_3,
   isPlainObject,
   isUnsafeObjectKey,
+  type ExternalAuthType,
   type ExternalStaticAuthType,
 } from '@wap/tool-schemas';
 import {
@@ -10,14 +10,16 @@ import {
   McpStreamableHttpDriver,
   SafeHttpClient,
   StepError,
-  assertSupportedPhase3AuthType,
+  assertSupportedExternalAuthType,
   compileOpenApi,
   toPublicExternalAuthSummary,
   type AddressPolicyConfig,
+  type VerifiedStaticCredential,
 } from '@wap/tool-adapters';
 import {
   ExternalConnectorRepoError,
   type DiscoveredConnectorToolInput,
+  type ExternalConnectorDto,
   type ExternalConnectorRepo,
   type UpdateConnectorConfigPatch,
 } from '../db/repositories/external-connector-repo.js';
@@ -34,12 +36,20 @@ import {
   type ConnectorRiskLevel,
   type ConnectorSideEffect,
 } from '../services/external/policy.js';
+import type {
+  LeaseTokenManager,
+  ManagedAccessToken,
+} from '../services/plugins/token-manager.js';
+import { buildExternalOAuthPublicMeta } from './connections/plugin-oauth.js';
 import { WorkspaceRateLimiter, type WorkspaceRateLimitConfig } from './workspace-rate-limiter.js';
 
 export interface ExternalConnectorsRouterOptions {
   isEnabled: () => boolean;
+  isOAuthEnabled?: () => boolean;
+  appBaseUrl?: string;
   connectorRepo?: ExternalConnectorRepo;
   vault?: ExternalCredentialVault;
+  tokenManager?: Pick<LeaseTokenManager, 'access'>;
   httpClient?: SafeHttpClient;
   sessionManager?: McpSessionManager;
   addressPolicy?: AddressPolicyConfig;
@@ -49,6 +59,48 @@ export interface ExternalConnectorsRouterOptions {
 
 const DEFAULT_ROUTE_LIMIT = 10;
 const DEFAULT_ROUTE_WINDOW_MS = 10 * 60_000;
+const DEFAULT_APP_BASE_URL = 'http://127.0.0.1:5174';
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+
+function canSeeClientSecret(actor: ConnectorActor): boolean {
+  return actor.workspaceMode === 'personal' || actor.orgRole === 'admin';
+}
+
+function validateClientSecretPayload(rawPayload: unknown): { clientSecret: string } {
+  if (!isPlainObject(rawPayload)) {
+    throw new ConnectorCredentialError(
+      400,
+      'INVALID_SECRET_PAYLOAD',
+      'client_secret payload must be a JSON object with a non-empty clientSecret string.',
+    );
+  }
+  for (const key of Object.getOwnPropertyNames(rawPayload)) {
+    if (isUnsafeObjectKey(key)) {
+      throw new ConnectorCredentialError(
+        400,
+        'INVALID_SECRET_PAYLOAD',
+        `Unsafe key '${key}' in secret payload.`,
+      );
+    }
+  }
+  const rawSecret = rawPayload.clientSecret;
+  if (typeof rawSecret !== 'string' || CONTROL_CHAR_RE.test(rawSecret)) {
+    throw new ConnectorCredentialError(
+      400,
+      'INVALID_SECRET_PAYLOAD',
+      'clientSecret must be a non-empty string without control characters.',
+    );
+  }
+  const trimmed = rawSecret.trim();
+  if (!trimmed) {
+    throw new ConnectorCredentialError(
+      400,
+      'INVALID_SECRET_PAYLOAD',
+      'clientSecret must be a non-empty string.',
+    );
+  }
+  return { clientSecret: trimmed };
+}
 
 function getScalarParam(param: unknown): string {
   if (typeof param === 'string') return param.trim();
@@ -173,6 +225,43 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
     windowMs: DEFAULT_ROUTE_WINDOW_MS,
     ...options.rateLimit,
   });
+  const isOAuthEnabled = (): boolean => Boolean(options.isEnabled() && options.isOAuthEnabled?.());
+  const effectiveAppBaseUrl = options.appBaseUrl || DEFAULT_APP_BASE_URL;
+
+  const resolveHasClientSecret = async (
+    actor: ConnectorActor,
+    connectorId: string,
+  ): Promise<boolean> => {
+    if (typeof options.vault?.hasActiveClientSecret === 'function') {
+      return options.vault.hasActiveClientSecret(actor, connectorId);
+    }
+    return false;
+  };
+
+  const buildSummary = (
+    connector: ExternalConnectorDto,
+    oauthEnabled: boolean,
+    includeHasClientSecret: boolean,
+    hasClientSecret?: boolean,
+  ) => {
+    const oauthMeta =
+      connector.authType === 'oauth2_pkce'
+        ? buildExternalOAuthPublicMeta(
+            connector,
+            effectiveAppBaseUrl,
+            includeHasClientSecret
+              ? { includeHasClientSecret: true, hasClientSecret: Boolean(hasClientSecret) }
+              : undefined,
+          )
+        : undefined;
+    return toPublicExternalAuthSummary({
+      authType: connector.authType,
+      authConfig: connector.authConfig,
+      redactedTargetUrl: connector.endpointUrl ?? connector.baseUrl ?? undefined,
+      oauthEnabled,
+      ...(oauthMeta ? { oauthMeta } : {}),
+    });
+  };
 
   router.use((_req: Request, res: Response, next: NextFunction) => {
     if (!options.isEnabled() || !options.connectorRepo || !options.vault) {
@@ -213,17 +302,24 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
   router.get('/', async (req: Request, res: Response): Promise<void> => {
     try {
       const actor = actorFromReq(req);
+      const oauthEnabled = isOAuthEnabled();
+      const includeHasClientSecret = canSeeClientSecret(actor);
       const connectors = await options.connectorRepo!.listConnectorsForActor(actor);
+      const enriched = await Promise.all(
+        connectors.map(async (c) => {
+          const hasClientSecret =
+            c.authType === 'oauth2_pkce' && includeHasClientSecret
+              ? await resolveHasClientSecret(actor, c.id)
+              : undefined;
+          return {
+            ...c,
+            authSummary: buildSummary(c, oauthEnabled, includeHasClientSecret, hasClientSecret),
+          };
+        }),
+      );
       res.status(200).json({
-        connectors: connectors.map((c) => ({
-          ...c,
-          authSummary: toPublicExternalAuthSummary({
-            authType: c.authType,
-            authConfig: c.authConfig,
-            redactedTargetUrl: c.endpointUrl ?? c.baseUrl ?? undefined,
-          }),
-        })),
-        oauthEnabled: EXTERNAL_OAUTH_ENABLED_IN_PHASE_3,
+        connectors: enriched,
+        oauthEnabled,
       });
     } catch (err) {
       sendConnectorError(res, err);
@@ -234,6 +330,8 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
   router.get('/:id', async (req: Request, res: Response): Promise<void> => {
     try {
       const actor = actorFromReq(req);
+      const oauthEnabled = isOAuthEnabled();
+      const includeHasClientSecret = canSeeClientSecret(actor);
       const connectorId = getScalarParam(req.params.id);
       const connector = await options.connectorRepo!.getConnectorForActor(actor, connectorId);
       if (!connector) {
@@ -248,18 +346,29 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
         options.connectorRepo!.listToolsForConnector(actor, connectorId),
         options.vault!.listCredentialsMetadata(actor, connectorId),
       ]);
+      const hasClientSecret =
+        connector.authType === 'oauth2_pkce' && includeHasClientSecret
+          ? credentials.some(
+              (cred) =>
+                cred.credentialKind === 'client_secret' &&
+                cred.status === 'active' &&
+                cred.boundEndpointOrigin === connector.endpointOrigin &&
+                cred.boundAuthConfigHash === connector.authConfigHash,
+            )
+          : undefined;
       res.status(200).json({
         connector: {
           ...connector,
-          authSummary: toPublicExternalAuthSummary({
-            authType: connector.authType,
-            authConfig: connector.authConfig,
-            redactedTargetUrl: connector.endpointUrl ?? connector.baseUrl ?? undefined,
-          }),
+          authSummary: buildSummary(
+            connector,
+            oauthEnabled,
+            includeHasClientSecret,
+            hasClientSecret,
+          ),
         },
         tools,
         credentials,
-        oauthEnabled: EXTERNAL_OAUTH_ENABLED_IN_PHASE_3,
+        oauthEnabled,
       });
     } catch (err) {
       sendConnectorError(res, err);
@@ -270,8 +379,9 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
   router.post('/', rateLimit('crud'), async (req: Request, res: Response): Promise<void> => {
     try {
       const actor = actorFromReq(req);
+      const oauthEnabled = isOAuthEnabled();
       const body = assertBodyObject(req.body);
-      assertSupportedPhase3AuthType(body.authType);
+      assertSupportedExternalAuthType(body.authType, { oauthEnabled });
 
       const created = await options.connectorRepo!.createConnector(actor, {
         slug: body.slug as string,
@@ -287,7 +397,13 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
         reservedPluginIds: options.extraReservedSlugs,
         addressPolicy: options.addressPolicy,
       });
-      res.status(201).json({ connector: created });
+      const includeHasClientSecret = canSeeClientSecret(actor);
+      res.status(201).json({
+        connector: {
+          ...created,
+          authSummary: buildSummary(created, oauthEnabled, includeHasClientSecret, false),
+        },
+      });
     } catch (err) {
       sendConnectorError(res, err);
     }
@@ -297,11 +413,17 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
   router.patch('/:id', rateLimit('crud'), async (req: Request, res: Response): Promise<void> => {
     try {
       const actor = actorFromReq(req);
+      const oauthEnabled = isOAuthEnabled();
       const connectorId = getScalarParam(req.params.id);
       const body = assertBodyObject(req.body);
 
       if (body.authType !== undefined) {
-        assertSupportedPhase3AuthType(body.authType);
+        assertSupportedExternalAuthType(body.authType, { oauthEnabled });
+      } else if (!oauthEnabled) {
+        const existing = await options.connectorRepo!.getConnectorForActor(actor, connectorId);
+        if (existing) {
+          assertSupportedExternalAuthType(existing.authType, { oauthEnabled });
+        }
       }
 
       const patch: UpdateConnectorConfigPatch = {
@@ -310,7 +432,7 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
         ...(body.status !== undefined ? { status: body.status as 'active' | 'paused' | 'error' } : {}),
         ...(body.endpointUrl !== undefined ? { endpointUrl: body.endpointUrl as string } : {}),
         ...(body.baseUrl !== undefined ? { baseUrl: body.baseUrl as string } : {}),
-        ...(body.authType !== undefined ? { authType: body.authType as ExternalStaticAuthType } : {}),
+        ...(body.authType !== undefined ? { authType: body.authType as ExternalAuthType } : {}),
         ...(body.authOwnership !== undefined
           ? { authOwnership: body.authOwnership as 'shared' | 'per_member' }
           : {}),
@@ -323,7 +445,17 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
 
       const updated = await options.connectorRepo!.updateConnectorConfig(actor, connectorId, patch);
       await options.sessionManager?.invalidateConnectorSessions(updated.id);
-      res.status(200).json({ connector: updated });
+      const includeHasClientSecret = canSeeClientSecret(actor);
+      const hasClientSecret =
+        updated.authType === 'oauth2_pkce' && includeHasClientSecret
+          ? await resolveHasClientSecret(actor, updated.id)
+          : undefined;
+      res.status(200).json({
+        connector: {
+          ...updated,
+          authSummary: buildSummary(updated, oauthEnabled, includeHasClientSecret, hasClientSecret),
+        },
+      });
     } catch (err) {
       sendConnectorError(res, err);
     }
@@ -359,25 +491,8 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
           'MCP sync requires a connector with driverType=mcp_http.',
         );
       }
-      assertSupportedPhase3AuthType(snapshot.authType);
-
-      let credentialId = 'none';
-      let identityVersion = 0;
-      let authConfigHash = snapshot.authConfigHash;
-      let authConfigVersion = snapshot.authConfigVersion;
-      let authConfig = snapshot.authConfig;
-      let secret: Record<string, unknown> | null = null;
-
-      if (snapshot.authType !== 'none') {
-        const dispatchSecret = await options.vault!.getActiveSecretForDispatch(actor, snapshot.id);
-        assertSupportedPhase3AuthType(dispatchSecret.authType);
-        credentialId = dispatchSecret.credentialId;
-        identityVersion = dispatchSecret.identityVersion;
-        authConfigHash = dispatchSecret.authConfigHash;
-        authConfigVersion = dispatchSecret.authConfigVersion;
-        authConfig = dispatchSecret.authConfig;
-        secret = dispatchSecret.secret;
-      }
+      const oauthEnabled = isOAuthEnabled();
+      assertSupportedExternalAuthType(snapshot.authType, { oauthEnabled });
 
       const httpClient =
         options.httpClient ?? (ephemeralHttpClient = new SafeHttpClient({ policy: options.addressPolicy }));
@@ -386,32 +501,126 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
           ? `org:${actor.workspaceId!.toLowerCase()}`
           : `personal:${actor.userId.toLowerCase()}`;
 
-      const driver = new McpStreamableHttpDriver({
-        slug: snapshot.slug,
-        endpointUrl: snapshot.endpointUrl,
-        connectorId: snapshot.id,
-        workspaceKey,
-        actorUserId: actor.userId.toLowerCase(),
-        credentialId,
-        identityVersion,
-        authConfigHash,
-        authConfigVersion,
-        sessionScope: {
-          endpointUrl: snapshot.endpointUrl,
-          endpointOrigin: snapshot.endpointOrigin,
-        },
-        httpClient,
-        sessionManager: options.sessionManager,
-        addressPolicy: options.addressPolicy,
-        extraReservedSlugs: options.extraReservedSlugs,
-        credentialProvider: async () => ({
-          authType: snapshot.authType as ExternalStaticAuthType,
-          authConfig,
-          secret,
-        }),
-      });
+      const buildMcpSyncDriver = (params: {
+        credentialId: string;
+        identityVersion: number;
+        authConfigHash: string;
+        authConfigVersion: number;
+        credential: VerifiedStaticCredential;
+      }) =>
+        new McpStreamableHttpDriver({
+          slug: snapshot.slug,
+          endpointUrl: snapshot.endpointUrl!,
+          connectorId: snapshot.id,
+          workspaceKey,
+          actorUserId: actor.userId.toLowerCase(),
+          credentialId: params.credentialId,
+          identityVersion: params.identityVersion,
+          authConfigHash: params.authConfigHash,
+          authConfigVersion: params.authConfigVersion,
+          sessionScope: {
+            endpointUrl: snapshot.endpointUrl!,
+            endpointOrigin: snapshot.endpointOrigin,
+          },
+          httpClient,
+          sessionManager: options.sessionManager,
+          addressPolicy: options.addressPolicy,
+          extraReservedSlugs: options.extraReservedSlugs,
+          credentialProvider: async () => params.credential,
+        });
 
-      const discovered = await driver.discover(abortHandle.signal);
+      let discovered: Awaited<ReturnType<McpStreamableHttpDriver['discover']>>;
+      if (snapshot.authType === 'oauth2_pkce') {
+        if (!oauthEnabled || !options.tokenManager) {
+          throw new ExternalConnectorRepoError(
+            503,
+            'EXTERNAL_OAUTH_DISABLED',
+            'External OAuth2 is disabled.',
+          );
+        }
+        const tokenScope = {
+          kind: 'external' as const,
+          actor,
+          connectorId: snapshot.id,
+        };
+        let managed: ManagedAccessToken = await options.tokenManager.access({
+          scope: tokenScope,
+          signal: abortHandle.signal,
+        });
+        const driver = buildMcpSyncDriver({
+          credentialId: managed.credentialId,
+          identityVersion: managed.identityVersion,
+          authConfigHash: snapshot.authConfigHash,
+          authConfigVersion: snapshot.authConfigVersion,
+          credential: {
+            authType: 'bearer',
+            authConfig: { headerName: 'Authorization', prefix: 'Bearer' },
+            secret: { token: managed.accessToken },
+          },
+        });
+        try {
+          discovered = await driver.discover(abortHandle.signal);
+        } catch (err) {
+          if (
+            err instanceof StepError &&
+            err.category === 'AUTH_ERROR' &&
+            err.statusCode === 401
+          ) {
+            managed = await options.tokenManager.access({
+              scope: tokenScope,
+              signal: abortHandle.signal,
+              forceRefresh: true,
+              failedAccessTokenHash: managed.accessTokenHash,
+            });
+            await options.sessionManager?.invalidateConnectorSessions(snapshot.id);
+            const retryDriver = buildMcpSyncDriver({
+              credentialId: managed.credentialId,
+              identityVersion: managed.identityVersion,
+              authConfigHash: snapshot.authConfigHash,
+              authConfigVersion: snapshot.authConfigVersion,
+              credential: {
+                authType: 'bearer',
+                authConfig: { headerName: 'Authorization', prefix: 'Bearer' },
+                secret: { token: managed.accessToken },
+              },
+            });
+            discovered = await retryDriver.discover(abortHandle.signal);
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        let credentialId = 'none';
+        let identityVersion = 0;
+        let authConfigHash = snapshot.authConfigHash;
+        let authConfigVersion = snapshot.authConfigVersion;
+        let authConfig = snapshot.authConfig;
+        let secret: Record<string, unknown> | null = null;
+
+        if (snapshot.authType !== 'none') {
+          const dispatchSecret = await options.vault!.getActiveSecretForDispatch(actor, snapshot.id);
+          assertSupportedExternalAuthType(dispatchSecret.authType, { oauthEnabled: false });
+          credentialId = dispatchSecret.credentialId;
+          identityVersion = dispatchSecret.identityVersion;
+          authConfigHash = dispatchSecret.authConfigHash;
+          authConfigVersion = dispatchSecret.authConfigVersion;
+          authConfig = dispatchSecret.authConfig;
+          secret = dispatchSecret.secret;
+        }
+
+        const driver = buildMcpSyncDriver({
+          credentialId,
+          identityVersion,
+          authConfigHash,
+          authConfigVersion,
+          credential: {
+            authType: snapshot.authType as ExternalStaticAuthType,
+            authConfig,
+            secret,
+          },
+        });
+        discovered = await driver.discover(abortHandle.signal);
+      }
       const discoveredInputs: DiscoveredConnectorToolInput[] = discovered.tools.map((tool) => ({
         toolKey: tool.toolKey,
         title: tool.title,
@@ -484,7 +693,7 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
           'OpenAPI import requires a connector with driverType=openapi_rest.',
         );
       }
-      assertSupportedPhase3AuthType(snapshot.authType);
+      assertSupportedExternalAuthType(snapshot.authType, { oauthEnabled: isOAuthEnabled() });
 
       const compiled = compileOpenApi(specText, {
         slug: snapshot.slug,
@@ -631,11 +840,12 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
     async (req: Request, res: Response): Promise<void> => {
       try {
         const actor = actorFromReq(req);
+        const oauthEnabled = isOAuthEnabled();
         const connectorId = getScalarParam(req.params.id);
         const body = assertBodyObject(req.body);
 
-        if (body.credentialKind === 'client_secret') {
-          assertSupportedPhase3AuthType('oauth2_pkce');
+        if (body.credentialKind === 'client_secret' && !oauthEnabled) {
+          assertSupportedExternalAuthType('oauth2_pkce', { oauthEnabled: false });
         }
 
         const connector = await options.connectorRepo!.getConnectorForActor(actor, connectorId);
@@ -647,27 +857,49 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
           });
           return;
         }
-        assertSupportedPhase3AuthType(connector.authType);
+        assertSupportedExternalAuthType(connector.authType, { oauthEnabled });
 
-        const credentialKind: CredentialKind =
-          typeof body.credentialKind === 'string'
-            ? (body.credentialKind as CredentialKind)
-            : connector.authOwnership === 'per_member'
-              ? 'member_grant'
-              : 'shared_secret';
+        let credentialKind: CredentialKind;
+        let secretPayload: Record<string, unknown>;
+        if (connector.authType === 'oauth2_pkce') {
+          if (body.credentialKind !== 'client_secret') {
+            throw new ConnectorCredentialError(
+              400,
+              'OAUTH_MANUAL_GRANT_FORBIDDEN',
+              'OAuth2 connectors only accept client_secret via PUT /credential; user grants must be connected via OAuth2 PKCE.',
+            );
+          }
+          credentialKind = 'client_secret';
+          secretPayload = validateClientSecretPayload(body.secretPayload);
+        } else {
+          if (body.credentialKind === 'client_secret') {
+            throw new ConnectorCredentialError(
+              400,
+              'CREDENTIAL_KIND_MISMATCH',
+              'client_secret is only valid for oauth2_pkce connectors.',
+            );
+          }
+          credentialKind =
+            typeof body.credentialKind === 'string'
+              ? (body.credentialKind as CredentialKind)
+              : connector.authOwnership === 'per_member'
+                ? 'member_grant'
+                : 'shared_secret';
 
-        if (credentialKind !== 'shared_secret' && credentialKind !== 'member_grant') {
-          throw new ConnectorCredentialError(
-            400,
-            'CREDENTIAL_KIND_MISMATCH',
-            `Unsupported credentialKind '${String(credentialKind)}'.`,
-          );
+          if (credentialKind !== 'shared_secret' && credentialKind !== 'member_grant') {
+            throw new ConnectorCredentialError(
+              400,
+              'CREDENTIAL_KIND_MISMATCH',
+              `Unsupported credentialKind '${String(credentialKind)}'.`,
+            );
+          }
+          secretPayload = body.secretPayload as Record<string, unknown>;
         }
 
         const saved = await options.vault!.upsertSecret(actor, {
           connectorId,
           credentialKind,
-          secretPayload: body.secretPayload as Record<string, unknown>,
+          secretPayload,
           tokenExpiresAt: parseOptionalTokenExpiry(body.tokenExpiresAt),
           expectedAuthConfigHash:
             typeof body.expectedAuthConfigHash === 'string'
@@ -698,23 +930,57 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
     async (req: Request, res: Response): Promise<void> => {
       try {
         const actor = actorFromReq(req);
+        const oauthEnabled = isOAuthEnabled();
         const connectorId = getScalarParam(req.params.id);
         const body = req.body === undefined ? {} : assertBodyObject(req.body);
         const rawKind = req.query?.credentialKind ?? body.credentialKind;
 
-        if (rawKind === 'client_secret') {
-          assertSupportedPhase3AuthType('oauth2_pkce');
+        if (rawKind === 'client_secret' && !oauthEnabled) {
+          assertSupportedExternalAuthType('oauth2_pkce', { oauthEnabled: false });
         }
         if (
           rawKind !== undefined &&
           rawKind !== 'shared_secret' &&
-          rawKind !== 'member_grant'
+          rawKind !== 'member_grant' &&
+          rawKind !== 'client_secret'
         ) {
           throw new ConnectorCredentialError(
             400,
             'CREDENTIAL_KIND_MISMATCH',
             `Unsupported credentialKind '${String(rawKind)}'.`,
           );
+        }
+
+        const connector = await options.connectorRepo!.getConnectorForActor(actor, connectorId);
+        if (!connector) {
+          res.status(404).json({
+            code: 'CONNECTOR_NOT_FOUND',
+            error: 'CONNECTOR_NOT_FOUND',
+            message: 'External connector not found.',
+          });
+          return;
+        }
+
+        let effectiveKind: CredentialKind | undefined;
+        if (connector.authType === 'oauth2_pkce') {
+          assertSupportedExternalAuthType(connector.authType, { oauthEnabled });
+          effectiveKind =
+            rawKind === 'client_secret' ||
+            rawKind === 'shared_secret' ||
+            rawKind === 'member_grant'
+              ? rawKind
+              : connector.authOwnership === 'per_member'
+                ? 'member_grant'
+                : 'shared_secret';
+        } else {
+          if (rawKind === 'client_secret') {
+            throw new ConnectorCredentialError(
+              400,
+              'CREDENTIAL_KIND_MISMATCH',
+              'client_secret is only valid for oauth2_pkce connectors.',
+            );
+          }
+          effectiveKind = rawKind as CredentialKind | undefined;
         }
 
         const rawTargetUser =
@@ -725,7 +991,7 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
               : undefined;
 
         const revokedCount = await options.vault!.disconnectGrant(actor, connectorId, {
-          ...(rawKind ? { credentialKind: rawKind as CredentialKind } : {}),
+          ...(effectiveKind ? { credentialKind: effectiveKind } : {}),
           ...(rawTargetUser ? { userId: rawTargetUser } : {}),
           reason: 'api_credential_revoked',
         });
