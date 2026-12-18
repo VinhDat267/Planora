@@ -1046,5 +1046,314 @@ describe.skipIf(!process.env.DATABASE_URL)(
         code: 'CREDENTIAL_BINDING_MISMATCH',
       });
     }, 30_000);
+
+    it('5. P2-02: Org Member runtime_use lease commits cleanly through ExternalConnectorRepo.commitConditionalRefresh on PG16', async () => {
+      const { adminActor, memberActor, connector } = await setupOrgOAuthConnector({
+        authOwnership: 'shared',
+        rotatingRefreshTokens: true,
+        tokenEndpointAuthMethod: 'none',
+      });
+
+      const cred = await vault.upsertSecret(adminActor, {
+        connectorId: connector.id,
+        credentialKind: 'shared_secret',
+        secretPayload: { accessToken: 'at-old', refreshToken: 'rt-old' },
+        tokenExpiresAt: new Date(Date.now() - 60_000),
+      });
+
+      const snap = await vault.acquireRefreshLease(
+        connector.id,
+        cred.id,
+        30_000,
+        memberActor,
+        { refreshIntent: 'runtime_use' },
+      );
+      expect(snap.refreshIntent).toBe('runtime_use');
+
+      const nextExpiry = new Date(Date.now() + 3_600_000);
+      const commitRes = await connectorRepo.commitConditionalRefresh(
+        snap,
+        { accessToken: 'at-member-repo-commit', refreshToken: 'rt-member-repo-commit' },
+        nextExpiry,
+      );
+      expect(commitRes).toEqual({ committed: true });
+
+      const active = await vault.getActiveSecretForDispatch(adminActor, connector.id);
+      expect(active.secret).toEqual({
+        accessToken: 'at-member-repo-commit',
+        refreshToken: 'rt-member-repo-commit',
+      });
+
+      const row = await db.query<{ status: string; refresh_state: string }>(
+        `SELECT status, refresh_state FROM external_connector_credentials WHERE id = $1`,
+        [cred.id],
+      );
+      expect(row.rows[0]).toEqual({ status: 'active', refresh_state: 'idle' });
+    }, 30_000);
+
+    it('6. P3-03: CredentialRepo.rotatePersonalSecret and saveCredentials clear credential_refresh_leases on PG16', async () => {
+      const userId = await createUser(db, 'p303-user');
+
+      // --- 6A: rotatePersonalSecret cleans pre-existing refreshing lease ---
+      const saved = await credentialRepo.saveCredentials(
+        'github',
+        encryptCredentials({ accessToken: 'gh-at-1', refreshToken: 'gh-rt-1' }, ENCRYPTION_KEY),
+        userId,
+      );
+      const lease = await credentialRepo.acquireNativeRefreshLease(
+        { service: 'github', userId, workspaceId: null },
+        30_000,
+      );
+      expect(lease.kind).toBe('acquired');
+
+      const rotRes = await credentialRepo.rotatePersonalSecret({
+        service: 'github',
+        userId,
+        credentialId: saved.id,
+        previousRefreshToken: 'gh-rt-1',
+        nextRefreshToken: 'gh-rt-2',
+        nextAccessToken: 'gh-at-2',
+      });
+      expect(rotRes).toBe('rotated');
+
+      const leaseCountAfterRotate = await db.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM credential_refresh_leases WHERE credential_id = $1`,
+        [saved.id],
+      );
+      expect(leaseCountAfterRotate.rows[0]?.n).toBe(0);
+
+      // --- 6B: saveCredentials (personal & shared) replaces row while refreshing lease exists without 23503 ---
+      const lease2 = await credentialRepo.acquireNativeRefreshLease(
+        { service: 'github', userId, workspaceId: null },
+        30_000,
+      );
+      expect(lease2.kind).toBe('acquired');
+
+      const replacedPersonal = await credentialRepo.saveCredentials(
+        'github',
+        encryptCredentials({ accessToken: 'gh-at-3', refreshToken: 'gh-rt-3' }, ENCRYPTION_KEY),
+        userId,
+      );
+      expect(replacedPersonal.id).not.toBe(saved.id);
+      const leaseCountPersonal = await db.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM credential_refresh_leases`,
+      );
+      expect(leaseCountPersonal.rows[0]?.n).toBe(0);
+
+      const sharedSaved = await credentialRepo.saveCredentials(
+        'demo_plugin',
+        encryptCredentials({ accessToken: 'sh-at-1', refreshToken: 'sh-rt-1' }, ENCRYPTION_KEY),
+      );
+      const sharedLease = await credentialRepo.acquireNativeRefreshLease(
+        { service: 'demo_plugin', userId: null, workspaceId: null },
+        30_000,
+      );
+      expect(sharedLease.kind).toBe('acquired');
+
+      const sharedReplaced = await credentialRepo.saveCredentials(
+        'demo_plugin',
+        encryptCredentials({ accessToken: 'sh-at-2', refreshToken: 'sh-rt-2' }, ENCRYPTION_KEY),
+      );
+      expect(sharedReplaced.id).not.toBe(sharedSaved.id);
+      const leaseCountShared = await db.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM credential_refresh_leases`,
+      );
+      expect(leaseCountShared.rows[0]?.n).toBe(0);
+    }, 30_000);
+
+    it('7. P1-02 (Probe C2) & P2-01 (short-TTL expires_in: 30 coalescing) on real PG16', async () => {
+      const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanups.push(() => httpClient.close());
+
+      // --- 7A (P2-01): 2 separate LeaseTokenManager instances + expires_in: 30 + single-use rotating refresh token -> strictly 1 HTTP POST ---
+      {
+        let hits = 0;
+        let currentRt = 'rt-pg-short-1';
+        let arrived!: () => void;
+        const pArrived = new Promise<void>((r) => {
+          arrived = r;
+        });
+        let release!: () => void;
+        const gate = new Promise<void>((r) => {
+          release = r;
+        });
+
+        const srv = await startLoopbackServer(async (_req, res, bodyText) => {
+          hits++;
+          const form = new URLSearchParams(bodyText);
+          if (hits === 1) {
+            arrived();
+            await gate;
+          }
+          if (form.get('refresh_token') !== currentRt) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'invalid_grant' }));
+            return;
+          }
+          currentRt = `rt-pg-short-${hits + 1}`;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              access_token: `short-tok-${hits}`,
+              token_type: 'Bearer',
+              refresh_token: currentRt,
+              expires_in: 30,
+            }),
+          );
+        });
+        cleanups.push(() => srv.close());
+
+        const { adminActor, memberActor, connector } = await setupOrgOAuthConnector({
+          tokenUrl: `${srv.baseUrl}/token`,
+          tokenEndpointAuthMethod: 'none',
+          rotatingRefreshTokens: true,
+        });
+        await vault.upsertSecret(adminActor, {
+          connectorId: connector.id,
+          credentialKind: 'shared_secret',
+          secretPayload: { accessToken: 'at-exp', refreshToken: 'rt-pg-short-1' },
+          tokenExpiresAt: new Date(Date.now() - 10_000),
+        });
+
+        const poolA = new pg.Pool({ connectionString: dbUrl, max: 4 });
+        const poolB = new pg.Pool({ connectionString: dbUrl, max: 4 });
+        poolA.on('error', () => {});
+        poolB.on('error', () => {});
+        cleanups.push(() => poolA.end());
+        cleanups.push(() => poolB.end());
+
+        const mgrA = new LeaseTokenManager({
+          externalVault: new ExternalCredentialVault(poolA, ENCRYPTION_KEY),
+          httpClient,
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+          waitScheduleMs: [15, 25],
+        });
+        const mgrB = new LeaseTokenManager({
+          externalVault: new ExternalCredentialVault(poolB, ENCRYPTION_KEY),
+          httpClient,
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+          waitScheduleMs: [15, 25],
+        });
+
+        const reqA = mgrA.access({
+          scope: { kind: 'external', actor: adminActor, connectorId: connector.id },
+          signal: AbortSignal.timeout(10_000),
+        });
+        await pArrived;
+        const reqB = mgrB.access({
+          scope: { kind: 'external', actor: memberActor, connectorId: connector.id },
+          signal: AbortSignal.timeout(10_000),
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        release();
+
+        const [resA, resB] = await Promise.all([reqA, reqB]);
+        expect(hits).toBe(1);
+        expect(resA.accessToken).toBe('short-tok-1');
+        expect(resB.accessToken).toBe('short-tok-1');
+      }
+
+      // --- 7B (P1-02 Probe C2): Member A disabled between readCurrent and acquireLease; Admin B joins same sfKey, recovers & refreshes ---
+      {
+        let hits = 0;
+        const srv = await startLoopbackServer((_req, res) => {
+          hits++;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              access_token: 'at-pg16-c2-recovered',
+              token_type: 'Bearer',
+              refresh_token: 'rt-pg16-c2-next',
+              expires_in: 3600,
+            }),
+          );
+        });
+        cleanups.push(() => srv.close());
+
+        const { org, adminActor, memberId, memberActor, connector } = await setupOrgOAuthConnector({
+          tokenUrl: `${srv.baseUrl}/token`,
+          tokenEndpointAuthMethod: 'none',
+          rotatingRefreshTokens: true,
+        });
+        await vault.upsertSecret(adminActor, {
+          connectorId: connector.id,
+          credentialKind: 'shared_secret',
+          secretPayload: { accessToken: 'at-c2-exp', refreshToken: 'rt-c2-init' },
+          tokenExpiresAt: new Date(Date.now() - 10_000),
+        });
+
+        const baseStore = new ExternalVaultLeaseStore(vault);
+        let memberAcquireEntered!: () => void;
+        const pMemberAcquireEntered = new Promise<void>((r) => {
+          memberAcquireEntered = r;
+        });
+        let releaseMemberAcquire!: () => void;
+        const pReleaseMemberAcquire = new Promise<void>((r) => {
+          releaseMemberAcquire = r;
+        });
+        let adminReadDone!: () => void;
+        const pAdminReadDone = new Promise<void>((r) => {
+          adminReadDone = r;
+        });
+
+        const store: TokenLeaseStore = {
+          readCurrent: async (scope) => {
+            const snap = await baseStore.readCurrent(scope);
+            if (scope.kind === 'external' && scope.actor.userId === adminActor.userId) {
+              adminReadDone();
+            }
+            return snap;
+          },
+          acquireLease: async (scope, leaseTtlMs) => {
+            if (scope.kind === 'external' && scope.actor.userId === memberId) {
+              memberAcquireEntered();
+              await pReleaseMemberAcquire;
+            }
+            return baseStore.acquireLease(scope, leaseTtlMs);
+          },
+          commitRefresh: (scope, lease, nextPayload, tokenExpiresAt) =>
+            baseStore.commitRefresh(scope, lease, nextPayload, tokenExpiresAt),
+          invalidateOnAuthError: (scope, lease, reason) =>
+            baseStore.invalidateOnAuthError(scope, lease, reason),
+          releaseOrInvalidateOnFailure: (scope, lease, opts) =>
+            baseStore.releaseOrInvalidateOnFailure(scope, lease, opts),
+          cleanupExpiredLease: (scope, credentialId) =>
+            baseStore.cleanupExpiredLease(scope, credentialId),
+        };
+
+        const mgr = new LeaseTokenManager({
+          externalStore: store,
+          httpClient,
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        });
+
+        const memberPromise = mgr.access({
+          scope: { kind: 'external', actor: memberActor, connectorId: connector.id },
+          signal: AbortSignal.timeout(10_000),
+        });
+        await pMemberAcquireEntered;
+
+        const adminPromise = mgr.access({
+          scope: { kind: 'external', actor: adminActor, connectorId: connector.id },
+          signal: AbortSignal.timeout(10_000),
+        });
+        await pAdminReadDone;
+        await new Promise((r) => setTimeout(r, 25));
+
+        await db.query(
+          `UPDATE workspace_members SET status = 'disabled', updated_at = now()
+           WHERE workspace_id = $1 AND user_id = $2`,
+          [org.id, memberId],
+        );
+        releaseMemberAcquire();
+
+        await expect(memberPromise).rejects.toMatchObject({
+          category: 'AUTH_ERROR',
+        });
+        const adminTok = await adminPromise;
+        expect(adminTok.accessToken).toBe('at-pg16-c2-recovered');
+        expect(hits).toBe(1);
+      }
+    }, 30_000);
   },
 );

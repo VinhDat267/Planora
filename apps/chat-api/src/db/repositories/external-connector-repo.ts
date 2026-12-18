@@ -2131,6 +2131,7 @@ export class ExternalConnectorRepo {
         encryptedSecret,
         tokenExpiresAt,
         actorUserId: snapshot.actorUserId,
+        refreshIntent: snapshot.refreshIntent,
       });
       await client.query('COMMIT');
       return result;

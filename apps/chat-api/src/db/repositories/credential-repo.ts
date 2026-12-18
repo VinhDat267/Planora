@@ -57,6 +57,22 @@ async function deleteRefreshLeaseBestEffort(
   }
 }
 
+async function deleteLockedServiceCredentials(
+  client: pg.PoolClient,
+  whereClause: string,
+  params: readonly unknown[],
+): Promise<void> {
+  const existing = await client.query<{ id: string }>(
+    `SELECT id FROM service_credentials WHERE ${whereClause} ORDER BY id FOR UPDATE`,
+    [...params],
+  );
+  if (existing.rows.length > 0) {
+    const ids = existing.rows.map((r) => r.id);
+    await deleteRefreshLeaseBestEffort(client, ids);
+    await client.query('DELETE FROM service_credentials WHERE id = ANY($1::uuid[])', [ids]);
+  }
+}
+
 function createNativeBindingMismatchError(reason: string): StepError {
   return new StepError({
     message: `Native credential binding check failed (${reason})`,
@@ -124,12 +140,18 @@ export class CredentialRepo {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      const lockTarget = userId ?? workspaceId ?? 'team-shared';
-      await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', [service, lockTarget]);
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtext('service_cred_upsert:' || $1::text), hashtext(COALESCE($2::text, 'global')))",
+        [service, userId ? userId : workspaceId],
+      );
       if (userId) {
         await client.query('SAVEPOINT sp_user');
         try {
-          await client.query('DELETE FROM service_credentials WHERE service = $1 AND user_id = $2 AND workspace_id IS NULL', [service, userId]);
+          await deleteLockedServiceCredentials(
+            client,
+            'service = $1 AND user_id = $2 AND workspace_id IS NULL',
+            [service, userId],
+          );
           const res = await client.query(
             `INSERT INTO service_credentials (service, user_id, workspace_id, config, status)
              VALUES ($1, $2, NULL, $3, 'active')
@@ -143,6 +165,7 @@ export class CredentialRepo {
         } catch (err: any) {
           if (err?.code === '42703') {
             await client.query('ROLLBACK TO SAVEPOINT sp_user');
+            await client.query('RELEASE SAVEPOINT sp_user');
             await client.query('DELETE FROM service_credentials WHERE service = $1 AND user_id = $2', [service, userId]);
             const res = await client.query(
               `INSERT INTO service_credentials (service, user_id, config)
@@ -158,7 +181,11 @@ export class CredentialRepo {
       } else {
         await client.query('SAVEPOINT sp_shared');
         try {
-          await client.query('DELETE FROM service_credentials WHERE service = $1 AND user_id IS NULL AND workspace_id IS NOT DISTINCT FROM $2', [service, workspaceId]);
+          await deleteLockedServiceCredentials(
+            client,
+            'service = $1 AND user_id IS NULL AND workspace_id IS NOT DISTINCT FROM $2',
+            [service, workspaceId],
+          );
           const res = await client.query(
             `INSERT INTO service_credentials (service, user_id, workspace_id, config, status)
              VALUES ($1, NULL, $2, $3, 'active')
@@ -172,6 +199,7 @@ export class CredentialRepo {
         } catch (err: any) {
           if (err?.code === '42703') {
             await client.query('ROLLBACK TO SAVEPOINT sp_shared');
+            await client.query('RELEASE SAVEPOINT sp_shared');
             await client.query('DELETE FROM service_credentials WHERE service = $1 AND user_id IS NULL', [service]);
             const res = await client.query(
               `INSERT INTO service_credentials (service, user_id, config)
@@ -186,7 +214,7 @@ export class CredentialRepo {
         }
       }
     } catch (err) {
-      await client.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => {});
       throw err;
     } finally {
       client.release();
@@ -610,6 +638,7 @@ export class CredentialRepo {
        WHERE id = $2`,
       [newConfig, row.id]
     );
+    await deleteRefreshLeaseBestEffort(client, [row.id]);
     return 'rotated';
   }
 

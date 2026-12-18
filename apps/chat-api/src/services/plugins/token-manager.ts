@@ -441,6 +441,27 @@ function computeScopeKey(scope: AcquireAccessTokenScope): string {
   return `native:${scope.service}:${scope.userId?.toLowerCase() ?? ''}:${scope.workspaceId?.toLowerCase() ?? ''}`;
 }
 
+function toUnpinnedLeaderScope(scope: AcquireAccessTokenScope): AcquireAccessTokenScope {
+  if (scope.kind === 'external') {
+    const { expectedBinding: _ignored, ...rest } = scope;
+    return rest;
+  }
+  const { expectedCredentialId: _ignored, ...rest } = scope;
+  return rest;
+}
+
+function isLeaderActorOrBindingError(err: unknown): boolean {
+  return (
+    err instanceof StepError &&
+    (err.code === 'CREDENTIAL_BINDING_MISMATCH' ||
+      err.code === 'WORKSPACE_ACCESS_DENIED' ||
+      err.code === 'WORKSPACE_MEMBER_DISABLED' ||
+      err.code === 'WORKSPACE_MEMBER_PENDING' ||
+      err.code === 'ACCOUNT_INACTIVE' ||
+      err.code === 'CONNECTOR_FORBIDDEN')
+  );
+}
+
 function parseExternalOAuthConfig(authConfig: Record<string, unknown>): {
   tokenUrl: string;
   clientId: string;
@@ -1009,6 +1030,14 @@ interface LeaderOutcome {
   peerUpdated: boolean;
 }
 
+interface LeaderContext {
+  forceRefresh: boolean;
+  failedAccessTokenHash?: string;
+  initialAccessHash: string | null;
+  initialCredentialId: string;
+  initialIdentityVersion: number;
+}
+
 interface SingleflightEntry {
   promise: Promise<LeaderOutcome>;
   waiters: Set<symbol>;
@@ -1045,8 +1074,11 @@ export class LeaseTokenManager {
     this.addressPolicy = options.addressPolicy;
     this.clock = options.clock ?? Date.now;
     this.expirySkewMs = options.expirySkewMs ?? DEFAULT_EXPIRY_SKEW_MS;
-    this.leaseTtlMs = options.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
-    this.refreshHttpTimeoutMs = options.refreshHttpTimeoutMs ?? DEFAULT_REFRESH_HTTP_TIMEOUT_MS;
+    this.leaseTtlMs = Math.max(100, options.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS);
+    const rawTimeout = options.refreshHttpTimeoutMs ?? DEFAULT_REFRESH_HTTP_TIMEOUT_MS;
+    const maxSafeTimeout =
+      this.leaseTtlMs > 1_000 ? this.leaseTtlMs - 1_000 : Math.max(50, this.leaseTtlMs - 50);
+    this.refreshHttpTimeoutMs = Math.max(50, Math.min(rawTimeout, maxSafeTimeout));
     this.maxWaitMs = options.maxWaitMs ?? DEFAULT_MAX_WAIT_MS;
     this.waitScheduleMs =
       options.waitScheduleMs && options.waitScheduleMs.length > 0
@@ -1103,6 +1135,43 @@ export class LeaseTokenManager {
     };
   }
 
+  private computeRotatedFromInitial(
+    post: CurrentTokenSnapshot,
+    initial: { accessHash: string | null; credentialId: string; identityVersion: number },
+  ): boolean {
+    const postHash = post.accessToken ? computeSha256Hex(post.accessToken) : null;
+    return (
+      (postHash !== null && postHash !== initial.accessHash) ||
+      post.credentialId !== initial.credentialId ||
+      post.identityVersion !== initial.identityVersion
+    );
+  }
+
+  private tryExtractPeerUpdatedToken(
+    current: CurrentTokenSnapshot,
+    ctx: LeaderContext,
+  ): { usable: ManagedAccessToken | null; tokenChanged: boolean } {
+    const currentHash = current.accessToken ? computeSha256Hex(current.accessToken) : null;
+    const tokenChanged =
+      this.computeRotatedFromInitial(current, {
+        accessHash: ctx.initialAccessHash,
+        credentialId: ctx.initialCredentialId,
+        identityVersion: ctx.initialIdentityVersion,
+      }) &&
+      (!ctx.failedAccessTokenHash || currentHash !== ctx.failedAccessTokenHash);
+
+    const usable = this.tryExtractUsableToken(
+      current,
+      {
+        forceRefresh: ctx.forceRefresh && !tokenChanged,
+        failedAccessTokenHash: ctx.failedAccessTokenHash,
+      },
+      false,
+      !tokenChanged,
+    );
+    return { usable, tokenChanged };
+  }
+
   private assertActiveSnapshot(snap: CurrentTokenSnapshot): void {
     if (snap.status === 'reconnect_required' || snap.status === 'revoked' || snap.status === 'missing') {
       throw createReconnectRequiredError('OAuth credential requires reconnection.');
@@ -1153,7 +1222,7 @@ export class LeaseTokenManager {
         const leaderController = new AbortController();
         const waiters = new Set<symbol>();
         const promise = this.runLeaderCycle(
-          req.scope,
+          toUnpinnedLeaderScope(req.scope),
           store,
           {
             forceRefresh: Boolean(req.forceRefresh),
@@ -1187,6 +1256,41 @@ export class LeaseTokenManager {
             this.inflight.delete(sfKey);
           }
         }
+        if (
+          joinedExisting &&
+          pass === 0 &&
+          !req.signal.aborted &&
+          isLeaderActorOrBindingError(err)
+        ) {
+          if (this.inflight.get(sfKey) === entry) {
+            this.inflight.delete(sfKey);
+          }
+          const post = await store.readCurrent(req.scope);
+          this.assertActiveSnapshot(post);
+          const rotatedFromInitial = this.computeRotatedFromInitial(post, {
+            accessHash: initialAccessHash,
+            credentialId: initial.credentialId,
+            identityVersion: initial.identityVersion,
+          });
+          const ignoreForceRefresh = !req.failedAccessTokenHash && rotatedFromInitial;
+          const verified = this.tryExtractUsableToken(
+            post,
+            req,
+            ignoreForceRefresh,
+            !rotatedFromInitial,
+          );
+          if (verified) {
+            return verified;
+          }
+          if (post.status === 'active' && post.refreshToken) {
+            currentCredentialId = post.credentialId;
+            currentIdentityVersion = post.identityVersion;
+            continue;
+          }
+          throw createTransientRefreshError(
+            'OAuth token refresh did not produce a usable active access token.',
+          );
+        }
         throw err;
       }
       entry.waiters.delete(waiterToken);
@@ -1194,21 +1298,21 @@ export class LeaseTokenManager {
       const post = await store.readCurrent(req.scope);
       this.assertActiveSnapshot(post);
 
-      const postHash = post.accessToken ? computeSha256Hex(post.accessToken) : null;
-      const rotatedFromInitial =
-        (postHash !== null && postHash !== initialAccessHash) ||
-        post.credentialId !== initial.credentialId ||
-        post.identityVersion !== initial.identityVersion;
-      const ignoreForceRefresh =
-        !req.failedAccessTokenHash &&
-        ((leaderOutcome.ranRefresh && leaderOutcome.committed) ||
-          leaderOutcome.peerUpdated ||
-          rotatedFromInitial);
+      const rotatedFromInitial = this.computeRotatedFromInitial(post, {
+        accessHash: initialAccessHash,
+        credentialId: initial.credentialId,
+        identityVersion: initial.identityVersion,
+      });
+      const freshlyMinted =
+        (leaderOutcome.ranRefresh && leaderOutcome.committed) ||
+        leaderOutcome.peerUpdated ||
+        rotatedFromInitial;
+      const ignoreForceRefresh = !req.failedAccessTokenHash && freshlyMinted;
       const verified = this.tryExtractUsableToken(
         post,
         req,
         ignoreForceRefresh,
-        !(leaderOutcome.ranRefresh && leaderOutcome.committed),
+        !freshlyMinted,
       );
       if (verified) {
         return verified;
@@ -1264,21 +1368,15 @@ export class LeaseTokenManager {
   private async runLeaderCycle(
     scope: AcquireAccessTokenScope,
     store: TokenLeaseStore,
-    ctx: {
-      forceRefresh: boolean;
-      failedAccessTokenHash?: string;
-      initialAccessHash: string | null;
-      initialCredentialId: string;
-      initialIdentityVersion: number;
-    },
+    ctx: LeaderContext,
     leaderSignal: AbortSignal,
   ): Promise<LeaderOutcome> {
     let acquireRes = await store.acquireLease(scope, this.leaseTtlMs);
 
     if (acquireRes.kind === 'lease_expired') {
-      const handled = await this.handleExpiredLease(scope, store, acquireRes.credentialId);
+      const handled = await this.handleExpiredLease(scope, store, ctx, acquireRes.credentialId);
       if (handled.kind === 'done') {
-        return { ranRefresh: false, committed: false, peerUpdated: false };
+        return { ranRefresh: false, committed: false, peerUpdated: handled.peerUpdated };
       }
       acquireRes = handled.nextAcquire;
     }
@@ -1305,8 +1403,9 @@ export class LeaseTokenManager {
   private async handleExpiredLease(
     scope: AcquireAccessTokenScope,
     store: TokenLeaseStore,
+    ctx: LeaderContext,
     credentialId?: string,
-  ): Promise<{ kind: 'done' } | { kind: 'next'; nextAcquire: AcquireLeaseResult }> {
+  ): Promise<{ kind: 'done'; peerUpdated: boolean } | { kind: 'next'; nextAcquire: AcquireLeaseResult }> {
     const cleanup = await store.cleanupExpiredLease(scope, credentialId);
     if (cleanup.action === 'invalidated') {
       throw createReconnectRequiredError(
@@ -1317,9 +1416,16 @@ export class LeaseTokenManager {
       return { kind: 'next', nextAcquire: { kind: 'lease_active' } };
     }
     if (cleanup.action === 'noop') {
-      return { kind: 'done' };
+      const current = await store.readCurrent(scope);
+      if (current.status !== 'active') {
+        return { kind: 'done', peerUpdated: false };
+      }
+      const { usable, tokenChanged } = this.tryExtractPeerUpdatedToken(current, ctx);
+      if (usable) {
+        return { kind: 'done', peerUpdated: tokenChanged };
+      }
     }
-    // action === 'released' -> allow at most 1 retry to acquire a fresh lease
+    // action === 'released' or recoverable 'noop' -> allow at most 1 retry to acquire a fresh lease
     const retried = await store.acquireLease(scope, this.leaseTtlMs);
     if (retried.kind === 'lease_expired') {
       throw createTransientRefreshError('OAuth refresh lease remained expired after cleanup.');
@@ -1330,13 +1436,7 @@ export class LeaseTokenManager {
   private async waitForPeerLease(
     scope: AcquireAccessTokenScope,
     store: TokenLeaseStore,
-    ctx: {
-      forceRefresh: boolean;
-      failedAccessTokenHash?: string;
-      initialAccessHash: string | null;
-      initialCredentialId: string;
-      initialIdentityVersion: number;
-    },
+    ctx: LeaderContext,
     leaderSignal: AbortSignal,
   ): Promise<
     { kind: 'done'; peerUpdated: boolean } | { kind: 'acquired'; lease: AcquiredRefreshLease }
@@ -1362,22 +1462,7 @@ export class LeaseTokenManager {
       const current = await store.readCurrent(scope);
       this.assertActiveSnapshot(current);
 
-      const currentHash = current.accessToken ? computeSha256Hex(current.accessToken) : null;
-      const tokenChanged =
-        ((currentHash !== null && currentHash !== ctx.initialAccessHash) ||
-          current.credentialId !== ctx.initialCredentialId ||
-          current.identityVersion !== ctx.initialIdentityVersion) &&
-        (!ctx.failedAccessTokenHash || currentHash !== ctx.failedAccessTokenHash);
-
-      const isFresh = this.tryExtractUsableToken(
-        current,
-        {
-          forceRefresh: ctx.forceRefresh && !tokenChanged,
-          failedAccessTokenHash: ctx.failedAccessTokenHash,
-        },
-        false,
-        true,
-      );
+      const { usable: isFresh, tokenChanged } = this.tryExtractPeerUpdatedToken(current, ctx);
       if (isFresh) {
         return { kind: 'done', peerUpdated: tokenChanged };
       }
@@ -1387,9 +1472,9 @@ export class LeaseTokenManager {
 
       let nextAcquire = await store.acquireLease(scope, this.leaseTtlMs);
       if (nextAcquire.kind === 'lease_expired') {
-        const handled = await this.handleExpiredLease(scope, store, nextAcquire.credentialId);
+        const handled = await this.handleExpiredLease(scope, store, ctx, nextAcquire.credentialId);
         if (handled.kind === 'done') {
-          return { kind: 'done', peerUpdated: false };
+          return { kind: 'done', peerUpdated: handled.peerUpdated };
         }
         nextAcquire = handled.nextAcquire;
       }
@@ -1489,6 +1574,9 @@ export class LeaseTokenManager {
       nextPayload,
       tokenRes.tokenExpiresAt,
     );
+    if (!commitRes.committed) {
+      await store.cleanupExpiredLease(scope, lease.credentialId).catch(() => {});
+    }
     return { ranRefresh: true, committed: commitRes.committed, peerUpdated: false };
   }
 }
