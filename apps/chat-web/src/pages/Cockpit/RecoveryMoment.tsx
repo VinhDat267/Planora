@@ -10,6 +10,7 @@ import {
   extractAcceptedAsyncReceipt,
   isAcceptedAsyncStepError,
   isExternalTool,
+  sanitizeTechPreviewValue,
   serviceId,
   serviceName,
   serviceRecoveryLink,
@@ -293,7 +294,7 @@ export function RecoveryMoment({
             <SavedWork steps={steps} snapshot={snapshot} plan={effectivePlan}/>
             {hasUnknown ? unknownInstructions : !canContinue && <p className="text-xs text-[#6A5F56]">Chưa đủ dữ liệu để làm tiếp an toàn. Bạn chỉ có thể dừng kế hoạch này.</p>}
           </>}
-          {paused && <details className="text-xs text-[#6A5F56]"><summary className="cursor-pointer hover:text-[#1a0e08]">Chi tiết để đối chiếu</summary><div className="mt-1.5 p-2.5 rounded-lg bg-white border border-[#E6DED3] v3-space-y-1"><code className="text-[11px] text-[#1a0e08]">{paused.tool}</code><p>{paused.description}</p>{planStep && snapshot && <pre className="whitespace-pre-wrap break-all text-[11px]">{JSON.stringify(savedArguments(planStep.args,snapshot),null,2)}</pre>}{paused.duration && <p>{paused.duration}</p>}</div></details>}
+          {paused && <details className="text-xs text-[#6A5F56]"><summary className="cursor-pointer hover:text-[#1a0e08]">Chi tiết để đối chiếu</summary><div className="mt-1.5 p-2.5 rounded-lg bg-white border border-[#E6DED3] v3-space-y-1"><code className="text-[11px] text-[#1a0e08]">{paused.tool}</code><p>{paused.description}</p>{planStep && snapshot && <pre className="whitespace-pre-wrap break-all text-[11px]">{JSON.stringify(sanitizeTechPreviewValue(savedArguments(planStep.args,snapshot)),null,2)}</pre>}{paused.duration && <p>{paused.duration}</p>}</div></details>}
         </div>
         {sentFolder && <p className="text-sm text-[#1a0e08]">Hãy tự kiểm tra thư đã gửi rồi chọn Bỏ qua hoặc Dừng. <a href={sentFolder} target="_blank" rel="noopener noreferrer" className="text-[#B43E00] font-medium underline">Mở thư mục Đã gửi</a></p>}
         {calendarCheckUrl && <p className="text-sm text-[#1a0e08]">Hãy tự kiểm tra trên Google Calendar của {mycalendarEmail} rồi chọn Bỏ qua hoặc Dừng. <a href={calendarCheckUrl} target="_blank" rel="noopener noreferrer" className="text-[#B43E00] font-medium underline">Mở Google Calendar</a></p>}

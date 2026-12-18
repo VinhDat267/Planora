@@ -207,6 +207,40 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
     'Đặc tả OpenAPI khai báo header bị cấm (ví dụ Authorization, Host, Cookie).',
   INVALID_OPENAPI_SPEC:
     'Đặc tả OpenAPI không hợp lệ hoặc không biên dịch được thao tác nào.',
+  INVALID_OPENAPI_VALUE:
+    'Đặc tả OpenAPI chứa kiểu giá trị không hợp lệ hoặc không được hỗ trợ.',
+  YAML_CIRCULAR_ALIAS:
+    'Đặc tả OpenAPI chứa tham chiếu alias YAML vòng lặp.',
+  EXTERNAL_OPENAPI_REF_FORBIDDEN:
+    'Đặc tả OpenAPI không được phép dùng tham chiếu $ref trỏ ra bên ngoài tài liệu.',
+  INVALID_OPENAPI_REF:
+    'Định dạng tham chiếu $ref trong đặc tả OpenAPI không hợp lệ.',
+  UNRESOLVED_OPENAPI_REF:
+    'Không thể phân giải tham chiếu $ref trong đặc tả OpenAPI.',
+  CIRCULAR_OPENAPI_REF:
+    'Đặc tả OpenAPI chứa tham chiếu $ref vòng lặp.',
+  OPENAPI_REF_LIMIT_EXCEEDED:
+    'Đặc tả OpenAPI vượt quá số lần mở rộng tham chiếu $ref tối đa cho phép.',
+  INVALID_OPENAPI_PATH:
+    'Đường dẫn (path) trong đặc tả OpenAPI không hợp lệ hoặc chứa tham số đường dẫn không an toàn.',
+  INVALID_OPENAPI_PARAMETER:
+    'Định nghĩa tham số trong đặc tả OpenAPI không hợp lệ hoặc không được hỗ trợ.',
+  FORBIDDEN_OPENAPI_QUERY_PARAM:
+    'Đặc tả OpenAPI khai báo tham số query nhạy cảm hoặc bị cấm.',
+  OPENAPI_SPEC_TOO_LARGE:
+    'Kích thước đặc tả OpenAPI vượt quá giới hạn tối đa cho phép.',
+  INVALID_EXTERNAL_SLUG:
+    'Mã định danh (slug) kết nối mở rộng không hợp lệ.',
+  INVALID_BASE_URL:
+    'Base URL của kết nối OpenAPI không hợp lệ hoặc chứa thành phần bị cấm.',
+  UNSUPPORTED_OPENAPI_VERSION:
+    'Phiên bản OpenAPI không được hỗ trợ (chỉ hỗ trợ OpenAPI 3.0.x và 3.1.x).',
+  INVALID_OPENAPI_PATHS:
+    'Mục paths trong đặc tả OpenAPI không hợp lệ hoặc bị thiếu.',
+  INVALID_OPENAPI_PATH_ITEM:
+    'Định nghĩa path item trong đặc tả OpenAPI không hợp lệ.',
+  INVALID_OPENAPI_OPERATION:
+    'Định nghĩa thao tác (operation) trong đặc tả OpenAPI không hợp lệ.',
   MCP_HANDSHAKE_FAILED:
     'Không thể bắt tay với máy chủ MCP qua giao thức Streamable HTTP.',
   MCP_TOOLS_CAPABILITY_MISSING:
@@ -219,6 +253,22 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   UNSUPPORTED_MCP_PROTOCOL_VERSION:
     'Máy chủ MCP sử dụng phiên bản giao thức chưa được hỗ trợ.',
   INVALID_MCP_ENDPOINT: 'Địa chỉ Endpoint MCP không hợp lệ.',
+  UNSUPPORTED_MCP_SCHEMA:
+    'Schema đầu vào hoặc đầu ra của công cụ MCP vượt quá giới hạn hoặc dùng từ khóa chưa được hỗ trợ.',
+  INVALID_MCP_TOOL_DEFINITION:
+    'Định nghĩa công cụ từ máy chủ MCP không hợp lệ.',
+  INVALID_MCP_SESSION_SCOPE:
+    'Phạm vi phiên làm việc MCP không hợp lệ với kết nối hiện tại.',
+  MCP_TOOL_ERROR:
+    'Máy chủ MCP báo lỗi khi thực thi công cụ.',
+  MCP_OUTPUT_SCHEMA_MISMATCH:
+    'Kết quả từ máy chủ MCP không khớp schema đầu ra đã khai báo.',
+  MCP_PROTOCOL_VERSION_DRIFT:
+    'Phiên bản giao thức MCP thay đổi bất ngờ trong cùng phiên làm việc.',
+  MCP_SESSION_EXPIRED:
+    'Phiên làm việc với máy chủ MCP đã hết hạn. Hãy đồng bộ hoặc thử lại.',
+  MCP_SERVER_REQUEST_REPLY_FAILED:
+    'Không thể gửi phản hồi lại yêu cầu từ máy chủ MCP.',
   RESPONSE_TOO_LARGE:
     'Phản hồi từ máy chủ đích vượt quá dung lượng cho phép.',
   UNSUPPORTED_CONTENT_ENCODING:
@@ -239,7 +289,7 @@ function getErrorCode(err: unknown): string | undefined {
   return undefined;
 }
 
-function mapExternalError(err: unknown): string {
+export function mapExternalError(err: unknown): string {
   const code = getErrorCode(err);
   if (code && ERROR_CODE_MESSAGES[code]) {
     return ERROR_CODE_MESSAGES[code];
@@ -1281,6 +1331,8 @@ export function ExternalConnectors({
 
   const closeWizard = () => {
     setWizardOpen(false);
+    setEditingConnectorId(null);
+    editBaselineRef.current = null;
     setWizardError('');
     setWizardNotice('');
   };
@@ -1821,11 +1873,36 @@ export function ExternalConnectors({
     username?: string;
     isReconnect?: boolean;
   }) => {
-    if (!params.secret.trim()) {
-      const msg = 'Vui lòng nhập giá trị khoá bí mật trước khi lưu.';
+    const failCredentialValidation = (msg: string) => {
       setBannerError(msg);
       setWizardError(msg);
       setLiveAnnouncement(msg);
+    };
+
+    const resolvedUsername =
+      params.connector.authType === 'basic'
+        ? params.username && params.username.length > 0
+          ? params.username.trim()
+          : typeof params.connector.authConfig?.username === 'string'
+            ? params.connector.authConfig.username.trim()
+            : ''
+        : '';
+
+    if (params.connector.authType === 'basic') {
+      if (!resolvedUsername) {
+        failCredentialValidation('Tên đăng nhập Basic Auth là bắt buộc.');
+        return;
+      }
+      if (resolvedUsername.includes(':')) {
+        failCredentialValidation(
+          'Tên đăng nhập Basic Auth không được chứa dấu hai chấm (:).',
+        );
+        return;
+      }
+    }
+
+    if (!params.secret.trim()) {
+      failCredentialValidation('Vui lòng nhập giá trị khoá bí mật trước khi lưu.');
       return;
     }
     const epoch = requestEpochRef.current;
@@ -1841,10 +1918,7 @@ export function ExternalConnectors({
           secretPayload: buildSecretPayload(
             params.connector.authType,
             params.secret,
-            params.username ||
-              (typeof params.connector.authConfig?.username === 'string'
-                ? params.connector.authConfig.username
-                : ''),
+            resolvedUsername,
           ),
           expectedAuthConfigHash: params.connector.authConfigHash,
           expectedAuthConfigVersion: params.connector.authConfigVersion,
@@ -2515,6 +2589,8 @@ export function ExternalConnectors({
             wizardDialogRef.current.returnValue = '';
           }
           setWizardOpen(false);
+          setEditingConnectorId(null);
+          editBaselineRef.current = null;
         }}
         onKeyDown={(e) => {
           if (
@@ -3146,7 +3222,7 @@ export function ExternalConnectors({
                         />
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-3">
-                        <label className="text-xs text-[#51463E] dark:text-[#D7CEC4] flex items-center gap-2">
+                        <label className="text-xs text-[#51463E] dark:text-[#D7CEC4] flex flex-wrap items-center gap-2 min-w-0 max-w-full">
                           <span>Hoặc tải từ tệp:</span>
                           <input
                             type="file"
@@ -3154,7 +3230,7 @@ export function ExternalConnectors({
                             onChange={(e) =>
                               void handleSpecFileUpload(e.target.files?.[0])
                             }
-                            className="text-xs"
+                            className="text-xs min-w-0 max-w-full"
                           />
                         </label>
                         <button

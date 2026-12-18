@@ -256,6 +256,9 @@ test.describe.serial('EXT-03: External Connectors Real PG16 E2E', () => {
 
     const specTextarea = oaWizard.getByLabel('Đặc tả OpenAPI 3.x (JSON hoặc YAML)');
     await expect(specTextarea).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expectNoHorizontalOverflow(page);
+    await page.setViewportSize({ width: 1440, height: 900 });
     await specTextarea.fill(JSON.stringify(buildFakeOpenApiSpec({ title: oaDisplayName })));
     await oaWizard.getByRole('button', { name: 'Nhập đặc tả OpenAPI' }).click();
 
@@ -401,6 +404,10 @@ test.describe.serial('EXT-03: External Connectors Real PG16 E2E', () => {
 
     const receiptSection = page.locator('#moment-6[data-moment="6"]');
     await expect(receiptSection).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(receiptSection).toBeVisible();
+    await expectNoHorizontalOverflow(page);
+    await page.setViewportSize({ width: 1440, height: 900 });
 
     await expect
       .poll(async () => {

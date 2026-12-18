@@ -61,6 +61,54 @@ export function friendlyFieldLabel(field: string): string {
 export const SECRET_ARG_KEY_RE =
   /(?:secret|token|password|passwd|pwd|api[_-]?key|private[_-]?key|authorization|auth[_-]?header|credential)/i;
 
+const URL_STRING_IN_TEXT_RE = /\b(?:https?|ftp|wss?):\/\/[^\s"'`<>]+/gi;
+
+function sanitizeTechPreviewString(value: string): string {
+  const trimmed = value.trim();
+  if (/^(?:https?|ftp|wss?):\/\/\S+$/i.test(trimmed)) {
+    return sanitizeReceiptLocationUrl(trimmed) ?? '[redacted]';
+  }
+  return value.replace(
+    URL_STRING_IN_TEXT_RE,
+    (match) => sanitizeReceiptLocationUrl(match) ?? '[redacted]',
+  );
+}
+
+/**
+ * Recursively redacts secret-named keys and sanitizes URLs before rendering technical JSON previews.
+ */
+export function sanitizeTechPreviewValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(sanitizeTechPreviewValue);
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (SECRET_ARG_KEY_RE.test(key)) continue;
+      if (
+        (key === 'endpointUrl' || key === 'baseUrl' || key === 'endpointOrigin' || key === 'targetUrl') &&
+        typeof item === 'string'
+      ) {
+        out[key] = redactExternalTargetUrl(item) ?? '[redacted]';
+        continue;
+      }
+      if (
+        typeof item === 'string' &&
+        (key === 'url' || (/(?:Url|Uri|Href|_url|_uri|_href)$/.test(key) && item.trim().length > 0))
+      ) {
+        out[key] = sanitizeReceiptLocationUrl(item) ?? '[redacted]';
+        continue;
+      }
+      out[key] = sanitizeTechPreviewValue(item);
+    }
+    return out;
+  }
+  if (typeof value === 'string') {
+    return sanitizeTechPreviewString(value);
+  }
+  return value;
+}
+
 export function isExternalTool(tool: string): boolean {
   return tool.startsWith('ext.');
 }

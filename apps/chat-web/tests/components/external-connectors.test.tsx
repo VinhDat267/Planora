@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { apiClient } from '../../src/services/api-client';
 import { authStorage } from '../../src/services/auth-storage';
-import { ExternalConnectors } from '../../src/pages/Settings/ExternalConnectors';
+import { ExternalConnectors, mapExternalError } from '../../src/pages/Settings/ExternalConnectors';
 import { SettingsPage } from '../../src/pages/Settings/SettingsPage';
 import type {
   ConnectorSummary,
@@ -1019,5 +1019,314 @@ describe('ExternalConnectors API client, 3-step wizard, accessibility & isolatio
     });
     expect(within(screen.getByTestId('external-connector-detail')).getByText('Connector Beta')).toBeInTheDocument();
     expect(screen.queryByText('Connector Alpha Stale')).not.toBeInTheDocument();
+  });
+
+  it('validates Basic Auth username (non-empty and no ":") in handleSaveCredential across Detail, Reconnect, and Step 3, and in Step 1 even with empty initialSecret', async () => {
+    const basicConnector = makeConnector({
+      id: '66666666-6666-4666-8666-666666666666',
+      slug: 'basic-crm',
+      displayName: 'Basic CRM',
+      authType: 'basic',
+      authOwnership: 'shared',
+      authConfig: { headerName: 'Authorization' },
+      authSummary: {
+        authType: 'basic',
+        authConfig: { headerName: 'Authorization' },
+        oauthEnabled: false,
+        targetUrl: 'https://mcp.northwind.example/stream',
+      },
+    });
+    const reconnectCred = makeCredential({ connectorId: basicConnector.id, status: 'reconnect_required' });
+    const activeCred = makeCredential({ connectorId: basicConnector.id, status: 'active', identityVersion: 2 });
+
+    let connectorsList: ConnectorSummary[] = [basicConnector];
+    let currentCreds: ExternalCredentialMetadataDto[] = [reconnectCred];
+
+    vi.spyOn(apiClient, 'listExternalConnectors').mockImplementation(async () => ({
+      connectors: connectorsList,
+      oauthEnabled: false,
+    }));
+    vi.spyOn(apiClient, 'getExternalConnector').mockImplementation(async () => ({
+      connector: basicConnector,
+      tools: [],
+      credentials: currentCreds,
+      oauthEnabled: false,
+    }));
+    vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs: [] });
+    const createSpy = vi.spyOn(apiClient, 'createExternalConnector').mockImplementation(async () => {
+      connectorsList = [basicConnector];
+      return { connector: basicConnector };
+    });
+    const saveCredSpy = vi.spyOn(apiClient, 'saveExternalConnectorCredential').mockImplementation(async () => {
+      currentCreds = [activeCred];
+      return { credential: activeCred };
+    });
+
+    render(<ExternalConnectors workspaceId="personal" canManageShared={true} />);
+    const detail = await screen.findByTestId('external-connector-detail');
+
+    // 1. Detail form blocks empty username & username containing ":"
+    const detailUserInput = within(detail).getByLabelText(/Tên đăng nhập Basic Auth/i);
+    const detailPassInput = within(detail).getByLabelText(/Mật khẩu Basic Auth/i);
+    fireEvent.change(detailPassInput, { target: { value: 'secret-pass' } });
+    fireEvent.click(within(detail).getByRole('button', { name: /^Lưu khoá$/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Tên đăng nhập Basic Auth là bắt buộc.');
+    expect(saveCredSpy).not.toHaveBeenCalled();
+
+    fireEvent.change(detailUserInput, { target: { value: 'user:bad' } });
+    fireEvent.click(within(detail).getByRole('button', { name: /^Lưu khoá$/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Tên đăng nhập Basic Auth không được chứa dấu hai chấm (:).',
+    );
+    expect(saveCredSpy).not.toHaveBeenCalled();
+
+    // 2. Reconnect form blocks empty username & username containing ":", allows valid username + password
+    fireEvent.click(within(detail).getByRole('button', { name: /Kết nối lại ngay/i }));
+    const reconnectUserInput = within(detail).getByLabelText(/Tên đăng nhập Basic Auth mới/i);
+    const reconnectPassInput = within(detail).getByLabelText(/Mật khẩu Basic Auth mới/i);
+    fireEvent.change(reconnectPassInput, { target: { value: 'reconn-pass' } });
+    fireEvent.click(within(detail).getByRole('button', { name: /Lưu khoá kết nối lại/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Tên đăng nhập Basic Auth là bắt buộc.');
+    expect(saveCredSpy).not.toHaveBeenCalled();
+
+    fireEvent.change(reconnectUserInput, { target: { value: 'bad:reconn' } });
+    fireEvent.click(within(detail).getByRole('button', { name: /Lưu khoá kết nối lại/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Tên đăng nhập Basic Auth không được chứa dấu hai chấm (:).',
+    );
+    expect(saveCredSpy).not.toHaveBeenCalled();
+
+    fireEvent.change(reconnectUserInput, { target: { value: 'alice.valid' } });
+    fireEvent.change(reconnectPassInput, { target: { value: 'pass:allowed-colon' } });
+    fireEvent.click(within(detail).getByRole('button', { name: /Lưu khoá kết nối lại/i }));
+    await waitFor(() =>
+      expect(saveCredSpy).toHaveBeenCalledWith(
+        basicConnector.id,
+        expect.objectContaining({
+          credentialKind: 'shared_secret',
+          secretPayload: { username: 'alice.valid', password: 'pass:allowed-colon' },
+        }),
+        'personal',
+        expect.any(AbortSignal),
+      ),
+    );
+    saveCredSpy.mockClear();
+
+    // 3. Step 1 rejects ":" even when initialSecret is empty, and Step 3 blocks empty/":" username
+    fireEvent.click(screen.getByRole('button', { name: /\+ Thêm kết nối mở rộng/i }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText(/Mã định danh \(slug\)/i), { target: { value: 'basic-wizard' } });
+    fireEvent.change(within(dialog).getByLabelText(/Tên hiển thị/i), { target: { value: 'Basic Wizard' } });
+    fireEvent.change(within(dialog).getByLabelText(/Endpoint URL/i), { target: { value: 'https://mcp.northwind.example/stream' } });
+    fireEvent.change(within(dialog).getByLabelText(/Kiểu xác thực/i), { target: { value: 'basic' } });
+    fireEvent.change(within(dialog).getByLabelText(/Tên đăng nhập Basic Auth/i), { target: { value: 'user:bad' } });
+    // Note: initialSecret stays empty
+    fireEvent.click(within(dialog).getByRole('button', { name: /Lưu & Tiếp tục/i }));
+    expect(
+      await within(dialog).findByText('Tên đăng nhập Basic Auth không được chứa dấu hai chấm (:).'),
+    ).toBeInTheDocument();
+    expect(createSpy).not.toHaveBeenCalled();
+
+    // Clear username (allowed in Step 1 when initialSecret is empty) and advance to Step 3
+    fireEvent.change(within(dialog).getByLabelText(/Tên đăng nhập Basic Auth/i), { target: { value: '' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: /Lưu & Tiếp tục/i }));
+    await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1));
+    const step3Btn = await within(dialog).findByRole('button', { name: /Tiếp tục sang Bước 3/i });
+    fireEvent.click(step3Btn);
+
+    const step3UserInput = await within(dialog).findByLabelText(/Tên đăng nhập Basic Auth/i);
+    const step3PassInput = within(dialog).getByLabelText(/Mật khẩu Basic Auth/i);
+    fireEvent.change(step3PassInput, { target: { value: 'step3-secret' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: /^Lưu khoá$/i }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'Tên đăng nhập Basic Auth là bắt buộc.',
+    );
+    expect(saveCredSpy).not.toHaveBeenCalled();
+
+    fireEvent.change(step3UserInput, { target: { value: 'step3:bad' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: /^Lưu khoá$/i }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'Tên đăng nhập Basic Auth không được chứa dấu hai chấm (:).',
+    );
+    expect(saveCredSpy).not.toHaveBeenCalled();
+
+    fireEvent.change(step3UserInput, { target: { value: 'bob.step3' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: /^Lưu khoá$/i }));
+    await waitFor(() =>
+      expect(saveCredSpy).toHaveBeenCalledWith(
+        basicConnector.id,
+        expect.objectContaining({
+          credentialKind: 'shared_secret',
+          secretPayload: { username: 'bob.step3', password: 'step3-secret' },
+        }),
+        'personal',
+        expect.any(AbortSignal),
+      ),
+    );
+  });
+
+  it('localizes all 25 OpenAPI/MCP compiler & driver error codes in Vietnamese and surfaces them in Wizard alerts', async () => {
+    const newCodes = [
+      'INVALID_OPENAPI_VALUE',
+      'YAML_CIRCULAR_ALIAS',
+      'EXTERNAL_OPENAPI_REF_FORBIDDEN',
+      'INVALID_OPENAPI_REF',
+      'UNRESOLVED_OPENAPI_REF',
+      'CIRCULAR_OPENAPI_REF',
+      'OPENAPI_REF_LIMIT_EXCEEDED',
+      'INVALID_OPENAPI_PATH',
+      'INVALID_OPENAPI_PARAMETER',
+      'FORBIDDEN_OPENAPI_QUERY_PARAM',
+      'OPENAPI_SPEC_TOO_LARGE',
+      'INVALID_EXTERNAL_SLUG',
+      'INVALID_BASE_URL',
+      'UNSUPPORTED_OPENAPI_VERSION',
+      'INVALID_OPENAPI_PATHS',
+      'INVALID_OPENAPI_PATH_ITEM',
+      'INVALID_OPENAPI_OPERATION',
+      'UNSUPPORTED_MCP_SCHEMA',
+      'INVALID_MCP_TOOL_DEFINITION',
+      'INVALID_MCP_SESSION_SCOPE',
+      'MCP_TOOL_ERROR',
+      'MCP_OUTPUT_SCHEMA_MISMATCH',
+      'MCP_PROTOCOL_VERSION_DRIFT',
+      'MCP_SESSION_EXPIRED',
+      'MCP_SERVER_REQUEST_REPLY_FAILED',
+    ];
+    for (const code of newCodes) {
+      const msg = mapExternalError({ code, data: { code } });
+      expect(msg).not.toBe('Có lỗi xảy ra. Vui lòng thử lại.');
+      expect(msg.length).toBeGreaterThan(10);
+    }
+
+    const oaConn = makeConnector({
+      id: '77777777-7777-4777-8777-777777777777',
+      slug: 'oa-err-test',
+      displayName: 'OpenAPI Error Test',
+      driverType: 'openapi_rest',
+      endpointUrl: null,
+      baseUrl: 'https://api.northwind.example/v1',
+      authType: 'none',
+      authConfig: {},
+    });
+    const mcpConn = makeConnector({
+      id: '88888888-8888-4888-8888-888888888888',
+      slug: 'mcp-err-test',
+      displayName: 'MCP Error Test',
+      driverType: 'mcp_http',
+      authType: 'none',
+      authConfig: {},
+    });
+
+    vi.spyOn(apiClient, 'listExternalConnectors').mockResolvedValue({
+      connectors: [oaConn, mcpConn],
+      oauthEnabled: false,
+    });
+    vi.spyOn(apiClient, 'getExternalConnector').mockImplementation(async (id) => ({
+      connector: id === oaConn.id ? oaConn : mcpConn,
+      tools: [],
+      credentials: [],
+      oauthEnabled: false,
+    }));
+    vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs: [] });
+    vi.spyOn(apiClient, 'importExternalConnectorSpec').mockRejectedValueOnce(
+      Object.assign(new Error('Ref forbidden'), {
+        status: 400,
+        code: 'EXTERNAL_OPENAPI_REF_FORBIDDEN',
+        data: { code: 'EXTERNAL_OPENAPI_REF_FORBIDDEN' },
+      }),
+    );
+    vi.spyOn(apiClient, 'syncExternalConnector').mockRejectedValueOnce(
+      Object.assign(new Error('Session expired'), {
+        status: 404,
+        code: 'MCP_SESSION_EXPIRED',
+        data: { code: 'MCP_SESSION_EXPIRED' },
+      }),
+    );
+
+    render(<ExternalConnectors workspaceId="personal" canManageShared={true} />);
+    const detail = await screen.findByTestId('external-connector-detail');
+    expect(within(detail).getByText('OpenAPI Error Test')).toBeInTheDocument();
+
+    fireEvent.click(within(detail).getByRole('button', { name: /Đồng bộ & Duyệt Policy/i }));
+    let dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText(/Đặc tả OpenAPI/i), {
+      target: { value: '{"openapi":"3.0.3","paths":{}}' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: /Nhập đặc tả OpenAPI/i }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      /tham chiếu \$ref trỏ ra bên ngoài/i,
+    );
+    fireEvent.click(within(dialog).getByRole('button', { name: /Đóng trình hướng dẫn/i }));
+
+    // Switch to MCP connector and verify MCP_SESSION_EXPIRED alert
+    const list = screen.getByRole('list', { name: /Danh sách kết nối mở rộng/i });
+    const buttons = within(list).getAllByRole('button');
+    fireEvent.click(buttons[1]);
+    await waitFor(() =>
+      expect(within(screen.getByTestId('external-connector-detail')).getByText('MCP Error Test')).toBeInTheDocument(),
+    );
+    fireEvent.click(within(screen.getByTestId('external-connector-detail')).getByRole('button', { name: /Đồng bộ & Duyệt Policy/i }));
+    dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: /Đồng bộ công cụ MCP/i }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(/Phiên làm việc với máy chủ MCP đã hết hạn/i);
+  });
+
+  it('keeps Step 1 edit wizard open with error banner and preserves edited form values when PATCH fails', async () => {
+    const connector = makeConnector({
+      id: '99999999-9999-4999-8999-999999999999',
+      slug: 'edit-recover',
+      displayName: 'Original Name',
+      endpointUrl: 'https://mcp.northwind.example/stream',
+      keywords: ['orig'],
+    });
+    vi.spyOn(apiClient, 'listExternalConnectors').mockResolvedValue({
+      connectors: [connector],
+      oauthEnabled: false,
+    });
+    vi.spyOn(apiClient, 'getExternalConnector').mockResolvedValue({
+      connector,
+      tools: [],
+      credentials: [],
+      oauthEnabled: false,
+    });
+    vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs: [] });
+    const updateSpy = vi
+      .spyOn(apiClient, 'updateExternalConnector')
+      .mockRejectedValueOnce(
+        Object.assign(new Error('Invalid URL'), {
+          status: 400,
+          code: 'INVALID_CONNECTOR_URL',
+          data: { code: 'INVALID_CONNECTOR_URL' },
+        }),
+      );
+
+    render(<ExternalConnectors workspaceId="personal" canManageShared={true} />);
+    const detail = await screen.findByTestId('external-connector-detail');
+
+    fireEvent.click(within(detail).getByRole('button', { name: /Chỉnh sửa cấu hình/i }));
+    const dialog = screen.getByRole('dialog');
+
+    const nameInput = within(dialog).getByLabelText(/Tên hiển thị/i) as HTMLInputElement;
+    const urlInput = within(dialog).getByLabelText(/Endpoint URL/i) as HTMLInputElement;
+    const kwInput = within(dialog).getByLabelText(/Từ khoá định tuyến/i) as HTMLInputElement;
+
+    fireEvent.change(nameInput, { target: { value: 'Unsaved Edited Name' } });
+    fireEvent.change(urlInput, { target: { value: 'https://edited.northwind.example/mcp' } });
+    fireEvent.change(kwInput, { target: { value: 'edited, preserved' } });
+
+    fireEvent.click(within(dialog).getByRole('button', { name: /Lưu & Tiếp tục/i }));
+
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(1));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'URL đích không hợp lệ với loại kết nối đã chọn.',
+    );
+
+    // Wizard remains open on Step 1 and retains edited form values
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: /Lưu & Tiếp tục/i })).toBeInTheDocument();
+    expect(nameInput.value).toBe('Unsaved Edited Name');
+    expect(urlInput.value).toBe('https://edited.northwind.example/mcp');
+    expect(kwInput.value).toBe('edited, preserved');
   });
 });

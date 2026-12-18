@@ -1319,4 +1319,155 @@ describe('Subtask 3G-2: Cockpit external preview, HTTP 202 receipt, and stop-onl
     expect(screen.getByTestId('external-read-approval-banner')).toBeInTheDocument();
     expect(document.body).not.toHaveTextContent('secret-inline-arg');
   });
+
+  it('Final Fix Wave (#1): RecoveryMoment <details> (Chi tiết để đối chiếu) redacts secret-named keys and credential-bearing URLs in args and resolved $ref/$template outputs while preserving safe IDs/URLs', () => {
+    const recoverySnapshot: ExecutionSnapshot = {
+      plan: {
+        id: 'plan-recovery-redact',
+        convId: 'conv-recovery-redact',
+        status: 'partial',
+        summary: 'Đối soát thẻ và gọi connector ngoài',
+        steps: [
+          {
+            id: 'step_0',
+            tool: 'trello.create_card',
+            description: 'Tạo thẻ Trello',
+            args: { listId: 'list_1', title: 'Task' },
+          },
+          {
+            id: 'step_1',
+            tool: 'ext.crm.get_customer',
+            description: 'Cập nhật CRM theo thẻ đã tạo',
+            args: {
+              cardId: { $ref: 'step_0.output.id' },
+              safeUrl: { $ref: 'step_0.output.url' },
+              resolvedPayload: { $ref: 'step_0.output' },
+              note: { $template: 'Đối chiếu: ${step_0.output.secretLink} và ${step_0.output.url}' },
+              apiKey: 'inline-apiKey-val',
+              api_key: 'inline-api_key-val',
+              access_token: 'inline-access_token-val',
+              authorization: 'Bearer inline-authorization-val',
+              password: 'inline-password-val',
+              credentialId: 'inline-credentialId-val',
+              url: 'https://user:argpass@api.example/hook?token=arg_leak&tab=info#sec',
+              callbackUrl: 'https://user:cbpass@hooks.example/cb?api_key=cb_leak&mode=1',
+            },
+          },
+        ],
+        connections: {
+          bindings: { [mcpBinding.bindingKey]: mcpBinding },
+          stepPolicies: { step_1: writePolicyWithGetVerb },
+        },
+      },
+      execution: { status: 'partial', pausedStepId: 'step_1' },
+      steps: [
+        {
+          stepId: 'step_0',
+          tool: 'trello.create_card',
+          status: 'succeeded',
+          output: {
+            id: 'saved-browser-card',
+            url: 'https://trello.com/c/saved-browser',
+            apiKey: 'output-apiKey-val',
+            api_key: 'output-api_key-val',
+            access_token: 'output-access_token-val',
+            authorization: 'Bearer output-authorization-val',
+            password: 'output-password-val',
+            credentialId: 'output-credentialId-val',
+            secretLink: 'https://user:outpass@out.example/items/9?access_token=out_leak&view=1#frag',
+            nested: {
+              url: 'https://user:nestedpass@nested.example/r?api_key=nested_leak&ok=true',
+            },
+          },
+        },
+        {
+          stepId: 'step_1',
+          tool: 'ext.crm.get_customer',
+          status: 'unknown',
+          error: { message: 'Interrupted' },
+        },
+      ],
+      recoveryActions: ['stop'],
+    };
+
+    render(
+      <RecoveryMoment
+        moment={8}
+        snapshot={recoverySnapshot}
+        steps={[
+          {
+            id: 'step_0',
+            tool: 'trello.create_card',
+            description: 'Tạo thẻ Trello',
+            status: 'succeeded',
+            output: { id: 'saved-browser-card', url: 'https://trello.com/c/saved-browser' },
+          },
+          {
+            id: 'step_1',
+            tool: 'ext.crm.get_customer',
+            description: 'Cập nhật CRM theo thẻ đã tạo',
+            status: 'unknown',
+            error: 'Interrupted',
+          },
+        ]}
+        services={[]}
+        controls={{
+          busy: false,
+          error: null,
+          onRetry: vi.fn(),
+          onSkip: vi.fn(),
+          onStop: vi.fn(),
+          onContinue: vi.fn(),
+          onEdit: vi.fn(),
+        }}
+      />,
+    );
+
+    const summary = screen.getByText('Chi tiết để đối chiếu');
+    fireEvent.click(summary);
+    const detailsEl = summary.closest('details')!;
+    const pre = detailsEl.querySelector('pre')!;
+    expect(pre).not.toBeNull();
+    const text = pre.textContent ?? '';
+
+    // Safe non-secret IDs and URLs remain intact
+    expect(text).toContain('saved-browser-card');
+    expect(text).toContain('https://trello.com/c/saved-browser');
+    expect(text).toContain('https://api.example/hook?tab=info');
+    expect(text).toContain('https://hooks.example/cb?mode=1');
+    expect(text).toContain('https://out.example/items/9?view=1');
+    expect(text).toContain('https://nested.example/r?ok=true');
+
+    // Secret keys and values from both planStep.args and resolved $ref/$template outputs are stripped/redacted
+    for (const leaked of [
+      'apiKey',
+      'api_key',
+      'access_token',
+      'authorization',
+      'password',
+      'credentialId',
+      'inline-apiKey-val',
+      'inline-api_key-val',
+      'inline-access_token-val',
+      'inline-authorization-val',
+      'inline-password-val',
+      'inline-credentialId-val',
+      'output-apiKey-val',
+      'output-api_key-val',
+      'output-access_token-val',
+      'output-authorization-val',
+      'output-password-val',
+      'output-credentialId-val',
+      'argpass',
+      'cbpass',
+      'outpass',
+      'nestedpass',
+      'arg_leak',
+      'cb_leak',
+      'out_leak',
+      'nested_leak',
+    ]) {
+      expect(text).not.toContain(leaked);
+    }
+  });
 });

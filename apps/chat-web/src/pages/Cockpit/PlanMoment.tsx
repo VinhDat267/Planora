@@ -7,14 +7,13 @@ import { getActiveWorkspaceSummary } from '../../services/workspace-storage';
 import { ServiceLogo } from '../../components/ServiceLogo';
 import { WorkflowFlowCanvas } from '../../components/WorkflowFlowCanvas';
 import {
-  SECRET_ARG_KEY_RE,
   externalTargetSummary,
   friendlyFieldLabel,
   isExternalTool,
   operation,
   planStepDataFlows,
   redactExternalTargetUrl,
-  sanitizeReceiptLocationUrl,
+  sanitizeTechPreviewValue,
   serviceId,
   serviceName,
   servicePalette,
@@ -22,32 +21,6 @@ import {
 import { formatCalendarDateTime, formatRecurrenceLabel } from './PreviewContents';
 import { GmailPreview } from './GmailPreview';
 import { RequestEcho } from './RequestEcho';
-
-function sanitizeTechPreviewValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(sanitizeTechPreviewValue);
-  }
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      if (SECRET_ARG_KEY_RE.test(key)) continue;
-      if (
-        (key === 'endpointUrl' || key === 'baseUrl' || key === 'endpointOrigin' || key === 'targetUrl') &&
-        typeof item === 'string'
-      ) {
-        out[key] = redactExternalTargetUrl(item) ?? '[redacted]';
-        continue;
-      }
-      if (key === 'url' && typeof item === 'string') {
-        out[key] = sanitizeReceiptLocationUrl(item) ?? '[redacted]';
-        continue;
-      }
-      out[key] = sanitizeTechPreviewValue(item);
-    }
-    return out;
-  }
-  return value;
-}
 
 export function sanitizePlanForTechPreview(plan: ActivePlan): Record<string, unknown> {
   return sanitizeTechPreviewValue(plan) as Record<string, unknown>;
