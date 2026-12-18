@@ -91,23 +91,23 @@ export const scenarios = [
 
 export function resolveActiveScenarios(passArgs = process.argv.slice(2), envVars = process.env) {
   if (passArgs.length > 0) {
+    const needsSchedule = passArgs.some((arg) =>
+      /sched-03|github-oauth-and-digest|telegram-oauth-and-digest|trello-oauth|sheets-digest-v2-recovery|TRELLO:|TRELLO-E2E:|TELEGRAM-E2E-1:|TELEGRAM-E2E-2:/.test(
+        arg
+      )
+    );
     const needsExternal = passArgs.some((arg) => /external-connectors|EXT-03:/.test(arg));
     if (needsExternal) {
       return [
         {
           name: 'external_connectors',
           sandboxScenario: envVars.SANDBOX_SCENARIO || 'external_connectors',
-          schedulesEnabled: envVars.SCHEDULES_ENABLED === 'on',
+          schedulesEnabled: needsSchedule ? true : envVars.SCHEDULES_ENABLED === 'on',
           externalConnectorsEnabled: true,
           passArgs,
         },
       ];
     }
-    const needsSchedule = passArgs.some((arg) =>
-      /sched-03|github-oauth-and-digest|telegram-oauth-and-digest|trello-oauth|sheets-digest-v2-recovery|TRELLO:|TRELLO-E2E:|TELEGRAM-E2E-1:|TELEGRAM-E2E-2:/.test(
-        arg
-      )
-    );
     return [
       {
         name: needsSchedule ? 'schedule' : 'default',

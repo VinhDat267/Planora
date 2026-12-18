@@ -327,4 +327,197 @@ describe('external_connectors sandbox scenario & runtime configuration', () => {
     );
     expect(afterEmpty.kind).toBe('clarification');
   });
+
+  it('synthesizes AIPlanner-valid arguments for enum/object overrides on preferred keys, implicit objects, minItems, maxLength, pattern, and anyOf/oneOf, and checks latest turn first for 202 (P2-04c)', async () => {
+    const provider = createSandboxProvider('external_connectors');
+    const customSlug = 'schema-edge-case';
+    const richTool = createDiscoveredTool({
+      slug: customSlug,
+      toolKey: 'create_item',
+      title: 'Create Rich Item',
+      description: 'Tests strict schema synthesis across constraints',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          // Preferred key 'name' overridden to an enum + preferred 'jobKind' overridden to an object
+          name: { type: 'string', enum: ['enum-alpha', 'enum-beta'] },
+          jobKind: {
+            type: 'object',
+            properties: {
+              mode: { type: 'string', enum: ['fast', 'full'] },
+            },
+            required: ['mode'],
+            additionalProperties: false,
+          },
+          // Preferred key 'text' overridden with strict maxLength shorter than default text
+          text: { type: 'string', minLength: 3, maxLength: 6 },
+          // Implicit object without explicit type: 'object'
+          metadata: {
+            properties: {
+              regionCode: { type: 'string', pattern: '^[A-Z]{3}$' },
+              postalCode: { type: 'string', pattern: '^[0-9]{4}$' },
+            },
+            required: ['regionCode', 'postalCode'],
+            additionalProperties: false,
+          },
+          // Array with minItems > 1
+          tags: {
+            type: 'array',
+            minItems: 3,
+            items: { type: 'string', minLength: 2, maxLength: 5 },
+          },
+          // anyOf / oneOf starting with null branch, plus multi-branch constraint matching
+          nullableNote: {
+            anyOf: [{ type: 'null' }, { type: 'string', minLength: 4, maxLength: 8 }],
+          },
+          constrainedUnion: {
+            anyOf: [{ type: 'string', maxLength: 1 }, { type: 'string', minLength: 5 }],
+            minLength: 5,
+          },
+          nullableCount: {
+            oneOf: [{ type: 'null' }, { type: 'integer', minimum: 5, maximum: 9 }],
+          },
+          // Pattern with minLength constraint requiring matching pad char
+          upperLabel: {
+            type: 'string',
+            pattern: '^[A-Z]+$',
+            minLength: 5,
+            maxLength: 7,
+          },
+        },
+        required: [
+          'name',
+          'jobKind',
+          'text',
+          'metadata',
+          'tags',
+          'nullableNote',
+          'constrainedUnion',
+          'nullableCount',
+          'upperLabel',
+        ],
+        additionalProperties: false,
+      },
+      outputSchema: {
+        type: 'object',
+        properties: { ok: { type: 'boolean' } },
+        required: ['ok'],
+      },
+      transportSpec: { driverType: 'openapi_rest', method: 'POST', pathTemplate: '/rich' },
+      sideEffect: 'write',
+      riskLevel: 'medium',
+    }).definition;
+
+    const asyncTool = createDiscoveredTool({
+      slug: customSlug,
+      toolKey: 'start_async_job',
+      title: 'Start Async Job',
+      description: 'Starts HTTP 202 async job',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          jobKind: { type: 'string', enum: ['sync_all'] },
+        },
+        required: ['jobKind'],
+        additionalProperties: false,
+      },
+      outputSchema: {
+        type: 'object',
+        properties: { queued: { type: 'boolean' } },
+        required: ['queued'],
+      },
+      transportSpec: { driverType: 'openapi_rest', method: 'POST', pathTemplate: '/jobs', supports202: true },
+      sideEffect: 'write',
+      riskLevel: 'medium',
+    }).definition;
+
+    const planner = new AIPlanner({
+      provider,
+      toolCatalog: [richTool, asyncTool],
+      terminalOnlyTools: new Set([asyncTool.name]),
+      externalConnectors: [
+        {
+          connectorId: 'conn-schema-edge',
+          slug: customSlug,
+          displayName: 'Schema Edge API',
+          keywords: [customSlug, 'rich', 'async', '202'],
+        },
+      ],
+      searchMode: runtimePlannerSearchMode('sandbox', 'regex', 'external_connectors'),
+      requireGroundedResources: false,
+    });
+
+    // Turn 1: HTTP 202 async job
+    const turn1 = await planner.processMessage({
+      userMessage: `Chạy tác vụ bất đồng bộ HTTP 202 startAsyncJob trên ${customSlug}`,
+      memory: new WorkingMemory(),
+    });
+    expect(turn1.kind).toBe('plan');
+    if (turn1.kind !== 'plan') throw new Error('Expected plan on turn 1');
+    expect(turn1.steps[0]!.tool).toBe(asyncTool.name);
+    expect(turn1.steps[0]!.args).toEqual({ jobKind: 'sync_all' });
+    expect(validateSchemaValue(turn1.steps[0]!.args, asyncTool.inputSchema, 'input', 'resolved')).toBeNull();
+
+    // Turn 2 in the SAME conversation without 202: must NOT stay stuck on 202 and must pass strict schema validation
+    const turn2 = await planner.processMessage({
+      userMessage: `Bây giờ hãy tạo mục mới trên ${customSlug}`,
+      history: [
+        { role: 'user', content: `Chạy tác vụ bất đồng bộ HTTP 202 startAsyncJob trên ${customSlug}` },
+        { role: 'assistant', content: 'Đã lập kế hoạch bất đồng bộ.' },
+      ],
+      memory: new WorkingMemory(),
+    });
+    expect(turn2.kind).toBe('plan');
+    if (turn2.kind !== 'plan') throw new Error('Expected plan on turn 2');
+    expect(turn2.steps[0]!.tool).toBe(richTool.name);
+
+    const args = turn2.steps[0]!.args as Record<string, any>;
+    expect(validateSchemaValue(args, richTool.inputSchema, 'input', 'resolved')).toBeNull();
+    expect(args.name).toBe('enum-alpha');
+    expect(args.jobKind).toEqual({ mode: 'fast' });
+    expect(typeof args.text).toBe('string');
+    expect(args.text.length).toBeGreaterThanOrEqual(3);
+    expect(args.text.length).toBeLessThanOrEqual(6);
+    expect(args.metadata.regionCode).toMatch(/^[A-Z]{3}$/);
+    expect(args.metadata.postalCode).toMatch(/^[0-9]{4}$/);
+    expect(args.tags).toHaveLength(3);
+    expect(typeof args.nullableNote).toBe('string');
+    expect(typeof args.constrainedUnion).toBe('string');
+    expect(args.constrainedUnion.length).toBeGreaterThanOrEqual(5);
+    expect(args.nullableCount).toBe(5);
+    expect(args.upperLabel).toMatch(/^[A-Z]{5,7}$/);
+
+    // Verify large minItems is capped at 10 in provider synthesis
+    const largeArrayTool = createDiscoveredTool({
+      slug: customSlug,
+      toolKey: 'create_batch',
+      title: 'Create Batch',
+      description: 'Tests minItems cap at 10',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          items: { type: 'array', minItems: 15, items: { type: 'string' } },
+        },
+        required: ['items'],
+        additionalProperties: false,
+      },
+      outputSchema: {
+        type: 'object',
+        properties: { ok: { type: 'boolean' } },
+        required: ['ok'],
+      },
+      transportSpec: { driverType: 'openapi_rest', method: 'POST', pathTemplate: '/batch' },
+      sideEffect: 'write',
+      riskLevel: 'medium',
+    }).definition;
+    const cappedPlan = JSON.parse(
+      await provider.generatePlan({
+        systemPrompt: '',
+        conversationHistory: [{ role: 'user', content: `Tạo batch trên ${customSlug}` }],
+        toolCatalog: [largeArrayTool],
+        workingMemory: {},
+      }),
+    );
+    expect(cappedPlan.steps[0].args.items).toHaveLength(10);
+  });
 });

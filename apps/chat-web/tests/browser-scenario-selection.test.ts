@@ -235,6 +235,37 @@ describe('CI Browser Scenario Selector (TRELLO-AUDIT-13 / AUTO-09)', () => {
     expect(cliExternalByGrep[0]).toMatchObject({
       name: 'external_connectors',
       sandboxScenario: 'external_connectors',
+      schedulesEnabled: false,
+      externalConnectorsEnabled: true,
+    });
+
+    const cliMixedExternalAndSchedule = mod.resolveActiveScenarios!(
+      [
+        'apps/chat-web/tests/browser/external-connectors.spec.ts',
+        'apps/chat-web/tests/browser/sched-03.spec.ts',
+      ],
+      {},
+    );
+    expect(cliMixedExternalAndSchedule).toHaveLength(1);
+    expect(cliMixedExternalAndSchedule[0]).toMatchObject({
+      name: 'external_connectors',
+      sandboxScenario: 'external_connectors',
+      schedulesEnabled: true,
+      externalConnectorsEnabled: true,
+    });
+
+    const cliMixedReversed = mod.resolveActiveScenarios!(
+      [
+        'apps/chat-web/tests/browser/sched-03.spec.ts',
+        'apps/chat-web/tests/browser/external-connectors.spec.ts',
+      ],
+      {},
+    );
+    expect(cliMixedReversed).toHaveLength(1);
+    expect(cliMixedReversed[0]).toMatchObject({
+      name: 'external_connectors',
+      sandboxScenario: 'external_connectors',
+      schedulesEnabled: true,
       externalConnectorsEnabled: true,
     });
 

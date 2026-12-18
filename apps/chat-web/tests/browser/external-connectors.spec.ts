@@ -392,7 +392,7 @@ test.describe.serial('EXT-03: External Connectors Real PG16 E2E', () => {
     await expect(planSection).toContainText(
       `MCP ${mcpServer!.origin}/mcp · create_contact`,
     );
-    await expect(planSection).toContainText(`REST ${oaServer!.origin} · create_item`);
+    await expect(planSection).toContainText(`POST ${oaServer!.origin}/items · create_item`);
     await expect(page.locator('body')).not.toContainText(mcpToken);
     await expect(page.locator('body')).not.toContainText(oaApiKey);
 
@@ -536,10 +536,15 @@ test.describe.serial('EXT-03: External Connectors Real PG16 E2E', () => {
     await expect(
       syncWizard.getByText(/phát hiện 1 công cụ thay đổi định nghĩa cần duyệt lại/i),
     ).toBeVisible();
+    const wizardReapprovalBanner = syncWizard.locator('.ext-banner-danger');
+    await expect(wizardReapprovalBanner).toBeVisible();
+    await expect(wizardReapprovalBanner).toContainText('Có 1 công cụ thay đổi định nghĩa');
     await syncWizard.getByRole('button', { name: 'Đóng trình hướng dẫn' }).click();
     await expect(syncWizard).not.toBeVisible();
 
-    await expect(detail.getByText('Có 1 công cụ thay đổi định nghĩa')).toBeVisible();
+    const detailReapprovalBanner = detail.locator('.ext-banner-danger');
+    await expect(detailReapprovalBanner).toBeVisible();
+    await expect(detailReapprovalBanner).toContainText('Có 1 công cụ thay đổi định nghĩa');
     const contactRow = detail
       .locator('tbody tr')
       .filter({ has: page.locator('span', { hasText: /^create_contact$/ }) });
@@ -556,6 +561,53 @@ test.describe.serial('EXT-03: External Connectors Real PG16 E2E', () => {
       [workspaceId, mcpSlug],
     );
     expect(dbTool.rows[0]?.policy_status).toBe('needs_reapproval');
+
+    // Runtime blocking check (P2-04b): create_contact is needs_reapproval so 0 MCP tools remain enabled
+    const beforeBlockedMcpCalls = mcpServer!.writeCalls;
+    await navigateHomeViaSidebar(page);
+    await expect(
+      page.getByRole('button', { name: new RegExp(`^Không gian làm việc: ${escapeRegex(orgName)}$`) }),
+    ).toBeVisible();
+
+    const blockedPromptBox = page.getByRole('textbox', {
+      name: 'Mô tả công việc bạn muốn thực hiện',
+    });
+    await blockedPromptBox.fill(`Tạo liên hệ mới trên ${mcpSlug}`);
+    await blockedPromptBox.press('Enter');
+
+    const blockedClarification = page.locator('#moment-3[data-moment="3"]');
+    await expect(blockedClarification).toBeVisible();
+    await expect(blockedClarification).toContainText(
+      'Chưa có công cụ từ kết nối ngoài nào khả dụng trong không gian làm việc này.',
+    );
+    await expect(page.locator('#moment-4')).toHaveCount(0);
+    await expect(page.locator('#btn-approve-plan')).toHaveCount(0);
+    expect(mcpServer!.writeCalls).toBe(beforeBlockedMcpCalls);
+
+    // Re-approve create_contact in Settings so it returns to 'enabled' before subsequent tests
+    await navigateToSettingsViaSidebar(page, orgName);
+    await expect(mcpCard).toBeVisible();
+    const selectBtnAfter = mcpCard.getByRole('button', { name: /Xem chi tiết|Đang xem chi tiết/ });
+    if ((await selectBtnAfter.textContent())?.trim() === 'Xem chi tiết') {
+      await selectBtnAfter.click();
+    }
+    await expect(detail.getByRole('heading', { name: mcpDisplayName })).toBeVisible();
+
+    const reapproveRow = detail
+      .locator('tbody tr')
+      .filter({ has: page.locator('span', { hasText: /^create_contact$/ }) });
+    await reapproveRow.getByRole('button', { name: 'Duyệt & Bật' }).click();
+    await expect(reapproveRow.getByText('Đã bật', { exact: true })).toBeVisible();
+    await expect(detail.locator('.ext-banner-danger')).toHaveCount(0);
+
+    const reapprovedDbTool = await pool!.query(
+      `SELECT t.policy_status
+       FROM external_connector_tools t
+       JOIN external_connectors c ON c.id = t.connector_id
+       WHERE c.workspace_id = $1 AND c.slug = $2 AND t.tool_key = 'create_contact'`,
+      [workspaceId, mcpSlug],
+    );
+    expect(reapprovedDbTool.rows[0]?.policy_status).toBe('enabled');
   });
 
   test('EXT-03: pauses OpenAPI HTTP 202 async job in RecoveryMoment ("Đã tiếp nhận, chờ đối chiếu"), stops cleanly without retry/skip or Location polling, and checks responsive RecoveryMoment', async ({
@@ -591,7 +643,7 @@ test.describe.serial('EXT-03: External Connectors Real PG16 E2E', () => {
 
     const planSection = page.locator('#moment-4[data-moment="4"]');
     await expect(planSection).toBeVisible();
-    await expect(planSection).toContainText(`REST ${oaServer!.origin} · start_async_job`);
+    await expect(planSection).toContainText(`POST ${oaServer!.origin}/jobs · start_async_job`);
 
     await page.locator('#btn-approve-plan').click();
 
@@ -761,5 +813,120 @@ test.describe.serial('EXT-03: External Connectors Real PG16 E2E', () => {
 
     // Sanity navigation back home without errors
     await navigateHomeViaSidebar(page);
+  });
+
+  test('EXT-03: invalidates credential on endpoint change (C-03), blocks runtime dispatch, and recovers after reconnect', async ({
+    page,
+  }) => {
+    test.skip(
+      !enabled,
+      'requires external_connectors sandbox scenario with EXTERNAL_CONNECTORS_ENABLED=on',
+    );
+    test.setTimeout(90_000);
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await loginViaUi(page, process.env.CHAT_ADMIN_EMAIL!, process.env.CHAT_ADMIN_PASSWORD!);
+    await switchWorkspaceViaUi(
+      page,
+      new RegExp(escapeRegex(orgName)),
+      new RegExp(`^Không gian làm việc: ${escapeRegex(orgName)}$`),
+    );
+    await navigateToSettingsViaSidebar(page, orgName);
+
+    const extSection = page.getByTestId('external-connectors-section');
+    const mcpCard = extSection.getByRole('listitem').filter({ hasText: mcpDisplayName });
+    await expect(mcpCard).toBeVisible();
+    const selectBtn = mcpCard.getByRole('button', { name: /Xem chi tiết|Đang xem chi tiết/ });
+    if ((await selectBtn.textContent())?.trim() === 'Xem chi tiết') {
+      await selectBtn.click();
+    }
+
+    const detail = extSection.getByTestId('external-connector-detail');
+    await expect(detail.getByRole('heading', { name: mcpDisplayName })).toBeVisible();
+
+    await detail.getByRole('button', { name: 'Chỉnh sửa cấu hình' }).click();
+    const editWizard = page.getByRole('dialog', {
+      name: new RegExp(`^Cấu hình kết nối: ${escapeRegex(mcpDisplayName)}$`),
+    });
+    await expect(editWizard).toBeVisible();
+
+    await editWizard.getByLabel('Endpoint URL').fill(`${mcpServer!.origin}/mcp-v2`);
+    await editWizard.getByRole('button', { name: 'Lưu & Tiếp tục sang Bước 2' }).click();
+    await expect(editWizard.getByRole('button', { name: 'Đồng bộ công cụ MCP' })).toBeVisible();
+    await editWizard.getByRole('button', { name: 'Đóng trình hướng dẫn' }).click();
+    await expect(editWizard).not.toBeVisible();
+
+    const reconnectBanner = detail.locator('.ext-banner-danger', {
+      hasText: 'Cần kết nối lại thông tin xác thực',
+    });
+    await expect(reconnectBanner).toBeVisible();
+    await expect(reconnectBanner).toContainText(
+      'Khoá đã bị vô hiệu hoá do địa chỉ đích hoặc cấu hình xác thực thay đổi.',
+    );
+
+    const invalidatedCred = await pool!.query(
+      `SELECT cr.status
+       FROM external_connector_credentials cr
+       JOIN external_connectors c ON c.id = cr.connector_id
+       WHERE c.workspace_id = $1 AND c.slug = $2`,
+      [workspaceId, mcpSlug],
+    );
+    expect(invalidatedCred.rows[0]?.status).toBe('reconnect_required');
+
+    // Runtime dispatch must be blocked while credential is reconnect_required
+    const beforeRevokedCalls = mcpServer!.writeCalls;
+    await navigateHomeViaSidebar(page);
+    await expect(
+      page.getByRole('button', { name: new RegExp(`^Không gian làm việc: ${escapeRegex(orgName)}$`) }),
+    ).toBeVisible();
+
+    const blockedPromptBox = page.getByRole('textbox', {
+      name: 'Mô tả công việc bạn muốn thực hiện',
+    });
+    await blockedPromptBox.fill(`Tạo liên hệ mới trên ${mcpSlug}`);
+    await blockedPromptBox.press('Enter');
+
+    const blockedClarification = page.locator('#moment-3[data-moment="3"]');
+    await expect(blockedClarification).toBeVisible();
+    await expect(blockedClarification).toContainText(
+      'Chưa có công cụ từ kết nối ngoài nào khả dụng trong không gian làm việc này.',
+    );
+    await expect(page.locator('#moment-4')).toHaveCount(0);
+    await expect(page.locator('#btn-approve-plan')).toHaveCount(0);
+    expect(mcpServer!.writeCalls).toBe(beforeRevokedCalls);
+
+    // Reconnect in Settings with mcpToken and verify active restoration
+    await navigateToSettingsViaSidebar(page, orgName);
+    await expect(mcpCard).toBeVisible();
+    const selectBtnReconnect = mcpCard.getByRole('button', {
+      name: /Xem chi tiết|Đang xem chi tiết/,
+    });
+    if ((await selectBtnReconnect.textContent())?.trim() === 'Xem chi tiết') {
+      await selectBtnReconnect.click();
+    }
+    await expect(detail.getByRole('heading', { name: mcpDisplayName })).toBeVisible();
+
+    const reconnectBannerAgain = detail.locator('.ext-banner-danger', {
+      hasText: 'Cần kết nối lại thông tin xác thực',
+    });
+    await expect(reconnectBannerAgain).toBeVisible();
+    await reconnectBannerAgain.getByRole('button', { name: 'Kết nối lại ngay' }).click();
+    await reconnectBannerAgain.getByLabel('Bearer Token mới').fill(mcpToken);
+    await reconnectBannerAgain.getByRole('button', { name: 'Lưu khoá kết nối lại' }).click();
+
+    await expect(
+      detail.locator('.ext-banner-danger', { hasText: 'Cần kết nối lại thông tin xác thực' }),
+    ).toHaveCount(0);
+    await expect(detail.getByText(/Đang hoạt động \(v\d+\)/)).toBeVisible();
+    await expect(page.locator('body')).not.toContainText(mcpToken);
+
+    const reactivatedCred = await pool!.query(
+      `SELECT cr.status
+       FROM external_connector_credentials cr
+       JOIN external_connectors c ON c.id = cr.connector_id
+       WHERE c.workspace_id = $1 AND c.slug = $2`,
+      [workspaceId, mcpSlug],
+    );
+    expect(reactivatedCred.rows[0]?.status).toBe('active');
   });
 });
