@@ -269,7 +269,45 @@ describe('CI Browser Scenario Selector (TRELLO-AUDIT-13 / AUTO-09)', () => {
       externalConnectorsEnabled: true,
     });
 
+    const cliScheduleExplicitOff = mod.resolveActiveScenarios!(
+      ['apps/chat-web/tests/browser/sched-03.spec.ts'],
+      { SCHEDULES_ENABLED: 'off' },
+    );
+    expect(cliScheduleExplicitOff).toHaveLength(1);
+    expect(cliScheduleExplicitOff[0]).toMatchObject({
+      name: 'schedule',
+      sandboxScenario: 'schedule',
+      schedulesEnabled: false,
+    });
+
+    const cliMixedExplicitOff = mod.resolveActiveScenarios!(
+      [
+        'apps/chat-web/tests/browser/sched-03.spec.ts',
+        'apps/chat-web/tests/browser/external-connectors.spec.ts',
+      ],
+      { SCHEDULES_ENABLED: 'off' },
+    );
+    expect(cliMixedExplicitOff).toHaveLength(1);
+    expect(cliMixedExplicitOff[0]).toMatchObject({
+      name: 'external_connectors',
+      sandboxScenario: 'external_connectors',
+      schedulesEnabled: false,
+      externalConnectorsEnabled: true,
+    });
+
     const scriptSource = readFileSync(SCRIPT_PATH, 'utf8');
+    const passArgsStart = scriptSource.indexOf('const passArgs = process.argv.slice(2);');
+    const runScenariosStart = scriptSource.indexOf('const runScenarios = resolveActiveScenarios');
+    expect(passArgsStart).toBeGreaterThan(-1);
+    expect(runScenariosStart).toBeGreaterThan(passArgsStart);
+    const mainPassBlock = scriptSource.slice(passArgsStart, runScenariosStart);
+    expect(mainPassBlock).toMatch(
+      /const\s*\[\s*activeTarget\s*\]\s*=\s*resolveActiveScenarios\(\s*passArgs\s*,\s*browserEnv\s*\)/,
+    );
+    expect(mainPassBlock).not.toMatch(/env\.SANDBOX_SCENARIO\s*=\s*env\.SANDBOX_SCENARIO\s*\|\|\s*'schedule'/);
+    expect(mainPassBlock).toMatch(/activeTarget\?\.sandboxScenario/);
+    expect(mainPassBlock).toMatch(/activeTarget\?\.schedulesEnabled/);
+    expect(mainPassBlock).toMatch(/activeTarget\?\.externalConnectorsEnabled/);
     expect(scriptSource).toMatch(/GMAIL_ENABLED\s*=\s*\['gmail',\s*'sheets_digest_v2_recovery'\]\.includes\(scenario\.name\)/);
     expect(scriptSource).toMatch(/MYSHEETS_ENABLED\s*=\s*\['mysheets',\s*'sheets_digest_v2_recovery'\]\.includes\(scenario\.name\)/);
     expect(scriptSource).toMatch(
