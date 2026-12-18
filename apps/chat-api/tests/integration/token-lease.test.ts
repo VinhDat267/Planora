@@ -1228,8 +1228,31 @@ describe.skipIf(!process.env.DATABASE_URL)(
           addressPolicy: SANDBOX_LOOPBACK_POLICY,
           waitScheduleMs: [15, 25],
         });
+        const baseStoreB = new ExternalVaultLeaseStore(new ExternalCredentialVault(poolB, ENCRYPTION_KEY));
+        let sawLeaseActive!: () => void;
+        const pSawLeaseActive = new Promise<void>((r) => {
+          sawLeaseActive = r;
+        });
+        const storeB: TokenLeaseStore = {
+          readCurrent: (scope) => baseStoreB.readCurrent(scope),
+          acquireLease: async (scope, leaseTtlMs) => {
+            const res = await baseStoreB.acquireLease(scope, leaseTtlMs);
+            if (res.kind === 'lease_active') {
+              sawLeaseActive();
+            }
+            return res;
+          },
+          commitRefresh: (scope, lease, nextPayload, tokenExpiresAt) =>
+            baseStoreB.commitRefresh(scope, lease, nextPayload, tokenExpiresAt),
+          invalidateOnAuthError: (scope, lease, reason) =>
+            baseStoreB.invalidateOnAuthError(scope, lease, reason),
+          releaseOrInvalidateOnFailure: (scope, lease, opts) =>
+            baseStoreB.releaseOrInvalidateOnFailure(scope, lease, opts),
+          cleanupExpiredLease: (scope, credentialId) =>
+            baseStoreB.cleanupExpiredLease(scope, credentialId),
+        };
         const mgrB = new LeaseTokenManager({
-          externalVault: new ExternalCredentialVault(poolB, ENCRYPTION_KEY),
+          externalStore: storeB,
           httpClient,
           addressPolicy: SANDBOX_LOOPBACK_POLICY,
           waitScheduleMs: [15, 25],
@@ -1244,7 +1267,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
           scope: { kind: 'external', actor: memberActor, connectorId: connector.id },
           signal: AbortSignal.timeout(10_000),
         });
-        await new Promise((r) => setTimeout(r, 40));
+        await pSawLeaseActive;
         release();
 
         const [resA, resB] = await Promise.all([reqA, reqB]);
