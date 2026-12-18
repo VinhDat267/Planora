@@ -44,6 +44,8 @@ export interface CredentialMetadataDto {
   updatedAt: Date;
 }
 
+export type RefreshIntent = 'admin_manage' | 'runtime_use';
+
 export interface RefreshLeaseSnapshot {
   credentialId: string;
   connectorId: string;
@@ -55,6 +57,7 @@ export interface RefreshLeaseSnapshot {
   leaseExpiresAt: Date;
   decryptedSecret: Record<string, unknown>;
   actorUserId?: string;
+  refreshIntent?: RefreshIntent;
 }
 
 export interface ActiveDispatchSecret {
@@ -544,10 +547,12 @@ export async function executeConditionalRefreshUpdate(
     encryptedSecret: string;
     tokenExpiresAt?: Date | null;
     actorUserId?: string;
+    refreshIntent?: RefreshIntent;
   },
 ): Promise<{ committed: boolean }> {
   const normalizedAttemptId = params.refreshAttemptId.toLowerCase();
   const normalizedActorUserId = params.actorUserId?.toLowerCase();
+  const refreshIntent: RefreshIntent = params.refreshIntent ?? 'admin_manage';
 
   const connRes = await client.query<ConnectorRow>(
     `SELECT * FROM external_connectors WHERE id = $1 FOR UPDATE`,
@@ -630,9 +635,13 @@ export async function executeConditionalRefreshUpdate(
           `SELECT status FROM users WHERE id = $1 FOR SHARE`,
           [normalizedActorUserId],
         );
+        const roleAuthorized =
+          cred.credential_kind === 'shared_secret' && refreshIntent === 'runtime_use'
+            ? true
+            : memberRes.rows[0]?.role === 'admin';
         authorized =
           memberRes.rows[0]?.status === 'active' &&
-          memberRes.rows[0]?.role === 'admin' &&
+          roleAuthorized &&
           userRes.rows[0]?.status === 'active';
       } else {
         authorized = true;
@@ -1087,6 +1096,7 @@ export class ExternalCredentialVault {
     credentialId: string,
     leaseTtlMs = 30_000,
     actor?: ConnectorActor,
+    options?: { refreshIntent?: RefreshIntent },
   ): Promise<RefreshLeaseSnapshot> {
     if (!UUID_REGEX.test(connectorId) || !UUID_REGEX.test(credentialId)) {
       throw new ConnectorCredentialError(400, 'INVALID_ID', 'Invalid connectorId or credentialId.');
@@ -1094,6 +1104,7 @@ export class ExternalCredentialVault {
     if (!Number.isSafeInteger(leaseTtlMs) || leaseTtlMs <= 0 || leaseTtlMs > 120_000) {
       throw new ConnectorCredentialError(400, 'INVALID_LEASE_TTL', 'leaseTtlMs must be 1..120000.');
     }
+    const refreshIntent: RefreshIntent = options?.refreshIntent ?? 'admin_manage';
 
     let preVerified: { verifiedActor: ConnectorActor; ownerScope: ScopedOwnerTarget } | null = null;
     if (actor) {
@@ -1135,9 +1146,15 @@ export class ExternalCredentialVault {
       }
 
       let actorUserIdForSnapshot: string | undefined;
+      let snapshotRefreshIntent: RefreshIntent | undefined;
       if (actor) {
-        const action: ConnectorAction =
-          cred.credential_kind === 'member_grant'
+        const isRuntimeOrgSharedSecret =
+          cred.credential_kind === 'shared_secret' &&
+          conn.owner_type === 'organization' &&
+          refreshIntent === 'runtime_use';
+        const action: ConnectorAction = isRuntimeOrgSharedSecret
+          ? 'use_in_chat'
+          : cred.credential_kind === 'member_grant'
             ? 'manage_member_grant'
             : cred.credential_kind === 'client_secret'
               ? 'manage_client_secret'
@@ -1160,6 +1177,9 @@ export class ExternalCredentialVault {
           throw createBindingMismatchError('member_grant_owner_mismatch');
         }
         actorUserIdForSnapshot = verifiedActor.userId;
+        if (isRuntimeOrgSharedSecret || options?.refreshIntent !== undefined) {
+          snapshotRefreshIntent = refreshIntent;
+        }
       } else if (conn.owner_type === 'personal') {
         const userRes = await client.query<{ status: string }>(
           `SELECT status FROM users WHERE id = $1 FOR SHARE`,
@@ -1229,6 +1249,7 @@ export class ExternalCredentialVault {
         boundEndpointOrigin: cred.bound_endpoint_origin,
         leaseExpiresAt: updRes.rows[0]!.refresh_lease_expires_at,
         ...(actorUserIdForSnapshot ? { actorUserId: actorUserIdForSnapshot } : {}),
+        ...(snapshotRefreshIntent ? { refreshIntent: snapshotRefreshIntent } : {}),
       };
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
@@ -1269,6 +1290,7 @@ export class ExternalCredentialVault {
         encryptedSecret: encrypted,
         tokenExpiresAt,
         actorUserId: snapshot.actorUserId,
+        refreshIntent: snapshot.refreshIntent,
       });
       await client.query('COMMIT');
       return result;
@@ -1286,6 +1308,69 @@ export class ExternalCredentialVault {
     newTokenExpiresAt?: Date | null,
   ): Promise<{ committed: boolean }> {
     return this.commitConditionalRefresh(snapshot, newSecretPayload, newTokenExpiresAt);
+  }
+
+  private async finalizeExternalRefreshLease(
+    client: PoolClient,
+    conn: ConnectorRow,
+    cred: CredentialRow,
+    params: {
+      rotatingRefreshTokens: boolean;
+      actorUserId?: string;
+      reason: string;
+      includeTargetUserId?: boolean;
+    },
+  ): Promise<'invalidated' | 'released' | 'noop'> {
+    if (params.rotatingRefreshTokens) {
+      await client.query(
+        `UPDATE external_connector_credentials
+         SET status = 'reconnect_required',
+             identity_version = identity_version + 1,
+             encrypted_secret = NULL,
+             token_expires_at = NULL,
+             refresh_state = 'idle',
+             refresh_attempt_id = NULL,
+             refresh_lease_expires_at = NULL,
+             updated_at = now()
+         WHERE id = $1`,
+        [cred.id],
+      );
+      const actorId =
+        params.actorUserId?.toLowerCase() ?? cred.user_id ?? conn.owner_user_id ?? conn.created_by;
+      await client.query(
+        `INSERT INTO external_connector_audit_log (connector_id, actor_user_id, action, details)
+         VALUES ($1, $2, 'credentials_invalidated_on_config_change', $3::jsonb)`,
+        [
+          conn.id,
+          actorId,
+          JSON.stringify(
+            buildConnectorAuditDetails(conn, {
+              reason: params.reason,
+              nextStatus: 'reconnect_required',
+              credentialKind: cred.credential_kind,
+              identityVersion: cred.identity_version + 1,
+              ...(params.includeTargetUserId && cred.user_id ? { targetUserId: cred.user_id } : {}),
+            }),
+          ),
+        ],
+      );
+      return 'invalidated';
+    }
+
+    if (cred.status !== 'active') {
+      return 'noop';
+    }
+
+    await client.query(
+      `UPDATE external_connector_credentials
+       SET refresh_state = 'idle',
+           refresh_attempt_id = NULL,
+           refresh_lease_expires_at = NULL,
+           updated_at = now()
+       WHERE id = $1`,
+      [cred.id],
+    );
+    return 'released';
   }
 
   async releaseOrInvalidateExpiredRefresh(params: {
@@ -1319,7 +1404,6 @@ export class ExternalCredentialVault {
       );
       const cred = credRes.rows[0];
       const normalizedAttemptId = params.refreshAttemptId.toLowerCase();
-      const normalizedActorUserId = params.actorUserId?.toLowerCase();
       if (
         !cred ||
         cred.refresh_state !== 'refreshing' ||
@@ -1330,63 +1414,103 @@ export class ExternalCredentialVault {
         return { action: 'noop' };
       }
 
-      if (params.rotatingRefreshTokens !== false) {
-        await client.query(
-          `UPDATE external_connector_credentials
-           SET status = 'reconnect_required',
-               identity_version = identity_version + 1,
-               encrypted_secret = NULL,
-               token_expires_at = NULL,
-               refresh_state = 'idle',
-               refresh_attempt_id = NULL,
-               refresh_lease_expires_at = NULL,
-               updated_at = now()
-           WHERE id = $1`,
-          [cred.id],
-        );
-        const actorId = normalizedActorUserId ?? cred.user_id ?? conn.owner_user_id ?? conn.created_by;
-        await client.query(
-          `INSERT INTO external_connector_audit_log (connector_id, actor_user_id, action, details)
-           VALUES ($1, $2, 'credentials_invalidated_on_config_change', $3::jsonb)`,
-          [
-            conn.id,
-            actorId,
-            JSON.stringify(
-              buildConnectorAuditDetails(conn, {
-                reason: params.reason ?? 'refresh_lease_expired_rotating_token',
-                nextStatus: 'reconnect_required',
-                credentialKind: cred.credential_kind,
-                identityVersion: cred.identity_version + 1,
-              }),
-            ),
-          ],
-        );
-        await client.query('COMMIT');
-        return { action: 'invalidated' };
-      }
-
-      if (cred.status !== 'active') {
-        await client.query('COMMIT');
-        return { action: 'noop' };
-      }
-
-      await client.query(
-        `UPDATE external_connector_credentials
-         SET refresh_state = 'idle',
-             refresh_attempt_id = NULL,
-             refresh_lease_expires_at = NULL,
-             updated_at = now()
-         WHERE id = $1`,
-        [cred.id],
-      );
+      const action = await this.finalizeExternalRefreshLease(client, conn, cred, {
+        rotatingRefreshTokens: params.rotatingRefreshTokens !== false,
+        actorUserId: params.actorUserId,
+        reason: params.reason ?? 'refresh_lease_expired_rotating_token',
+      });
       await client.query('COMMIT');
-      return { action: 'released' };
+      return { action };
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
       throw err;
     } finally {
       client.release();
     }
+  }
+
+  /**
+   * Atomically cleans up an expired DB refresh lease (`refresh_lease_expires_at <= clock_timestamp()`).
+   * Invalidates rotating grants to `reconnect_required` or releases non-rotating leases to `idle`.
+   */
+  async cleanupExpiredRefreshLease(params: {
+    connectorId: string;
+    credentialId: string;
+    rotatingRefreshTokens?: boolean;
+    actorUserId?: string;
+    reason?: string;
+  }): Promise<{ action: 'invalidated' | 'released' | 'active_lease' | 'noop' }> {
+    if (!UUID_REGEX.test(params.connectorId) || !UUID_REGEX.test(params.credentialId)) {
+      throw new ConnectorCredentialError(400, 'INVALID_ID', 'Invalid connectorId or credentialId.');
+    }
+
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const connRes = await client.query<ConnectorRow>(
+        `SELECT * FROM external_connectors WHERE id = $1 FOR UPDATE`,
+        [params.connectorId],
+      );
+      const conn = connRes.rows[0];
+      if (!conn) {
+        await client.query('COMMIT');
+        return { action: 'noop' };
+      }
+
+      const credRes = await client.query<CredentialRow & { lease_is_unexpired: boolean }>(
+        `SELECT *,
+                (refresh_lease_expires_at IS NOT NULL AND refresh_lease_expires_at > clock_timestamp()) AS lease_is_unexpired
+         FROM external_connector_credentials
+         WHERE id = $1 AND connector_id = $2
+         FOR UPDATE`,
+        [params.credentialId, params.connectorId],
+      );
+      const cred = credRes.rows[0];
+      if (!cred || cred.refresh_state !== 'refreshing') {
+        await client.query('COMMIT');
+        return { action: 'noop' };
+      }
+      if (cred.lease_is_unexpired) {
+        await client.query('COMMIT');
+        return { action: 'active_lease' };
+      }
+
+      const action = await this.finalizeExternalRefreshLease(client, conn, cred, {
+        rotatingRefreshTokens:
+          params.rotatingRefreshTokens ?? (conn.auth_config?.rotatingRefreshTokens !== false),
+        actorUserId: params.actorUserId,
+        reason: params.reason ?? 'refresh_lease_expired_rotating_token',
+        includeTargetUserId: true,
+      });
+      await client.query('COMMIT');
+      return { action };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * CAS-protected invalidation on terminal OAuth refresh rejection (`invalid_grant`, `invalid_client`, etc.).
+   * Ensures a late failure never clobbers a newly reconnected grant whose `identity_version` or `refresh_attempt_id` changed.
+   */
+  async invalidateRefreshAttemptOnAuthError(
+    snapshot: RefreshLeaseSnapshot,
+    reason?: string,
+  ): Promise<{ action: 'invalidated' | 'noop' }> {
+    const res = await this.releaseOrInvalidateExpiredRefresh({
+      connectorId: snapshot.connectorId,
+      credentialId: snapshot.credentialId,
+      refreshAttemptId: snapshot.refreshAttemptId,
+      identityVersion: snapshot.identityVersion,
+      rotatingRefreshTokens: true,
+      actorUserId: snapshot.actorUserId,
+      reason: reason ?? 'oauth_refresh_rejected',
+    });
+    return { action: res.action === 'invalidated' ? 'invalidated' : 'noop' };
   }
 
   /**
