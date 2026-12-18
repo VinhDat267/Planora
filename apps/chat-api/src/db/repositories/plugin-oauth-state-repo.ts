@@ -3,7 +3,7 @@ import { isIssuerVerificationMode, type IssuerVerificationMode } from '@wap/tool
 import { PluginOAuthError } from '../../services/plugins/oauth-engine.js';
 
 const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
-const PLUGIN_ID_REGEX = /^[a-z][a-z0-9_-]{1,31}$/;
+const PLUGIN_ID_REGEX = /^[a-z][a-z0-9_-]{0,63}$/;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const RFC7636_CODE_VERIFIER_REGEX = /^[A-Za-z0-9\-._~]{43,128}$/;
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
@@ -74,7 +74,7 @@ function validateCreateInput(input: CreatePluginOAuthStateInput, nowMs: number):
   );
   assertValidation(
     typeof input.pluginId === 'string' && PLUGIN_ID_REGEX.test(input.pluginId),
-    'pluginId must match ^[a-z][a-z0-9_-]{1,31}$.',
+    'pluginId must match ^[a-z][a-z0-9_-]{0,63}$.',
   );
 
   const isExternal = input.pluginId === 'external';
@@ -167,9 +167,30 @@ function validateCreateInput(input: CreatePluginOAuthStateInput, nowMs: number):
   };
 }
 
+async function hasActiveUserSession(
+  client: pg.PoolClient,
+  sessionId: string,
+  userId: string,
+  nowDate: Date,
+): Promise<boolean> {
+  const sessionRes = await client.query<{ id: string }>(
+    `SELECT s.id
+     FROM auth_sessions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.id = $1
+       AND s.user_id = $2
+       AND s.revoked_at IS NULL
+       AND s.expires_at > $3
+       AND u.status = 'active'
+     FOR SHARE OF s, u`,
+    [sessionId, userId, nowDate],
+  );
+  return (sessionRes.rowCount ?? 0) > 0;
+}
+
 /**
  * PostgreSQL repository for `plugin_oauth_states` enforcing live `auth_sessions`
- * binding, bounded open states per user+plugin+connector, and atomic single-use consumption.
+ * binding, active `users.status`, bounded open states per user+plugin+connector, and atomic single-use consumption.
  */
 export class PluginOAuthStateRepo {
   constructor(private readonly pool: pg.Pool) {}
@@ -183,21 +204,18 @@ export class PluginOAuthStateRepo {
     try {
       await client.query('BEGIN');
 
-      const sessionRes = await client.query<{ id: string }>(
-        `SELECT id
-         FROM auth_sessions
-         WHERE id = $1
-           AND user_id = $2
-           AND revoked_at IS NULL
-           AND expires_at > $3
-         FOR SHARE`,
-        [validated.sessionId, validated.userId, validated.nowDate],
+      const sessionActive = await hasActiveUserSession(
+        client,
+        validated.sessionId,
+        validated.userId,
+        validated.nowDate,
       );
-      if (sessionRes.rowCount === 0) {
+      if (!sessionActive) {
         throw new PluginOAuthError(
           401,
           'INVALID_SESSION',
           'Authentication session is missing, revoked, or expired.',
+          { requestSent: false },
         );
       }
 
@@ -314,17 +332,8 @@ export class PluginOAuthStateRepo {
     try {
       await client.query('BEGIN');
 
-      const sessionRes = await client.query<{ id: string }>(
-        `SELECT id
-         FROM auth_sessions
-         WHERE id = $1
-           AND user_id = $2
-           AND revoked_at IS NULL
-           AND expires_at > $3
-         FOR SHARE`,
-        [sessionId, userId, nowDate],
-      );
-      if (sessionRes.rowCount === 0) {
+      const sessionActive = await hasActiveUserSession(client, sessionId, userId, nowDate);
+      if (!sessionActive) {
         await client.query('COMMIT');
         return null;
       }
@@ -371,7 +380,9 @@ export class PluginOAuthStateRepo {
 
   async pruneExpired(nowMs: number = Date.now()): Promise<number> {
     if (!Number.isFinite(nowMs)) {
-      throw new PluginOAuthError(400, 'INVALID_TIMESTAMP', 'nowMs must be a finite number.');
+      throw new PluginOAuthError(400, 'INVALID_TIMESTAMP', 'nowMs must be a finite number.', {
+        requestSent: false,
+      });
     }
     const res = await this.pool.query(
       'DELETE FROM plugin_oauth_states WHERE expires_at <= $1',

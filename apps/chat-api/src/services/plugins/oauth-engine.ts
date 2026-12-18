@@ -42,7 +42,7 @@ const MAX_TOKEN_RESPONSE_BYTES = 262_144;
 const MAX_TOKEN_EXPIRES_IN_SECONDS = 31_536_000;
 const OAUTH_ERROR_CODE_REGEX = /^[a-z0-9_.-]{1,64}$/i;
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
-const PLUGIN_ID_REGEX = /^[a-z][a-z0-9_-]{1,31}$/;
+const PLUGIN_ID_REGEX = /^[a-z][a-z0-9_-]{0,63}$/;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
 const BROWSER_TOKEN_REGEX = /^[A-Za-z0-9_-]{32,64}$/;
@@ -142,6 +142,22 @@ export function readPluginOAuthBrowserCookie(cookieHeader: string | undefined): 
   return null;
 }
 
+export function derivePluginOAuthCookiePath(redirectUri: string): string {
+  try {
+    const { pathname } = new URL(redirectUri);
+    const idx = pathname.lastIndexOf('/connections/');
+    if (idx > 0) {
+      const prefix = pathname.slice(0, idx).replace(/\/+$/, '');
+      if (prefix && !CONTROL_CHAR_RE.test(prefix) && !prefix.includes(';') && !/\s/.test(prefix)) {
+        return `${prefix}/api/connections`;
+      }
+    }
+  } catch {
+    // Fall back to root connections API path when redirectUri is not a valid URL.
+  }
+  return '/api/connections';
+}
+
 export function formatPluginOAuthBrowserCookie(token: string, redirectUri: string): string {
   if (!isValidBrowserBindingToken(token)) {
     throw new PluginOAuthError(400, 'INVALID_BROWSER_TOKEN', 'Invalid OAuth browser binding token.', {
@@ -149,12 +165,14 @@ export function formatPluginOAuthBrowserCookie(token: string, redirectUri: strin
     });
   }
   const secure = redirectUri.startsWith('https://') ? '; Secure' : '';
-  return `${PLUGIN_OAUTH_BROWSER_COOKIE}=${encodeURIComponent(token)}; Path=/api/connections; HttpOnly; SameSite=Lax; Max-Age=600${secure}`;
+  const cookiePath = derivePluginOAuthCookiePath(redirectUri);
+  return `${PLUGIN_OAUTH_BROWSER_COOKIE}=${encodeURIComponent(token)}; Path=${cookiePath}; HttpOnly; SameSite=Lax; Max-Age=600${secure}`;
 }
 
 export function formatClearPluginOAuthBrowserCookie(redirectUri: string): string {
   const secure = redirectUri.startsWith('https://') ? '; Secure' : '';
-  return `${PLUGIN_OAUTH_BROWSER_COOKIE}=; Path=/api/connections; HttpOnly; SameSite=Lax; Max-Age=0${secure}`;
+  const cookiePath = derivePluginOAuthCookiePath(redirectUri);
+  return `${PLUGIN_OAUTH_BROWSER_COOKIE}=; Path=${cookiePath}; HttpOnly; SameSite=Lax; Max-Age=0${secure}`;
 }
 
 export function computeDedicatedIssuerKey(input: {
@@ -481,6 +499,28 @@ function mapTokenHttpStepError(err: StepError): PluginOAuthError {
   );
 }
 
+function parsePositiveExpiresInSeconds(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      return null;
+    }
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+function encodeRfc6749FormComponent(value: string): string {
+  // Matches RFC 6749 Appendix B / WHATWG application/x-www-form-urlencoded (`URLSearchParams`).
+  return encodeURIComponent(value)
+    .replace(/%20/g, '+')
+    .replace(/[!'()~]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
 function parseTokenSuccessResponse(
   data: Record<string, unknown> | null,
   nowMs: number,
@@ -510,12 +550,12 @@ function parseTokenSuccessResponse(
   }
 
   const rawTokenType = readOwnPresentField(data, 'token_type');
-  let tokenType = 'Bearer';
+  const tokenType = 'Bearer';
   if (rawTokenType.present) {
     if (
       typeof rawTokenType.value !== 'string' ||
-      !rawTokenType.value.trim() ||
-      CONTROL_CHAR_RE.test(rawTokenType.value)
+      CONTROL_CHAR_RE.test(rawTokenType.value) ||
+      rawTokenType.value.trim().toLowerCase() !== 'bearer'
     ) {
       throw new PluginOAuthError(
         502,
@@ -524,7 +564,6 @@ function parseTokenSuccessResponse(
         { requestSent: true },
       );
     }
-    tokenType = rawTokenType.value.trim();
   }
 
   const rawRefresh = readOwnPresentField(data, 'refresh_token');
@@ -549,11 +588,8 @@ function parseTokenSuccessResponse(
   let expiresIn: number | undefined;
   let tokenExpiresAt: Date | null = null;
   if (rawExpiresIn.present) {
-    if (
-      typeof rawExpiresIn.value !== 'number' ||
-      !Number.isFinite(rawExpiresIn.value) ||
-      rawExpiresIn.value <= 0
-    ) {
+    const parsedExpiresIn = parsePositiveExpiresInSeconds(rawExpiresIn.value);
+    if (parsedExpiresIn === null) {
       throw new PluginOAuthError(
         502,
         'OAUTH_TOKEN_RESPONSE_INVALID',
@@ -561,7 +597,7 @@ function parseTokenSuccessResponse(
         { requestSent: true },
       );
     }
-    expiresIn = Math.min(rawExpiresIn.value, MAX_TOKEN_EXPIRES_IN_SECONDS);
+    expiresIn = Math.min(parsedExpiresIn, MAX_TOKEN_EXPIRES_IN_SECONDS);
     tokenExpiresAt = new Date(nowMs + expiresIn * 1000);
   }
 
@@ -681,7 +717,7 @@ export async function executeOAuthTokenRequest(
       'OAUTH_CLIENT_SECRET_REQUIRED',
     );
     const basicCredentials = Buffer.from(
-      `${encodeURIComponent(clientId)}:${encodeURIComponent(clientSecret)}`,
+      `${encodeRfc6749FormComponent(clientId)}:${encodeRfc6749FormComponent(clientSecret)}`,
       'utf8',
     ).toString('base64');
     headers.Authorization = `Basic ${basicCredentials}`;
@@ -737,24 +773,25 @@ export async function executeOAuthTokenRequest(
   const rawBody = Buffer.from(response.body).toString('utf8');
   const parsedBody = parseJsonRecordSafe(rawBody);
 
-  if (response.status < 200 || response.status >= 300) {
-    if ((response.status === 400 || response.status === 401) && parsedBody) {
-      const rawErr = readOwnPresentField(parsedBody, 'error');
-      if (
-        rawErr.present &&
-        typeof rawErr.value === 'string' &&
-        OAUTH_ERROR_CODE_REGEX.test(rawErr.value)
-      ) {
-        const oauthErr = rawErr.value;
-        const isTerminal = TERMINAL_OAUTH_REFRESH_ERRORS.has(oauthErr.toLowerCase());
-        throw new PluginOAuthError(
-          response.status === 401 ? 401 : 400,
-          isTerminal ? 'OAUTH_GRANT_REJECTED' : 'OAUTH_TOKEN_EXCHANGE_FAILED',
-          `OAuth token endpoint rejected request (${oauthErr}).`,
-          { oauthError: oauthErr, requestSent: true },
-        );
-      }
+  if (parsedBody && (response.status === 200 || response.status === 400 || response.status === 401)) {
+    const rawErr = readOwnPresentField(parsedBody, 'error');
+    if (
+      rawErr.present &&
+      typeof rawErr.value === 'string' &&
+      OAUTH_ERROR_CODE_REGEX.test(rawErr.value)
+    ) {
+      const oauthErr = rawErr.value;
+      const isTerminal = TERMINAL_OAUTH_REFRESH_ERRORS.has(oauthErr.toLowerCase());
+      throw new PluginOAuthError(
+        response.status === 401 ? 401 : 400,
+        isTerminal ? 'OAUTH_GRANT_REJECTED' : 'OAUTH_TOKEN_EXCHANGE_FAILED',
+        `OAuth token endpoint rejected request (${oauthErr}).`,
+        { oauthError: oauthErr, requestSent: true },
+      );
     }
+  }
+
+  if (response.status < 200 || response.status >= 300) {
     throw new PluginOAuthError(
       502,
       'OAUTH_TOKEN_ENDPOINT_ERROR',
@@ -928,7 +965,7 @@ function verifyMixUpProtection(
       400,
       'OAUTH_ISSUER_MISMATCH',
       'OAuth callback iss parameter format is invalid.',
-      { clearCookieHeader },
+      { clearCookieHeader, requestSent: false },
     );
   }
   if (callbackRoute.kind === 'shared') {
@@ -941,7 +978,7 @@ function verifyMixUpProtection(
         400,
         'OAUTH_CALLBACK_ROUTE_MISMATCH',
         'OAuth callback route does not match initiated verification mode or redirect URI.',
-        { clearCookieHeader },
+        { clearCookieHeader, requestSent: false },
       );
     }
   } else if (callbackRoute.kind === 'native_dedicated') {
@@ -958,7 +995,7 @@ function verifyMixUpProtection(
         400,
         'OAUTH_CALLBACK_ROUTE_MISMATCH',
         'OAuth callback route does not match initiated native plugin or issuer key.',
-        { clearCookieHeader },
+        { clearCookieHeader, requestSent: false },
       );
     }
   } else if (callbackRoute.kind === 'external_dedicated') {
@@ -978,7 +1015,7 @@ function verifyMixUpProtection(
         400,
         'OAUTH_CALLBACK_ROUTE_MISMATCH',
         'OAuth callback route does not match initiated external connector or issuer key.',
-        { clearCookieHeader },
+        { clearCookieHeader, requestSent: false },
       );
     }
   } else {
@@ -986,7 +1023,7 @@ function verifyMixUpProtection(
       400,
       'OAUTH_CALLBACK_ROUTE_MISMATCH',
       'Unsupported OAuth callback route.',
-      { clearCookieHeader },
+      { clearCookieHeader, requestSent: false },
     );
   }
 
@@ -995,7 +1032,7 @@ function verifyMixUpProtection(
       400,
       'OAUTH_DUPLICATE_ISSUER_PARAM',
       'Multiple OAuth iss parameters were received.',
-      { clearCookieHeader },
+      { clearCookieHeader, requestSent: false },
     );
   }
 
@@ -1005,7 +1042,7 @@ function verifyMixUpProtection(
         400,
         'OAUTH_ISSUER_MISMATCH',
         'OAuth callback iss parameter is missing or does not match expected issuer.',
-        { clearCookieHeader },
+        { clearCookieHeader, requestSent: false },
       );
     }
   } else if (issValues.length === 1 && issValues[0] !== state.expected_issuer) {
@@ -1013,7 +1050,7 @@ function verifyMixUpProtection(
       400,
       'OAUTH_ISSUER_MISMATCH',
       'OAuth callback iss parameter does not match expected issuer.',
-      { clearCookieHeader },
+      { clearCookieHeader, requestSent: false },
     );
   }
 }
@@ -1134,36 +1171,6 @@ export class PluginOAuthEngine {
       issuerKey,
     });
 
-    const pkce = generatePkcePair();
-    const state = randomBytes(32).toString('base64url');
-    const browserToken = isValidBrowserBindingToken(input.existingBrowserCookie)
-      ? input.existingBrowserCookie
-      : randomBytes(32).toString('base64url');
-    const nowMs = this.clock();
-    const expiresAt = new Date(nowMs + PLUGIN_OAUTH_STATE_TTL_MS);
-
-    await this.stateRepo.createState(
-      {
-        stateHash: computeSha256Hex(state),
-        pluginId: input.pluginId,
-        connectorId: normalizedConnectorId,
-        workspaceMode: input.workspaceMode,
-        workspaceId: normalizedWorkspaceId,
-        userId,
-        sessionId,
-        codeVerifier: pkce.codeVerifier,
-        browserBindingHash: computeSha256Hex(browserToken),
-        issuerVerificationMode: input.issuerVerificationMode,
-        expectedIssuer,
-        redirectUri,
-        authConfigHash: input.authConfigHash,
-        authConfigVersion: input.authConfigVersion,
-        returnTo,
-        expiresAt,
-      },
-      nowMs,
-    );
-
     const authUrl = new URL(parsedAuthUrl.href);
     for (const key of new Set(authUrl.searchParams.keys())) {
       if (PROTECTED_AUTHORIZE_PARAMS.has(key.toLowerCase())) {
@@ -1195,6 +1202,50 @@ export class PluginOAuthEngine {
         authUrl.searchParams.set(key, val);
       }
     }
+
+    try {
+      assertNoSecretQueryParams(authUrl);
+    } catch (err) {
+      if (err instanceof StepError) {
+        throw new PluginOAuthError(
+          400,
+          err.code || 'CONNECTOR_URL_SECRET_FORBIDDEN',
+          err.message,
+          { requestSent: false },
+        );
+      }
+      throw err;
+    }
+
+    const pkce = generatePkcePair();
+    const state = randomBytes(32).toString('base64url');
+    const browserToken = isValidBrowserBindingToken(input.existingBrowserCookie)
+      ? input.existingBrowserCookie
+      : randomBytes(32).toString('base64url');
+    const nowMs = this.clock();
+    const expiresAt = new Date(nowMs + PLUGIN_OAUTH_STATE_TTL_MS);
+
+    await this.stateRepo.createState(
+      {
+        stateHash: computeSha256Hex(state),
+        pluginId: input.pluginId,
+        connectorId: normalizedConnectorId,
+        workspaceMode: input.workspaceMode,
+        workspaceId: normalizedWorkspaceId,
+        userId,
+        sessionId,
+        codeVerifier: pkce.codeVerifier,
+        browserBindingHash: computeSha256Hex(browserToken),
+        issuerVerificationMode: input.issuerVerificationMode,
+        expectedIssuer,
+        redirectUri,
+        authConfigHash: input.authConfigHash,
+        authConfigVersion: input.authConfigVersion,
+        returnTo,
+        expiresAt,
+      },
+      nowMs,
+    );
 
     authUrl.searchParams.set('response_type', 'code');
     authUrl.searchParams.set('client_id', clientId);
@@ -1236,6 +1287,7 @@ export class PluginOAuthEngine {
         400,
         'OAUTH_STATE_INVALID',
         'OAuth callback state, code, or browser binding is missing or invalid.',
+        { requestSent: false },
       );
     }
 
@@ -1264,6 +1316,7 @@ export class PluginOAuthEngine {
         400,
         'OAUTH_STATE_INVALID',
         'OAuth state is invalid, expired, or already consumed.',
+        { requestSent: false },
       );
     }
 

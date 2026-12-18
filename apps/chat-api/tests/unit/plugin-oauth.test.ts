@@ -16,6 +16,7 @@ import {
   buildPluginOAuthRedirectUri,
   computeDedicatedIssuerKey,
   computeSha256Hex,
+  derivePluginOAuthCookiePath,
   executeOAuthTokenRequest,
   formatClearPluginOAuthBrowserCookie,
   formatPluginOAuthBrowserCookie,
@@ -131,6 +132,37 @@ describe('Task 4A: PKCE S256, browser binding cookies, issuer key & URL validati
     expect(() =>
       formatPluginOAuthBrowserCookie('bad;token', 'https://app.example.com/connections/callback'),
     ).toThrow(PluginOAuthError);
+
+    expect(
+      formatPluginOAuthBrowserCookie(
+        validToken,
+        'https://app.example.com/planora/connections/callback',
+      ),
+    ).toBe(
+      `ati_plugin_oauth_browser=${validToken}; Path=/planora/api/connections; HttpOnly; SameSite=Lax; Max-Age=600; Secure`,
+    );
+    expect(
+      formatClearPluginOAuthBrowserCookie(
+        'https://app.example.com/planora/connections/callback',
+      ),
+    ).toBe(
+      'ati_plugin_oauth_browser=; Path=/planora/api/connections; HttpOnly; SameSite=Lax; Max-Age=0; Secure',
+    );
+    expect(
+      formatPluginOAuthBrowserCookie(
+        validToken,
+        'http://127.0.0.1:5174/a/b/connections/native/demo/0123456789abcdef/callback',
+      ),
+    ).toBe(
+      `ati_plugin_oauth_browser=${validToken}; Path=/a/b/api/connections; HttpOnly; SameSite=Lax; Max-Age=600`,
+    );
+    expect(derivePluginOAuthCookiePath('https://app.example.com/connections/callback')).toBe(
+      '/api/connections',
+    );
+    expect(derivePluginOAuthCookiePath('https://app.example.com/planora/connections/callback')).toBe(
+      '/planora/api/connections',
+    );
+    expect(derivePluginOAuthCookiePath('not-a-valid-url')).toBe('/api/connections');
   });
 
   it('computes deterministic 16-char hex issuerKey sensitive to every identity dimension', () => {
@@ -736,7 +768,7 @@ describe('Task 4A: executeOAuthTokenRequest via SafeHttpClient on loopback HTTP'
     const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
     cleanups.push(() => httpClient.close());
 
-    const exactRes = await executeOAuthTokenRequest({
+    const maxRes = await executeOAuthTokenRequest({
       tokenUrl: `${server.baseUrl}/exact`,
       grantType: 'refresh_token',
       clientId: 'client-1',
@@ -746,7 +778,7 @@ describe('Task 4A: executeOAuthTokenRequest via SafeHttpClient on loopback HTTP'
       addressPolicy: SANDBOX_LOOPBACK_POLICY,
       signal: AbortSignal.timeout(3000),
     });
-    expect(exactRes.accessToken).toBe('ok');
+    expect(maxRes.accessToken).toBe('ok');
 
     await expect(
       executeOAuthTokenRequest({
@@ -764,6 +796,321 @@ describe('Task 4A: executeOAuthTokenRequest via SafeHttpClient on loopback HTTP'
       code: 'RESPONSE_TOO_LARGE',
       requestSent: true,
     });
+  });
+
+  it('P1-01: classifies HTTP 200 OK OAuth error JSON payloads without leaking error_description or tokens', async () => {
+    const server = await startLoopbackServer((req, res) => {
+      if (req.url === '/200-invalid-grant') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: 'invalid_grant',
+            error_description: 'secret-tok-xyz',
+            access_token: 'never-leak-access',
+          }),
+        );
+        return;
+      }
+      if (req.url === '/200-bad-code') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: 'bad_verification_code',
+            error_description: 'secret-github-detail',
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'INVALID_GRANT' }));
+    });
+    cleanups.push(() => server.close());
+
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+
+    let caughtGrant: unknown;
+    try {
+      await executeOAuthTokenRequest({
+        tokenUrl: `${server.baseUrl}/200-invalid-grant`,
+        grantType: 'refresh_token',
+        clientId: 'c1',
+        tokenEndpointAuthMethod: 'none',
+        refreshToken: 'rt-1',
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        signal: AbortSignal.timeout(3000),
+      });
+    } catch (err) {
+      caughtGrant = err;
+    }
+
+    expect(caughtGrant).toBeInstanceOf(PluginOAuthError);
+    const errGrant = caughtGrant as PluginOAuthError;
+    expect(errGrant.status).toBe(400);
+    expect(errGrant.code).toBe('OAUTH_GRANT_REJECTED');
+    expect(errGrant.oauthError).toBe('invalid_grant');
+    expect(errGrant.requestSent).toBe(true);
+    expect(errGrant.message).not.toContain('secret-tok-xyz');
+    expect(errGrant.message).not.toContain('never-leak-access');
+
+    let caughtCode: unknown;
+    try {
+      await executeOAuthTokenRequest({
+        tokenUrl: `${server.baseUrl}/200-bad-code`,
+        grantType: 'authorization_code',
+        clientId: 'c1',
+        tokenEndpointAuthMethod: 'none',
+        code: 'code-1',
+        redirectUri: 'https://app.example.com/connections/callback',
+        codeVerifier: 'v'.repeat(43),
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        signal: AbortSignal.timeout(3000),
+      });
+    } catch (err) {
+      caughtCode = err;
+    }
+
+    expect(caughtCode).toBeInstanceOf(PluginOAuthError);
+    const errCode = caughtCode as PluginOAuthError;
+    expect(errCode.status).toBe(400);
+    expect(errCode.code).toBe('OAUTH_TOKEN_EXCHANGE_FAILED');
+    expect(errCode.oauthError).toBe('bad_verification_code');
+    expect(errCode.requestSent).toBe(true);
+    expect(errCode.message).not.toContain('secret-github-detail');
+
+    await expect(
+      executeOAuthTokenRequest({
+        tokenUrl: `${server.baseUrl}/200-upper`,
+        grantType: 'refresh_token',
+        clientId: 'c1',
+        tokenEndpointAuthMethod: 'none',
+        refreshToken: 'rt-1',
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        signal: AbortSignal.timeout(3000),
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: 'OAUTH_GRANT_REJECTED',
+      oauthError: 'INVALID_GRANT',
+      requestSent: true,
+    });
+  });
+
+  it('P2-03: accepts positive numeric-string expires_in and rejects invalid strings/non-positive values with 502', async () => {
+    const server = await startLoopbackServer((req, res) => {
+      const expiresMap: Record<string, unknown> = {
+        '/int-str': '3600',
+        '/padded-str': ' 120 ',
+        '/float-str': '3599.5',
+        '/zero-str': '0',
+        '/neg-str': '-5',
+        '/unit-str': '3600s',
+        '/sci-str': '1e3',
+        '/space-str': '3600 1',
+        '/empty-str': '',
+        '/zero-num': 0,
+      };
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          access_token: 'tok-exp',
+          token_type: 'Bearer',
+          expires_in: expiresMap[req.url ?? ''],
+        }),
+      );
+    });
+    cleanups.push(() => server.close());
+
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+    const nowMs = 1_700_000_000_000;
+
+    const intStrRes = await executeOAuthTokenRequest(
+      {
+        tokenUrl: `${server.baseUrl}/int-str`,
+        grantType: 'refresh_token',
+        clientId: 'c1',
+        tokenEndpointAuthMethod: 'none',
+        refreshToken: 'rt-1',
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        signal: AbortSignal.timeout(3000),
+      },
+      nowMs,
+    );
+    expect(intStrRes.expiresIn).toBe(3600);
+    expect(intStrRes.tokenExpiresAt).toEqual(new Date(nowMs + 3600 * 1000));
+
+    const floatStrRes = await executeOAuthTokenRequest(
+      {
+        tokenUrl: `${server.baseUrl}/float-str`,
+        grantType: 'refresh_token',
+        clientId: 'c1',
+        tokenEndpointAuthMethod: 'none',
+        refreshToken: 'rt-1',
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        signal: AbortSignal.timeout(3000),
+      },
+      nowMs,
+    );
+    expect(floatStrRes.expiresIn).toBe(3599.5);
+    expect(floatStrRes.tokenExpiresAt).toEqual(new Date(nowMs + 3599.5 * 1000));
+
+    const paddedStrRes = await executeOAuthTokenRequest(
+      {
+        tokenUrl: `${server.baseUrl}/padded-str`,
+        grantType: 'refresh_token',
+        clientId: 'c1',
+        tokenEndpointAuthMethod: 'none',
+        refreshToken: 'rt-1',
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        signal: AbortSignal.timeout(3000),
+      },
+      nowMs,
+    );
+    expect(paddedStrRes.expiresIn).toBe(120);
+    expect(paddedStrRes.tokenExpiresAt).toEqual(new Date(nowMs + 120 * 1000));
+
+    for (const badPath of [
+      '/zero-str',
+      '/neg-str',
+      '/unit-str',
+      '/sci-str',
+      '/space-str',
+      '/empty-str',
+      '/zero-num',
+    ]) {
+      await expect(
+        executeOAuthTokenRequest({
+          tokenUrl: `${server.baseUrl}${badPath}`,
+          grantType: 'refresh_token',
+          clientId: 'c1',
+          tokenEndpointAuthMethod: 'none',
+          refreshToken: 'rt-1',
+          httpClient,
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+          signal: AbortSignal.timeout(3000),
+        }),
+      ).rejects.toMatchObject({
+        status: 502,
+        code: 'OAUTH_TOKEN_RESPONSE_INVALID',
+        requestSent: true,
+      });
+    }
+  });
+
+  it('P2-05: encodes client_secret_basic credentials per RFC 6749 Appendix B / WHATWG application/x-www-form-urlencoded', async () => {
+    const authHeaders: string[] = [];
+    const forms: Array<Record<string, string>> = [];
+    const server = await startLoopbackServer((req, res, bodyText) => {
+      authHeaders.push(req.headers.authorization ?? '');
+      const form: Record<string, string> = {};
+      for (const [k, v] of new URLSearchParams(bodyText).entries()) {
+        form[k] = v;
+      }
+      forms.push(form);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ access_token: 'ok-basic', token_type: 'Bearer' }));
+    });
+    cleanups.push(() => server.close());
+
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+
+    const vectors: Array<[string, string]> = [
+      ["id +space:100%!'()*", "sec +space:99%!'()*"],
+      ["id~*-._ !'()", "sec~*-._ !'()"],
+    ];
+
+    for (const [i, [clientId, clientSecret]] of vectors.entries()) {
+      await executeOAuthTokenRequest({
+        tokenUrl: `${server.baseUrl}/token`,
+        grantType: 'authorization_code',
+        clientId,
+        clientSecret,
+        tokenEndpointAuthMethod: 'client_secret_basic',
+        code: 'code-1',
+        redirectUri: 'https://app.example.com/connections/callback',
+        codeVerifier: 'v'.repeat(43),
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        signal: AbortSignal.timeout(3000),
+      });
+
+      const expectedUser = new URLSearchParams([['x', clientId]]).toString().slice(2);
+      const expectedPass = new URLSearchParams([['x', clientSecret]]).toString().slice(2);
+      if (i === 0) {
+        expect(expectedUser).toBe('id+%2Bspace%3A100%25%21%27%28%29*');
+        expect(expectedPass).toBe('sec+%2Bspace%3A99%25%21%27%28%29*');
+      } else {
+        expect(expectedUser).toBe('id%7E*-._+%21%27%28%29');
+        expect(expectedPass).toBe('sec%7E*-._+%21%27%28%29');
+      }
+      const expectedBasic = Buffer.from(`${expectedUser}:${expectedPass}`, 'utf8').toString('base64');
+      expect(authHeaders[i]).toBe(`Basic ${expectedBasic}`);
+      expect(forms[i]!.client_id).toBeUndefined();
+      expect(forms[i]!.client_secret).toBeUndefined();
+    }
+  });
+
+  it('P3-04: accepts case-insensitive Bearer token_type normalized to Bearer and rejects DPoP/MAC with 502', async () => {
+    const server = await startLoopbackServer((req, res) => {
+      const tokenTypeMap: Record<string, string> = {
+        '/lower': 'bearer',
+        '/upper': 'BEARER',
+        '/dpop': 'DPoP',
+        '/mac': 'MAC',
+      };
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          access_token: 'tok-tt',
+          token_type: tokenTypeMap[req.url ?? ''],
+        }),
+      );
+    });
+    cleanups.push(() => server.close());
+
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+
+    for (const okPath of ['/lower', '/upper']) {
+      const res = await executeOAuthTokenRequest({
+        tokenUrl: `${server.baseUrl}${okPath}`,
+        grantType: 'refresh_token',
+        clientId: 'c1',
+        tokenEndpointAuthMethod: 'none',
+        refreshToken: 'rt-1',
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        signal: AbortSignal.timeout(3000),
+      });
+      expect(res.tokenType).toBe('Bearer');
+    }
+
+    for (const badPath of ['/dpop', '/mac']) {
+      await expect(
+        executeOAuthTokenRequest({
+          tokenUrl: `${server.baseUrl}${badPath}`,
+          grantType: 'refresh_token',
+          clientId: 'c1',
+          tokenEndpointAuthMethod: 'none',
+          refreshToken: 'rt-1',
+          httpClient,
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+          signal: AbortSignal.timeout(3000),
+        }),
+      ).rejects.toMatchObject({
+        status: 502,
+        code: 'OAUTH_TOKEN_RESPONSE_INVALID',
+        requestSent: true,
+      });
+    }
   });
 });
 
@@ -1511,5 +1858,399 @@ describe('Task 4A: PluginOAuthEngine & RFC 9700 §4.4.2 Mix-Up Protection (R2-05
       }),
     ).toBeNull();
     expect(connectCalled).toBe(0);
+  });
+
+  it('P2-04: validates extraAuthorizeParams and secret query params BEFORE stateRepo.createState without evicting pending states', async () => {
+    const rows = new Map<string, PluginOAuthStateRow>();
+    let createStateCalls = 0;
+    const boundedStore: PluginOAuthStateStore = {
+      async createState(input: CreatePluginOAuthStateInput, nowMs = Date.now()) {
+        createStateCalls++;
+        const sameBucket = Array.from(rows.values()).filter(
+          (r) =>
+            r.user_id === input.userId &&
+            r.plugin_id === input.pluginId &&
+            (r.connector_id ?? '') === (input.connectorId ?? ''),
+        );
+        if (sameBucket.length >= 5) {
+          rows.delete(sameBucket[0]!.state_hash);
+        }
+        const row: PluginOAuthStateRow = {
+          state_hash: input.stateHash,
+          plugin_id: input.pluginId,
+          connector_id: input.connectorId,
+          workspace_mode: input.workspaceMode,
+          workspace_id: input.workspaceId,
+          user_id: input.userId,
+          session_id: input.sessionId,
+          code_verifier: input.codeVerifier,
+          browser_binding_hash: input.browserBindingHash,
+          issuer_verification_mode: input.issuerVerificationMode,
+          expected_issuer: input.expectedIssuer,
+          redirect_uri: input.redirectUri,
+          auth_config_hash: input.authConfigHash,
+          auth_config_version: input.authConfigVersion,
+          return_to: input.returnTo,
+          expires_at: input.expiresAt,
+          created_at: new Date(nowMs),
+        };
+        rows.set(input.stateHash, row);
+        return row;
+      },
+      async consumeState() {
+        return null;
+      },
+    };
+
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+    const engine = new PluginOAuthEngine({
+      stateRepo: boundedStore,
+      httpClient,
+      appBaseUrl: 'https://app.example.com',
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+    });
+
+    // Fill all 5 allowed pending states
+    for (let i = 0; i < 5; i++) {
+      await engine.startAuthorization({
+        pluginId: 'demo_plugin',
+        connectorId: null,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        userId,
+        sessionId,
+        authorizationUrl: 'https://idp.example.com/authorize',
+        tokenUrl: 'https://idp.example.com/token',
+        clientId: 'client-1',
+        issuerVerificationMode: 'rfc9207_iss',
+        expectedIssuer: 'https://idp.example.com',
+        authConfigHash,
+        authConfigVersion: 1,
+      });
+    }
+    expect(createStateCalls).toBe(5);
+    const initialHashes = Array.from(rows.keys());
+    expect(initialHashes).toHaveLength(5);
+
+    const startBase = {
+      pluginId: 'demo_plugin',
+      connectorId: null,
+      workspaceMode: 'personal' as const,
+      workspaceId: null,
+      userId,
+      sessionId,
+      authorizationUrl: 'https://idp.example.com/authorize',
+      tokenUrl: 'https://idp.example.com/token',
+      clientId: 'client-1',
+      issuerVerificationMode: 'rfc9207_iss' as const,
+      expectedIssuer: 'https://idp.example.com',
+      authConfigHash,
+      authConfigVersion: 1,
+    };
+
+    // Invalid extraAuthorizeParams types / control chars must fail BEFORE createState
+    for (const badExtra of [
+      ['array'] as unknown as Record<string, string>,
+      { prompt: 'consent\r\n' },
+      { 'bad\u0000key': 'val' },
+    ]) {
+      await expect(
+        engine.startAuthorization({
+          ...startBase,
+          extraAuthorizeParams: badExtra,
+        }),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: 'INVALID_EXTRA_AUTHORIZE_PARAMS',
+        requestSent: false,
+      });
+    }
+
+    // Secret-bearing extraAuthorizeParams must fail with CONNECTOR_URL_SECRET_FORBIDDEN BEFORE createState
+    const secretExtras: Array<Record<string, string>> = [
+      { client_secret: 'super-secret-value-1' },
+      { access_token: 'super-secret-value-2' },
+    ];
+    for (const secretExtra of secretExtras) {
+      let caught: unknown;
+      try {
+        await engine.startAuthorization({
+          ...startBase,
+          extraAuthorizeParams: secretExtra,
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(PluginOAuthError);
+      const err = caught as PluginOAuthError;
+      expect(err.status).toBe(400);
+      expect(err.code).toBe('CONNECTOR_URL_SECRET_FORBIDDEN');
+      expect(err.requestSent).toBe(false);
+      expect(err.message).not.toContain('super-secret-value');
+    }
+
+    expect(createStateCalls).toBe(5);
+    expect(Array.from(rows.keys())).toEqual(initialHashes);
+  });
+
+  it('P2-05: aligns PLUGIN_ID_REGEX (1..64 chars) across redirect URI builder, PluginOAuthEngine, and PluginOAuthStateRepo', async () => {
+    const oneChar = 'a';
+    const maxChars = `a${'b'.repeat(63)}`;
+    const tooLong = `a${'b'.repeat(64)}`;
+    const issuerKey = '0123456789abcdef';
+
+    expect(
+      buildPluginOAuthRedirectUri({
+        appBaseUrl: 'https://app.example.com',
+        issuerVerificationMode: 'rfc9207_iss',
+        pluginId: oneChar,
+        connectorId: null,
+        issuerKey,
+      }).redirectUri,
+    ).toBe('https://app.example.com/connections/callback');
+
+    expect(
+      buildPluginOAuthRedirectUri({
+        appBaseUrl: 'https://app.example.com',
+        issuerVerificationMode: 'dedicated_redirect_uri',
+        pluginId: maxChars,
+        connectorId: null,
+        issuerKey,
+      }).callbackPath,
+    ).toBe(`/connections/native/${maxChars}/${issuerKey}/callback`);
+
+    expect(() =>
+      buildPluginOAuthRedirectUri({
+        appBaseUrl: 'https://app.example.com',
+        issuerVerificationMode: 'rfc9207_iss',
+        pluginId: tooLong,
+        connectorId: null,
+        issuerKey,
+      }),
+    ).toThrow(PluginOAuthError);
+
+    const { engine } = makeEngine();
+    for (const validId of [oneChar, maxChars]) {
+      const started = await engine.startAuthorization({
+        pluginId: validId,
+        connectorId: null,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        userId,
+        sessionId,
+        authorizationUrl: 'https://idp.example.com/authorize',
+        tokenUrl: 'https://idp.example.com/token',
+        clientId: 'client-1',
+        issuerVerificationMode: 'rfc9207_iss',
+        expectedIssuer: 'https://idp.example.com',
+        authConfigHash,
+        authConfigVersion: 1,
+      });
+      expect(started.callbackPath).toBe('/connections/callback');
+    }
+
+    await expect(
+      engine.startAuthorization({
+        pluginId: tooLong,
+        connectorId: null,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        userId,
+        sessionId,
+        authorizationUrl: 'https://idp.example.com/authorize',
+        tokenUrl: 'https://idp.example.com/token',
+        clientId: 'client-1',
+        issuerVerificationMode: 'rfc9207_iss',
+        expectedIssuer: 'https://idp.example.com',
+        authConfigHash,
+        authConfigVersion: 1,
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'INVALID_PLUGIN_ID', requestSent: false });
+
+    let connectCount = 0;
+    const stopAtConnectPool = {
+      connect: async () => {
+        connectCount++;
+        throw new Error('STOP_AT_CONNECT');
+      },
+    } as unknown as pg.Pool;
+    const repo = new PluginOAuthStateRepo(stopAtConnectPool);
+    const repoBase: CreatePluginOAuthStateInput = {
+      stateHash: 'a'.repeat(64),
+      pluginId: oneChar,
+      connectorId: null,
+      workspaceMode: 'personal',
+      workspaceId: null,
+      userId,
+      sessionId,
+      codeVerifier: 'v'.repeat(43),
+      browserBindingHash: 'b'.repeat(64),
+      issuerVerificationMode: 'rfc9207_iss',
+      expectedIssuer: 'https://idp.example.com',
+      redirectUri: 'https://app.example.com/connections/callback',
+      authConfigHash,
+      authConfigVersion: 1,
+      returnTo: null,
+      expiresAt: new Date(1_700_000_600_000),
+    };
+
+    // Valid 1-char & 64-char pluginId pass validation and reach pool.connect()
+    await expect(repo.createState({ ...repoBase, pluginId: oneChar })).rejects.toThrow('STOP_AT_CONNECT');
+    await expect(repo.createState({ ...repoBase, pluginId: maxChars })).rejects.toThrow('STOP_AT_CONNECT');
+    expect(connectCount).toBe(2);
+
+    // 65-char pluginId fails validation BEFORE pool.connect()
+    await expect(repo.createState({ ...repoBase, pluginId: tooLong })).rejects.toMatchObject({
+      status: 400,
+      code: 'INVALID_OAUTH_STATE_INPUT',
+      requestSent: false,
+    });
+    expect(connectCount).toBe(2);
+  });
+
+  it('P3-04: sets requestSent: false on all pre-HTTP callback/mix-up errors and derives subpath cookie Path', async () => {
+    const { store } = createInMemoryStateStore();
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+    const engine = new PluginOAuthEngine({
+      stateRepo: store,
+      httpClient,
+      appBaseUrl: 'https://app.example.com/planora/',
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      clock: () => 1_700_000_000_000,
+    });
+
+    const started = await engine.startAuthorization({
+      pluginId: 'demo_plugin',
+      connectorId: null,
+      workspaceMode: 'personal',
+      workspaceId: null,
+      userId,
+      sessionId,
+      authorizationUrl: 'https://idp.example.com/authorize',
+      tokenUrl: 'https://idp.example.com/token',
+      clientId: 'client-1',
+      issuerVerificationMode: 'rfc9207_iss',
+      expectedIssuer: 'https://idp.example.com',
+      authConfigHash,
+      authConfigVersion: 1,
+    });
+    expect(started.redirectUri).toBe('https://app.example.com/planora/connections/callback');
+    expect(started.setCookieHeader).toContain('Path=/planora/api/connections;');
+    const cookieToken = extractCookieToken(started.setCookieHeader);
+    const state = new URL(started.authorizationUrl).searchParams.get('state')!;
+
+    // 1. Malformed callback inputs -> requestSent: false
+    await expect(
+      engine.consumeCallback({
+        userId,
+        sessionId,
+        code: '',
+        state,
+        browserCookieToken: cookieToken,
+        issValues: ['https://idp.example.com'],
+        callbackRoute: { kind: 'shared' },
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'OAUTH_STATE_INVALID', requestSent: false });
+
+    // 2. Unknown state -> requestSent: false
+    await expect(
+      engine.consumeCallback({
+        userId,
+        sessionId,
+        code: 'c1',
+        state: 'unknown-state-value',
+        browserCookieToken: cookieToken,
+        issValues: ['https://idp.example.com'],
+        callbackRoute: { kind: 'shared' },
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'OAUTH_STATE_INVALID', requestSent: false });
+
+    // 3. Mix-up protection error -> requestSent: false + subpath clearCookieHeader
+    await expect(
+      engine.consumeCallback({
+        userId,
+        sessionId,
+        code: 'c1',
+        state,
+        browserCookieToken: cookieToken,
+        issValues: ['https://evil.example.com'],
+        callbackRoute: { kind: 'shared' },
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: 'OAUTH_ISSUER_MISMATCH',
+      requestSent: false,
+      clearCookieHeader:
+        'ati_plugin_oauth_browser=; Path=/planora/api/connections; HttpOnly; SameSite=Lax; Max-Age=0; Secure',
+    });
+
+    // 4. Duplicate issuer & wrong callback route also set requestSent: false
+    const started2 = await engine.startAuthorization({
+      pluginId: 'demo_plugin',
+      connectorId: null,
+      workspaceMode: 'personal',
+      workspaceId: null,
+      userId,
+      sessionId,
+      authorizationUrl: 'https://idp.example.com/authorize',
+      tokenUrl: 'https://idp.example.com/token',
+      clientId: 'client-1',
+      issuerVerificationMode: 'rfc9207_iss',
+      expectedIssuer: 'https://idp.example.com',
+      authConfigHash,
+      authConfigVersion: 1,
+    });
+    const cookieToken2 = extractCookieToken(started2.setCookieHeader);
+    const state2 = new URL(started2.authorizationUrl).searchParams.get('state')!;
+    await expect(
+      engine.consumeCallback({
+        userId,
+        sessionId,
+        code: 'c2',
+        state: state2,
+        browserCookieToken: cookieToken2,
+        issValues: ['https://idp.example.com', 'https://evil.example.com'],
+        callbackRoute: { kind: 'shared' },
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: 'OAUTH_DUPLICATE_ISSUER_PARAM',
+      requestSent: false,
+    });
+
+    const started3 = await engine.startAuthorization({
+      pluginId: 'demo_plugin',
+      connectorId: null,
+      workspaceMode: 'personal',
+      workspaceId: null,
+      userId,
+      sessionId,
+      authorizationUrl: 'https://idp.example.com/authorize',
+      tokenUrl: 'https://idp.example.com/token',
+      clientId: 'client-1',
+      issuerVerificationMode: 'dedicated_redirect_uri',
+      expectedIssuer: 'https://idp.example.com',
+      authConfigHash,
+      authConfigVersion: 1,
+    });
+    const cookieToken3 = extractCookieToken(started3.setCookieHeader);
+    const state3 = new URL(started3.authorizationUrl).searchParams.get('state')!;
+    await expect(
+      engine.consumeCallback({
+        userId,
+        sessionId,
+        code: 'c3',
+        state: state3,
+        browserCookieToken: cookieToken3,
+        issValues: [],
+        callbackRoute: { kind: 'shared' },
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: 'OAUTH_CALLBACK_ROUTE_MISMATCH',
+      requestSent: false,
+    });
   });
 });

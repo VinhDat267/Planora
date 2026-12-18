@@ -376,6 +376,88 @@ describe.skipIf(!process.env.DATABASE_URL)(
       expect(verified.state.user_id).toBe(victimId);
     });
 
+    it('P3-01: rejects disabled users (even with active unrevoked session) in both createState and consumeState without burning pending state', async () => {
+      const userId = await createUser(db, 'disabled-user');
+      const sessionId = await createSession(db, userId);
+
+      const engine = new PluginOAuthEngine({
+        stateRepo,
+        httpClient,
+        appBaseUrl: 'https://app.example.com',
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+
+      const started = await engine.startAuthorization({
+        pluginId: 'demo_plugin',
+        connectorId: null,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        userId,
+        sessionId,
+        authorizationUrl: 'https://idp.example.com/authorize',
+        tokenUrl: 'https://idp.example.com/token',
+        clientId: 'client-1',
+        issuerVerificationMode: 'rfc9207_iss',
+        expectedIssuer: 'https://idp.example.com',
+        authConfigHash: 'a'.repeat(64),
+        authConfigVersion: 1,
+      });
+      const pendingState = new URL(started.authorizationUrl).searchParams.get('state')!;
+      const browserCookieToken = extractCookieToken(started.setCookieHeader);
+      const stateHash = computeSha256Hex(pendingState);
+      const browserBindingHash = computeSha256Hex(browserCookieToken);
+
+      // Disable user WITHOUT revoking auth_sessions row
+      await db.query("UPDATE users SET status = 'disabled' WHERE id = $1", [userId]);
+
+      // 1. createState / startAuthorization fails closed with 401 INVALID_SESSION
+      await expect(
+        engine.startAuthorization({
+          pluginId: 'demo_plugin',
+          connectorId: null,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          userId,
+          sessionId,
+          authorizationUrl: 'https://idp.example.com/authorize',
+          tokenUrl: 'https://idp.example.com/token',
+          clientId: 'client-1',
+          issuerVerificationMode: 'rfc9207_iss',
+          expectedIssuer: 'https://idp.example.com',
+          authConfigHash: 'a'.repeat(64),
+          authConfigVersion: 1,
+        }),
+      ).rejects.toMatchObject({ status: 401, code: 'INVALID_SESSION', requestSent: false });
+
+      // 2. consumeState returns null WITHOUT burning the existing pending state row
+      expect(
+        await stateRepo.consumeState({
+          stateHash,
+          userId,
+          sessionId,
+          browserBindingHash,
+        }),
+      ).toBeNull();
+
+      await expect(
+        engine.consumeCallback({
+          userId,
+          sessionId,
+          code: 'c',
+          state: pendingState,
+          browserCookieToken,
+          issValues: ['https://idp.example.com'],
+          callbackRoute: { kind: 'shared' },
+        }),
+      ).rejects.toMatchObject({ status: 400, code: 'OAUTH_STATE_INVALID', requestSent: false });
+
+      const stillPresent = await db.query(
+        'SELECT 1 FROM plugin_oauth_states WHERE state_hash = $1',
+        [stateHash],
+      );
+      expect(stillPresent.rowCount).toBe(1);
+    });
+
     it('burns pending state in PostgreSQL when mix-up iss mismatch or wrong dedicated route occurs so replay fails', async () => {
       const userId = await createUser(db, 'mixup-user');
       const sessionId = await createSession(db, userId);
