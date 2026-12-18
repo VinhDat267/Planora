@@ -151,6 +151,8 @@ export interface EnvConfig {
   SCHEDULES_ENABLED: boolean;
   /** The EXTERNAL_CONNECTORS_ENABLED flag (default off). External connectors also need PostgreSQL. */
   EXTERNAL_CONNECTORS_ENABLED: boolean;
+  /** Default `off`; External OAuth2+PKCE is active only when BOTH `EXTERNAL_CONNECTORS_ENABLED` AND `EXTERNAL_OAUTH_ENABLED` are `true`. */
+  EXTERNAL_OAUTH_ENABLED: boolean;
   /** False only in live without SMTP: signup and every email route answer 503 (AUTH-02b). Sandbox uses the outbox. */
   EMAIL_ENABLED: boolean;
   APP_BASE_URL: string;
@@ -294,6 +296,10 @@ export function validateEnv(env: Record<string, string | undefined> = process.en
     throw new Error('EXTERNAL_CONNECTORS_ENABLED must be on or off');
   }
   const EXTERNAL_CONNECTORS_ENABLED = env.EXTERNAL_CONNECTORS_ENABLED === 'on';
+  if (env.EXTERNAL_OAUTH_ENABLED && !['on', 'off'].includes(env.EXTERNAL_OAUTH_ENABLED)) {
+    throw new Error('EXTERNAL_OAUTH_ENABLED must be on or off');
+  }
+  const EXTERNAL_OAUTH_ENABLED = env.EXTERNAL_OAUTH_ENABLED === 'on';
   const TRELLO_OAUTH = trelloOAuth(env, isLive);
   const GITHUB_OAUTH = githubOAuth(env, isLive);
   const TELEGRAM_BOT = telegramBotConfig(env, isLive);
@@ -384,6 +390,7 @@ export function validateEnv(env: Record<string, string | undefined> = process.en
     JIRA_OAUTH,
     SCHEDULES_ENABLED,
     EXTERNAL_CONNECTORS_ENABLED,
+    EXTERNAL_OAUTH_ENABLED,
     EMAIL_ENABLED,
     APP_BASE_URL,
     SMTP_HOST: env.SMTP_HOST || '',

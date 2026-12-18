@@ -40,6 +40,10 @@ describe('GitHubTokenManager cross-process locking & resilience (Task 5)', () =>
     );
 
     const seenRefreshTokens: string[] = [];
+    let signalFirstArrived!: () => void;
+    const firstArrived = new Promise<void>((resolve) => {
+      signalFirstArrived = resolve;
+    });
     let releaseFirst!: () => void;
     const firstHold = new Promise<void>((resolve) => {
       releaseFirst = resolve;
@@ -56,6 +60,7 @@ describe('GitHubTokenManager cross-process locking & resilience (Task 5)', () =>
           const rt = String(parsed.refresh_token || '');
           seenRefreshTokens.push(rt);
           if (seenRefreshTokens.length === 1) {
+            signalFirstArrived();
             await firstHold;
           }
           if (seenRefreshTokens.filter((t) => t === initialRefresh).length > 1) {
@@ -81,6 +86,8 @@ describe('GitHubTokenManager cross-process locking & resilience (Task 5)', () =>
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
     const port = (server.address() as any).port;
 
+    let pA: Promise<string> | undefined;
+    let pB: Promise<string> | undefined;
     try {
       const client = new GitHubOAuthClient({
         clientId: 'cid',
@@ -107,14 +114,14 @@ describe('GitHubTokenManager cross-process locking & resilience (Task 5)', () =>
         refreshTimeoutMs: 5_000,
       });
 
-      const pA = managerA
+      pA = managerA
         .forConnection(user.id, saved.id, { accessToken: initialAccess, refreshToken: initialRefresh })
         .getAccessToken();
 
-      await new Promise((r) => setTimeout(r, 40));
+      await Promise.race([firstArrived, pA]);
       expect(seenRefreshTokens).toEqual([initialRefresh]);
 
-      const pB = managerB
+      pB = managerB
         .forConnection(user.id, saved.id, { accessToken: initialAccess, refreshToken: initialRefresh })
         .getAccessToken();
 
@@ -134,6 +141,9 @@ describe('GitHubTokenManager cross-process locking & resilience (Task 5)', () =>
       expect(dec.accessToken).toBe('ghu_rotated_once');
       expect(typeof dec.accessTokenExpiresAt).toBe('number');
     } finally {
+      releaseFirst();
+      await Promise.allSettled([pA, pB].filter(Boolean));
+      server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });

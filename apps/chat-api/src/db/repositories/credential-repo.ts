@@ -1,7 +1,92 @@
+import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
-import { decryptCredentials, encryptCredentials } from '@wap/tool-adapters';
+import { StepError, decryptCredentials, encryptCredentials } from '@wap/tool-adapters';
+import { isPlainObject, isUnsafeObjectKey } from '@wap/tool-schemas';
 
 export type CredentialStatus = 'active' | 'reconnect_required';
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface NativeCredentialLookup {
+  service: string;
+  userId: string | null;
+  workspaceId: string | null;
+  expectedCredentialId?: string;
+}
+
+export interface NativeCredentialSnapshot {
+  credentialId: string;
+  service: string;
+  userId: string | null;
+  workspaceId: string | null;
+  status: CredentialStatus;
+  decryptedConfig: Record<string, unknown>;
+  refreshState: 'idle' | 'refreshing';
+  leaseExpired: boolean;
+}
+
+export interface NativeRefreshLeaseSnapshot {
+  credentialId: string;
+  service: string;
+  userId: string | null;
+  workspaceId: string | null;
+  refreshAttemptId: string;
+  leaseExpiresAt: Date;
+  decryptedConfig: Record<string, unknown>;
+}
+
+async function deleteRefreshLeaseBestEffort(
+  client: pg.PoolClient,
+  credentialIds: readonly string[],
+): Promise<void> {
+  if (credentialIds.length === 0) return;
+  await client.query('SAVEPOINT sp_lease_cleanup');
+  try {
+    await client.query(
+      'DELETE FROM credential_refresh_leases WHERE credential_id = ANY($1::uuid[])',
+      [credentialIds],
+    );
+    await client.query('RELEASE SAVEPOINT sp_lease_cleanup');
+  } catch (err: any) {
+    if (err?.code === '42P01') {
+      await client.query('ROLLBACK TO SAVEPOINT sp_lease_cleanup');
+      await client.query('RELEASE SAVEPOINT sp_lease_cleanup');
+      return;
+    }
+    throw err;
+  }
+}
+
+async function deleteLockedServiceCredentials(
+  client: pg.PoolClient,
+  whereClause: string,
+  params: readonly unknown[],
+): Promise<void> {
+  const existing = await client.query<{ id: string }>(
+    `SELECT id FROM service_credentials WHERE ${whereClause} ORDER BY id FOR UPDATE`,
+    [...params],
+  );
+  if (existing.rows.length > 0) {
+    const ids = existing.rows.map((r) => r.id);
+    await deleteRefreshLeaseBestEffort(client, ids);
+    await client.query('DELETE FROM service_credentials WHERE id = ANY($1::uuid[])', [ids]);
+  }
+}
+
+function createNativeBindingMismatchError(reason: string): StepError {
+  return new StepError({
+    message: `Native credential binding check failed (${reason})`,
+    category: 'AUTH_ERROR',
+    code: 'CREDENTIAL_BINDING_MISMATCH',
+    statusCode: 401,
+    retryable: false,
+    details: {
+      code: 'CREDENTIAL_BINDING_MISMATCH',
+      reason,
+      requestSent: false,
+    },
+  });
+}
 
 export interface ServiceCredentialRow {
   id: string;
@@ -55,12 +140,18 @@ export class CredentialRepo {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      const lockTarget = userId ?? workspaceId ?? 'team-shared';
-      await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', [service, lockTarget]);
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtext('service_cred_upsert:' || $1::text), hashtext(COALESCE($2::text, 'global')))",
+        [service, userId ? userId : workspaceId],
+      );
       if (userId) {
         await client.query('SAVEPOINT sp_user');
         try {
-          await client.query('DELETE FROM service_credentials WHERE service = $1 AND user_id = $2 AND workspace_id IS NULL', [service, userId]);
+          await deleteLockedServiceCredentials(
+            client,
+            'service = $1 AND user_id = $2 AND workspace_id IS NULL',
+            [service, userId],
+          );
           const res = await client.query(
             `INSERT INTO service_credentials (service, user_id, workspace_id, config, status)
              VALUES ($1, $2, NULL, $3, 'active')
@@ -74,6 +165,7 @@ export class CredentialRepo {
         } catch (err: any) {
           if (err?.code === '42703') {
             await client.query('ROLLBACK TO SAVEPOINT sp_user');
+            await client.query('RELEASE SAVEPOINT sp_user');
             await client.query('DELETE FROM service_credentials WHERE service = $1 AND user_id = $2', [service, userId]);
             const res = await client.query(
               `INSERT INTO service_credentials (service, user_id, config)
@@ -89,7 +181,11 @@ export class CredentialRepo {
       } else {
         await client.query('SAVEPOINT sp_shared');
         try {
-          await client.query('DELETE FROM service_credentials WHERE service = $1 AND user_id IS NULL AND workspace_id IS NOT DISTINCT FROM $2', [service, workspaceId]);
+          await deleteLockedServiceCredentials(
+            client,
+            'service = $1 AND user_id IS NULL AND workspace_id IS NOT DISTINCT FROM $2',
+            [service, workspaceId],
+          );
           const res = await client.query(
             `INSERT INTO service_credentials (service, user_id, workspace_id, config, status)
              VALUES ($1, NULL, $2, $3, 'active')
@@ -103,6 +199,7 @@ export class CredentialRepo {
         } catch (err: any) {
           if (err?.code === '42703') {
             await client.query('ROLLBACK TO SAVEPOINT sp_shared');
+            await client.query('RELEASE SAVEPOINT sp_shared');
             await client.query('DELETE FROM service_credentials WHERE service = $1 AND user_id IS NULL', [service]);
             const res = await client.query(
               `INSERT INTO service_credentials (service, user_id, config)
@@ -117,7 +214,7 @@ export class CredentialRepo {
         }
       }
     } catch (err) {
-      await client.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => {});
       throw err;
     } finally {
       client.release();
@@ -140,19 +237,46 @@ export class CredentialRepo {
     service: string,
     config: string,
     status = 'active',
-    updatedBy?: string,
+    _updatedBy?: string,
     workspaceId: string | null = null
   ): Promise<ServiceCredentialRow> {
-    const res = await this.pool.query(
-      `INSERT INTO service_credentials (service, user_id, workspace_id, config, status, created_at)
-       VALUES ($1, NULL, $2, $3, $4, now())
-       ON CONFLICT (service, user_id, workspace_id) DO UPDATE
-       SET id = gen_random_uuid(), config = EXCLUDED.config, status = EXCLUDED.status
-       RETURNING *`,
-      [service, workspaceId, config, status]
-    );
-    const row = res.rows[0];
-    return { ...row, workspaceId: row.workspace_id };
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtext('service_cred_upsert:' || $1::text), hashtext(COALESCE($2::text, 'global')))",
+        [service, workspaceId],
+      );
+      const existing = await client.query<{ id: string }>(
+        `SELECT id
+         FROM service_credentials
+         WHERE service = $1 AND user_id IS NULL AND workspace_id IS NOT DISTINCT FROM $2
+         FOR UPDATE`,
+        [service, workspaceId],
+      );
+      if (existing.rows.length > 0) {
+        await deleteRefreshLeaseBestEffort(
+          client,
+          existing.rows.map((r) => r.id),
+        );
+      }
+      const res = await client.query<ServiceCredentialRow>(
+        `INSERT INTO service_credentials (service, user_id, workspace_id, config, status, created_at)
+         VALUES ($1, NULL, $2, $3, $4, now())
+         ON CONFLICT (service, user_id, workspace_id) DO UPDATE
+         SET id = gen_random_uuid(), config = EXCLUDED.config, status = EXCLUDED.status, status_changed_at = now()
+         RETURNING *`,
+        [service, workspaceId, config, status],
+      );
+      await client.query('COMMIT');
+      const row = res.rows[0]!;
+      return { ...row, workspaceId: row.workspace_id ?? null };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   async getCredentials(
@@ -183,16 +307,37 @@ export class CredentialRepo {
   }
 
   async deleteCredentials(service: string, workspaceIdOrUserId: string | null = null): Promise<void> {
-    if (workspaceIdOrUserId) {
-      await this.pool.query(
-        'DELETE FROM service_credentials WHERE service = $1 AND (user_id = $2 OR (user_id IS NULL AND workspace_id = $2))',
-        [service, workspaceIdOrUserId]
-      );
-    } else {
-      await this.pool.query(
-        'DELETE FROM service_credentials WHERE service = $1 AND user_id IS NULL AND workspace_id IS NULL',
-        [service]
-      );
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const existing = workspaceIdOrUserId
+        ? await client.query<{ id: string }>(
+            `SELECT id
+             FROM service_credentials
+             WHERE service = $1 AND (user_id = $2 OR (user_id IS NULL AND workspace_id = $2))
+             ORDER BY id
+             FOR UPDATE`,
+            [service, workspaceIdOrUserId],
+          )
+        : await client.query<{ id: string }>(
+            `SELECT id
+             FROM service_credentials
+             WHERE service = $1 AND user_id IS NULL AND workspace_id IS NULL
+             ORDER BY id
+             FOR UPDATE`,
+            [service],
+          );
+      if (existing.rows.length > 0) {
+        const ids = existing.rows.map((r) => r.id);
+        await deleteRefreshLeaseBestEffort(client, ids);
+        await client.query('DELETE FROM service_credentials WHERE id = ANY($1::uuid[])', [ids]);
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
     }
   }
 
@@ -233,23 +378,71 @@ export class CredentialRepo {
     config: string;
     status?: CredentialStatus;
   }): Promise<ServiceCredentialRow> {
-    const res = await this.pool.query(
-      `INSERT INTO service_credentials (service, user_id, workspace_id, config, status, created_at)
-       VALUES ($1, $2, NULL, $3, $4, now())
-       ON CONFLICT (service, user_id, workspace_id) DO UPDATE
-       SET id = gen_random_uuid(), config = EXCLUDED.config, status = EXCLUDED.status
-       RETURNING *`,
-      [input.service, requireUser(input.userId), input.config, input.status ?? 'active']
-    );
-    const row = res.rows[0];
-    return { ...row, workspaceId: row.workspace_id };
+    const userId = requireUser(input.userId);
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtext('service_cred_upsert:' || $1::text), hashtext($2::text))",
+        [input.service, userId],
+      );
+      const existing = await client.query<{ id: string }>(
+        `SELECT id
+         FROM service_credentials
+         WHERE service = $1 AND user_id = $2 AND workspace_id IS NULL
+         FOR UPDATE`,
+        [input.service, userId],
+      );
+      if (existing.rows.length > 0) {
+        await deleteRefreshLeaseBestEffort(
+          client,
+          existing.rows.map((r) => r.id),
+        );
+      }
+      const res = await client.query<ServiceCredentialRow>(
+        `INSERT INTO service_credentials (service, user_id, workspace_id, config, status, created_at)
+         VALUES ($1, $2, NULL, $3, $4, now())
+         ON CONFLICT (service, user_id, workspace_id) DO UPDATE
+         SET id = gen_random_uuid(), config = EXCLUDED.config, status = EXCLUDED.status, status_changed_at = now()
+         RETURNING *`,
+        [input.service, userId, input.config, input.status ?? 'active'],
+      );
+      await client.query('COMMIT');
+      const row = res.rows[0]!;
+      return { ...row, workspaceId: row.workspace_id ?? null };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   async deletePersonalCredentials(service: string, userId: string): Promise<void> {
-    await this.pool.query(
-      'DELETE FROM service_credentials WHERE service = $1 AND user_id = $2 AND workspace_id IS NULL',
-      [service, requireUser(userId)]
-    );
+    const uid = requireUser(userId);
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const existing = await client.query<{ id: string }>(
+        `SELECT id
+         FROM service_credentials
+         WHERE service = $1 AND user_id = $2 AND workspace_id IS NULL
+         ORDER BY id
+         FOR UPDATE`,
+        [service, uid],
+      );
+      if (existing.rows.length > 0) {
+        const ids = existing.rows.map((r) => r.id);
+        await deleteRefreshLeaseBestEffort(client, ids);
+        await client.query('DELETE FROM service_credentials WHERE id = ANY($1::uuid[])', [ids]);
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   /** The owner's own row in any status, for showing "connected" or "reconnect required". */
@@ -265,12 +458,37 @@ export class CredentialRepo {
 
   /** The grant is gone: keep the row for the UI. A newer connection (another id) is never touched. */
   async markReconnectRequired(service: string, userId: string, credentialId: string): Promise<boolean> {
-    const res = await this.pool.query(
-      `UPDATE service_credentials SET status = 'reconnect_required', status_changed_at = now()
-       WHERE id = $3 AND service = $1 AND user_id = $2 AND workspace_id IS NULL AND status = 'active'`,
-      [service, requireUser(userId), credentialId]
-    );
-    return (res.rowCount ?? 0) > 0;
+    const uid = requireUser(userId);
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const locked = await client.query<{ id: string; status: CredentialStatus }>(
+        `SELECT id, status
+         FROM service_credentials
+         WHERE id = $3 AND service = $1 AND user_id = $2 AND workspace_id IS NULL
+         FOR UPDATE`,
+        [service, uid, credentialId],
+      );
+      const row = locked.rows[0];
+      if (!row || row.status !== 'active') {
+        await client.query('COMMIT');
+        return false;
+      }
+      const res = await client.query(
+        `UPDATE service_credentials
+         SET status = 'reconnect_required', status_changed_at = now()
+         WHERE id = $3 AND service = $1 AND user_id = $2 AND workspace_id IS NULL AND status = 'active'`,
+        [service, uid, credentialId],
+      );
+      await deleteRefreshLeaseBestEffort(client, [row.id]);
+      await client.query('COMMIT');
+      return (res.rowCount ?? 0) > 0;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   /** Rotates a personal single-use refresh token inside a transaction with plaintext comparison. */
@@ -354,7 +572,11 @@ export class CredentialRepo {
              WHERE id = $3 AND service = $1 AND user_id = $2 AND workspace_id IS NULL AND status = 'active'`,
             [input.service, userId, input.credentialId]
           );
-          return (res.rowCount ?? 0) > 0;
+          if ((res.rowCount ?? 0) > 0) {
+            await deleteRefreshLeaseBestEffort(client, [input.credentialId]);
+            return true;
+          }
+          return false;
         },
       };
       const result = await fn(session);
@@ -416,6 +638,7 @@ export class CredentialRepo {
        WHERE id = $2`,
       [newConfig, row.id]
     );
+    await deleteRefreshLeaseBestEffort(client, [row.id]);
     return 'rotated';
   }
 
@@ -447,6 +670,499 @@ export class CredentialRepo {
       return row ? { ...row, workspaceId: row.workspace_id } : null;
     } catch (err) {
       await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Reads a native `service_credentials` snapshot joined with `credential_refresh_leases`
+   * inside `REPEATABLE READ READ ONLY`, releasing the connection before decrypting.
+   * Returns `null` when missing and throws `CREDENTIAL_BINDING_MISMATCH` if `expectedCredentialId` mismatches.
+   */
+  async readNativeCredentialSnapshot(
+    lookup: NativeCredentialLookup,
+  ): Promise<NativeCredentialSnapshot | null> {
+    if (lookup.userId !== null && !UUID_REGEX.test(lookup.userId)) {
+      throw createNativeBindingMismatchError('invalid_user_id');
+    }
+    if (lookup.workspaceId !== null && !UUID_REGEX.test(lookup.workspaceId)) {
+      throw createNativeBindingMismatchError('invalid_workspace_id');
+    }
+    const normalizedUserId = lookup.userId ? lookup.userId.toLowerCase() : null;
+    const normalizedWorkspaceId = lookup.workspaceId ? lookup.workspaceId.toLowerCase() : null;
+
+    let row:
+      | {
+          id: string;
+          service: string;
+          user_id: string | null;
+          workspace_id: string | null;
+          config: string;
+          status: CredentialStatus;
+          refresh_state: 'idle' | 'refreshing' | null;
+          lease_is_unexpired: boolean | null;
+        }
+      | undefined;
+
+    const client = await this.pool.connect();
+    let inTx = false;
+    try {
+      await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      inTx = true;
+      await client.query('SAVEPOINT sp_native_snap');
+      try {
+        const res = await client.query<{
+          id: string;
+          service: string;
+          user_id: string | null;
+          workspace_id: string | null;
+          config: string;
+          status: CredentialStatus;
+          refresh_state: 'idle' | 'refreshing' | null;
+          lease_is_unexpired: boolean | null;
+        }>(
+          `SELECT sc.id, sc.service, sc.user_id, sc.workspace_id, sc.config, sc.status,
+                  crl.refresh_state,
+                  (crl.refresh_lease_expires_at IS NOT NULL AND crl.refresh_lease_expires_at > clock_timestamp()) AS lease_is_unexpired
+           FROM service_credentials sc
+           LEFT JOIN credential_refresh_leases crl ON crl.credential_id = sc.id
+           WHERE sc.service = $1
+             AND sc.user_id IS NOT DISTINCT FROM $2::uuid
+             AND sc.workspace_id IS NOT DISTINCT FROM $3::uuid`,
+          [lookup.service, normalizedUserId, normalizedWorkspaceId],
+        );
+        await client.query('RELEASE SAVEPOINT sp_native_snap');
+        row = res.rows[0];
+      } catch (err: any) {
+        if (err?.code === '42P01') {
+          await client.query('ROLLBACK TO SAVEPOINT sp_native_snap');
+          await client.query('RELEASE SAVEPOINT sp_native_snap');
+          const fallbackRes = await client.query<{
+            id: string;
+            service: string;
+            user_id: string | null;
+            workspace_id: string | null;
+            config: string;
+            status: CredentialStatus;
+          }>(
+            `SELECT id, service, user_id, workspace_id, config, status
+             FROM service_credentials
+             WHERE service = $1
+               AND user_id IS NOT DISTINCT FROM $2::uuid
+               AND workspace_id IS NOT DISTINCT FROM $3::uuid`,
+            [lookup.service, normalizedUserId, normalizedWorkspaceId],
+          );
+          const base = fallbackRes.rows[0];
+          row = base
+            ? { ...base, refresh_state: null, lease_is_unexpired: null }
+            : undefined;
+        } else {
+          throw err;
+        }
+      }
+      await client.query('COMMIT');
+      inTx = false;
+    } catch (err) {
+      if (inTx) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    if (!row) {
+      return null;
+    }
+    if (
+      lookup.expectedCredentialId !== undefined &&
+      row.id.toLowerCase() !== lookup.expectedCredentialId.toLowerCase()
+    ) {
+      throw createNativeBindingMismatchError('expected_credential_id_mismatch');
+    }
+
+    let decryptedConfig: Record<string, unknown> = {};
+    try {
+      const parsed = decryptCredentials<unknown>(row.config, this.encryptionKey);
+      if (isPlainObject(parsed)) {
+        decryptedConfig = parsed;
+      }
+    } catch {
+      decryptedConfig = {};
+    }
+
+    const refreshState: 'idle' | 'refreshing' =
+      row.refresh_state === 'refreshing' ? 'refreshing' : 'idle';
+    return {
+      credentialId: row.id,
+      service: row.service,
+      userId: row.user_id,
+      workspaceId: row.workspace_id ?? null,
+      status: row.status,
+      decryptedConfig,
+      refreshState,
+      leaseExpired: refreshState === 'refreshing' ? row.lease_is_unexpired !== true : false,
+    };
+  }
+
+  /**
+   * Acquires an exclusive DB refresh lease on `service_credentials` + `credential_refresh_leases`
+   * in strict lock order (`service_credentials FOR UPDATE -> credential_refresh_leases FOR UPDATE`)
+   * and releases the `PoolClient` before decrypting config.
+   */
+  async acquireNativeRefreshLease(
+    lookup: NativeCredentialLookup,
+    leaseTtlMs = 30_000,
+    options?: {
+      shouldAcquireLease?: (current: {
+        credentialId: string;
+        decryptedConfig: Record<string, unknown>;
+      }) => boolean;
+    },
+  ): Promise<
+    | { kind: 'acquired'; snapshot: NativeRefreshLeaseSnapshot }
+    | { kind: 'already_fresh' }
+    | { kind: 'lease_active' }
+    | { kind: 'lease_expired' }
+    | { kind: 'inactive_or_missing' }
+  > {
+    if (!Number.isSafeInteger(leaseTtlMs) || leaseTtlMs <= 0 || leaseTtlMs > 120_000) {
+      throw new Error('leaseTtlMs must be a safe integer between 1 and 120000.');
+    }
+    if (lookup.userId !== null && !UUID_REGEX.test(lookup.userId)) {
+      return { kind: 'inactive_or_missing' };
+    }
+    if (lookup.workspaceId !== null && !UUID_REGEX.test(lookup.workspaceId)) {
+      return { kind: 'inactive_or_missing' };
+    }
+    const normalizedUserId = lookup.userId ? lookup.userId.toLowerCase() : null;
+    const normalizedWorkspaceId = lookup.workspaceId ? lookup.workspaceId.toLowerCase() : null;
+
+    let encryptedConfig = '';
+    let preDecryptedConfig: Record<string, unknown> | undefined;
+    let snapshotMeta: Omit<NativeRefreshLeaseSnapshot, 'decryptedConfig'> | null = null;
+
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const credRes = await client.query<{
+        id: string;
+        service: string;
+        user_id: string | null;
+        workspace_id: string | null;
+        config: string;
+        status: CredentialStatus;
+      }>(
+        `SELECT id, service, user_id, workspace_id, config, status
+         FROM service_credentials
+         WHERE service = $1
+           AND user_id IS NOT DISTINCT FROM $2::uuid
+           AND workspace_id IS NOT DISTINCT FROM $3::uuid
+         FOR UPDATE`,
+        [lookup.service, normalizedUserId, normalizedWorkspaceId],
+      );
+      const cred = credRes.rows[0];
+      if (
+        !cred ||
+        cred.status !== 'active' ||
+        (lookup.expectedCredentialId !== undefined &&
+          cred.id.toLowerCase() !== lookup.expectedCredentialId.toLowerCase())
+      ) {
+        await client.query('COMMIT');
+        return { kind: 'inactive_or_missing' };
+      }
+
+      const leaseRes = await client.query<{
+        refresh_state: 'idle' | 'refreshing';
+        lease_is_unexpired: boolean | null;
+      }>(
+        `SELECT refresh_state,
+                (refresh_lease_expires_at IS NOT NULL AND refresh_lease_expires_at > clock_timestamp()) AS lease_is_unexpired
+         FROM credential_refresh_leases
+         WHERE credential_id = $1
+         FOR UPDATE`,
+        [cred.id],
+      );
+      const lease = leaseRes.rows[0];
+      if (lease && lease.refresh_state === 'refreshing') {
+        await client.query('COMMIT');
+        return lease.lease_is_unexpired ? { kind: 'lease_active' } : { kind: 'lease_expired' };
+      }
+
+      if (options?.shouldAcquireLease) {
+        let parsedConfig: Record<string, unknown> = {};
+        try {
+          const parsed = decryptCredentials<unknown>(cred.config, this.encryptionKey);
+          if (isPlainObject(parsed)) {
+            parsedConfig = parsed;
+          }
+        } catch {
+          parsedConfig = {};
+        }
+        preDecryptedConfig = parsedConfig;
+        if (!options.shouldAcquireLease({ credentialId: cred.id, decryptedConfig: parsedConfig })) {
+          await client.query('COMMIT');
+          return { kind: 'already_fresh' };
+        }
+      }
+
+      const attemptId = randomUUID();
+      const upsertRes = await client.query<{
+        refresh_attempt_id: string;
+        refresh_lease_expires_at: Date;
+      }>(
+        `INSERT INTO credential_refresh_leases (
+           credential_id, refresh_state, refresh_attempt_id, refresh_lease_expires_at, updated_at
+         )
+         VALUES ($1, 'refreshing', $2, clock_timestamp() + ($3::integer * interval '1 millisecond'), now())
+         ON CONFLICT (credential_id) DO UPDATE
+         SET refresh_state = 'refreshing',
+             refresh_attempt_id = EXCLUDED.refresh_attempt_id,
+             refresh_lease_expires_at = EXCLUDED.refresh_lease_expires_at,
+             updated_at = now()
+         RETURNING refresh_attempt_id, refresh_lease_expires_at`,
+        [cred.id, attemptId, leaseTtlMs],
+      );
+
+      await client.query('COMMIT');
+      encryptedConfig = cred.config;
+      snapshotMeta = {
+        credentialId: cred.id,
+        service: cred.service,
+        userId: cred.user_id,
+        workspaceId: cred.workspace_id ?? null,
+        refreshAttemptId: upsertRes.rows[0]!.refresh_attempt_id,
+        leaseExpiresAt: upsertRes.rows[0]!.refresh_lease_expires_at,
+      };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    let decryptedConfig: Record<string, unknown> = {};
+    if (preDecryptedConfig !== undefined) {
+      decryptedConfig = preDecryptedConfig;
+    } else {
+      try {
+        const parsed = decryptCredentials<unknown>(encryptedConfig, this.encryptionKey);
+        if (isPlainObject(parsed)) {
+          decryptedConfig = parsed;
+        }
+      } catch {
+        decryptedConfig = {};
+      }
+    }
+
+    return {
+      kind: 'acquired',
+      snapshot: {
+        ...snapshotMeta!,
+        decryptedConfig,
+      },
+    };
+  }
+
+  /**
+   * Conditionally commits a refreshed native credential payload if the row is still active,
+   * matches the leased `credentialId`, and holds the matching unexpired `refreshAttemptId`.
+   */
+  async commitNativeConditionalRefresh(
+    snapshot: NativeRefreshLeaseSnapshot,
+    nextConfigPayload: Record<string, unknown>,
+  ): Promise<{ committed: boolean }> {
+    if (
+      !UUID_REGEX.test(snapshot.credentialId) ||
+      !UUID_REGEX.test(snapshot.refreshAttemptId)
+    ) {
+      return { committed: false };
+    }
+    if (!isPlainObject(nextConfigPayload) || Object.keys(nextConfigPayload).length === 0) {
+      throw new Error('nextConfigPayload must be a non-empty plain object.');
+    }
+    for (const key of Object.getOwnPropertyNames(nextConfigPayload)) {
+      if (isUnsafeObjectKey(key)) {
+        throw new Error(`Unsafe key '${key}' in nextConfigPayload.`);
+      }
+    }
+
+    const encrypted = encryptCredentials(nextConfigPayload, this.encryptionKey);
+    const normalizedAttemptId = snapshot.refreshAttemptId.toLowerCase();
+    const normalizedUserId = snapshot.userId ? snapshot.userId.toLowerCase() : null;
+    const normalizedWorkspaceId = snapshot.workspaceId ? snapshot.workspaceId.toLowerCase() : null;
+
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const credRes = await client.query<{
+        id: string;
+        service: string;
+        user_id: string | null;
+        workspace_id: string | null;
+        status: CredentialStatus;
+      }>(
+        `SELECT id, service, user_id, workspace_id, status
+         FROM service_credentials
+         WHERE id = $1
+         FOR UPDATE`,
+        [snapshot.credentialId],
+      );
+      const cred = credRes.rows[0];
+      if (
+        !cred ||
+        cred.status !== 'active' ||
+        cred.service !== snapshot.service ||
+        cred.user_id !== normalizedUserId ||
+        (cred.workspace_id ?? null) !== normalizedWorkspaceId
+      ) {
+        await client.query('COMMIT');
+        return { committed: false };
+      }
+
+      const leaseRes = await client.query<{
+        refresh_state: 'idle' | 'refreshing';
+        refresh_attempt_id: string | null;
+        lease_is_unexpired: boolean | null;
+      }>(
+        `SELECT refresh_state, refresh_attempt_id,
+                (refresh_lease_expires_at IS NOT NULL AND refresh_lease_expires_at > clock_timestamp()) AS lease_is_unexpired
+         FROM credential_refresh_leases
+         WHERE credential_id = $1
+         FOR UPDATE`,
+        [cred.id],
+      );
+      const lease = leaseRes.rows[0];
+      if (
+        !lease ||
+        lease.refresh_state !== 'refreshing' ||
+        lease.refresh_attempt_id !== normalizedAttemptId ||
+        lease.lease_is_unexpired !== true
+      ) {
+        await client.query('COMMIT');
+        return { committed: false };
+      }
+
+      const updRes = await client.query(
+        `UPDATE service_credentials
+         SET config = $2
+         WHERE id = $1 AND status = 'active'`,
+        [cred.id, encrypted],
+      );
+      if ((updRes.rowCount ?? 0) !== 1) {
+        await client.query('ROLLBACK');
+        return { committed: false };
+      }
+
+      await client.query(
+        `UPDATE credential_refresh_leases
+         SET refresh_state = 'idle',
+             refresh_attempt_id = NULL,
+             refresh_lease_expires_at = NULL,
+             updated_at = now()
+         WHERE credential_id = $1`,
+        [cred.id],
+      );
+      await client.query('COMMIT');
+      return { committed: true };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Atomically releases or invalidates a native refresh lease in strict lock order
+   * (`service_credentials FOR UPDATE -> credential_refresh_leases FOR UPDATE`).
+   */
+  async releaseOrInvalidateNativeRefreshLease(params: {
+    credentialId: string;
+    refreshAttemptId?: string;
+    onlyIfExpired?: boolean;
+    rotatingRefreshTokens: boolean;
+  }): Promise<{ action: 'invalidated' | 'released' | 'active_lease' | 'noop' }> {
+    if (!UUID_REGEX.test(params.credentialId)) {
+      return { action: 'noop' };
+    }
+    if (params.refreshAttemptId !== undefined && !UUID_REGEX.test(params.refreshAttemptId)) {
+      return { action: 'noop' };
+    }
+    const normalizedAttemptId = params.refreshAttemptId?.toLowerCase();
+
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const credRes = await client.query<{ id: string; status: CredentialStatus }>(
+        `SELECT id, status
+         FROM service_credentials
+         WHERE id = $1
+         FOR UPDATE`,
+        [params.credentialId],
+      );
+      const cred = credRes.rows[0];
+      if (!cred) {
+        await client.query('COMMIT');
+        return { action: 'noop' };
+      }
+
+      const leaseRes = await client.query<{
+        refresh_state: 'idle' | 'refreshing';
+        refresh_attempt_id: string | null;
+        lease_is_unexpired: boolean | null;
+      }>(
+        `SELECT refresh_state, refresh_attempt_id,
+                (refresh_lease_expires_at IS NOT NULL AND refresh_lease_expires_at > clock_timestamp()) AS lease_is_unexpired
+         FROM credential_refresh_leases
+         WHERE credential_id = $1
+         FOR UPDATE`,
+        [cred.id],
+      );
+      const lease = leaseRes.rows[0];
+      if (!lease || lease.refresh_state !== 'refreshing') {
+        await client.query('COMMIT');
+        return { action: 'noop' };
+      }
+      if (normalizedAttemptId !== undefined && lease.refresh_attempt_id !== normalizedAttemptId) {
+        await client.query('COMMIT');
+        return { action: 'noop' };
+      }
+      if (params.onlyIfExpired === true && lease.lease_is_unexpired === true) {
+        await client.query('COMMIT');
+        return { action: 'active_lease' };
+      }
+
+      if (params.rotatingRefreshTokens) {
+        const updRes = await client.query(
+          `UPDATE service_credentials
+           SET status = 'reconnect_required', status_changed_at = now()
+           WHERE id = $1 AND status = 'active'`,
+          [cred.id],
+        );
+        await client.query(
+          'DELETE FROM credential_refresh_leases WHERE credential_id = $1',
+          [cred.id],
+        );
+        await client.query('COMMIT');
+        return (updRes.rowCount ?? 0) > 0 ? { action: 'invalidated' } : { action: 'noop' };
+      }
+
+      await client.query(
+        `UPDATE credential_refresh_leases
+         SET refresh_state = 'idle',
+             refresh_attempt_id = NULL,
+             refresh_lease_expires_at = NULL,
+             updated_at = now()
+         WHERE credential_id = $1`,
+        [cred.id],
+      );
+      await client.query('COMMIT');
+      return cred.status === 'active' ? { action: 'released' } : { action: 'noop' };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
       throw err;
     } finally {
       client.release();
