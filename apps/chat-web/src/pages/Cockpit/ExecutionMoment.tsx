@@ -14,6 +14,7 @@ const ITEM_SKIPPED = 'p-3.5 bg-[#F8F8F7] rounded-lg border border-[#E5E5E3] flex
 const ITEM_PENDING = 'p-3.5 bg-[#F9F9F8] rounded-lg border border-[#ECECE9] flex items-center justify-between gap-3 opacity-80';
 const BADGE_DONE = 'text-[11px] bg-[#DCFAE5] text-[#04250E] px-2 py-0.5 rounded-[6px] font-medium';
 const BADGE_RUNNING = 'text-[11px] bg-[#1A0E08] text-white px-2 py-0.5 rounded-[6px] font-medium';
+const BADGE_ASYNC = 'text-[11px] bg-[#FEF8EC] text-[#8A5300] border border-[#F2DFB6] px-2 py-0.5 rounded-[6px] font-medium';
 const BADGE_PENDING = 'text-[11px] text-[#5F6368] bg-[#F4F4F3] border border-[#E5E5E3] px-2 py-0.5 rounded-[6px] font-medium';
 
 export function ExecutionMoment({
@@ -163,7 +164,9 @@ export function ExecutionMoment({
                               ? BADGE_DONE
                               : step.status === 'running'
                                 ? BADGE_RUNNING
-                                : BADGE_PENDING
+                                : asyncReceipt.isAcceptedAsync
+                                  ? BADGE_ASYNC
+                                  : BADGE_PENDING
                           } flex-shrink-0`}
                         >
                           {step.status === 'succeeded'

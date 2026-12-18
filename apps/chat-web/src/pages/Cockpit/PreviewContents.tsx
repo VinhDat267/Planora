@@ -3,11 +3,8 @@ import type { GenericConnectionBinding, PinnedStepPolicy } from '@wap/tool-schem
 import { toolDefinition } from '../../services/tool-definitions';
 import type { ActivePlan, PlanStep } from '../../types';
 import { formatArgValue } from '../../components/PlanStepItem';
-import { externalTargetSummary, isExternalTool, operation } from './presentation';
+import { SECRET_ARG_KEY_RE, externalTargetSummary, isExternalTool, operation } from './presentation';
 import { GmailPreview } from './GmailPreview';
-
-const SECRET_ARG_KEY_RE =
-  /(?:secret|token|password|passwd|pwd|apikey|api_key|privatekey|private_key|authorization|authheader|credential)/i;
 
 function sanitizePreviewArg(value: unknown, key?: string): unknown {
   if (key && SECRET_ARG_KEY_RE.test(key)) return '***';

@@ -7,12 +7,14 @@ import { getActiveWorkspaceSummary } from '../../services/workspace-storage';
 import { ServiceLogo } from '../../components/ServiceLogo';
 import { WorkflowFlowCanvas } from '../../components/WorkflowFlowCanvas';
 import {
+  SECRET_ARG_KEY_RE,
   externalTargetSummary,
   friendlyFieldLabel,
   isExternalTool,
   operation,
   planStepDataFlows,
   redactExternalTargetUrl,
+  sanitizeReceiptLocationUrl,
   serviceId,
   serviceName,
   servicePalette,
@@ -21,27 +23,6 @@ import { formatCalendarDateTime, formatRecurrenceLabel } from './PreviewContents
 import { GmailPreview } from './GmailPreview';
 import { RequestEcho } from './RequestEcho';
 
-const REDACTED_TECH_PREVIEW_KEYS = new Set([
-  'credentialid',
-  'credentialbinding',
-  'accesstoken',
-  'refreshtoken',
-  'idtoken',
-  'apikey',
-  'secret',
-  'secretkey',
-  'secretpayload',
-  'password',
-  'passwd',
-  'clientsecret',
-  'privatekey',
-  'bottoken',
-  'signingsecret',
-  'token',
-  'authorization',
-  'authheader',
-]);
-
 function sanitizeTechPreviewValue(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map(sanitizeTechPreviewValue);
@@ -49,9 +30,16 @@ function sanitizeTechPreviewValue(value: unknown): unknown {
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      if (REDACTED_TECH_PREVIEW_KEYS.has(key.toLowerCase())) continue;
-      if ((key === 'endpointUrl' || key === 'baseUrl' || key === 'targetUrl') && typeof item === 'string') {
-        out[key] = redactExternalTargetUrl(item) ?? item;
+      if (SECRET_ARG_KEY_RE.test(key)) continue;
+      if (
+        (key === 'endpointUrl' || key === 'baseUrl' || key === 'endpointOrigin' || key === 'targetUrl') &&
+        typeof item === 'string'
+      ) {
+        out[key] = redactExternalTargetUrl(item) ?? '[redacted]';
+        continue;
+      }
+      if (key === 'url' && typeof item === 'string') {
+        out[key] = sanitizeReceiptLocationUrl(item) ?? '[redacted]';
         continue;
       }
       out[key] = sanitizeTechPreviewValue(item);
@@ -62,11 +50,7 @@ function sanitizeTechPreviewValue(value: unknown): unknown {
 }
 
 export function sanitizePlanForTechPreview(plan: ActivePlan): Record<string, unknown> {
-  if (!plan.connections) return { ...plan };
-  return {
-    ...plan,
-    connections: sanitizeTechPreviewValue(plan.connections) as Record<string, unknown>,
-  };
+  return sanitizeTechPreviewValue(plan) as Record<string, unknown>;
 }
 
 function extractSuggestedFreeSlots(warning: string): string[] {
@@ -168,7 +152,6 @@ export function PlanMoment({
   inlineComposer: ReactNode;
 }) {
   const [techOpen, setTechOpen] = useState(false);
-  const slackRead = !!plan.connections?.myslack && plan.steps.every((s) => s.tool !== 'myslack.chat_postMessage');
   const slackPost = plan.steps.some((s) => s.tool === 'myslack.chat_postMessage');
   const [selectedService, setSelectedService] = useState<string | null>(null);
   const dataFlows = planStepDataFlows(plan.steps);
@@ -186,6 +169,14 @@ export function PlanMoment({
     const policy = plan.connections?.stepPolicies?.[step.id];
     return (isExternalTool(step.tool) || policy?.pluginId === 'external') && policy?.sideEffect === 'read' && policy?.requiresApproval === true;
   });
+  const slackRead = Boolean(
+    plan.connections?.myslack &&
+      plan.steps.length > 0 &&
+      isReadOnlyPlan &&
+      !hasApprovalGatedExternalRead &&
+      !plan.steps.some((s) => isExternalTool(s.tool)) &&
+      plan.steps.every((s) => s.tool.startsWith('myslack.') && s.tool !== 'myslack.chat_postMessage'),
+  );
   const isPersonalWorkspace = (getActiveWorkspaceSummary()?.id || 'personal') === 'personal';
 
   const accountChips: Array<{ key: string; service: string; text: string }> = [];
@@ -262,9 +253,11 @@ export function PlanMoment({
           typeof meta?.displayName === 'string' && meta.displayName.trim()
             ? meta.displayName.trim()
             : slug || 'Kết nối ngoài';
-        const safeOrigin = redactExternalTargetUrl(
-          binding.endpointOrigin ?? meta?.endpointOrigin ?? meta?.endpointUrl ?? meta?.baseUrl,
-        );
+        const safeOrigin =
+          redactExternalTargetUrl(binding.endpointOrigin) ??
+          redactExternalTargetUrl(meta?.endpointOrigin) ??
+          redactExternalTargetUrl(meta?.endpointUrl) ??
+          redactExternalTargetUrl(meta?.baseUrl);
         accountChips.push({
           key: `binding-${binding.bindingKey}`,
           service: slug ? `ext.${slug}` : 'external',
@@ -1014,7 +1007,7 @@ export function PlanMoment({
               className="p-4 rounded-xl bg-neutral-900 text-neutral-200 font-mono text-xs v3-space-y-3 border border-neutral-800"
             >
               <pre className="whitespace-pre-wrap break-all">
-                {JSON.stringify(slackRead ? { summary: plan.summary, steps: plan.steps } : sanitizePlanForTechPreview(plan), null, 2)}
+                {JSON.stringify(sanitizePlanForTechPreview(plan), null, 2)}
               </pre>
             </div>
           )}

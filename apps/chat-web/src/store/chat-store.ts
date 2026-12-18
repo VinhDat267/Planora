@@ -317,7 +317,12 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
           ...(errorCode ? { code: errorCode } : {}),
           ...(errorDetails ? { details: errorDetails } : {}),
         };
-      } else if (status === 'running' || status === 'succeeded' || error === null) {
+      } else if (
+        status === 'running' ||
+        status === 'succeeded' ||
+        error === null ||
+        ((status === 'failed' || status === 'unknown') && error !== undefined)
+      ) {
         delete stepErrorDetails[stepId];
       }
       return {

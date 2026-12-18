@@ -58,6 +58,9 @@ export function friendlyFieldLabel(field: string): string {
   return lastSegment.replace(/[_-]+/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2');
 }
 
+export const SECRET_ARG_KEY_RE =
+  /(?:secret|token|password|passwd|pwd|api[_-]?key|private[_-]?key|authorization|auth[_-]?header|credential)/i;
+
 export function isExternalTool(tool: string): boolean {
   return tool.startsWith('ext.');
 }
@@ -111,9 +114,11 @@ export function extractAcceptedAsyncReceipt(
   const retryAfter =
     typeof rawRetryAfter === 'string' && rawRetryAfter.trim().length > 0
       ? rawRetryAfter.trim()
-      : typeof rawRetryAfterSec === 'number' && Number.isFinite(rawRetryAfterSec) && rawRetryAfterSec >= 0
-        ? `${rawRetryAfterSec} giây`
-        : undefined;
+      : typeof rawRetryAfter === 'number' && Number.isFinite(rawRetryAfter) && rawRetryAfter >= 0
+        ? String(rawRetryAfter)
+        : typeof rawRetryAfterSec === 'number' && Number.isFinite(rawRetryAfterSec) && rawRetryAfterSec >= 0
+          ? `${rawRetryAfterSec} giây`
+          : undefined;
   return {
     isAcceptedAsync: true,
     ...(location ? { location } : {}),

@@ -4,12 +4,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import type { GenericConnectionBinding, PinnedStepPolicy } from '@wap/tool-schemas';
 import { Cockpit, resourceDestination } from '../../src/components/Cockpit';
-import { PlanMoment } from '../../src/pages/Cockpit/PlanMoment';
+import { ExecutionMoment } from '../../src/pages/Cockpit/ExecutionMoment';
+import { PlanMoment, sanitizePlanForTechPreview } from '../../src/pages/Cockpit/PlanMoment';
 import { PreviewContents } from '../../src/pages/Cockpit/PreviewContents';
+import { PreviewModal } from '../../src/pages/Cockpit/PreviewModal';
 import { ReceiptMoment } from '../../src/pages/Cockpit/ReceiptMoment';
 import { RecoveryMoment } from '../../src/pages/Cockpit/RecoveryMoment';
 import {
   externalTargetSummary,
+  extractAcceptedAsyncReceipt,
   isAcceptedAsyncStepError,
   isExternalTool,
   operation,
@@ -18,6 +21,7 @@ import {
   serviceName,
 } from '../../src/pages/Cockpit/presentation';
 import { handleSSEEvent, resetSSEState } from '../../src/hooks/use-sse';
+import { apiClient } from '../../src/services/api-client';
 import { useChatStore } from '../../src/store/chat-store';
 import type { ActivePlan, ExecutionSnapshot, PlanStep } from '../../src/types';
 
@@ -803,5 +807,516 @@ describe('Subtask 3G-2: Cockpit external preview, HTTP 202 receipt, and stop-onl
     expect(cards.length).toBeGreaterThanOrEqual(2);
     // ResultFields rendered for s_read (displays friendlyFieldLabel/resultNames 'Tên' -> 'Northwind VIP' outside <details>)
     expect(screen.getByText('Northwind VIP')).toBeInTheDocument();
+  });
+
+  it('Fix Round 1 (#1): sanitizePlanForTechPreview redacts step args, snake_case secrets, and malformed URLs even when connections is absent', async () => {
+    const stepWithSecrets: PlanStep = {
+      id: 'step_sec_1',
+      tool: 'ext.crm.get_customer',
+      description: 'Tra cứu khách hàng',
+      args: {
+        customerEmail: 'ok@example.com',
+        apiKey: 'secret-inline-arg',
+        api_key: 'snake-api-key',
+        credential_id: 'snake-cred-id',
+        nested: {
+          access_token: 'tok-snake',
+          client_secret: 'sec-snake',
+          bearerToken: 'bearer-tok',
+          webhookSecret: 'wh-sec',
+          credentialBinding: { id: 'bind-id' },
+          endpointUrl: 'https://user:rawpass@bad url/with-secret',
+          baseUrl: 'javascript:alert(1)',
+          targetUrl: 'not-a-valid-url-secret',
+          endpointOrigin: 'ftp://user:pass@evil.host',
+        },
+        url: 'https://user:secret@api.example/hook?token=leak&tab=overview#frag',
+        badUrl: { url: 'ht tp://user:rawpass@malformed' },
+      },
+    };
+    const planNoConn: ActivePlan = {
+      id: 'plan-no-conn',
+      summary: 'Kế hoạch không có connections',
+      steps: [stepWithSecrets],
+    };
+
+    const sanitized = sanitizePlanForTechPreview(planNoConn);
+    const json = JSON.stringify(sanitized);
+    expect(json).not.toContain('secret-inline-arg');
+    expect(json).not.toContain('api_key');
+    expect(json).not.toContain('snake-api-key');
+    expect(json).not.toContain('credential_id');
+    expect(json).not.toContain('snake-cred-id');
+    expect(json).not.toContain('access_token');
+    expect(json).not.toContain('client_secret');
+    expect(json).not.toContain('bearerToken');
+    expect(json).not.toContain('webhookSecret');
+    expect(json).not.toContain('credentialBinding');
+    expect(json).not.toContain('rawpass');
+    expect(json).not.toContain('javascript:alert(1)');
+    expect(json).not.toContain('not-a-valid-url-secret');
+    expect(json).not.toContain('token=leak');
+    expect(json).toContain('ok@example.com');
+    expect(json).toContain('https://api.example/hook?tab=overview');
+    expect(json).toContain('[redacted]');
+
+    const { unmount } = render(
+      <PlanMoment
+        runtimeMode="live"
+        plan={planNoConn}
+        services={[]}
+        destination={(s, labels) => resourceDestination(s, labels, planNoConn)}
+        onPreview={vi.fn()}
+        onApprove={vi.fn()}
+        onCancel={vi.fn()}
+        onEdit={vi.fn()}
+        inlineComposer={null}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Chi tiết kỹ thuật/i }));
+    const techPanel = document.getElementById('tech-details-panel')!;
+    expect(techPanel).not.toHaveTextContent('secret-inline-arg');
+    expect(techPanel).not.toHaveTextContent('api_key');
+    expect(techPanel).not.toHaveTextContent('credential_id');
+    expect(techPanel).not.toHaveTextContent('rawpass');
+    unmount();
+
+    // Cockpit.tsx fallback <details> branch (Cockpit.tsx:320) also uses sanitizePlanForTechPreview
+    vi.spyOn(apiClient, 'getRuntime').mockResolvedValueOnce({ runtimeMode: 'live', schedulesEnabled: true });
+    useChatStore.setState({
+      conversationId: null,
+      activePlan: planNoConn,
+      planStatus: 'partial',
+      messages: [
+        {
+          id: 'msg-sched-fallback',
+          role: 'assistant',
+          content: 'Schedule fallback',
+          metadata: { type: 'schedule_proposal' },
+        },
+      ],
+    });
+    render(
+      <Cockpit
+        services={[]}
+        servicesLoading={false}
+        servicesError={null}
+        onSendMessage={vi.fn()}
+        onNewConversation={vi.fn()}
+        onSelectConversation={vi.fn()}
+        onSettings={vi.fn()}
+        onApprove={vi.fn()}
+        onCancel={vi.fn()}
+        recovery={null}
+      />,
+    );
+    await act(async () => {});
+    const fallbackPre = document.querySelector('#moment-schedule details pre');
+    expect(fallbackPre).not.toBeNull();
+    expect(fallbackPre!).not.toHaveTextContent('secret-inline-arg');
+    expect(fallbackPre!).not.toHaveTextContent('api_key');
+    expect(fallbackPre!).not.toHaveTextContent('credential_id');
+    expect(fallbackPre!).not.toHaveTextContent('rawpass');
+  });
+
+  it('Fix Round 1 (#2): mixed myslack + ext.* write or approval-gated external read does not trigger slackRead safe tone and always sanitizes tech preview', () => {
+    const mixedPlan: ActivePlan = {
+      id: 'plan-mixed-slack-ext',
+      summary: 'Đọc Slack rồi ghi hóa đơn ngoài',
+      steps: [
+        {
+          id: 'step_slack',
+          tool: 'myslack.conversations_history',
+          description: 'Đọc kênh Slack',
+          args: { channel: 'C123' },
+        },
+        {
+          id: 'step_ext',
+          tool: 'ext.billing.create_invoice',
+          description: 'Tạo hóa đơn',
+          args: { amount: 100, api_key: 'secret-inline-arg', credential_id: 'cred-mixed-1' },
+        },
+      ],
+      connections: {
+        myslack: {
+          bindings: {
+            c1: { atiUserId: 'ati-u1', connectionId: 'c1', workspaceId: 'T1', slackUserId: 'U1', identityVersion: 1 },
+          },
+          steps: {},
+        },
+        bindings: { [restBinding.bindingKey]: restBinding },
+        stepPolicies: { step_ext: billingWritePolicy },
+      },
+    };
+
+    const { unmount } = render(
+      <PlanMoment
+        runtimeMode="live"
+        plan={mixedPlan}
+        services={[]}
+        destination={(s, labels) => resourceDestination(s, labels, mixedPlan)}
+        onPreview={vi.fn()}
+        onApprove={vi.fn()}
+        onCancel={vi.fn()}
+        onEdit={vi.fn()}
+        inlineComposer={null}
+      />,
+    );
+
+    expect(document.body).not.toHaveTextContent('Chỉ đọc Slack sau khi duyệt');
+    expect(document.querySelector('[data-approval-gate] .text-emerald-600')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /Chi tiết kỹ thuật/i }));
+    const techPanel = document.getElementById('tech-details-panel')!;
+    expect(techPanel).not.toHaveTextContent('secret-inline-arg');
+    expect(techPanel).not.toHaveTextContent('api_key');
+    expect(techPanel).not.toHaveTextContent('credential_id');
+    expect(techPanel).not.toHaveTextContent('cred-secret-uuid-2222');
+    unmount();
+
+    // Mixed myslack read + approval-gated ext.* read
+    const mixedReadPlan: ActivePlan = {
+      id: 'plan-mixed-slack-ext-read',
+      summary: 'Đọc Slack rồi tra cứu CRM ngoài',
+      steps: [
+        {
+          id: 'step_slack',
+          tool: 'myslack.conversations_history',
+          description: 'Đọc kênh Slack',
+          args: { channel: 'C123' },
+        },
+        {
+          id: 'step_ext_read',
+          tool: 'ext.crm.get_customer',
+          description: 'Tra cứu CRM ngoài',
+          args: { customerEmail: 'vip@acme.example', api_key: 'secret-read-arg' },
+        },
+      ],
+      connections: {
+        myslack: {
+          bindings: {
+            c1: { atiUserId: 'ati-u1', connectionId: 'c1', workspaceId: 'T1', slackUserId: 'U1', identityVersion: 1 },
+          },
+          steps: {},
+        },
+        bindings: { [mcpBinding.bindingKey]: mcpBinding },
+        stepPolicies: { step_ext_read: readPolicy },
+      },
+    };
+
+    render(
+      <PlanMoment
+        runtimeMode="live"
+        plan={mixedReadPlan}
+        services={[]}
+        destination={(s, labels) => resourceDestination(s, labels, mixedReadPlan)}
+        onPreview={vi.fn()}
+        onApprove={vi.fn()}
+        onCancel={vi.fn()}
+        onEdit={vi.fn()}
+        inlineComposer={null}
+      />,
+    );
+    expect(document.body).not.toHaveTextContent('Chỉ đọc Slack sau khi duyệt');
+    expect(document.querySelector('[data-approval-gate] .text-emerald-600')).toBeNull();
+    expect(screen.getByTestId('external-read-approval-banner')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Chi tiết kỹ thuật/i }));
+    expect(document.getElementById('tech-details-panel')!).not.toHaveTextContent('secret-read-arg');
+  });
+
+  it('Fix Round 1 (#3 & #4): pure-SSE EXTERNAL_UNKNOWN_STOP_ONLY uses activePlan metadata and exposes only stop; moment 7 uses bindings and stepPolicy', async () => {
+    const extUnknownPlan: ActivePlan = {
+      id: 'plan-sse-p101',
+      planHash: 'h'.repeat(64),
+      summary: 'External SSE unknown stop-only',
+      steps: [
+        {
+          id: 'step_1',
+          tool: 'ext.crm.get_customer',
+          description: 'Gửi dữ liệu sang CRM ngoài',
+          args: {},
+        },
+      ],
+      connections: {
+        bindings: { [mcpBinding.bindingKey]: mcpBinding },
+        stepPolicies: { step_1: writePolicyWithGetVerb },
+      },
+    };
+
+    useChatStore.getState().setConversationId('conv-sse-p101');
+    useChatStore.getState().setActivePlan(extUnknownPlan);
+    useChatStore.getState().setPlanStatus('preview');
+
+    const { unmount } = render(
+      <Cockpit
+        services={[]}
+        servicesLoading={false}
+        servicesError={null}
+        onSendMessage={vi.fn()}
+        onNewConversation={vi.fn()}
+        onSelectConversation={vi.fn()}
+        onSettings={vi.fn()}
+        onApprove={vi.fn()}
+        onCancel={vi.fn()}
+        recovery={{
+          busy: false,
+          error: null,
+          onRetry: vi.fn(),
+          onSkip: vi.fn(),
+          onStop: vi.fn(),
+          onContinue: vi.fn(),
+          onEdit: vi.fn(),
+        }}
+      />,
+    );
+    await act(async () => {});
+
+    // Right after exec_step(unknown) before exec_done(reconciliation_required), moment === 8 shows heading with Northwind CRM + target
+    act(() => {
+      handleSSEEvent('exec_start', JSON.stringify({ planId: 'plan-sse-p101' }), undefined, 'conv-sse-p101');
+      handleSSEEvent(
+        'exec_step',
+        JSON.stringify({
+          planId: 'plan-sse-p101',
+          stepId: 'step_1',
+          status: 'unknown',
+          error: {
+            code: 'EXTERNAL_UNKNOWN_STOP_ONLY',
+            message: 'Crash before receipt',
+          },
+        }),
+        undefined,
+        'conv-sse-p101',
+      );
+    });
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Northwind CRM');
+    expect(document.body).toHaveTextContent('MCP https://mcp.northwind.example/stream · get_customer');
+
+    // After exec_done(reconciliation_required), moment === 9 still retains Northwind CRM, target summary, and stop-only controls without snapshot
+    act(() => {
+      handleSSEEvent(
+        'exec_done',
+        JSON.stringify({
+          planId: 'plan-sse-p101',
+          status: 'reconciliation_required',
+          pausedAtStepId: 'step_1',
+        }),
+        undefined,
+        'conv-sse-p101',
+      );
+    });
+
+    expect(document.body).toHaveTextContent('Northwind CRM');
+    expect(document.body).toHaveTextContent('MCP https://mcp.northwind.example/stream · get_customer');
+    expect(screen.queryByRole('button', { name: /Thử lại|Sửa rồi|Bỏ qua|Làm tiếp/ })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Dừng kế hoạch' })).toBeEnabled();
+    expect(document.body).not.toHaveTextContent('bỏ qua bước này và làm tiếp');
+    unmount();
+
+    // Minor #4: RecoveryMoment moment === 7 passes bindings to serviceName and stepPolicy to OutcomeLink
+    const moment7Snapshot: ExecutionSnapshot = {
+      plan: {
+        id: 'plan-m7-ext',
+        convId: 'conv-m7',
+        status: 'failed',
+        summary: 'Failed second step',
+        steps: [
+          { id: 's1', tool: 'ext.crm.get_customer', description: 'Đọc CRM', args: {} },
+          { id: 's2', tool: 'ext.billing.create_invoice', description: 'Tạo hóa đơn', args: {} },
+        ],
+        connections: {
+          bindings: {
+            [mcpBinding.bindingKey]: mcpBinding,
+            [restBinding.bindingKey]: restBinding,
+          },
+          stepPolicies: {
+            s1: readPolicy,
+            s2: billingWritePolicy,
+          },
+        },
+      },
+      execution: { status: 'failed', pausedStepId: 's2' },
+      steps: [
+        {
+          stepId: 's1',
+          tool: 'ext.crm.get_customer',
+          status: 'succeeded',
+          output: { url: 'https://crm.northwind.example/customers/1' },
+        },
+        { stepId: 's2', tool: 'ext.billing.create_invoice', status: 'failed', error: 'Bad request' },
+      ],
+      recoveryActions: ['retry', 'stop'],
+    };
+
+    render(
+      <RecoveryMoment
+        moment={7}
+        snapshot={moment7Snapshot}
+        steps={[
+          {
+            id: 's1',
+            tool: 'ext.crm.get_customer',
+            description: 'Đọc CRM',
+            status: 'succeeded',
+            output: { url: 'https://crm.northwind.example/customers/1' },
+          },
+          {
+            id: 's2',
+            tool: 'ext.billing.create_invoice',
+            description: 'Tạo hóa đơn',
+            status: 'failed',
+            error: 'Bad request',
+          },
+        ]}
+        services={[]}
+        controls={{
+          busy: false,
+          error: null,
+          onRetry: vi.fn(),
+          onSkip: vi.fn(),
+          onStop: vi.fn(),
+          onContinue: vi.fn(),
+          onEdit: vi.fn(),
+        }}
+      />,
+    );
+
+    expect(document.body).toHaveTextContent('Việc 1 (Northwind CRM)');
+    const outcomeLink = screen.getByRole('link', { name: 'Mở kết quả' });
+    expect(outcomeLink).toHaveAttribute('href', 'https://crm.northwind.example/customers/1');
+  });
+
+  it('Fix Round 1 (#5, #6, #7): empty endpointOrigin fallback in PlanMoment chips, store stale detail clearing, numeric retryAfter, ExecutionMoment amber badge, and PreviewModal external rendering', () => {
+    // Minor #5: empty binding.endpointOrigin falls through cleanly to meta.baseUrl
+    const emptyOriginBinding: GenericConnectionBinding = {
+      ...restBinding,
+      endpointOrigin: '',
+      metadata: {
+        ...restBinding.metadata,
+        endpointOrigin: '',
+        baseUrl: 'https://api.billing.example/v1',
+      },
+    };
+    const planFallbackOrigin: ActivePlan = {
+      id: 'plan-empty-origin',
+      summary: 'Fallback origin chip',
+      steps: [
+        { id: 's1', tool: 'ext.billing.create_invoice', description: 'Tạo hóa đơn', args: { amount: 10 } },
+      ],
+      connections: {
+        bindings: { [emptyOriginBinding.bindingKey]: emptyOriginBinding },
+        stepPolicies: { s1: billingWritePolicy },
+      },
+    };
+    const { unmount } = render(
+      <PlanMoment
+        runtimeMode="live"
+        plan={planFallbackOrigin}
+        services={[]}
+        destination={(s, labels) => resourceDestination(s, labels, planFallbackOrigin)}
+        onPreview={vi.fn()}
+        onApprove={vi.fn()}
+        onCancel={vi.fn()}
+        onEdit={vi.fn()}
+        inlineComposer={null}
+      />,
+    );
+    expect(document.body).toHaveTextContent('Billing REST · https://api.billing.example/v1');
+    unmount();
+
+    // Minor #6: chat-store clears stale stepErrorDetails on failed/unknown plain error
+    useChatStore.getState().updateStepStatus('s1', 'unknown', {
+      code: 'ACCEPTED_ASYNC',
+      message: 'Accepted',
+      details: { code: 'ACCEPTED_ASYNC', deliveryState: 'accepted_async', retryAfter: 45 },
+    });
+    expect(useChatStore.getState().stepErrorDetails.s1).toBeDefined();
+    useChatStore.getState().updateStepStatus('s1', 'failed', 'Connection refused');
+    expect(useChatStore.getState().stepErrorDetails.s1).toBeUndefined();
+
+    useChatStore.getState().updateStepStatus('s2', 'unknown', {
+      code: 'ACCEPTED_ASYNC',
+      message: 'Accepted',
+      details: { code: 'ACCEPTED_ASYNC', deliveryState: 'accepted_async' },
+    });
+    expect(useChatStore.getState().stepErrorDetails.s2).toBeDefined();
+    useChatStore.getState().updateStepStatus('s2', 'unknown', { message: 'Plain timeout without code' });
+    expect(useChatStore.getState().stepErrorDetails.s2).toBeUndefined();
+
+    // Minor #7a: numeric retryAfter in extractAcceptedAsyncReceipt
+    expect(
+      extractAcceptedAsyncReceipt(undefined, 'ACCEPTED_ASYNC', {
+        code: 'ACCEPTED_ASYNC',
+        location: 'https://api.billing.example/jobs/9',
+        retryAfter: 45,
+      }),
+    ).toEqual({
+      isAcceptedAsync: true,
+      location: 'https://api.billing.example/jobs/9',
+      retryAfter: '45',
+    });
+    expect(
+      extractAcceptedAsyncReceipt(undefined, 'ACCEPTED_ASYNC', {
+        retryAfter: Number.NaN,
+      }).retryAfter,
+    ).toBeUndefined();
+
+    // Minor #7b: ExecutionMoment moment === 5 amber badge for ACCEPTED_ASYNC
+    const execRender = render(
+      <ExecutionMoment
+        request="Chạy hóa đơn"
+        steps={[
+          {
+            id: 's1',
+            tool: 'ext.billing.create_invoice',
+            description: 'Tạo hóa đơn ngoài',
+            status: 'unknown',
+            errorCode: 'ACCEPTED_ASYNC',
+            errorDetails: { code: 'ACCEPTED_ASYNC', deliveryState: 'accepted_async' },
+          },
+        ]}
+        planSteps={[{ id: 's1', tool: 'ext.billing.create_invoice', description: 'Tạo hóa đơn ngoài', args: {} }]}
+        stepPolicies={{ s1: billingWritePolicy }}
+        bindings={{ [restBinding.bindingKey]: restBinding }}
+        destination={(s, labels) => resourceDestination(s, labels, planFallbackOrigin)}
+      />,
+    );
+    const badge = document.getElementById('exec-badge-1')!;
+    expect(badge).toHaveTextContent('Đã tiếp nhận, chờ đối chiếu');
+    expect(badge.className).toContain('bg-[#FEF8EC]');
+    expect(badge.className).toContain('text-[#8A5300]');
+    execRender.unmount();
+
+    // Minor #7c: PreviewModal external rendering
+    const crmPlan: ActivePlan = {
+      id: 'plan-modal-ext',
+      summary: 'Modal preview',
+      steps: [
+        {
+          id: 'step_crm',
+          tool: 'ext.crm.get_customer',
+          description: 'Tra cứu CRM',
+          args: { customerEmail: 'vip@acme.example', apiKey: 'secret-inline-arg' },
+        },
+      ],
+      connections: {
+        bindings: { [mcpBinding.bindingKey]: mcpBinding },
+        stepPolicies: { step_crm: readPolicy },
+      },
+    };
+    render(
+      <PreviewModal
+        step={crmPlan.steps[0]}
+        services={[]}
+        plan={crmPlan}
+        destination={(s, labels) => resourceDestination(s, labels, crmPlan)}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(document.getElementById('preview-service-tag')).toHaveTextContent('Northwind CRM');
+    expect(screen.getByTestId('external-tool-preview')).toHaveTextContent(
+      'MCP https://mcp.northwind.example/stream · get_customer',
+    );
+    expect(screen.getByTestId('external-read-approval-banner')).toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent('secret-inline-arg');
   });
 });
