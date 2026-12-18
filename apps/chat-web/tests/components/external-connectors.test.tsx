@@ -1,0 +1,781 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { apiClient } from '../../src/services/api-client';
+import { authStorage } from '../../src/services/auth-storage';
+import { ExternalConnectors } from '../../src/pages/Settings/ExternalConnectors';
+import { SettingsPage } from '../../src/pages/Settings/SettingsPage';
+import type {
+  ConnectorSummary,
+  ExternalConnectorAuditLogDto,
+  ExternalConnectorToolDto,
+  ExternalCredentialMetadataDto,
+  User,
+} from '../../src/types';
+
+function makeConnector(overrides: Partial<ConnectorSummary> = {}): ConnectorSummary {
+  return {
+    id: '11111111-1111-4111-8111-111111111111',
+    ownerType: 'personal',
+    workspaceId: null,
+    ownerUserId: 'user-1',
+    slug: 'crm-mcp',
+    displayName: 'Northwind MCP',
+    description: 'Customer records over MCP',
+    driverType: 'mcp_http',
+    status: 'active',
+    endpointUrl: 'https://mcp.northwind.example/stream',
+    baseUrl: null,
+    endpointOrigin: 'https://mcp.northwind.example',
+    authType: 'bearer',
+    authOwnership: 'shared',
+    authConfig: { headerName: 'Authorization', prefix: 'Bearer' },
+    authConfigHash: 'a'.repeat(64),
+    authConfigVersion: 1,
+    keywords: ['crm', 'contacts'],
+    specSha256: null,
+    policyVersion: 1,
+    lastSyncedAt: '2026-12-18T05:00:00.000Z',
+    syncEpoch: '2026-12-18T05:00:00.000Z',
+    lastError: null,
+    createdAt: '2026-12-18T04:00:00.000Z',
+    updatedAt: '2026-12-18T05:00:00.000Z',
+    authSummary: {
+      authType: 'bearer',
+      authConfig: { headerName: 'Authorization', prefix: 'Bearer' },
+      oauthEnabled: false,
+      targetUrl: 'https://mcp.northwind.example/stream',
+    },
+    ...overrides,
+  };
+}
+
+function makeTool(overrides: Partial<ExternalConnectorToolDto> = {}): ExternalConnectorToolDto {
+  return {
+    id: 'tool-1',
+    connectorId: '11111111-1111-4111-8111-111111111111',
+    toolKey: 'list_accounts',
+    fullToolName: 'ext.crm-mcp.list_accounts',
+    title: 'List accounts',
+    description: 'Fetch accounts from Northwind',
+    inputSchema: { type: 'object', properties: {} },
+    outputSchema: { type: 'object', properties: { contentText: { type: 'string' }, isError: { const: false } } },
+    transportSpec: { mcpToolName: 'list_accounts', protocolVersion: '2025-06-18' },
+    serverHints: {},
+    definitionHash: 'b'.repeat(64),
+    approvedDefinitionHash: null,
+    approvedBy: null,
+    approvedAt: null,
+    policyStatus: 'pending_review',
+    discoveryStatus: 'present',
+    sideEffect: 'write',
+    riskLevel: 'high',
+    allowPostRead: false,
+    paramAllowlists: {},
+    updatedAt: '2026-12-18T05:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function makeCredential(overrides: Partial<ExternalCredentialMetadataDto> = {}): ExternalCredentialMetadataDto {
+  return {
+    id: 'cred-1',
+    connectorId: '11111111-1111-4111-8111-111111111111',
+    userId: null,
+    credentialKind: 'shared_secret',
+    status: 'active',
+    identityVersion: 1,
+    boundEndpointOrigin: 'https://mcp.northwind.example',
+    boundAuthConfigHash: 'a'.repeat(64),
+    authConfigVersion: 1,
+    tokenExpiresAt: null,
+    updatedAt: '2026-12-18T05:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+describe('ExternalConnectors API client, 3-step wizard, accessibility & isolation', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    authStorage.setStoredTokens({
+      accessToken: 'jwt-ext-test',
+      refreshToken: 'refresh-ext-test',
+      user: { id: 'user-1', email: 'owner@northwind.example', name: 'Owner', role: 'admin' },
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    localStorage.clear();
+  });
+
+  it('sends explicit X-Workspace-Id (defaulting personal) and AbortSignal on all 11 external-connector API calls and exposes externalConnectorsEnabled on getRuntime', async () => {
+    const calls: Array<{ url: string; method: string; workspaceHeader: string | null; signal?: AbortSignal; body?: any }> = [];
+    const controller = new AbortController();
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const parsedBody = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+      calls.push({
+        url,
+        method: init?.method ?? 'GET',
+        workspaceHeader: headers.get('X-Workspace-Id'),
+        signal: init?.signal ?? undefined,
+        body: parsedBody,
+      });
+      if (url === '/api/health') {
+        return jsonResponse({ status: 'ok', runtimeMode: 'sandbox', externalConnectorsEnabled: true });
+      }
+      if (url.endsWith('/audit')) return jsonResponse({ auditLogs: [] });
+      if (url.endsWith('/sync')) return jsonResponse({ policyVersion: 2, tools: [], rugPulledTools: [], disappearedTools: [], syncEpoch: 'e2' });
+      if (url.endsWith('/import')) return jsonResponse({ policyVersion: 2, tools: [], rugPulledTools: [], disappearedTools: [], syncEpoch: 'e2', specSha256: 'c'.repeat(64) });
+      if (url.endsWith('/policy')) return jsonResponse({ policyVersion: 3, tool: makeTool({ policyStatus: 'enabled' }) });
+      if (url.endsWith('/credential') && init?.method === 'PUT') return jsonResponse({ credential: makeCredential() });
+      if (url.endsWith('/credential') && init?.method === 'DELETE') return jsonResponse({ ok: true, revokedCount: 1 });
+      if (url === '/api/external-connectors' && init?.method === 'POST') return jsonResponse({ connector: makeConnector() }, 201);
+      if (url === '/api/external-connectors/c1' && init?.method === 'PATCH') return jsonResponse({ connector: makeConnector() });
+      if (url === '/api/external-connectors/c1' && init?.method === 'DELETE') return jsonResponse({ ok: true, deletedConnectorId: 'c1' });
+      if (url === '/api/external-connectors/c1') return jsonResponse({ connector: makeConnector(), tools: [], credentials: [], oauthEnabled: false });
+      return jsonResponse({ connectors: [], oauthEnabled: false });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const runtime = await apiClient.getRuntime();
+    expect(runtime.externalConnectorsEnabled).toBe(true);
+
+    // Note: localStorage has NO explicit workspace ID set (fresh login simulation)
+    await apiClient.listExternalConnectors('', controller.signal);
+    await apiClient.getExternalConnector('c1', 'ws-org-1', controller.signal);
+    await apiClient.createExternalConnector(
+      { slug: 'crm-mcp', displayName: 'Northwind MCP', driverType: 'mcp_http', endpointUrl: 'https://mcp.northwind.example/stream', authType: 'none' },
+      'personal',
+      controller.signal,
+    );
+    await apiClient.updateExternalConnector('c1', { status: 'paused' }, 'ws-org-1', controller.signal);
+    await apiClient.syncExternalConnector('c1', { expectedPolicyVersion: 1 }, 'ws-org-1', controller.signal);
+    await apiClient.importExternalConnectorSpec('c1', { specText: '{}', expectedPolicyVersion: 1 }, 'ws-org-1', controller.signal);
+    await apiClient.updateExternalToolPolicy(
+      'c1',
+      'list_accounts',
+      { policyStatus: 'enabled', expectedDefinitionHash: 'b'.repeat(64), expectedPolicyVersion: 1, sideEffect: 'read', riskLevel: 'low' },
+      'ws-org-1',
+      controller.signal,
+    );
+    await apiClient.saveExternalConnectorCredential(
+      'c1',
+      { credentialKind: 'member_grant', secretPayload: { accessToken: 'tok-1' } },
+      'ws-org-1',
+      controller.signal,
+    );
+    await apiClient.deleteExternalConnectorCredential('c1', { credentialKind: 'member_grant' }, 'ws-org-1', controller.signal);
+    await apiClient.listExternalConnectorAudit('c1', 'ws-org-1', controller.signal);
+    await apiClient.deleteExternalConnector('c1', 'ws-org-1', controller.signal);
+
+    const extCalls = calls.filter((c) => c.url.startsWith('/api/external-connectors'));
+    expect(extCalls).toHaveLength(11);
+    expect(extCalls[0].workspaceHeader).toBe('personal');
+    for (const call of extCalls.slice(1)) {
+      expect(call.workspaceHeader).toBe(call.method === 'POST' && call.url === '/api/external-connectors' ? 'personal' : 'ws-org-1');
+      expect(call.signal).toBe(controller.signal);
+    }
+  });
+
+  it('runs the 3-step MCP wizard: create + credential save + sync + readOnlyHint warning + approve policy + Step 3 activation', async () => {
+    const connector = makeConnector();
+    const readHintTool = makeTool({
+      toolKey: 'search_records',
+      fullToolName: 'ext.crm-mcp.search_records',
+      title: 'Search records',
+      serverHints: { readOnlyHint: true },
+      sideEffect: 'write',
+      riskLevel: 'high',
+      policyStatus: 'pending_review',
+    });
+    const enabledTool = makeTool({
+      ...readHintTool,
+      policyStatus: 'enabled',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      approvedDefinitionHash: readHintTool.definitionHash,
+    });
+    const cred = makeCredential();
+    const auditLogs: ExternalConnectorAuditLogDto[] = [
+      { id: 'aud-1', connectorId: connector.id, actorUserId: 'user-1', action: 'created', details: { slug: 'crm-mcp' }, createdAt: '2026-12-18T05:00:00.000Z' },
+    ];
+
+    let connectorsList: ConnectorSummary[] = [];
+    let currentConnector = { ...connector };
+    let currentTools: ExternalConnectorToolDto[] = [];
+    let currentCreds: ExternalCredentialMetadataDto[] = [];
+
+    const listSpy = vi.spyOn(apiClient, 'listExternalConnectors').mockImplementation(async () => ({
+      connectors: connectorsList,
+      oauthEnabled: false,
+    }));
+    const getSpy = vi.spyOn(apiClient, 'getExternalConnector').mockImplementation(async () => ({
+      connector: currentConnector,
+      tools: currentTools,
+      credentials: currentCreds,
+      oauthEnabled: false,
+    }));
+    const auditSpy = vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs });
+    const createSpy = vi.spyOn(apiClient, 'createExternalConnector').mockImplementation(async () => {
+      connectorsList = [currentConnector];
+      return { connector: currentConnector };
+    });
+    const saveCredSpy = vi.spyOn(apiClient, 'saveExternalConnectorCredential').mockImplementation(async () => {
+      currentCreds = [cred];
+      return { credential: cred };
+    });
+    const syncSpy = vi.spyOn(apiClient, 'syncExternalConnector').mockImplementation(async () => {
+      currentTools = [readHintTool];
+      currentConnector = { ...currentConnector, policyVersion: 1, syncEpoch: 'epoch-2' };
+      return {
+        policyVersion: 1,
+        tools: currentTools,
+        rugPulledTools: [],
+        disappearedTools: [],
+        syncEpoch: 'epoch-2',
+      };
+    });
+    const policySpy = vi.spyOn(apiClient, 'updateExternalToolPolicy').mockImplementation(async () => {
+      currentTools = [enabledTool];
+      currentConnector = { ...currentConnector, policyVersion: 2 };
+      return { policyVersion: 2, tool: enabledTool };
+    });
+    const updateSpy = vi.spyOn(apiClient, 'updateExternalConnector').mockImplementation(async (_id, patch) => {
+      currentConnector = { ...currentConnector, ...patch };
+      connectorsList = [currentConnector];
+      return { connector: currentConnector };
+    });
+
+    render(<ExternalConnectors workspaceId="personal" canManageShared={true} />);
+    await waitFor(() => expect(listSpy).toHaveBeenCalledWith('personal', expect.any(AbortSignal)));
+
+    // Open 3-step Wizard dialog (native <dialog> without manual role/aria-modal)
+    fireEvent.click(screen.getByRole('button', { name: /Thêm kết nối mở rộng/i }));
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.tagName).toBe('DIALOG');
+    expect(dialog).not.toHaveAttribute('role');
+    expect(dialog).not.toHaveAttribute('aria-modal');
+
+    // Step 1: OAuth2 PKCE is disabled/not selectable
+    expect(within(dialog).getByText(/OAuth 2\.0.*Giai đoạn 4/i)).toBeInTheDocument();
+
+    fireEvent.change(within(dialog).getByLabelText(/Mã định danh \(slug\)/i), { target: { value: 'crm-mcp' } });
+    fireEvent.change(within(dialog).getByLabelText(/Tên hiển thị/i), { target: { value: 'Northwind MCP' } });
+    fireEvent.change(within(dialog).getByLabelText(/Loại kết nối/i), { target: { value: 'mcp_http' } });
+    fireEvent.change(within(dialog).getByLabelText(/Endpoint URL/i), { target: { value: 'https://mcp.northwind.example/stream' } });
+    fireEvent.change(within(dialog).getByLabelText(/Kiểu xác thực/i), { target: { value: 'bearer' } });
+    fireEvent.change(within(dialog).getByLabelText(/Từ khoá định tuyến/i), { target: { value: 'crm, contacts' } });
+    fireEvent.change(within(dialog).getByLabelText(/Bearer Token/i), { target: { value: 'secret-token-123' } });
+
+    fireEvent.click(within(dialog).getByRole('button', { name: /Lưu & Tiếp tục/i }));
+
+    await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(saveCredSpy).toHaveBeenCalledWith(
+        connector.id,
+        expect.objectContaining({
+          credentialKind: 'shared_secret',
+          secretPayload: { accessToken: 'secret-token-123' },
+          expectedAuthConfigHash: connector.authConfigHash,
+          expectedAuthConfigVersion: connector.authConfigVersion,
+          expectedEndpointOrigin: connector.endpointOrigin,
+        }),
+        'personal',
+        expect.any(AbortSignal),
+      ),
+    );
+
+    // Step 2: Sync MCP tools and verify readOnlyHint warning + fail-closed default write/high
+    const syncBtn = await within(dialog).findByRole('button', { name: /Đồng bộ công cụ MCP/i });
+    fireEvent.click(syncBtn);
+    await waitFor(() => expect(syncSpy).toHaveBeenCalledTimes(1));
+
+    const tableRegion = await within(dialog).findByRole('region', { name: /Danh sách công cụ/i });
+    expect(tableRegion).toHaveAttribute('tabindex', '0');
+    expect(within(tableRegion).getByRole('table')).toBeInTheDocument();
+    expect(within(tableRegion).getByText(/readOnlyHint/i)).toBeInTheDocument();
+
+    const sideEffectSelect = within(tableRegion).getByLabelText(/Loại tác động.*search_records/i) as HTMLSelectElement;
+    const riskSelect = within(tableRegion).getByLabelText(/Mức rủi ro.*search_records/i) as HTMLSelectElement;
+    expect(sideEffectSelect.value).toBe('write');
+    expect(riskSelect.value).toBe('high');
+
+    fireEvent.change(sideEffectSelect, { target: { value: 'read' } });
+    fireEvent.change(riskSelect, { target: { value: 'low' } });
+    fireEvent.click(within(tableRegion).getByRole('button', { name: /Duyệt & Bật/i }));
+
+    await waitFor(() =>
+      expect(policySpy).toHaveBeenCalledWith(
+        connector.id,
+        'search_records',
+        expect.objectContaining({
+          policyStatus: 'enabled',
+          expectedDefinitionHash: readHintTool.definitionHash,
+          expectedPolicyVersion: 1,
+          sideEffect: 'read',
+          riskLevel: 'low',
+        }),
+        'personal',
+        expect.any(AbortSignal),
+      ),
+    );
+
+    // Step 3: Activate / pause toggle and finish
+    fireEvent.click(within(dialog).getByRole('button', { name: /Tiếp tục sang Bước 3/i }));
+    expect(await within(dialog).findByText(/1 công cụ đang bật/i)).toBeInTheDocument();
+
+    const pauseBtn = within(dialog).getByRole('button', { name: /Tạm dừng/i });
+    fireEvent.click(pauseBtn);
+    await waitFor(() =>
+      expect(updateSpy).toHaveBeenCalledWith(connector.id, { status: 'paused' }, 'personal', expect.any(AbortSignal)),
+    );
+
+    fireEvent.click(within(dialog).getByRole('button', { name: /Hoàn tất/i }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await waitFor(() => expect(getSpy).toHaveBeenCalled());
+    expect(auditSpy).toHaveBeenCalled();
+  });
+
+  it('handles OpenAPI import, blocks PUT/PATCH/DELETE read downgrade, and submits allowPostRead + paramAllowlists', async () => {
+    const oaConnector = makeConnector({
+      id: '22222222-2222-4222-8222-222222222222',
+      slug: 'orders-api',
+      displayName: 'Orders REST API',
+      driverType: 'openapi_rest',
+      endpointUrl: null,
+      baseUrl: 'https://api.northwind.example/v1',
+      endpointOrigin: 'https://api.northwind.example',
+      authType: 'api_key',
+      authConfig: { in: 'header', headerName: 'X-API-Key' },
+    });
+    const postSearchTool = makeTool({
+      id: 't-post',
+      connectorId: oaConnector.id,
+      toolKey: 'query_orders',
+      fullToolName: 'ext.orders-api.query_orders',
+      title: 'Query orders',
+      transportSpec: { method: 'POST', path: '/orders/query' },
+      sideEffect: 'write',
+      riskLevel: 'medium',
+      policyStatus: 'pending_review',
+    });
+    const deleteTool = makeTool({
+      id: 't-del',
+      connectorId: oaConnector.id,
+      toolKey: 'delete_order',
+      fullToolName: 'ext.orders-api.delete_order',
+      title: 'Delete order',
+      transportSpec: { method: 'DELETE', path: '/orders/{id}' },
+      sideEffect: 'write',
+      riskLevel: 'high',
+      policyStatus: 'pending_review',
+    });
+
+    vi.spyOn(apiClient, 'listExternalConnectors').mockResolvedValue({ connectors: [], oauthEnabled: false });
+    vi.spyOn(apiClient, 'getExternalConnector').mockResolvedValue({
+      connector: oaConnector,
+      tools: [postSearchTool, deleteTool],
+      credentials: [],
+      oauthEnabled: false,
+    });
+    vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs: [] });
+    vi.spyOn(apiClient, 'createExternalConnector').mockResolvedValue({ connector: oaConnector });
+    vi.spyOn(apiClient, 'saveExternalConnectorCredential').mockResolvedValue({ credential: makeCredential({ connectorId: oaConnector.id }) });
+    const importSpy = vi.spyOn(apiClient, 'importExternalConnectorSpec').mockResolvedValue({
+      policyVersion: 1,
+      tools: [postSearchTool, deleteTool],
+      rugPulledTools: [],
+      disappearedTools: [],
+      syncEpoch: 'oa-epoch-1',
+      specSha256: 'd'.repeat(64),
+    });
+    const policySpy = vi.spyOn(apiClient, 'updateExternalToolPolicy').mockResolvedValue({
+      policyVersion: 2,
+      tool: { ...postSearchTool, policyStatus: 'enabled', sideEffect: 'read', allowPostRead: true, paramAllowlists: { project_code: { prefixes: ['NW-'] } } },
+    });
+
+    render(<ExternalConnectors workspaceId="personal" canManageShared={true} />);
+    await waitFor(() => expect(screen.getByRole('button', { name: /Thêm kết nối mở rộng/i })).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: /Thêm kết nối mở rộng/i }));
+    const dialog = screen.getByRole('dialog');
+
+    fireEvent.change(within(dialog).getByLabelText(/Loại kết nối/i), { target: { value: 'openapi_rest' } });
+    fireEvent.change(within(dialog).getByLabelText(/Mã định danh \(slug\)/i), { target: { value: 'orders-api' } });
+    fireEvent.change(within(dialog).getByLabelText(/Tên hiển thị/i), { target: { value: 'Orders REST API' } });
+    fireEvent.change(within(dialog).getByLabelText(/Base URL/i), { target: { value: 'https://api.northwind.example/v1' } });
+    fireEvent.change(within(dialog).getByLabelText(/Kiểu xác thực/i), { target: { value: 'api_key' } });
+    fireEvent.change(within(dialog).getByLabelText(/API Key/i), { target: { value: 'oa-secret-key' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: /Lưu & Tiếp tục/i }));
+
+    const specBox = await within(dialog).findByLabelText(/Đặc tả OpenAPI/i);
+    fireEvent.change(specBox, { target: { value: '{"openapi":"3.0.3","paths":{}}' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: /Nhập đặc tả OpenAPI/i }));
+
+    await waitFor(() =>
+      expect(importSpy).toHaveBeenCalledWith(
+        oaConnector.id,
+        expect.objectContaining({ specText: '{"openapi":"3.0.3","paths":{}}' }),
+        'personal',
+        expect.any(AbortSignal),
+      ),
+    );
+
+    // DELETE method cannot be downgraded to read
+    const deleteSideEffect = within(dialog).getByLabelText(/Loại tác động.*delete_order/i) as HTMLSelectElement;
+    const deleteReadOption = within(deleteSideEffect).getByRole('option', { name: /Đọc/i }) as HTMLOptionElement;
+    expect(deleteReadOption.disabled).toBe(true);
+
+    // POST tool switched to read shows explicit allowPostRead checkbox + paramAllowlists JSON editor
+    const postSideEffect = within(dialog).getByLabelText(/Loại tác động.*query_orders/i);
+    fireEvent.change(postSideEffect, { target: { value: 'read' } });
+
+    const allowPostReadCheckbox = within(dialog).getByLabelText(/Cho phép coi POST là thao tác Đọc/i);
+    fireEvent.click(allowPostReadCheckbox);
+
+    const allowlistInput = within(dialog).getByLabelText(/Giới hạn tham số.*query_orders/i);
+    fireEvent.change(allowlistInput, { target: { value: '{"project_code":{"prefixes":["NW-"]}}' } });
+
+    const approveButtons = within(dialog).getAllByRole('button', { name: /Duyệt & Bật/i });
+    fireEvent.click(approveButtons[0]);
+
+    await waitFor(() =>
+      expect(policySpy).toHaveBeenCalledWith(
+        oaConnector.id,
+        'query_orders',
+        expect.objectContaining({
+          policyStatus: 'enabled',
+          sideEffect: 'read',
+          allowPostRead: true,
+          paramAllowlists: { project_code: { prefixes: ['NW-'] } },
+        }),
+        'personal',
+        expect.any(AbortSignal),
+      ),
+    );
+  });
+
+  it('enforces accessible form validation (aria-invalid="false" -> "true", aria-describedby, focus-to-first-invalid, polite announcement) and closes on Escape', async () => {
+    vi.spyOn(apiClient, 'listExternalConnectors').mockResolvedValue({ connectors: [], oauthEnabled: false });
+
+    render(<ExternalConnectors workspaceId="personal" canManageShared={true} />);
+    await waitFor(() => expect(screen.getByRole('button', { name: /Thêm kết nối mở rộng/i })).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: /Thêm kết nối mở rộng/i }));
+    const dialog = screen.getByRole('dialog');
+
+    const slugInput = within(dialog).getByLabelText(/Mã định danh \(slug\)/i);
+    const nameInput = within(dialog).getByLabelText(/Tên hiển thị/i);
+    const urlInput = within(dialog).getByLabelText(/Endpoint URL/i);
+
+    // Before interaction: aria-invalid="false" and no aria-describedby error link
+    expect(slugInput).toHaveAttribute('aria-invalid', 'false');
+    expect(nameInput).toHaveAttribute('aria-invalid', 'false');
+    expect(urlInput).toHaveAttribute('aria-invalid', 'false');
+    expect(slugInput).not.toHaveAttribute('aria-describedby');
+
+    // Submit empty form -> marks invalid, links aria-describedby, focuses first invalid field, updates polite announcer
+    fireEvent.click(within(dialog).getByRole('button', { name: /Lưu & Tiếp tục/i }));
+
+    await waitFor(() => expect(slugInput).toHaveAttribute('aria-invalid', 'true'));
+    expect(slugInput).toHaveAttribute('aria-describedby');
+    expect(nameInput).toHaveAttribute('aria-invalid', 'true');
+    expect(urlInput).toHaveAttribute('aria-invalid', 'true');
+    expect(slugInput).toHaveFocus();
+
+    const errorId = slugInput.getAttribute('aria-describedby')!;
+    const errorEl = document.getElementById(errorId);
+    expect(errorEl).toBeTruthy();
+    expect(errorEl).toBeVisible();
+
+    const liveRegion = document.querySelector('[aria-live="polite"]');
+    expect(liveRegion).toBeTruthy();
+    expect(liveRegion?.textContent).toMatch(/slug|định danh/i);
+
+    // Fixing slug clears its aria-invalid back to "false"
+    fireEvent.change(slugInput, { target: { value: 'valid-slug' } });
+    expect(slugInput).toHaveAttribute('aria-invalid', 'false');
+
+    // Escape closes dialog
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+  });
+
+  it('shows needs_reapproval banner, blocks approve on disappeared tools, and renders reconnect_required banner with 1-click reconnect', async () => {
+    const connector = makeConnector();
+    const reapprovalTool = makeTool({
+      toolKey: 'create_ticket',
+      fullToolName: 'ext.crm-mcp.create_ticket',
+      policyStatus: 'needs_reapproval',
+      discoveryStatus: 'present',
+      approvedDefinitionHash: 'e'.repeat(64),
+    });
+    const disappearedTool = makeTool({
+      id: 'tool-2',
+      toolKey: 'legacy_export',
+      fullToolName: 'ext.crm-mcp.legacy_export',
+      policyStatus: 'disabled',
+      discoveryStatus: 'disappeared',
+    });
+    const reconnectCred = makeCredential({ status: 'reconnect_required' });
+    const activeCred = makeCredential({ status: 'active', identityVersion: 2 });
+
+    vi.spyOn(apiClient, 'listExternalConnectors').mockResolvedValue({ connectors: [connector], oauthEnabled: false });
+    let creds = [reconnectCred];
+    vi.spyOn(apiClient, 'getExternalConnector').mockImplementation(async () => ({
+      connector,
+      tools: [reapprovalTool, disappearedTool],
+      credentials: creds,
+      oauthEnabled: false,
+    }));
+    vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs: [] });
+    const saveCredSpy = vi.spyOn(apiClient, 'saveExternalConnectorCredential').mockImplementation(async () => {
+      creds = [activeCred];
+      return { credential: activeCred };
+    });
+
+    render(<ExternalConnectors workspaceId="personal" canManageShared={true} />);
+
+    // Needs reapproval banner + table badge + reconnect_required banner visible
+    expect(await screen.findByText(/Có 1 công cụ thay đổi định nghĩa/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Cần duyệt lại \(thay đổi định nghĩa\)/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Cần kết nối lại thông tin xác thực/i)).toBeInTheDocument();
+
+    // Disappeared tool approve button is disabled
+    const disappearedRow = screen.getByText('legacy_export').closest('tr')!;
+    expect(within(disappearedRow).getByText(/Không còn trên máy chủ/i)).toBeInTheDocument();
+    expect(within(disappearedRow).getByRole('button', { name: /Duyệt & Bật/i })).toBeDisabled();
+
+    // 1-click reconnect flow from banner
+    fireEvent.click(screen.getByRole('button', { name: /Kết nối lại ngay/i }));
+    const secretInput = await screen.findByLabelText(/Bearer Token mới/i);
+    fireEvent.change(secretInput, { target: { value: 'reconnected-token-99' } });
+    fireEvent.click(screen.getByRole('button', { name: /Lưu khoá kết nối lại/i }));
+
+    await waitFor(() =>
+      expect(saveCredSpy).toHaveBeenCalledWith(
+        connector.id,
+        expect.objectContaining({
+          credentialKind: 'shared_secret',
+          secretPayload: { accessToken: 'reconnected-token-99' },
+          expectedAuthConfigHash: connector.authConfigHash,
+          expectedAuthConfigVersion: connector.authConfigVersion,
+          expectedEndpointOrigin: connector.endpointOrigin,
+        }),
+        'personal',
+        expect.any(AbortSignal),
+      ),
+    );
+  });
+
+  it('aborts in-flight requests and resets stale state immediately when workspaceId changes', async () => {
+    let signalWsA: AbortSignal | undefined;
+    let resolveWsA!: (v: { connectors: ConnectorSummary[]; oauthEnabled: boolean }) => void;
+    const pendingWsA = new Promise<{ connectors: ConnectorSummary[]; oauthEnabled: boolean }>((resolve) => {
+      resolveWsA = resolve;
+    });
+
+    const connWsA = makeConnector({ id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', slug: 'ws-a-mcp', displayName: 'Workspace A Connector' });
+    const connWsB = makeConnector({
+      id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      ownerType: 'organization',
+      workspaceId: 'ws-b',
+      ownerUserId: null,
+      slug: 'ws-b-mcp',
+      displayName: 'Workspace B Connector',
+    });
+
+    const listSpy = vi.spyOn(apiClient, 'listExternalConnectors').mockImplementation(async (wsId, signal) => {
+      if (wsId === 'ws-a') {
+        signalWsA = signal;
+        return pendingWsA;
+      }
+      return { connectors: [connWsB], oauthEnabled: false };
+    });
+    vi.spyOn(apiClient, 'getExternalConnector').mockResolvedValue({
+      connector: connWsB,
+      tools: [],
+      credentials: [],
+      oauthEnabled: false,
+    });
+    vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs: [] });
+
+    const { rerender } = render(<ExternalConnectors workspaceId="ws-a" canManageShared={true} />);
+    await waitFor(() => expect(listSpy).toHaveBeenCalledWith('ws-a', expect.any(AbortSignal)));
+    expect(signalWsA?.aborted).toBe(false);
+
+    rerender(<ExternalConnectors workspaceId="ws-b" canManageShared={true} />);
+    expect(signalWsA?.aborted).toBe(true);
+    const list = await screen.findByRole('list', { name: /Danh sách kết nối mở rộng/i });
+    expect(within(list).getByText('Workspace B Connector')).toBeInTheDocument();
+
+    // Late resolution from ws-a must be ignored
+    await act(async () => {
+      resolveWsA({ connectors: [connWsA], oauthEnabled: false });
+      await pendingWsA;
+    });
+    expect(screen.queryByText('Workspace A Connector')).not.toBeInTheDocument();
+    expect(within(list).getByText('Workspace B Connector')).toBeInTheDocument();
+  });
+
+  it('renders graceful disabled notice on 503 EXTERNAL_CONNECTORS_DISABLED and lets Org Member manage member_grant without fetching audit logs', async () => {
+    const disabledErr = Object.assign(new Error('EXTERNAL_CONNECTORS_DISABLED'), {
+      status: 503,
+      code: 'EXTERNAL_CONNECTORS_DISABLED',
+      data: { code: 'EXTERNAL_CONNECTORS_DISABLED' },
+    });
+    const listSpy = vi.spyOn(apiClient, 'listExternalConnectors').mockRejectedValueOnce(disabledErr);
+
+    const { rerender } = render(<ExternalConnectors workspaceId="personal" canManageShared={true} />);
+    expect(await screen.findByText(/hiện đang tắt trên máy chủ/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Không thể kết nối máy chủ/i)).not.toBeInTheDocument();
+
+    // Switch to org workspace as regular Org Member (canManageShared={false})
+    const orgConn = makeConnector({
+      id: '33333333-3333-4333-8333-333333333333',
+      ownerType: 'organization',
+      workspaceId: 'ws-org-member',
+      ownerUserId: null,
+      authOwnership: 'per_member',
+      authType: 'bearer',
+      displayName: 'Team CRM Connector',
+    });
+    listSpy.mockResolvedValueOnce({ connectors: [orgConn], oauthEnabled: false });
+    let currentCreds: ExternalCredentialMetadataDto[] = [];
+    vi.spyOn(apiClient, 'getExternalConnector').mockImplementation(async () => ({
+      connector: orgConn,
+      tools: [makeTool({ connectorId: orgConn.id, policyStatus: 'enabled', sideEffect: 'read', riskLevel: 'low' })],
+      credentials: currentCreds,
+      oauthEnabled: false,
+    }));
+    const auditSpy = vi.spyOn(apiClient, 'listExternalConnectorAudit');
+    const saveCredSpy = vi.spyOn(apiClient, 'saveExternalConnectorCredential').mockImplementation(async () => {
+      const saved = makeCredential({ connectorId: orgConn.id, credentialKind: 'member_grant', userId: 'user-member' });
+      currentCreds = [saved];
+      return { credential: saved };
+    });
+    const deleteCredSpy = vi.spyOn(apiClient, 'deleteExternalConnectorCredential').mockImplementation(async () => {
+      currentCreds = [];
+      return { ok: true, revokedCount: 1 };
+    });
+
+    rerender(<ExternalConnectors workspaceId="ws-org-member" canManageShared={false} />);
+    const detail = await screen.findByTestId('external-connector-detail');
+    expect(within(detail).getByText('Team CRM Connector')).toBeInTheDocument();
+    expect(auditSpy).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: /Thêm kết nối mở rộng/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Xoá kết nối/i })).not.toBeInTheDocument();
+
+    const memberTokenInput = await within(detail).findByLabelText(/Khoá cá nhân/i);
+    fireEvent.change(memberTokenInput, { target: { value: 'member-personal-tok' } });
+    fireEvent.click(within(detail).getByRole('button', { name: /Lưu khoá cá nhân/i }));
+
+    await waitFor(() =>
+      expect(saveCredSpy).toHaveBeenCalledWith(
+        orgConn.id,
+        expect.objectContaining({
+          credentialKind: 'member_grant',
+          secretPayload: { accessToken: 'member-personal-tok' },
+        }),
+        'ws-org-member',
+        expect.any(AbortSignal),
+      ),
+    );
+
+    const disconnectBtn = await within(detail).findByRole('button', { name: /Ngắt kết nối khoá/i });
+    fireEvent.click(disconnectBtn);
+    await waitFor(() =>
+      expect(deleteCredSpy).toHaveBeenCalledWith(
+        orgConn.id,
+        { credentialKind: 'member_grant' },
+        'ws-org-member',
+        expect.any(AbortSignal),
+      ),
+    );
+  });
+
+  it('opens delete confirmation dialog naming the connector, focuses safe Cancel button, and deletes on confirm', async () => {
+    const connector = makeConnector({ displayName: 'Northwind Billing MCP' });
+    let deleted = false;
+    vi.spyOn(apiClient, 'listExternalConnectors').mockImplementation(async () => ({
+      connectors: deleted ? [] : [connector],
+      oauthEnabled: false,
+    }));
+    vi.spyOn(apiClient, 'getExternalConnector').mockResolvedValue({
+      connector,
+      tools: [],
+      credentials: [],
+      oauthEnabled: false,
+    });
+    vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs: [] });
+    const deleteSpy = vi.spyOn(apiClient, 'deleteExternalConnector').mockImplementation(async () => {
+      deleted = true;
+      return { ok: true, deletedConnectorId: connector.id };
+    });
+
+    render(<ExternalConnectors workspaceId="personal" canManageShared={true} />);
+    const detail = await screen.findByTestId('external-connector-detail');
+    expect(within(detail).getByText('Northwind Billing MCP')).toBeInTheDocument();
+
+    fireEvent.click(within(detail).getByRole('button', { name: /Xoá kết nối/i }));
+    const confirmDialog = screen.getByRole('dialog');
+    expect(within(confirmDialog).getByRole('heading', { name: /Northwind Billing MCP/i })).toBeInTheDocument();
+
+    const cancelBtn = within(confirmDialog).getByRole('button', { name: /Giữ lại|Hủy/i });
+    expect(cancelBtn).toHaveFocus();
+
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: /Xác nhận xoá/i }));
+    await waitFor(() => expect(deleteSpy).toHaveBeenCalledWith(connector.id, 'personal', expect.any(AbortSignal)));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+  });
+
+  it('mounts ExternalConnectors inside SettingsPage after Shared Services', async () => {
+    const adminUser: User = { id: 'u1', email: 'admin@northwind.example', name: 'Admin', role: 'admin' };
+    vi.spyOn(apiClient, 'getServices').mockResolvedValue({
+      services: [
+        {
+          id: 'acme-service',
+          name: 'Acme Tool',
+          description: 'Sample service',
+          connected: false,
+          configured: false,
+          connectionStatus: 'unconfigured',
+          scopeLabel: 'tài nguyên',
+        },
+      ],
+      canConfigure: true,
+    });
+    vi.spyOn(apiClient, 'listExternalConnectors').mockResolvedValue({ connectors: [makeConnector()], oauthEnabled: false });
+    vi.spyOn(apiClient, 'getExternalConnector').mockResolvedValue({
+      connector: makeConnector(),
+      tools: [],
+      credentials: [],
+      oauthEnabled: false,
+    });
+    vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs: [] });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse({ status: 'not_connected', boards: [], repos: [], chats: [], connections: [], sites: [], workspaces: [] })),
+    );
+
+    render(<SettingsPage user={adminUser} navigate={vi.fn()} onLogout={vi.fn()} />);
+    const sharedHeading = await screen.findByRole('heading', { name: /Khoá dịch vụ/i });
+    const extSection = await screen.findByTestId('external-connectors-section');
+    expect(within(extSection).getByRole('heading', { name: /Kết nối mở rộng/i })).toBeInTheDocument();
+    const detail = await within(extSection).findByTestId('external-connector-detail');
+    expect(within(detail).getByText('Northwind MCP')).toBeInTheDocument();
+    expect(
+      Boolean(sharedHeading.compareDocumentPosition(extSection) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+  });
+});
