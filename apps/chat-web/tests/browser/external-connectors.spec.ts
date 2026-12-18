@@ -196,7 +196,11 @@ test.describe.serial('EXT-03: External Connectors Real PG16 E2E', () => {
 
     // 1. Add Connector 1 (MCP HTTP + Bearer Token) via 3-step Wizard
     await extSection.getByRole('button', { name: '+ Thêm kết nối mở rộng' }).click();
-    const mcpWizard = page.getByRole('dialog', { name: 'Thêm kết nối mở rộng (MCP & OpenAPI)' });
+    const mcpWizard = page.getByRole('dialog', {
+      name: new RegExp(
+        `^(?:Thêm kết nối mở rộng \\(MCP & OpenAPI\\)|Cấu hình kết nối: ${escapeRegex(mcpDisplayName)})$`,
+      ),
+    });
     await expect(mcpWizard).toBeVisible();
 
     await mcpWizard.getByLabel('Loại kết nối').selectOption('mcp_http');
@@ -236,7 +240,11 @@ test.describe.serial('EXT-03: External Connectors Real PG16 E2E', () => {
 
     // 2. Add Connector 2 (OpenAPI REST + API Key Header) via 3-step Wizard
     await extSection.getByRole('button', { name: '+ Thêm kết nối mở rộng' }).click();
-    const oaWizard = page.getByRole('dialog', { name: 'Thêm kết nối mở rộng (MCP & OpenAPI)' });
+    const oaWizard = page.getByRole('dialog', {
+      name: new RegExp(
+        `^(?:Thêm kết nối mở rộng \\(MCP & OpenAPI\\)|Cấu hình kết nối: ${escapeRegex(oaDisplayName)})$`,
+      ),
+    });
     await expect(oaWizard).toBeVisible();
 
     await oaWizard.getByLabel('Loại kết nối').selectOption('openapi_rest');
