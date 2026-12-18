@@ -652,7 +652,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
             }
             return snap;
           },
-          acquireLease: (scope, leaseTtlMs) => baseStore.acquireLease(scope, leaseTtlMs),
+          acquireLease: (scope, leaseTtlMs, options) => baseStore.acquireLease(scope, leaseTtlMs, options),
           commitRefresh: (scope, lease, nextPayload, tokenExpiresAt) =>
             baseStore.commitRefresh(scope, lease, nextPayload, tokenExpiresAt),
           invalidateOnAuthError: (scope, lease, reason) =>
@@ -1327,12 +1327,12 @@ describe.skipIf(!process.env.DATABASE_URL)(
             }
             return snap;
           },
-          acquireLease: async (scope, leaseTtlMs) => {
+          acquireLease: async (scope, leaseTtlMs, options) => {
             if (scope.kind === 'external' && scope.actor.userId === memberId) {
               memberAcquireEntered();
               await pReleaseMemberAcquire;
             }
-            return baseStore.acquireLease(scope, leaseTtlMs);
+            return baseStore.acquireLease(scope, leaseTtlMs, options);
           },
           commitRefresh: (scope, lease, nextPayload, tokenExpiresAt) =>
             baseStore.commitRefresh(scope, lease, nextPayload, tokenExpiresAt),

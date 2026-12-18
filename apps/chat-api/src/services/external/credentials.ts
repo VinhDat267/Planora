@@ -55,6 +55,7 @@ export interface RefreshLeaseSnapshot {
   authConfigVersion: number;
   boundEndpointOrigin: string;
   leaseExpiresAt: Date;
+  tokenExpiresAt?: Date | null;
   decryptedSecret: Record<string, unknown>;
   actorUserId?: string;
   refreshIntent?: RefreshIntent;
@@ -1096,7 +1097,15 @@ export class ExternalCredentialVault {
     credentialId: string,
     leaseTtlMs = 30_000,
     actor?: ConnectorActor,
-    options?: { refreshIntent?: RefreshIntent },
+    options?: {
+      refreshIntent?: RefreshIntent;
+      shouldAcquireLease?: (current: {
+        credentialId: string;
+        identityVersion: number;
+        decryptedSecret: Record<string, unknown>;
+        tokenExpiresAt: Date | null;
+      }) => boolean;
+    },
   ): Promise<RefreshLeaseSnapshot> {
     if (!UUID_REGEX.test(connectorId) || !UUID_REGEX.test(credentialId)) {
       throw new ConnectorCredentialError(400, 'INVALID_ID', 'Invalid connectorId or credentialId.');
@@ -1111,8 +1120,10 @@ export class ExternalCredentialVault {
       preVerified = await resolveActorMembership(this.pool, actor, 'use_in_chat');
     }
 
-    let encryptedSecret: string;
-    let snapshotMeta: Omit<RefreshLeaseSnapshot, 'decryptedSecret'>;
+    let encryptedSecret = '';
+    let preDecryptedSecret: Record<string, unknown> | undefined;
+    let skippedAsFresh = false;
+    let snapshotMeta: Omit<RefreshLeaseSnapshot, 'decryptedSecret'> | undefined;
 
     const client = await this.pool.connect();
     try {
@@ -1222,35 +1233,55 @@ export class ExternalCredentialVault {
         );
       }
 
-      const attemptId = randomUUID();
-      const updRes = await client.query<{
-        refresh_attempt_id: string;
-        refresh_lease_expires_at: Date;
-      }>(
-        `UPDATE external_connector_credentials
-         SET refresh_state = 'refreshing',
-             refresh_attempt_id = $2,
-             refresh_lease_expires_at = clock_timestamp() + ($3::integer * interval '1 millisecond'),
-             updated_at = now()
-         WHERE id = $1
-         RETURNING refresh_attempt_id, refresh_lease_expires_at`,
-        [cred.id, attemptId, leaseTtlMs],
-      );
+      if (options?.shouldAcquireLease) {
+        preDecryptedSecret = decryptCredentials<Record<string, unknown>>(
+          cred.encrypted_secret,
+          this.encryptionKey,
+        );
+        const shouldAcquire = options.shouldAcquireLease({
+          credentialId: cred.id,
+          identityVersion: cred.identity_version,
+          decryptedSecret: preDecryptedSecret,
+          tokenExpiresAt: cred.token_expires_at,
+        });
+        if (!shouldAcquire) {
+          await client.query('COMMIT');
+          skippedAsFresh = true;
+        }
+      }
 
-      await client.query('COMMIT');
-      encryptedSecret = cred.encrypted_secret;
-      snapshotMeta = {
-        credentialId: cred.id,
-        connectorId: conn.id,
-        refreshAttemptId: updRes.rows[0]!.refresh_attempt_id,
-        identityVersion: cred.identity_version,
-        boundAuthConfigHash: cred.bound_auth_config_hash,
-        authConfigVersion: conn.auth_config_version,
-        boundEndpointOrigin: cred.bound_endpoint_origin,
-        leaseExpiresAt: updRes.rows[0]!.refresh_lease_expires_at,
-        ...(actorUserIdForSnapshot ? { actorUserId: actorUserIdForSnapshot } : {}),
-        ...(snapshotRefreshIntent ? { refreshIntent: snapshotRefreshIntent } : {}),
-      };
+      if (!skippedAsFresh) {
+        const attemptId = randomUUID();
+        const updRes = await client.query<{
+          refresh_attempt_id: string;
+          refresh_lease_expires_at: Date;
+        }>(
+          `UPDATE external_connector_credentials
+           SET refresh_state = 'refreshing',
+               refresh_attempt_id = $2,
+               refresh_lease_expires_at = clock_timestamp() + ($3::integer * interval '1 millisecond'),
+               updated_at = now()
+           WHERE id = $1
+           RETURNING refresh_attempt_id, refresh_lease_expires_at`,
+          [cred.id, attemptId, leaseTtlMs],
+        );
+
+        await client.query('COMMIT');
+        encryptedSecret = cred.encrypted_secret;
+        snapshotMeta = {
+          credentialId: cred.id,
+          connectorId: conn.id,
+          refreshAttemptId: updRes.rows[0]!.refresh_attempt_id,
+          identityVersion: cred.identity_version,
+          boundAuthConfigHash: cred.bound_auth_config_hash,
+          authConfigVersion: conn.auth_config_version,
+          boundEndpointOrigin: cred.bound_endpoint_origin,
+          leaseExpiresAt: updRes.rows[0]!.refresh_lease_expires_at,
+          tokenExpiresAt: cred.token_expires_at,
+          ...(actorUserIdForSnapshot ? { actorUserId: actorUserIdForSnapshot } : {}),
+          ...(snapshotRefreshIntent ? { refreshIntent: snapshotRefreshIntent } : {}),
+        };
+      }
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
       throw err;
@@ -1258,12 +1289,19 @@ export class ExternalCredentialVault {
       client.release();
     }
 
-    const decryptedSecret = decryptCredentials<Record<string, unknown>>(
-      encryptedSecret,
-      this.encryptionKey,
-    );
+    if (skippedAsFresh) {
+      throw new ConnectorCredentialError(
+        409,
+        'REFRESH_NOT_NEEDED',
+        'Credential was already refreshed by a concurrent worker.',
+      );
+    }
+
+    const decryptedSecret =
+      preDecryptedSecret ??
+      decryptCredentials<Record<string, unknown>>(encryptedSecret, this.encryptionKey);
     return {
-      ...snapshotMeta,
+      ...snapshotMeta!,
       decryptedSecret,
     };
   }

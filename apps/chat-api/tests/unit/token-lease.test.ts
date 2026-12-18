@@ -125,6 +125,7 @@ function createFakeLeaseStore(
   let readCount = 0;
   let acquireCount = 0;
   const calls = {
+    leasesGranted: 0,
     invalidateOnAuthError: [] as Array<{ attemptId: string; identityVersion: number; reason?: string }>,
     releaseOrInvalidateOnFailure: [] as Array<{
       attemptId: string;
@@ -163,7 +164,7 @@ function createFakeLeaseStore(
       };
     },
 
-    async acquireLease(scope, leaseTtlMs): Promise<AcquireLeaseResult> {
+    async acquireLease(scope, leaseTtlMs, acquireOptions): Promise<AcquireLeaseResult> {
       acquireCount++;
       const overridden = await options?.onBeforeAcquire?.(scope, record, acquireCount);
       if (overridden) return overridden;
@@ -176,18 +177,40 @@ function createFakeLeaseStore(
           ? { kind: 'lease_expired', credentialId: record.credentialId }
           : { kind: 'lease_active' };
       }
+      const accessToken =
+        typeof record.payload.accessToken === 'string'
+          ? record.payload.accessToken
+          : typeof record.payload.access_token === 'string'
+            ? record.payload.access_token
+            : null;
       const refreshToken =
         typeof record.payload.refreshToken === 'string'
           ? record.payload.refreshToken
           : typeof record.payload.refresh_token === 'string'
             ? record.payload.refresh_token
             : '';
+      if (acquireOptions?.shouldAcquireLease) {
+        const shouldAcquire = acquireOptions.shouldAcquireLease({
+          credentialId: record.credentialId,
+          identityVersion: record.identityVersion,
+          status: record.status,
+          accessToken,
+          refreshToken: refreshToken || null,
+          tokenExpiresAt: record.tokenExpiresAt,
+          refreshState: record.refreshState,
+          leaseExpired: record.leaseExpired,
+        });
+        if (!shouldAcquire) {
+          return { kind: 'already_fresh' };
+        }
+      }
       const attemptId = randomUUID();
       const leaseExpiresAt = new Date(now() + leaseTtlMs);
       record.refreshState = 'refreshing';
       record.refreshAttemptId = attemptId;
       record.leaseExpiresAt = leaseExpiresAt;
       record.leaseExpired = false;
+      calls.leasesGranted++;
       return {
         kind: 'acquired',
         lease: {
@@ -202,6 +225,8 @@ function createFakeLeaseStore(
           rotatingRefreshTokens: record.rotatingRefreshTokens,
           refreshToken,
           existingPayload: { ...record.payload },
+          currentAccessToken: accessToken,
+          currentTokenExpiresAt: record.tokenExpiresAt,
         },
       };
     },
@@ -3143,6 +3168,368 @@ describe('Task 4B: LeaseTokenManager unit + loopback HTTP tests', () => {
           expect(credDeleteIdx).toBeGreaterThan(leaseDeleteIdx);
         }
       }
+    }
+  });
+
+  it('23. cross-process TOCTOU between readCurrent and acquireLease (initial entry + waitForPeerLease) issues strictly 1 POST refresh_token', async () => {
+    let httpHits = 0;
+    const server = await startLoopbackServer(async (_req, res) => {
+      httpHits++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          access_token: `at-fresh-${httpHits}`,
+          token_type: 'Bearer',
+          refresh_token: `rt-fresh-${httpHits}`,
+          expires_in: 3600,
+        }),
+      );
+    });
+    cleanups.push(() => server.close());
+
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+
+    const nowMs = 1_700_000_000_000;
+    const scope = makeExternalScope();
+
+    // --- Subcase A: Initial-entry TOCTOU ---
+    // Manager A and Manager B both observe expired token via readCurrent(); Manager A acquires,
+    // refreshes (HTTP #1), and commits BEFORE Manager B reaches acquireLease().
+    {
+      httpHits = 0;
+      let releaseBAcquire!: () => void;
+      const holdBAcquire = new Promise<void>((r) => {
+        releaseBAcquire = r;
+      });
+      let bReadDone!: () => void;
+      const waitBReadDone = new Promise<void>((r) => {
+        bReadDone = r;
+      });
+
+      const shared = createFakeLeaseStore(
+        {
+          tokenUrl: `${server.baseUrl}/token`,
+          payload: { accessToken: 'at-expired', refreshToken: 'rt-initial' },
+          tokenExpiresAt: new Date(nowMs - 10_000),
+        },
+        { nowMs: () => nowMs },
+      );
+
+      let bReadOnce = false;
+      const storeB: TokenLeaseStore = {
+        ...shared.store,
+        async readCurrent(s) {
+          const snap = await shared.store.readCurrent(s);
+          if (!bReadOnce) {
+            bReadOnce = true;
+            bReadDone();
+          }
+          return snap;
+        },
+        async acquireLease(s, ttl, opts) {
+          await holdBAcquire;
+          return shared.store.acquireLease(s, ttl, opts);
+        },
+      };
+
+      const mgrA = new LeaseTokenManager({
+        externalStore: shared.store,
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        clock: () => nowMs,
+      });
+      const mgrB = new LeaseTokenManager({
+        externalStore: storeB,
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        clock: () => nowMs,
+      });
+
+      const pB = mgrB.access({ scope, signal: AbortSignal.timeout(5000) });
+      await waitBReadDone;
+
+      const resA = await mgrA.access({ scope, signal: AbortSignal.timeout(5000) });
+      expect(resA.accessToken).toBe('at-fresh-1');
+      expect(httpHits).toBe(1);
+
+      releaseBAcquire();
+      const resB = await pB;
+      expect(resB.accessToken).toBe('at-fresh-1');
+      expect(httpHits).toBe(1);
+      expect(shared.calls.leasesGranted).toBe(1);
+    }
+
+    // --- Subcase B: waitForPeerLease poll-to-acquire TOCTOU ---
+    // Manager B sees lease_active, polls readCurrent() right BEFORE Manager A commits,
+    // then Manager A commits, then Manager B calls acquireLease() in waitForPeerLease.
+    {
+      httpHits = 0;
+      let releaseServer!: () => void;
+      const holdServer = new Promise<void>((r) => {
+        releaseServer = r;
+      });
+      let serverEntered!: () => void;
+      const waitServerEntered = new Promise<void>((r) => {
+        serverEntered = r;
+      });
+
+      const slowServer = await startLoopbackServer(async (_req, res) => {
+        httpHits++;
+        if (httpHits === 1) {
+          serverEntered();
+          await holdServer;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            access_token: `at-slow-fresh-${httpHits}`,
+            token_type: 'Bearer',
+            refresh_token: `rt-slow-fresh-${httpHits}`,
+            expires_in: 3600,
+          }),
+        );
+      });
+      cleanups.push(() => slowServer.close());
+
+      const shared = createFakeLeaseStore(
+        {
+          tokenUrl: `${slowServer.baseUrl}/token`,
+          payload: { accessToken: 'at-expired', refreshToken: 'rt-initial' },
+          tokenExpiresAt: new Date(nowMs - 10_000),
+        },
+        { nowMs: () => nowMs },
+      );
+
+      let bPollAcquireGate!: () => void;
+      const holdBPollAcquire = new Promise<void>((r) => {
+        bPollAcquireGate = r;
+      });
+      let bPollReadSeen!: () => void;
+      const waitBPollReadSeen = new Promise<void>((r) => {
+        bPollReadSeen = r;
+      });
+
+      let bAcquireCalls = 0;
+      let bReadCalls = 0;
+      const storeB: TokenLeaseStore = {
+        ...shared.store,
+        async readCurrent(s) {
+          bReadCalls++;
+          const snap = await shared.store.readCurrent(s);
+          if (bReadCalls === 2) {
+            // Poll readCurrent inside waitForPeerLease (saw still-expired token while A is in HTTP)
+            bPollReadSeen();
+          }
+          return snap;
+        },
+        async acquireLease(s, ttl, opts) {
+          bAcquireCalls++;
+          if (bAcquireCalls === 2) {
+            // Hold right between waitForPeerLease readCurrent() and acquireLease() until A commits!
+            await holdBPollAcquire;
+          }
+          return shared.store.acquireLease(s, ttl, opts);
+        },
+      };
+
+      const mgrA = new LeaseTokenManager({
+        externalStore: shared.store,
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        clock: () => nowMs,
+      });
+      const mgrB = new LeaseTokenManager({
+        externalStore: storeB,
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        clock: () => nowMs,
+        waitScheduleMs: [5, 5],
+      });
+
+      const pA = mgrA.access({ scope, signal: AbortSignal.timeout(5000) });
+      await waitServerEntered;
+
+      const pB = mgrB.access({ scope, signal: AbortSignal.timeout(5000) });
+      await waitBPollReadSeen;
+
+      // Release A to finish HTTP #1 and commit while B is paused between readCurrent() and acquireLease()
+      releaseServer();
+      const resA = await pA;
+      expect(resA.accessToken).toBe('at-slow-fresh-1');
+      expect(httpHits).toBe(1);
+
+      bPollAcquireGate();
+      const resB = await pB;
+      expect(resB.accessToken).toBe('at-slow-fresh-1');
+      expect(httpHits).toBe(1);
+      expect(shared.calls.leasesGranted).toBe(1);
+    }
+
+    // --- Subcase C: Defense-in-depth when a legacy wrapper store ignores options.shouldAcquireLease ---
+    {
+      httpHits = 0;
+      let releaseBAcquire!: () => void;
+      const holdBAcquire = new Promise<void>((r) => {
+        releaseBAcquire = r;
+      });
+      let bReadDone!: () => void;
+      const waitBReadDone = new Promise<void>((r) => {
+        bReadDone = r;
+      });
+
+      const shared = createFakeLeaseStore(
+        {
+          tokenUrl: `${server.baseUrl}/token`,
+          payload: { accessToken: 'at-expired', refreshToken: 'rt-initial' },
+          tokenExpiresAt: new Date(nowMs - 10_000),
+          rotatingRefreshTokens: true,
+        },
+        { nowMs: () => nowMs },
+      );
+
+      let bReadOnce = false;
+      const legacyWrapperB: TokenLeaseStore = {
+        ...shared.store,
+        async readCurrent(s) {
+          const snap = await shared.store.readCurrent(s);
+          if (!bReadOnce) {
+            bReadOnce = true;
+            bReadDone();
+          }
+          return snap;
+        },
+        // Deliberately omits the 3rd `options` argument to verify runLeaderCycle defense-in-depth!
+        async acquireLease(s, ttl) {
+          await holdBAcquire;
+          return shared.store.acquireLease(s, ttl);
+        },
+      };
+
+      const mgrA = new LeaseTokenManager({
+        externalStore: shared.store,
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        clock: () => nowMs,
+      });
+      const mgrB = new LeaseTokenManager({
+        externalStore: legacyWrapperB,
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        clock: () => nowMs,
+      });
+
+      const pB = mgrB.access({ scope, signal: AbortSignal.timeout(5000) });
+      await waitBReadDone;
+
+      const resA = await mgrA.access({ scope, signal: AbortSignal.timeout(5000) });
+      expect(resA.accessToken).toBe('at-fresh-1');
+      expect(httpHits).toBe(1);
+
+      releaseBAcquire();
+      const resB = await pB;
+      expect(resB.accessToken).toBe('at-fresh-1');
+      expect(httpHits).toBe(1);
+      expect(shared.calls.releaseOrInvalidateOnFailure).toContainEqual(
+        expect.objectContaining({
+          rotatingRefreshTokens: false,
+          reason: 'peer_already_refreshed',
+        }),
+      );
+      expect(shared.record.status).toBe('active');
+      expect(shared.record.refreshState).toBe('idle');
+    }
+
+    // --- Subcase D: ExternalVaultLeaseStore + CredentialRepo.acquireNativeRefreshLease atomic skip (0 lease writes) ---
+    {
+      const getActiveSecretForDispatch = vi.fn(async (): Promise<ActiveDispatchSecret> => ({
+        connectorId: scope.connectorId,
+        credentialId: '11111111-1111-4111-8111-111111111111',
+        credentialKind: 'shared_secret',
+        identityVersion: 1,
+        endpointOrigin: 'https://api.example.com',
+        authConfigHash: 'h'.repeat(64),
+        authConfigVersion: 1,
+        authType: 'oauth2_pkce',
+        authConfig: {
+          tokenUrl: `${server.baseUrl}/token`,
+          clientId: 'cid',
+          tokenEndpointAuthMethod: 'none',
+          rotatingRefreshTokens: true,
+        },
+        tokenExpiresAt: new Date(nowMs - 10_000),
+        secret: { accessToken: 'at-expired', refreshToken: 'rt-1' },
+      }));
+      const acquireRefreshLease = vi.fn(async () => {
+        throw new ConnectorCredentialError(409, 'REFRESH_NOT_NEEDED', 'Already refreshed');
+      });
+      const extStore = new ExternalVaultLeaseStore({
+        getActiveSecretForDispatch,
+        acquireRefreshLease,
+      } as unknown as ExternalCredentialVault);
+
+      const extRes = await extStore.acquireLease(scope, 30_000, {
+        shouldAcquireLease: () => true,
+      });
+      expect(extRes).toEqual({ kind: 'already_fresh' });
+
+      // Short-circuit before acquireRefreshLease when dispatch is already fresh
+      acquireRefreshLease.mockClear();
+      const extShortCircuit = await extStore.acquireLease(scope, 30_000, {
+        shouldAcquireLease: () => false,
+      });
+      expect(extShortCircuit).toEqual({ kind: 'already_fresh' });
+      expect(acquireRefreshLease).not.toHaveBeenCalled();
+
+      // CredentialRepo.acquireNativeRefreshLease skips INSERT INTO credential_refresh_leases when predicate returns false
+      const credId = '22222222-2222-4222-8222-222222222222';
+      const userId = '33333333-3333-4333-8333-333333333333';
+      const freshConfig = encryptCredentials(
+        {
+          accessToken: 'at-native-fresh',
+          refreshToken: 'rt-native-2',
+          tokenExpiresAt: new Date(nowMs + 3_600_000).toISOString(),
+        },
+        TEST_ENC_KEY,
+      );
+      const sqlLog: string[] = [];
+      const mockClient = {
+        query: vi.fn(async (sql: string) => {
+          const normalized = sql.replace(/\s+/g, ' ').trim();
+          sqlLog.push(normalized);
+          if (normalized.startsWith('SELECT id, service')) {
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  id: credId,
+                  service: 'github',
+                  user_id: userId,
+                  workspace_id: null,
+                  config: freshConfig,
+                  status: 'active',
+                },
+              ],
+            };
+          }
+          return { rowCount: 0, rows: [] };
+        }),
+        release: vi.fn(),
+      };
+      const repo = new CredentialRepo(
+        { connect: vi.fn(async () => mockClient) } as unknown as pg.Pool,
+        TEST_ENC_KEY,
+      );
+      const natRes = await repo.acquireNativeRefreshLease(
+        { service: 'github', userId, workspaceId: null },
+        30_000,
+        {
+          shouldAcquireLease: ({ decryptedConfig }) => decryptedConfig.accessToken !== 'at-native-fresh',
+        },
+      );
+      expect(natRes).toEqual({ kind: 'already_fresh' });
+      expect(sqlLog.some((s) => s.includes('INSERT INTO credential_refresh_leases'))).toBe(false);
+      expect(sqlLog.some((s) => s === 'COMMIT')).toBe(true);
     }
   });
 });

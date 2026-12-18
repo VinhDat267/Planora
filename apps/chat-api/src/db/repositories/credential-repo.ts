@@ -815,8 +815,15 @@ export class CredentialRepo {
   async acquireNativeRefreshLease(
     lookup: NativeCredentialLookup,
     leaseTtlMs = 30_000,
+    options?: {
+      shouldAcquireLease?: (current: {
+        credentialId: string;
+        decryptedConfig: Record<string, unknown>;
+      }) => boolean;
+    },
   ): Promise<
     | { kind: 'acquired'; snapshot: NativeRefreshLeaseSnapshot }
+    | { kind: 'already_fresh' }
     | { kind: 'lease_active' }
     | { kind: 'lease_expired' }
     | { kind: 'inactive_or_missing' }
@@ -834,6 +841,7 @@ export class CredentialRepo {
     const normalizedWorkspaceId = lookup.workspaceId ? lookup.workspaceId.toLowerCase() : null;
 
     let encryptedConfig = '';
+    let preDecryptedConfig: Record<string, unknown> | undefined;
     let snapshotMeta: Omit<NativeRefreshLeaseSnapshot, 'decryptedConfig'> | null = null;
 
     const client = await this.pool.connect();
@@ -883,6 +891,23 @@ export class CredentialRepo {
         return lease.lease_is_unexpired ? { kind: 'lease_active' } : { kind: 'lease_expired' };
       }
 
+      if (options?.shouldAcquireLease) {
+        let parsedConfig: Record<string, unknown> = {};
+        try {
+          const parsed = decryptCredentials<unknown>(cred.config, this.encryptionKey);
+          if (isPlainObject(parsed)) {
+            parsedConfig = parsed;
+          }
+        } catch {
+          parsedConfig = {};
+        }
+        preDecryptedConfig = parsedConfig;
+        if (!options.shouldAcquireLease({ credentialId: cred.id, decryptedConfig: parsedConfig })) {
+          await client.query('COMMIT');
+          return { kind: 'already_fresh' };
+        }
+      }
+
       const attemptId = randomUUID();
       const upsertRes = await client.query<{
         refresh_attempt_id: string;
@@ -919,13 +944,17 @@ export class CredentialRepo {
     }
 
     let decryptedConfig: Record<string, unknown> = {};
-    try {
-      const parsed = decryptCredentials<unknown>(encryptedConfig, this.encryptionKey);
-      if (isPlainObject(parsed)) {
-        decryptedConfig = parsed;
+    if (preDecryptedConfig !== undefined) {
+      decryptedConfig = preDecryptedConfig;
+    } else {
+      try {
+        const parsed = decryptCredentials<unknown>(encryptedConfig, this.encryptionKey);
+        if (isPlainObject(parsed)) {
+          decryptedConfig = parsed;
+        }
+      } catch {
+        decryptedConfig = {};
       }
-    } catch {
-      decryptedConfig = {};
     }
 
     return {
