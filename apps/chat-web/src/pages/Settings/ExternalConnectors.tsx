@@ -21,6 +21,7 @@ import type {
   ExternalParamAllowlists,
   ExternalToolRiskLevel,
   ExternalToolSideEffect,
+  UpdateExternalConnectorRequest,
 } from '../../types';
 import './ExternalConnectors.css';
 
@@ -469,6 +470,81 @@ function parseKeywords(raw: string): string[] {
   );
 }
 
+function haveSameStep1Auth(
+  form: Step1FormState,
+  baseline: Step1FormState,
+  workspaceId: string,
+): boolean {
+  const formOwnership: ExternalConnectorAuthOwnership =
+    workspaceId === 'personal' ? 'shared' : form.authOwnership;
+  const baseOwnership: ExternalConnectorAuthOwnership =
+    workspaceId === 'personal' ? 'shared' : baseline.authOwnership;
+  return (
+    form.authType === baseline.authType &&
+    formOwnership === baseOwnership &&
+    form.apiKeyPlacement === baseline.apiKeyPlacement &&
+    form.headerName.trim() === baseline.headerName.trim() &&
+    form.paramName.trim() === baseline.paramName.trim() &&
+    form.prefix.trim() === baseline.prefix.trim() &&
+    form.basicUsername.trim() === baseline.basicUsername.trim()
+  );
+}
+
+function buildStep1UpdatePatch(
+  form: Step1FormState,
+  baseline: Step1FormState | null,
+  workspaceId: string,
+): UpdateExternalConnectorRequest {
+  const effectiveOwnership: ExternalConnectorAuthOwnership =
+    workspaceId === 'personal' ? 'shared' : form.authOwnership;
+  const keywords = parseKeywords(form.keywordsText);
+  const targetUrl = form.targetUrl.trim();
+  const displayName = form.displayName.trim();
+  const description = form.description.trim();
+
+  if (!baseline) {
+    return {
+      displayName,
+      description,
+      ...(form.driverType === 'mcp_http'
+        ? { endpointUrl: targetUrl }
+        : { baseUrl: targetUrl }),
+      authType: form.authType,
+      authOwnership: effectiveOwnership,
+      authConfig: buildAuthConfig(form),
+      keywords,
+    };
+  }
+
+  const patch: UpdateExternalConnectorRequest = {};
+  if (displayName !== baseline.displayName.trim()) {
+    patch.displayName = displayName;
+  }
+  if (description !== baseline.description.trim()) {
+    patch.description = description;
+  }
+  const baseKeywords = parseKeywords(baseline.keywordsText);
+  if (
+    keywords.length !== baseKeywords.length ||
+    keywords.some((kw, index) => kw !== baseKeywords[index])
+  ) {
+    patch.keywords = keywords;
+  }
+  if (targetUrl !== baseline.targetUrl.trim()) {
+    if (form.driverType === 'mcp_http') {
+      patch.endpointUrl = targetUrl;
+    } else {
+      patch.baseUrl = targetUrl;
+    }
+  }
+  if (!haveSameStep1Auth(form, baseline, workspaceId)) {
+    patch.authType = form.authType;
+    patch.authOwnership = effectiveOwnership;
+    patch.authConfig = buildAuthConfig(form);
+  }
+  return patch;
+}
+
 function authTypeLabel(authType: ExternalConnectorAuthType): string {
   switch (authType) {
     case 'none':
@@ -898,7 +974,10 @@ export function ExternalConnectors({
 
   // Refs for AbortController & epoch hygiene
   const requestEpochRef = useRef(0);
+  const detailEpochRef = useRef(0);
+  const detailControllerRef = useRef<AbortController | null>(null);
   const controllersRef = useRef(new Set<AbortController>());
+  const editBaselineRef = useRef<Step1FormState | null>(null);
   const wizardDialogRef = useRef<HTMLDialogElement>(null);
   const deleteDialogRef = useRef<HTMLDialogElement>(null);
   const cancelDeleteBtnRef = useRef<HTMLButtonElement>(null);
@@ -924,10 +1003,24 @@ export function ExternalConnectors({
   }, []);
 
   const abortAllRequests = useCallback(() => {
+    detailControllerRef.current = null;
     for (const controller of controllersRef.current) {
       controller.abort();
     }
     controllersRef.current.clear();
+  }, []);
+
+  const clearSelectedConnectorState = useCallback(() => {
+    setDetail(null);
+    setAuditLogs([]);
+    setPolicyDrafts({});
+    setSyncTruncationWarning(false);
+    setReconnectOpen(false);
+    setReconnectSecret('');
+    setReconnectUsername('');
+    setMemberSecret('');
+    setMemberUsername('');
+    setBusyToolKey(null);
   }, []);
 
   const syncPolicyDraftsFromTools = useCallback((tools: ExternalConnectorToolDto[]) => {
@@ -949,7 +1042,11 @@ export function ExternalConnectors({
 
   const loadDetail = useCallback(
     async (connectorId: string, wsId: string, epoch: number) => {
+      detailControllerRef.current?.abort();
+      detailEpochRef.current += 1;
+      const detailEpoch = detailEpochRef.current;
       const controller = registerController();
+      detailControllerRef.current = controller;
       setLoadingDetail(true);
       try {
         const res = await apiClient.getExternalConnector(
@@ -957,9 +1054,20 @@ export function ExternalConnectors({
           wsId,
           controller.signal,
         );
-        if (controller.signal.aborted || epoch !== requestEpochRef.current) return;
+        if (
+          controller.signal.aborted ||
+          epoch !== requestEpochRef.current ||
+          detailEpoch !== detailEpochRef.current
+        ) {
+          return;
+        }
         if (!res || !res.connector) return;
         setDetail(res);
+        setConnectors((prev) =>
+          prev.some((c) => c.id === res.connector.id)
+            ? prev.map((c) => (c.id === res.connector.id ? res.connector : c))
+            : prev,
+        );
         syncPolicyDraftsFromTools(res.tools ?? []);
 
         if (canManageShared) {
@@ -969,17 +1077,37 @@ export function ExternalConnectors({
               wsId,
               controller.signal,
             );
-            if (controller.signal.aborted || epoch !== requestEpochRef.current) return;
+            if (
+              controller.signal.aborted ||
+              epoch !== requestEpochRef.current ||
+              detailEpoch !== detailEpochRef.current
+            ) {
+              return;
+            }
             setAuditLogs(Array.isArray(auditRes?.auditLogs) ? auditRes.auditLogs : []);
           } catch (auditErr) {
-            if (isAbortError(auditErr) || epoch !== requestEpochRef.current) return;
+            if (
+              isAbortError(auditErr) ||
+              controller.signal.aborted ||
+              epoch !== requestEpochRef.current ||
+              detailEpoch !== detailEpochRef.current
+            ) {
+              return;
+            }
             setAuditLogs([]);
           }
         } else {
           setAuditLogs([]);
         }
       } catch (err) {
-        if (isAbortError(err) || epoch !== requestEpochRef.current) return;
+        if (
+          isAbortError(err) ||
+          controller.signal.aborted ||
+          epoch !== requestEpochRef.current ||
+          detailEpoch !== detailEpochRef.current
+        ) {
+          return;
+        }
         const code = getErrorCode(err);
         if (code === 'EXTERNAL_CONNECTORS_DISABLED') {
           setFeatureDisabled(true);
@@ -987,8 +1115,14 @@ export function ExternalConnectors({
         }
         setBannerError(mapExternalError(err));
       } finally {
+        if (detailControllerRef.current === controller) {
+          detailControllerRef.current = null;
+        }
         releaseController(controller);
-        if (epoch === requestEpochRef.current) {
+        if (
+          epoch === requestEpochRef.current &&
+          detailEpoch === detailEpochRef.current
+        ) {
           setLoadingDetail(false);
         }
       }
@@ -1053,11 +1187,12 @@ export function ExternalConnectors({
   useEffect(() => {
     abortAllRequests();
     requestEpochRef.current += 1;
+    detailEpochRef.current += 1;
+    editBaselineRef.current = null;
 
     setConnectors([]);
     setSelectedId(null);
-    setDetail(null);
-    setAuditLogs([]);
+    clearSelectedConnectorState();
     setWizardOpen(false);
     setWizardStep(1);
     setEditingConnectorId(null);
@@ -1067,15 +1202,7 @@ export function ExternalConnectors({
     setWizardError('');
     setWizardNotice('');
     setSpecText('');
-    setSyncTruncationWarning(false);
-    setPolicyDrafts({});
-    setBusyToolKey(null);
     setBusyAction(null);
-    setReconnectOpen(false);
-    setReconnectSecret('');
-    setReconnectUsername('');
-    setMemberSecret('');
-    setMemberUsername('');
     setDeleteTarget(null);
     setBannerError('');
     setBannerNotice('');
@@ -1089,8 +1216,9 @@ export function ExternalConnectors({
     return () => {
       abortAllRequests();
       requestEpochRef.current += 1;
+      detailEpochRef.current += 1;
     };
-  }, [workspaceId, abortAllRequests, loadConnectors]);
+  }, [workspaceId, abortAllRequests, clearSelectedConnectorState, loadConnectors]);
 
   // Native modal <dialog> lifecycle for Wizard
   useLayoutEffect(() => {
@@ -1160,6 +1288,7 @@ export function ExternalConnectors({
   const openCreateWizard = () => {
     if (!canManageShared) return;
     wizardOpenerRef.current = document.activeElement as HTMLElement | null;
+    editBaselineRef.current = null;
     setEditingConnectorId(null);
     setStep1Form(defaultStep1State(workspaceId));
     setTouchedFields({});
@@ -1175,8 +1304,10 @@ export function ExternalConnectors({
   const openEditWizard = (connector: ConnectorSummary, initialStep: WizardStep = 1) => {
     if (!canManageShared) return;
     wizardOpenerRef.current = document.activeElement as HTMLElement | null;
+    const baseline = step1FromConnector(connector);
+    editBaselineRef.current = baseline;
     setEditingConnectorId(connector.id);
-    setStep1Form(step1FromConnector(connector));
+    setStep1Form(baseline);
     setTouchedFields({});
     setSubmittedStep1(false);
     setWizardError('');
@@ -1236,25 +1367,37 @@ export function ExternalConnectors({
       const effectiveOwnership: ExternalConnectorAuthOwnership =
         workspaceId === 'personal' ? 'shared' : step1Form.authOwnership;
 
-      let savedConnector: ConnectorSummary;
+      let savedConnector: ConnectorSummary | undefined;
       if (editingConnectorId) {
-        const res = await apiClient.updateExternalConnector(
-          editingConnectorId,
-          {
-            displayName: step1Form.displayName.trim(),
-            description: step1Form.description.trim(),
-            ...(step1Form.driverType === 'mcp_http'
-              ? { endpointUrl: targetUrl }
-              : { baseUrl: targetUrl }),
-            authType: step1Form.authType,
-            authOwnership: effectiveOwnership,
-            authConfig,
-            keywords,
-          },
+        const patch = buildStep1UpdatePatch(
+          step1Form,
+          editBaselineRef.current,
           workspaceId,
-          controller.signal,
         );
-        savedConnector = res.connector;
+        if (Object.keys(patch).length > 0) {
+          const res = await apiClient.updateExternalConnector(
+            editingConnectorId,
+            patch,
+            workspaceId,
+            controller.signal,
+          );
+          if (controller.signal.aborted || epoch !== requestEpochRef.current) return;
+          savedConnector = res.connector;
+          editBaselineRef.current = {
+            ...step1Form,
+            authOwnership: effectiveOwnership,
+            initialSecret: '',
+          };
+          setConnectors((prev) =>
+            prev.some((c) => c.id === savedConnector!.id)
+              ? prev.map((c) => (c.id === savedConnector!.id ? savedConnector! : c))
+              : [...prev, savedConnector!],
+          );
+        } else {
+          savedConnector =
+            (detail?.connector.id === editingConnectorId ? detail.connector : undefined) ??
+            connectors.find((c) => c.id === editingConnectorId);
+        }
       } else {
         const res = await apiClient.createExternalConnector(
           {
@@ -1273,10 +1416,27 @@ export function ExternalConnectors({
           workspaceId,
           controller.signal,
         );
+        if (controller.signal.aborted || epoch !== requestEpochRef.current) return;
         savedConnector = res.connector;
+        // Persist created connector identity immediately so retrying after a secret failure won't recreate
+        editBaselineRef.current = {
+          ...step1Form,
+          authOwnership: effectiveOwnership,
+          initialSecret: '',
+        };
+        setEditingConnectorId(savedConnector.id);
+        setSelectedId(savedConnector.id);
+        setConnectors((prev) => {
+          const exists = prev.some((c) => c.id === savedConnector!.id);
+          return exists
+            ? prev.map((c) => (c.id === savedConnector!.id ? savedConnector! : c))
+            : [...prev, savedConnector!];
+        });
       }
 
-      if (controller.signal.aborted || epoch !== requestEpochRef.current) return;
+      if (!savedConnector || controller.signal.aborted || epoch !== requestEpochRef.current) {
+        return;
+      }
 
       // Save initial secret immediately when entered so MCP sync in Step 2 works seamlessly
       if (
@@ -1305,14 +1465,6 @@ export function ExternalConnectors({
         setStep1Form((prev) => ({ ...prev, initialSecret: '' }));
       }
 
-      setEditingConnectorId(savedConnector.id);
-      setSelectedId(savedConnector.id);
-      setConnectors((prev) => {
-        const exists = prev.some((c) => c.id === savedConnector.id);
-        return exists
-          ? prev.map((c) => (c.id === savedConnector.id ? savedConnector : c))
-          : [...prev, savedConnector];
-      });
       await loadDetail(savedConnector.id, workspaceId, epoch);
       if (epoch !== requestEpochRef.current) return;
       setWizardNotice('Đã lưu cấu hình nguồn kết nối.');
@@ -1330,10 +1482,24 @@ export function ExternalConnectors({
     }
   };
 
+  const targetConnectorId = editingConnectorId ?? selectedId;
+  const matchingDetail =
+    detail && detail.connector.id === targetConnectorId ? detail : null;
   const activeConnector =
-    detail?.connector ??
-    connectors.find((c) => c.id === (editingConnectorId ?? selectedId)) ??
+    matchingDetail?.connector ??
+    connectors.find((c) => c.id === targetConnectorId) ??
     null;
+
+  const handleSelectConnector = (connectorId: string) => {
+    if (connectorId !== selectedId) {
+      detailControllerRef.current?.abort();
+      detailControllerRef.current = null;
+      detailEpochRef.current += 1;
+      setSelectedId(connectorId);
+      clearSelectedConnectorState();
+    }
+    void loadDetail(connectorId, workspaceId, requestEpochRef.current);
+  };
 
   const handleSyncMcp = async () => {
     if (!activeConnector || !canManageShared) return;
@@ -1439,6 +1605,18 @@ export function ExternalConnectors({
               tools: res.tools,
             }
           : prev,
+      );
+      setConnectors((prev) =>
+        prev.map((c) =>
+          c.id === activeConnector.id
+            ? {
+                ...c,
+                policyVersion: res.policyVersion,
+                syncEpoch: res.syncEpoch,
+                specSha256: res.specSha256,
+              }
+            : c,
+        ),
       );
       syncPolicyDraftsFromTools(res.tools);
       const notice = `Đã nhập đặc tả OpenAPI (${res.tools.length} công cụ).`;
@@ -1747,6 +1925,10 @@ export function ExternalConnectors({
     try {
       await apiClient.deleteExternalConnector(targetId, workspaceId, controller.signal);
       if (controller.signal.aborted || epoch !== requestEpochRef.current) return;
+      detailControllerRef.current?.abort();
+      detailControllerRef.current = null;
+      detailEpochRef.current += 1;
+      clearSelectedConnectorState();
       setDeleteTarget(null);
       setBannerNotice(`Đã xoá kết nối ${deleteTarget.displayName}.`);
       await loadConnectors(workspaceId);
@@ -1772,8 +1954,8 @@ export function ExternalConnectors({
     return null;
   }
 
-  const tools = detail?.tools ?? [];
-  const credentials = detail?.credentials ?? [];
+  const tools = matchingDetail?.tools ?? [];
+  const credentials = matchingDetail?.credentials ?? [];
   const reapprovalTools = tools.filter((t) => t.policyStatus === 'needs_reapproval');
   const disappearedTools = tools.filter((t) => t.discoveryStatus === 'disappeared');
   const enabledTools = tools.filter(
@@ -1828,9 +2010,11 @@ export function ExternalConnectors({
         ) : null}
       </div>
 
-      <div aria-live="polite" className="sr-only">
-        {liveAnnouncement}
-      </div>
+      {!wizardOpen && !deleteTarget ? (
+        <div aria-live="polite" className="sr-only">
+          {liveAnnouncement}
+        </div>
+      ) : null}
 
       {featureDisabled ? (
         <div
@@ -1941,11 +2125,7 @@ export function ExternalConnectors({
                       <button
                         type="button"
                         className="ps-btn-quiet text-xs"
-                        onClick={() => {
-                          setSelectedId(conn.id);
-                          setReconnectOpen(false);
-                          void loadDetail(conn.id, workspaceId, requestEpochRef.current);
-                        }}
+                        onClick={() => handleSelectConnector(conn.id)}
                       >
                         {isSelected ? 'Đang xem chi tiết' : 'Xem chi tiết'}
                       </button>
@@ -2348,6 +2528,9 @@ export function ExternalConnectors({
       >
         {wizardOpen ? (
           <>
+            <div aria-live="polite" className="sr-only">
+              {liveAnnouncement}
+            </div>
             <div className="ext-dialog-header">
               <h2
                 id={wizardTitleId}
@@ -3197,6 +3380,11 @@ export function ExternalConnectors({
       >
         {deleteTarget ? (
           <>
+            {!wizardOpen ? (
+              <div aria-live="polite" className="sr-only">
+                {liveAnnouncement}
+              </div>
+            ) : null}
             <div className="ext-dialog-header">
               <h2
                 id={deleteTitleId}

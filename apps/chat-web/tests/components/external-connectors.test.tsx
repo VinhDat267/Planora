@@ -778,4 +778,246 @@ describe('ExternalConnectors API client, 3-step wizard, accessibility & isolatio
       Boolean(sharedHeading.compareDocumentPosition(extSection) & Node.DOCUMENT_POSITION_FOLLOWING),
     ).toBe(true);
   });
+
+  it('renders the single polite live region inside <dialog> while wizard is open so modal inertness does not suppress announcements', async () => {
+    vi.spyOn(apiClient, 'listExternalConnectors').mockResolvedValue({ connectors: [], oauthEnabled: false });
+
+    render(<ExternalConnectors workspaceId="personal" canManageShared={true} />);
+    await waitFor(() => expect(screen.getByRole('button', { name: /Thêm kết nối mở rộng/i })).toBeInTheDocument());
+
+    const liveBefore = document.querySelectorAll('[aria-live="polite"]');
+    expect(liveBefore).toHaveLength(1);
+    expect(screen.getByTestId('external-connectors-section').contains(liveBefore[0])).toBe(true);
+
+    fireEvent.click(screen.getByRole('button', { name: /Thêm kết nối mở rộng/i }));
+    const dialog = screen.getByRole('dialog');
+
+    fireEvent.click(within(dialog).getByRole('button', { name: /Lưu & Tiếp tục/i }));
+
+    await waitFor(() => {
+      const liveWhileOpen = document.querySelectorAll('[aria-live="polite"]');
+      expect(liveWhileOpen).toHaveLength(1);
+      expect(dialog.contains(liveWhileOpen[0])).toBe(true);
+      expect(liveWhileOpen[0]?.textContent).toMatch(/slug|định danh/i);
+    });
+
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(document.querySelectorAll('[aria-live="polite"]')).toHaveLength(1);
+  });
+
+  it('recovers from partial Step 1 failure (createExternalConnector succeeds, saveExternalConnectorCredential fails) without triggering duplicate create on retry', async () => {
+    const created = makeConnector({
+      id: '44444444-4444-4444-8444-444444444444',
+      slug: 'partial-crm',
+      displayName: 'Partial CRM',
+      authType: 'bearer',
+    });
+    const cred = makeCredential({ connectorId: created.id });
+
+    vi.spyOn(apiClient, 'listExternalConnectors').mockResolvedValue({ connectors: [], oauthEnabled: false });
+    vi.spyOn(apiClient, 'getExternalConnector').mockResolvedValue({
+      connector: created,
+      tools: [],
+      credentials: [cred],
+      oauthEnabled: false,
+    });
+    vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs: [] });
+
+    const createSpy = vi.spyOn(apiClient, 'createExternalConnector').mockResolvedValue({ connector: created });
+    const updateSpy = vi.spyOn(apiClient, 'updateExternalConnector').mockResolvedValue({ connector: created });
+    const saveCredSpy = vi
+      .spyOn(apiClient, 'saveExternalConnectorCredential')
+      .mockRejectedValueOnce(Object.assign(new Error('INVALID_SECRET_PAYLOAD'), { status: 400, code: 'INVALID_SECRET_PAYLOAD' }))
+      .mockResolvedValueOnce({ credential: cred });
+
+    render(<ExternalConnectors workspaceId="personal" canManageShared={true} />);
+    await waitFor(() => expect(screen.getByRole('button', { name: /Thêm kết nối mở rộng/i })).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: /Thêm kết nối mở rộng/i }));
+    const dialog = screen.getByRole('dialog');
+
+    fireEvent.change(within(dialog).getByLabelText(/Mã định danh \(slug\)/i), { target: { value: 'partial-crm' } });
+    fireEvent.change(within(dialog).getByLabelText(/Tên hiển thị/i), { target: { value: 'Partial CRM' } });
+    fireEvent.change(within(dialog).getByLabelText(/Endpoint URL/i), { target: { value: 'https://mcp.northwind.example/stream' } });
+    fireEvent.change(within(dialog).getByLabelText(/Kiểu xác thực/i), { target: { value: 'bearer' } });
+    fireEvent.change(within(dialog).getByLabelText(/Bearer Token/i), { target: { value: 'bad-secret' } });
+
+    fireEvent.click(within(dialog).getByRole('button', { name: /Lưu & Tiếp tục/i }));
+
+    await waitFor(() => expect(within(dialog).getByRole('alert')).toBeInTheDocument());
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(saveCredSpy).toHaveBeenCalledTimes(1);
+    // Connector already created -> slug field locks into edit mode so retry will not recreate
+    expect(within(dialog).getByLabelText(/Mã định danh \(slug\)/i)).toBeDisabled();
+
+    fireEvent.change(within(dialog).getByLabelText(/Bearer Token/i), { target: { value: 'valid-secret-999' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: /Lưu & Tiếp tục/i }));
+
+    await waitFor(() => expect(saveCredSpy).toHaveBeenCalledTimes(2));
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(saveCredSpy).toHaveBeenLastCalledWith(
+      created.id,
+      expect.objectContaining({
+        credentialKind: 'shared_secret',
+        secretPayload: { accessToken: 'valid-secret-999' },
+      }),
+      'personal',
+      expect.any(AbortSignal),
+    );
+    expect(await within(dialog).findByRole('button', { name: /Đồng bộ công cụ MCP/i })).toBeInTheDocument();
+  });
+
+  it('omits unchanged URL and auth fields from PATCH when editing only Step 1 displayName/keywords', async () => {
+    const connector = makeConnector({
+      id: '55555555-5555-4555-8555-555555555555',
+      slug: 'orders-mcp',
+      displayName: 'Orders MCP',
+      driverType: 'mcp_http',
+      endpointUrl: 'https://mcp.northwind.example/stream',
+      authType: 'api_key',
+      authConfig: { headerName: 'X-Custom-Key' },
+      keywords: ['orders'],
+    });
+    const updated = { ...connector, displayName: 'Orders MCP v2', keywords: ['orders', 'billing'] };
+
+    vi.spyOn(apiClient, 'listExternalConnectors').mockResolvedValue({ connectors: [connector], oauthEnabled: false });
+    vi.spyOn(apiClient, 'getExternalConnector').mockResolvedValue({
+      connector,
+      tools: [],
+      credentials: [],
+      oauthEnabled: false,
+    });
+    vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs: [] });
+    const updateSpy = vi.spyOn(apiClient, 'updateExternalConnector').mockResolvedValue({ connector: updated });
+
+    render(<ExternalConnectors workspaceId="personal" canManageShared={true} />);
+    const detail = await screen.findByTestId('external-connector-detail');
+
+    fireEvent.click(within(detail).getByRole('button', { name: /Chỉnh sửa cấu hình/i }));
+    const dialog = screen.getByRole('dialog');
+
+    fireEvent.change(within(dialog).getByLabelText(/Tên hiển thị/i), { target: { value: 'Orders MCP v2' } });
+    fireEvent.change(within(dialog).getByLabelText(/Từ khoá định tuyến/i), { target: { value: 'orders, billing' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: /Lưu & Tiếp tục/i }));
+
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(1));
+    const patchArg = updateSpy.mock.calls[0][1] as Record<string, unknown>;
+    expect(patchArg).toEqual({
+      displayName: 'Orders MCP v2',
+      keywords: ['orders', 'billing'],
+    });
+    expect('endpointUrl' in patchArg).toBe(false);
+    expect('baseUrl' in patchArg).toBe(false);
+    expect('authType' in patchArg).toBe(false);
+    expect('authOwnership' in patchArg).toBe(false);
+    expect('authConfig' in patchArg).toBe(false);
+  });
+
+  it('aborts previous loadDetail on same-workspace connector switch, discards late A response, and clears unsaved secret & policy drafts', async () => {
+    const connA = makeConnector({
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      slug: 'conn-a',
+      displayName: 'Connector Alpha',
+    });
+    const connB = makeConnector({
+      id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      slug: 'conn-b',
+      displayName: 'Connector Beta',
+    });
+    const toolA = makeTool({
+      id: 'tool-a',
+      connectorId: connA.id,
+      toolKey: 'get_items',
+      fullToolName: 'ext.conn-a.get_items',
+      sideEffect: 'write',
+      riskLevel: 'high',
+      paramAllowlists: {},
+    });
+    const toolB = makeTool({
+      id: 'tool-b',
+      connectorId: connB.id,
+      toolKey: 'get_items',
+      fullToolName: 'ext.conn-b.get_items',
+      sideEffect: 'write',
+      riskLevel: 'medium',
+      paramAllowlists: {},
+    });
+
+    let resolveSlowRefreshA!: (v: {
+      connector: ConnectorSummary;
+      tools: ExternalConnectorToolDto[];
+      credentials: ExternalCredentialMetadataDto[];
+      oauthEnabled: boolean;
+    }) => void;
+    const pendingRefreshA = new Promise<{
+      connector: ConnectorSummary;
+      tools: ExternalConnectorToolDto[];
+      credentials: ExternalCredentialMetadataDto[];
+      oauthEnabled: boolean;
+    }>((resolve) => {
+      resolveSlowRefreshA = resolve;
+    });
+
+    let aCalls = 0;
+    let signalRefreshA: AbortSignal | undefined;
+    vi.spyOn(apiClient, 'listExternalConnectors').mockResolvedValue({ connectors: [connA, connB], oauthEnabled: false });
+    vi.spyOn(apiClient, 'getExternalConnector').mockImplementation(async (connectorId, _ws, signal) => {
+      if (connectorId === connA.id) {
+        aCalls += 1;
+        if (aCalls === 1) {
+          return { connector: connA, tools: [toolA], credentials: [], oauthEnabled: false };
+        }
+        signalRefreshA = signal;
+        return pendingRefreshA;
+      }
+      return { connector: connB, tools: [toolB], credentials: [], oauthEnabled: false };
+    });
+    vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs: [] });
+
+    render(<ExternalConnectors workspaceId="personal" canManageShared={true} />);
+    const detail = await screen.findByTestId('external-connector-detail');
+    await within(detail).findByText('ext.conn-a.get_items');
+
+    // Type unsaved secret + unsaved policy draft on Connector A
+    const secretInputA = within(detail).getByLabelText(/Bearer Token/i) as HTMLInputElement;
+    fireEvent.change(secretInputA, { target: { value: 'unsaved-secret-alpha' } });
+    const sideSelectA = within(detail).getByLabelText(/Loại tác động.*get_items/i) as HTMLSelectElement;
+    fireEvent.change(sideSelectA, { target: { value: 'read' } });
+    const allowInputA = within(detail).getByLabelText(/Giới hạn tham số.*get_items/i) as HTMLTextAreaElement;
+    fireEvent.change(allowInputA, { target: { value: '{"tenant":{"exact":["alpha"]}}' } });
+
+    // Trigger an in-flight reload for A, then immediately switch to Connector B
+    const list = screen.getByRole('list', { name: /Danh sách kết nối mở rộng/i });
+    const cardButtons = within(list).getAllByRole('button');
+    fireEvent.click(cardButtons[0]); // reload A (stays pending)
+    await waitFor(() => expect(signalRefreshA).toBeDefined());
+    expect(signalRefreshA?.aborted).toBe(false);
+
+    fireEvent.click(cardButtons[1]); // switch to B
+    expect(signalRefreshA?.aborted).toBe(true);
+
+    const detailAfterSwitch = await screen.findByTestId('external-connector-detail');
+    expect(within(detailAfterSwitch).getByText('Connector Beta')).toBeInTheDocument();
+    await within(detailAfterSwitch).findByText('ext.conn-b.get_items');
+
+    // Secret & policy drafts from A must NOT leak into B
+    expect((within(detailAfterSwitch).getByLabelText(/Bearer Token/i) as HTMLInputElement).value).toBe('');
+    expect((within(detailAfterSwitch).getByLabelText(/Loại tác động.*get_items/i) as HTMLSelectElement).value).toBe('write');
+    expect((within(detailAfterSwitch).getByLabelText(/Giới hạn tham số.*get_items/i) as HTMLTextAreaElement).value).toBe('');
+
+    // Late A response must be ignored
+    await act(async () => {
+      resolveSlowRefreshA({
+        connector: { ...connA, displayName: 'Connector Alpha Stale' },
+        tools: [toolA],
+        credentials: [],
+        oauthEnabled: false,
+      });
+      await pendingRefreshA;
+    });
+    expect(within(screen.getByTestId('external-connector-detail')).getByText('Connector Beta')).toBeInTheDocument();
+    expect(screen.queryByText('Connector Alpha Stale')).not.toBeInTheDocument();
+  });
 });
