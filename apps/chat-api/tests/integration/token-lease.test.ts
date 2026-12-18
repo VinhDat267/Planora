@@ -19,8 +19,10 @@ import { ExternalCredentialVault } from '../../src/services/external/credentials
 import type { ConnectorActor } from '../../src/services/external/policy.js';
 import { computeSha256Hex } from '../../src/services/plugins/oauth-engine.js';
 import {
+  ExternalVaultLeaseStore,
   LeaseTokenManager,
   type NativeOAuthRefreshConfigResolver,
+  type TokenLeaseStore,
 } from '../../src/services/plugins/token-manager.js';
 
 const MIGRATE_SCRIPT = fileURLToPath(new URL('../../../../db/v3/migrate.mjs', import.meta.url));
@@ -633,8 +635,36 @@ describe.skipIf(!process.env.DATABASE_URL)(
           tokenExpiresAt: new Date(Date.now() - 10_000),
         });
 
+        const baseStore = new ExternalVaultLeaseStore(vault);
+        let adminInitialReadDone!: () => void;
+        const pAdminInitialReadDone = new Promise<void>((r) => {
+          adminInitialReadDone = r;
+        });
+        let adminReadCount = 0;
+        const instrumentedStore: TokenLeaseStore = {
+          readCurrent: async (scope) => {
+            const snap = await baseStore.readCurrent(scope);
+            if (scope.kind === 'external' && scope.actor.userId === adminActor.userId) {
+              adminReadCount++;
+              if (adminReadCount === 1) {
+                adminInitialReadDone();
+              }
+            }
+            return snap;
+          },
+          acquireLease: (scope, leaseTtlMs) => baseStore.acquireLease(scope, leaseTtlMs),
+          commitRefresh: (scope, lease, nextPayload, tokenExpiresAt) =>
+            baseStore.commitRefresh(scope, lease, nextPayload, tokenExpiresAt),
+          invalidateOnAuthError: (scope, lease, reason) =>
+            baseStore.invalidateOnAuthError(scope, lease, reason),
+          releaseOrInvalidateOnFailure: (scope, lease, opts) =>
+            baseStore.releaseOrInvalidateOnFailure(scope, lease, opts),
+          cleanupExpiredLease: (scope, credentialId) =>
+            baseStore.cleanupExpiredLease(scope, credentialId),
+        };
+
         const mgr = new LeaseTokenManager({
-          externalVault: vault,
+          externalStore: instrumentedStore,
           httpClient,
           addressPolicy: SANDBOX_LOOPBACK_POLICY,
         });
@@ -647,6 +677,9 @@ describe.skipIf(!process.env.DATABASE_URL)(
           scope: { kind: 'external', actor: adminActor, connectorId: connector.id },
           signal: AbortSignal.timeout(10_000),
         });
+        await pAdminInitialReadDone;
+        // Let adminWaiterPromise finish the synchronous singleflight join into this.inflight before UPDATE + releaseB().
+        await new Promise((r) => setTimeout(r, 25));
         await db.query(
           `UPDATE workspace_members SET status = 'disabled', updated_at = now()
            WHERE workspace_id = $1 AND user_id = $2`,
@@ -661,6 +694,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         const adminRecovered = await adminWaiterPromise;
         expect(adminRecovered.accessToken).toBe('at-admin-retry-recovered');
         expect(caseIiHits).toBe(2);
+        expect(adminReadCount).toBe(3);
 
         const row = await db.query<{ status: string; refresh_state: string }>(
           `SELECT status, refresh_state FROM external_connector_credentials WHERE id = $1`,

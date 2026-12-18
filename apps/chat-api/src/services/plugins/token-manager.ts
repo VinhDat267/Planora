@@ -1159,6 +1159,7 @@ export class LeaseTokenManager {
             forceRefresh: Boolean(req.forceRefresh),
             failedAccessTokenHash: req.failedAccessTokenHash,
             initialAccessHash,
+            initialCredentialId: currentCredentialId,
             initialIdentityVersion: currentIdentityVersion,
           },
           leaderController.signal,
@@ -1196,6 +1197,7 @@ export class LeaseTokenManager {
       const postHash = post.accessToken ? computeSha256Hex(post.accessToken) : null;
       const rotatedFromInitial =
         (postHash !== null && postHash !== initialAccessHash) ||
+        post.credentialId !== initial.credentialId ||
         post.identityVersion !== initial.identityVersion;
       const ignoreForceRefresh =
         !req.failedAccessTokenHash &&
@@ -1230,7 +1232,8 @@ export class LeaseTokenManager {
         !leaderOutcome.committed &&
         post.status === 'active' &&
         post.refreshToken &&
-        post.identityVersion !== currentIdentityVersion
+        (post.credentialId !== currentCredentialId ||
+          post.identityVersion !== currentIdentityVersion)
       ) {
         currentCredentialId = post.credentialId;
         currentIdentityVersion = post.identityVersion;
@@ -1265,6 +1268,7 @@ export class LeaseTokenManager {
       forceRefresh: boolean;
       failedAccessTokenHash?: string;
       initialAccessHash: string | null;
+      initialCredentialId: string;
       initialIdentityVersion: number;
     },
     leaderSignal: AbortSignal,
@@ -1330,6 +1334,7 @@ export class LeaseTokenManager {
       forceRefresh: boolean;
       failedAccessTokenHash?: string;
       initialAccessHash: string | null;
+      initialCredentialId: string;
       initialIdentityVersion: number;
     },
     leaderSignal: AbortSignal,
@@ -1360,6 +1365,7 @@ export class LeaseTokenManager {
       const currentHash = current.accessToken ? computeSha256Hex(current.accessToken) : null;
       const tokenChanged =
         ((currentHash !== null && currentHash !== ctx.initialAccessHash) ||
+          current.credentialId !== ctx.initialCredentialId ||
           current.identityVersion !== ctx.initialIdentityVersion) &&
         (!ctx.failedAccessTokenHash || currentHash !== ctx.failedAccessTokenHash);
 

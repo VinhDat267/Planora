@@ -632,11 +632,27 @@ export async function executeOAuthTokenRequest(
     form.set('code_verifier', assertCleanNonEmptyString(params.codeVerifier, 'codeVerifier'));
   } else if (params.grantType === 'refresh_token') {
     form.set('refresh_token', assertCleanNonEmptyString(params.refreshToken, 'refreshToken'));
-    if (params.scopes && params.scopes.length > 0) {
-      const cleanedScopes = params.scopes.map((s) =>
-        assertCleanNonEmptyString(s, 'scope').trim(),
-      );
-      form.set('scope', cleanedScopes.join(' '));
+    if (params.scopes !== undefined) {
+      if (!Array.isArray(params.scopes)) {
+        throw new PluginOAuthError(400, 'INVALID_OAUTH_SCOPES', 'OAuth scopes must be an array.', {
+          requestSent: false,
+        });
+      }
+      if (params.scopes.length > 0) {
+        const cleanedScopes = params.scopes.map((s) => {
+          const trimmed = assertCleanNonEmptyString(s, 'scope', 'INVALID_OAUTH_SCOPES').trim();
+          if (/\s/.test(trimmed)) {
+            throw new PluginOAuthError(
+              400,
+              'INVALID_OAUTH_SCOPES',
+              'Each OAuth scope must be a non-empty token without whitespace.',
+              { requestSent: false },
+            );
+          }
+          return trimmed;
+        });
+        form.set('scope', cleanedScopes.join(' '));
+      }
     }
   } else {
     throw new PluginOAuthError(400, 'UNSUPPORTED_GRANT_TYPE', 'Unsupported OAuth grant type.', {
@@ -887,6 +903,19 @@ function assertLowercaseUuid(value: unknown, code: string, label: string): strin
   return value.toLowerCase();
 }
 
+function isValidIssValues(issValues: unknown): issValues is readonly string[] {
+  if (!Array.isArray(issValues)) {
+    return false;
+  }
+  for (let i = 0; i < issValues.length; i++) {
+    const value = issValues[i];
+    if (typeof value !== 'string' || CONTROL_CHAR_RE.test(value)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function verifyMixUpProtection(
   state: PluginOAuthStateRow,
   callbackRoute: PluginOAuthCallbackRoute,
@@ -894,6 +923,14 @@ function verifyMixUpProtection(
   normalizedAppBaseUrl: string,
   clearCookieHeader: string | null,
 ): void {
+  if (!isValidIssValues(issValues)) {
+    throw new PluginOAuthError(
+      400,
+      'OAUTH_ISSUER_MISMATCH',
+      'OAuth callback iss parameter format is invalid.',
+      { clearCookieHeader },
+    );
+  }
   if (callbackRoute.kind === 'shared') {
     const expectedRedirect = `${normalizedAppBaseUrl}/connections/callback`;
     if (
@@ -1128,6 +1165,11 @@ export class PluginOAuthEngine {
     );
 
     const authUrl = new URL(parsedAuthUrl.href);
+    for (const key of new Set(authUrl.searchParams.keys())) {
+      if (PROTECTED_AUTHORIZE_PARAMS.has(key.toLowerCase())) {
+        authUrl.searchParams.delete(key);
+      }
+    }
     if (input.extraAuthorizeParams !== undefined) {
       if (!isPlainObject(input.extraAuthorizeParams)) {
         throw new PluginOAuthError(
@@ -1194,6 +1236,15 @@ export class PluginOAuthEngine {
         400,
         'OAUTH_STATE_INVALID',
         'OAuth callback state, code, or browser binding is missing or invalid.',
+      );
+    }
+
+    if (!isValidIssValues(input.issValues)) {
+      throw new PluginOAuthError(
+        400,
+        'OAUTH_ISSUER_MISMATCH',
+        'OAuth callback iss parameter format is invalid.',
+        { requestSent: false },
       );
     }
 

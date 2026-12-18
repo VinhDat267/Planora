@@ -1290,6 +1290,44 @@ describe('Task 4B: LeaseTokenManager unit + loopback HTTP tests', () => {
       '11111111-1111-4111-8111-111111111111',
     );
     expect(marked).toBe(false); // mock returns rowCount 0 on UPDATE, yet 42P01 cleanup succeeded without throwing
+
+    // Verify withPersonalSecretLock().markReconnectRequired cleans credential_refresh_leases on UPDATE rowCount=1 (and survives 42P01)
+    const lockSql: string[] = [];
+    const lockClient = {
+      query: vi.fn(async (sql: string) => {
+        const normalized = sql.replace(/\s+/g, ' ').trim();
+        lockSql.push(normalized);
+        if (normalized.startsWith('UPDATE service_credentials SET status =')) {
+          return { rowCount: 1, rows: [] };
+        }
+        if (normalized.includes('DELETE FROM credential_refresh_leases')) {
+          throw Object.assign(new Error('relation "credential_refresh_leases" does not exist'), {
+            code: '42P01',
+          });
+        }
+        if (normalized === 'COMMIT') {
+          return { command: 'COMMIT', rowCount: 0, rows: [] };
+        }
+        return { rowCount: 0, rows: [] };
+      }),
+      release: vi.fn(),
+    };
+    const lockRepo = new CredentialRepo(
+      { connect: vi.fn(async () => lockClient) } as unknown as pg.Pool,
+      TEST_ENC_KEY,
+    );
+    const lockMarked = await lockRepo.withPersonalSecretLock(
+      {
+        service: 'github',
+        userId: '22222222-2222-4222-8222-222222222222',
+        credentialId: '11111111-1111-4111-8111-111111111111',
+        lockTimeoutMs: 500,
+      },
+      (session) => session.markReconnectRequired(),
+    );
+    expect(lockMarked).toBe(true);
+    expect(lockSql.some((s) => s.includes('DELETE FROM credential_refresh_leases'))).toBe(true);
+    expect(lockSql.some((s) => s.includes('ROLLBACK TO SAVEPOINT sp_lease_cleanup'))).toBe(true);
   });
 
   it('11. NativeServiceCredentialLeaseStore + LeaseTokenManager handles native refresh lifecycle end-to-end with loopback HTTP', async () => {
@@ -1823,5 +1861,207 @@ describe('Task 4B: LeaseTokenManager unit + loopback HTTP tests', () => {
     await expect(
       natStore.cleanupExpiredLease(natScope, '11111111-1111-4111-8111-111111111111'),
     ).rejects.toBeInstanceOf(StepError);
+  });
+
+  it('16. unpinned native mid-refresh reconnect rotating credentialId (id-1 -> id-2, identityVersion stays 1) when id-2 also needs refresh retries cleanly on id-2', async () => {
+    const seenRefreshTokens: string[] = [];
+    let signalFirstArrived!: () => void;
+    const firstArrived = new Promise<void>((resolve) => {
+      signalFirstArrived = resolve;
+    });
+    let releaseFirstHttp!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirstHttp = resolve;
+    });
+
+    const server = await startLoopbackServer(async (_req, res, bodyText) => {
+      const form = new URLSearchParams(bodyText);
+      const rt = form.get('refresh_token') ?? '';
+      seenRefreshTokens.push(rt);
+      if (rt === 'rt-id-1') {
+        signalFirstArrived();
+        await firstGate;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            access_token: 'at-stale-id1-unused',
+            token_type: 'Bearer',
+            refresh_token: 'rt-stale-id1-unused',
+            expires_in: 3600,
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          access_token: 'at-fresh-id2',
+          token_type: 'Bearer',
+          refresh_token: 'rt-fresh-id2',
+          expires_in: 3600,
+        }),
+      );
+    });
+    cleanups.push(() => server.close());
+
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+
+    const nowMs = 1_700_000_000_000;
+    const userId = '22222222-2222-4222-8222-222222222222';
+    const id1 = '11111111-1111-4111-8111-000000000001';
+    const id2 = '11111111-1111-4111-8111-000000000002';
+
+    let activeRow = {
+      credentialId: id1,
+      decryptedConfig: {
+        accessToken: 'at-exp-id1',
+        refreshToken: 'rt-id-1',
+        accessTokenExpiresAt: nowMs - 10_000,
+      } as Record<string, unknown>,
+      refreshState: 'idle' as 'idle' | 'refreshing',
+      refreshAttemptId: null as string | null,
+    };
+
+    const fakeRepo = {
+      readNativeCredentialSnapshot: vi.fn(async (lookup) => ({
+        credentialId: activeRow.credentialId,
+        service: lookup.service,
+        userId: lookup.userId,
+        workspaceId: lookup.workspaceId,
+        status: 'active' as const,
+        decryptedConfig: { ...activeRow.decryptedConfig },
+        refreshState: activeRow.refreshState,
+        leaseExpired: false,
+      })),
+      acquireNativeRefreshLease: vi.fn(async (lookup, leaseTtlMs) => {
+        if (activeRow.refreshState === 'refreshing') {
+          return { kind: 'lease_active' as const };
+        }
+        activeRow.refreshState = 'refreshing';
+        activeRow.refreshAttemptId = randomUUID();
+        return {
+          kind: 'acquired' as const,
+          snapshot: {
+            credentialId: activeRow.credentialId,
+            service: lookup.service,
+            userId: lookup.userId,
+            workspaceId: lookup.workspaceId,
+            refreshAttemptId: activeRow.refreshAttemptId,
+            leaseExpiresAt: new Date(nowMs + leaseTtlMs),
+            decryptedConfig: { ...activeRow.decryptedConfig },
+          },
+        };
+      }),
+      commitNativeConditionalRefresh: vi.fn(async (snap, nextConfig) => {
+        if (
+          snap.credentialId !== activeRow.credentialId ||
+          activeRow.refreshState !== 'refreshing' ||
+          snap.refreshAttemptId !== activeRow.refreshAttemptId
+        ) {
+          return { committed: false };
+        }
+        activeRow.decryptedConfig = { ...nextConfig };
+        activeRow.refreshState = 'idle';
+        activeRow.refreshAttemptId = null;
+        return { committed: true };
+      }),
+      releaseOrInvalidateNativeRefreshLease: vi.fn(async () => ({ action: 'noop' as const })),
+    } as unknown as CredentialRepo;
+
+    const manager = new LeaseTokenManager({
+      credentialRepo: fakeRepo,
+      nativeOAuthConfig: () => ({
+        tokenUrl: `${server.baseUrl}/token`,
+        clientId: 'native-client',
+        tokenEndpointAuthMethod: 'none',
+        rotatingRefreshTokens: true,
+      }),
+      httpClient,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      clock: () => nowMs,
+      waitScheduleMs: [10, 10],
+      maxWaitMs: 2_000,
+    });
+
+    const pending = manager.access({
+      scope: makeNativeScope({ userId }),
+      signal: AbortSignal.timeout(3000),
+    });
+
+    await firstArrived;
+    // Mid-refresh reconnect rotates credentialId (id-1 -> id-2) while identityVersion remains 1 and id-2 is also expired
+    activeRow = {
+      credentialId: id2,
+      decryptedConfig: {
+        accessToken: 'at-exp-id2',
+        refreshToken: 'rt-id-2',
+        accessTokenExpiresAt: nowMs - 5_000,
+      },
+      refreshState: 'idle',
+      refreshAttemptId: null,
+    };
+    releaseFirstHttp();
+
+    const token = await pending;
+    expect(token.credentialId).toBe(id2);
+    expect(token.identityVersion).toBe(1);
+    expect(token.accessToken).toBe('at-fresh-id2');
+    expect(seenRefreshTokens).toEqual(['rt-id-1', 'rt-id-2']);
+    expect(activeRow.decryptedConfig).toMatchObject({
+      accessToken: 'at-fresh-id2',
+      refreshToken: 'rt-fresh-id2',
+    });
+
+    // Also verify waitForPeerLease detects credentialId rotation even when identityVersion stays 1 & token string matches
+    const id3 = '11111111-1111-4111-8111-000000000003';
+    activeRow = {
+      credentialId: id2,
+      decryptedConfig: {
+        accessToken: 'at-same-value',
+        refreshToken: 'rt-id-2',
+        accessTokenExpiresAt: nowMs + 300_000,
+      },
+      refreshState: 'refreshing',
+      refreshAttemptId: randomUUID(),
+    };
+    let peerPolls = 0;
+    (fakeRepo.readNativeCredentialSnapshot as ReturnType<typeof vi.fn>).mockImplementation(
+      async (lookup: { service: string; userId: string | null; workspaceId: string | null }) => {
+        peerPolls++;
+        if (peerPolls >= 3) {
+          activeRow = {
+            credentialId: id3,
+            decryptedConfig: {
+              accessToken: 'at-same-value',
+              refreshToken: 'rt-id-3',
+              accessTokenExpiresAt: nowMs + 3_600_000,
+            },
+            refreshState: 'idle',
+            refreshAttemptId: null,
+          };
+        }
+        return {
+          credentialId: activeRow.credentialId,
+          service: lookup.service,
+          userId: lookup.userId,
+          workspaceId: lookup.workspaceId,
+          status: 'active' as const,
+          decryptedConfig: { ...activeRow.decryptedConfig },
+          refreshState: activeRow.refreshState,
+          leaseExpired: false,
+        };
+      },
+    );
+
+    const peerRotated = await manager.access({
+      scope: makeNativeScope({ userId }),
+      signal: AbortSignal.timeout(3000),
+      forceRefresh: true,
+    });
+    expect(peerRotated.credentialId).toBe(id3);
+    expect(peerRotated.identityVersion).toBe(1);
+    expect(peerRotated.accessToken).toBe('at-same-value');
+    expect(seenRefreshTokens).toEqual(['rt-id-1', 'rt-id-2']);
   });
 });

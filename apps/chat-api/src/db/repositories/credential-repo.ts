@@ -544,7 +544,11 @@ export class CredentialRepo {
              WHERE id = $3 AND service = $1 AND user_id = $2 AND workspace_id IS NULL AND status = 'active'`,
             [input.service, userId, input.credentialId]
           );
-          return (res.rowCount ?? 0) > 0;
+          if ((res.rowCount ?? 0) > 0) {
+            await deleteRefreshLeaseBestEffort(client, [input.credentialId]);
+            return true;
+          }
+          return false;
         },
       };
       const result = await fn(session);

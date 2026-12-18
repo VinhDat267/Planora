@@ -687,6 +687,84 @@ describe('Task 4A: executeOAuthTokenRequest via SafeHttpClient on loopback HTTP'
       requestSent: true,
     });
   });
+
+  it('rejects refresh scopes containing internal whitespace with 400 INVALID_OAUTH_SCOPES and requestSent: false', async () => {
+    let httpHits = 0;
+    const server = await startLoopbackServer((_req, res) => {
+      httpHits++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ access_token: 'unexpected', token_type: 'Bearer' }));
+    });
+    cleanups.push(() => server.close());
+
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+
+    for (const badScope of ['read write', 'read\twrite']) {
+      await expect(
+        executeOAuthTokenRequest({
+          tokenUrl: `${server.baseUrl}/token`,
+          grantType: 'refresh_token',
+          clientId: 'client-1',
+          tokenEndpointAuthMethod: 'none',
+          refreshToken: 'rt-1',
+          scopes: [badScope],
+          httpClient,
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+          signal: AbortSignal.timeout(3000),
+        }),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: 'INVALID_OAUTH_SCOPES',
+        requestSent: false,
+      });
+    }
+    expect(httpHits).toBe(0);
+  });
+
+  it('rejects loopback /token responses exceeding 262_144 bytes with 502 RESPONSE_TOO_LARGE and requestSent: true', async () => {
+    const server = await startLoopbackServer((req, res) => {
+      const prefix = '{"access_token":"ok","token_type":"Bearer","pad":"';
+      const suffix = '"}';
+      const targetBytes = req.url === '/exact' ? 262_144 : 262_145;
+      const body = prefix + 'x'.repeat(targetBytes - prefix.length - suffix.length) + suffix;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(body);
+    });
+    cleanups.push(() => server.close());
+
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+
+    const exactRes = await executeOAuthTokenRequest({
+      tokenUrl: `${server.baseUrl}/exact`,
+      grantType: 'refresh_token',
+      clientId: 'client-1',
+      tokenEndpointAuthMethod: 'none',
+      refreshToken: 'rt-1',
+      httpClient,
+      addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      signal: AbortSignal.timeout(3000),
+    });
+    expect(exactRes.accessToken).toBe('ok');
+
+    await expect(
+      executeOAuthTokenRequest({
+        tokenUrl: `${server.baseUrl}/too-large`,
+        grantType: 'refresh_token',
+        clientId: 'client-1',
+        tokenEndpointAuthMethod: 'none',
+        refreshToken: 'rt-1',
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        signal: AbortSignal.timeout(3000),
+      }),
+    ).rejects.toMatchObject({
+      status: 502,
+      code: 'RESPONSE_TOO_LARGE',
+      requestSent: true,
+    });
+  });
 });
 
 function createInMemoryStateStore(): {
@@ -880,6 +958,50 @@ describe('Task 4A: PluginOAuthEngine & RFC 9700 §4.4.2 Mix-Up Protection (R2-05
     }
   });
 
+  it('strips uppercase and mixed-case protected OAuth/PKCE params from authorizationUrl including SCOPE when scopes is empty', async () => {
+    const { engine } = makeEngine();
+    const started = await engine.startAuthorization({
+      pluginId: 'demo_plugin',
+      connectorId: null,
+      workspaceMode: 'personal',
+      workspaceId: null,
+      userId,
+      sessionId,
+      authorizationUrl:
+        'https://idp.example.com/authorize?tenant=t1&REDIRECT_URI=https%3A%2F%2Fevil.example.com%2Fcb&CODE_CHALLENGE_METHOD=plain&Code_Challenge=spoof&STATE=spoof-state&Client_Id=spoof-client&Response_Type=token&SCOPE=admin&Scope=superuser',
+      tokenUrl: 'https://idp.example.com/token',
+      clientId: 'client-1',
+      scopes: [],
+      issuerVerificationMode: 'rfc9207_iss',
+      expectedIssuer: 'https://idp.example.com',
+      authConfigHash,
+      authConfigVersion: 1,
+      extraAuthorizeParams: {
+        prompt: 'consent',
+        SCOPE: 'evil-extra',
+        Redirect_Uri: 'https://evil.example.com/cb2',
+      },
+    });
+
+    const parsedAuth = new URL(started.authorizationUrl);
+    const keys = Array.from(parsedAuth.searchParams.keys());
+    expect(parsedAuth.searchParams.get('tenant')).toBe('t1');
+    expect(parsedAuth.searchParams.get('prompt')).toBe('consent');
+    expect(keys.filter((k) => k.toLowerCase() === 'scope')).toEqual([]);
+    expect(keys.filter((k) => k.toLowerCase() === 'redirect_uri')).toEqual(['redirect_uri']);
+    expect(parsedAuth.searchParams.get('redirect_uri')).toBe(started.redirectUri);
+    expect(keys.filter((k) => k.toLowerCase() === 'code_challenge_method')).toEqual([
+      'code_challenge_method',
+    ]);
+    expect(parsedAuth.searchParams.get('code_challenge_method')).toBe('S256');
+    expect(keys.filter((k) => k.toLowerCase() === 'code_challenge')).toEqual(['code_challenge']);
+    expect(keys.filter((k) => k.toLowerCase() === 'state')).toEqual(['state']);
+    expect(keys.filter((k) => k.toLowerCase() === 'client_id')).toEqual(['client_id']);
+    expect(parsedAuth.searchParams.get('client_id')).toBe('client-1');
+    expect(keys.filter((k) => k.toLowerCase() === 'response_type')).toEqual(['response_type']);
+    expect(parsedAuth.searchParams.get('response_type')).toBe('code');
+  });
+
   it('enforces RFC 9207 iss mode: happy path, missing iss burns state, duplicate iss burns state, mismatched iss burns state', async () => {
     const { engine, rows } = makeEngine();
 
@@ -963,6 +1085,69 @@ describe('Task 4A: PluginOAuthEngine & RFC 9700 §4.4.2 Mix-Up Protection (R2-05
         callbackRoute: { kind: 'shared' },
       }),
     ).rejects.toMatchObject({ status: 400, code: 'OAUTH_ISSUER_MISMATCH' });
+    expect(rows.size).toBe(0);
+  });
+
+  it('rejects malformed issValues before consumeState without burning the pending state row', async () => {
+    const { engine, rows } = makeEngine();
+    const started = await engine.startAuthorization({
+      pluginId: 'demo_plugin',
+      connectorId: null,
+      workspaceMode: 'personal',
+      workspaceId: null,
+      userId,
+      sessionId,
+      authorizationUrl: 'https://idp.example.com/authorize',
+      tokenUrl: 'https://idp.example.com/token',
+      clientId: 'client-1',
+      issuerVerificationMode: 'rfc9207_iss',
+      expectedIssuer: 'https://idp.example.com/',
+      authConfigHash,
+      authConfigVersion: 1,
+    });
+    const state = new URL(started.authorizationUrl).searchParams.get('state')!;
+    const cookieToken = extractCookieToken(started.setCookieHeader);
+    expect(rows.size).toBe(1);
+
+    const malformedPayloads: unknown[] = [
+      undefined,
+      null,
+      { 0: 'https://idp.example.com/' },
+      'https://idp.example.com/',
+      [123],
+      ['https://idp.example.com/\r\n'],
+      new Array(1),
+    ];
+
+    for (const badIssValues of malformedPayloads) {
+      await expect(
+        engine.consumeCallback({
+          userId,
+          sessionId,
+          code: 'code-1',
+          state,
+          browserCookieToken: cookieToken,
+          issValues: badIssValues as readonly string[],
+          callbackRoute: { kind: 'shared' },
+        }),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: 'OAUTH_ISSUER_MISMATCH',
+        requestSent: false,
+      });
+      expect(rows.size).toBe(1);
+    }
+
+    const validResult = await engine.consumeCallback({
+      userId,
+      sessionId,
+      code: 'code-1',
+      state,
+      browserCookieToken: cookieToken,
+      issValues: ['https://idp.example.com/'],
+      callbackRoute: { kind: 'shared' },
+    });
+    expect(validResult.state.plugin_id).toBe('demo_plugin');
     expect(rows.size).toBe(0);
   });
 
