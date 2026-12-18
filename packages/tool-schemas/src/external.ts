@@ -18,6 +18,51 @@ export const EXTERNAL_STATIC_AUTH_TYPES: readonly ExternalStaticAuthType[] = [
 
 export const EXTERNAL_OAUTH_ENABLED_IN_PHASE_3 = false as const;
 
+export type ExternalAuthType = ExternalStaticAuthType | 'oauth2_pkce';
+export const EXTERNAL_AUTH_TYPES: readonly ExternalAuthType[] = [
+  ...EXTERNAL_STATIC_AUTH_TYPES,
+  'oauth2_pkce',
+];
+export type IssuerVerificationMode = 'rfc9207_iss' | 'dedicated_redirect_uri';
+export const ISSUER_VERIFICATION_MODES: readonly IssuerVerificationMode[] = [
+  'rfc9207_iss',
+  'dedicated_redirect_uri',
+];
+export type TokenEndpointAuthMethod = 'client_secret_post' | 'client_secret_basic' | 'none';
+export const TOKEN_ENDPOINT_AUTH_METHODS: readonly TokenEndpointAuthMethod[] = [
+  'client_secret_post',
+  'client_secret_basic',
+  'none',
+];
+export const ISSUER_KEY_REGEX = /^[0-9a-f]{16}$/;
+
+export interface ExternalOAuth2AuthConfig {
+  authorizationUrl: string;
+  tokenUrl: string;
+  revokeUrl?: string;
+  clientId: string;
+  scopes: string[];
+  issuerVerificationMode: IssuerVerificationMode;
+  expectedIssuer: string;
+  tokenEndpointAuthMethod: TokenEndpointAuthMethod;
+  rotatingRefreshTokens: boolean;
+}
+
+export interface ExternalOAuthPublicMeta {
+  issuerKey: string;
+  issuerVerificationMode: IssuerVerificationMode;
+  callbackPath: string;
+  redirectUri: string;
+  authorizeHost: string;
+  tokenHost: string;
+  resourceHost: string;
+  expectedIssuer: string;
+  tokenEndpointAuthMethod: TokenEndpointAuthMethod;
+  rotatingRefreshTokens: boolean;
+  requiresClientSecret: boolean;
+  hasClientSecret?: boolean;
+}
+
 export const MAX_EXTERNAL_PROJECTION_BYTES = 16 * 1024;
 export const EXTERNAL_SLUG_REGEX = /^[a-z][a-z0-9_-]{1,31}$/;
 export const EXTERNAL_TOOL_KEY_REGEX = /^[a-z][a-z0-9_]{1,63}$/;
@@ -93,6 +138,9 @@ export interface ExternalProjectionResult {
 
 const UTF8_ENCODER = new TextEncoder();
 const STATIC_AUTH_TYPE_SET = new Set<string>(EXTERNAL_STATIC_AUTH_TYPES);
+const EXTERNAL_AUTH_TYPE_SET = new Set<string>(EXTERNAL_AUTH_TYPES);
+const ISSUER_VERIFICATION_MODE_SET = new Set<string>(ISSUER_VERIFICATION_MODES);
+const TOKEN_ENDPOINT_AUTH_METHOD_SET = new Set<string>(TOKEN_ENDPOINT_AUTH_METHODS);
 const MCP_PROTOCOL_VERSION_SET = new Set<string>(SUPPORTED_MCP_PROTOCOL_VERSIONS);
 const OPENAPI_READ_METHODS = new Set(['GET', 'HEAD']);
 const OPENAPI_MEDIUM_WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH']);
@@ -227,6 +275,18 @@ export function isMcpProtocolVersion(value: unknown): value is McpProtocolVersio
 
 export function isExternalStaticAuthType(value: unknown): value is ExternalStaticAuthType {
   return typeof value === 'string' && STATIC_AUTH_TYPE_SET.has(value);
+}
+
+export function isExternalAuthType(value: unknown): value is ExternalAuthType {
+  return typeof value === 'string' && EXTERNAL_AUTH_TYPE_SET.has(value);
+}
+
+export function isIssuerVerificationMode(value: unknown): value is IssuerVerificationMode {
+  return typeof value === 'string' && ISSUER_VERIFICATION_MODE_SET.has(value);
+}
+
+export function isTokenEndpointAuthMethod(value: unknown): value is TokenEndpointAuthMethod {
+  return typeof value === 'string' && TOKEN_ENDPOINT_AUTH_METHOD_SET.has(value);
 }
 
 /**

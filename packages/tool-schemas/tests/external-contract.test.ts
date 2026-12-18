@@ -1,20 +1,27 @@
 import { describe, expect, it } from 'vitest';
 import {
+  EXTERNAL_AUTH_TYPES,
   EXTERNAL_OAUTH_ENABLED_IN_PHASE_3,
   EXTERNAL_SLUG_REGEX,
   EXTERNAL_STATIC_AUTH_TYPES,
   EXTERNAL_TOOL_KEY_REGEX,
+  ISSUER_KEY_REGEX,
+  ISSUER_VERIFICATION_MODES,
   MAX_EXTERNAL_PROJECTION_BYTES,
   PERSONAL_OPT_IN_SERVICES,
   SERVICE_REGISTRY,
   SUPPORTED_MCP_PROTOCOL_VERSIONS,
+  TOKEN_ENDPOINT_AUTH_METHODS,
   buildExternalServiceName,
   buildExternalToolName,
   classifyExternalToolDefaults,
   createDiscoveredTool,
   getReservedExternalSlugs,
+  isExternalAuthType,
   isExternalStaticAuthType,
+  isIssuerVerificationMode,
   isMcpProtocolVersion,
+  isTokenEndpointAuthMethod,
   isValidExternalSlug,
   isValidExternalToolKey,
   sanitizeExternalReceiptLocation,
@@ -25,11 +32,16 @@ import {
   validateExternalToolKey,
   type AcceptedAsyncReceiptDetails,
   type DiscoveredTool,
+  type ExternalAuthType,
   type ExternalConnectorRoutingEntry,
+  type ExternalOAuth2AuthConfig,
+  type ExternalOAuthPublicMeta,
   type ExternalStaticAuthType,
+  type IssuerVerificationMode,
   type McpProtocolVersion,
   type McpToolOutputEnvelope,
   type OpenApiToolOutputEnvelope,
+  type TokenEndpointAuthMethod,
 } from '../src/index.js';
 
 describe('Task 3A: External Connector Contracts (@wap/tool-schemas)', () => {
@@ -372,5 +384,68 @@ describe('Task 3A: External Connector Contracts (@wap/tool-schemas)', () => {
     expect(
       sanitizeExternalReceiptLocation('https://jobs.example.com/status/1', { maxBytes: 12 }),
     ).toBeUndefined();
+  });
+
+  it('Task 4A: exposes Phase 4 OAuth2+PKCE auth types, issuer modes, token endpoint auth methods, and public metadata without breaking Phase 3 constant', () => {
+    expect(EXTERNAL_OAUTH_ENABLED_IN_PHASE_3).toBe(false);
+    expect(EXTERNAL_AUTH_TYPES).toEqual(['none', 'api_key', 'bearer', 'basic', 'oauth2_pkce']);
+    expect(ISSUER_VERIFICATION_MODES).toEqual(['rfc9207_iss', 'dedicated_redirect_uri']);
+    expect(TOKEN_ENDPOINT_AUTH_METHODS).toEqual([
+      'client_secret_post',
+      'client_secret_basic',
+      'none',
+    ]);
+    expect(ISSUER_KEY_REGEX.test('0123456789abcdef')).toBe(true);
+    expect(ISSUER_KEY_REGEX.test('0123456789ABCDEF')).toBe(false);
+    expect(ISSUER_KEY_REGEX.test('0123456789abcde')).toBe(false);
+    expect(ISSUER_KEY_REGEX.test('0123456789abcdef0')).toBe(false);
+
+    const authType: ExternalAuthType = 'oauth2_pkce';
+    const issuerMode: IssuerVerificationMode = 'rfc9207_iss';
+    const authMethod: TokenEndpointAuthMethod = 'client_secret_basic';
+
+    expect(isExternalAuthType(authType)).toBe(true);
+    expect(isExternalAuthType('bearer')).toBe(true);
+    expect(isExternalAuthType('oauth2')).toBe(false);
+    expect(isExternalAuthType(null)).toBe(false);
+
+    expect(isIssuerVerificationMode(issuerMode)).toBe(true);
+    expect(isIssuerVerificationMode('dedicated_redirect_uri')).toBe(true);
+    expect(isIssuerVerificationMode('other')).toBe(false);
+
+    expect(isTokenEndpointAuthMethod(authMethod)).toBe(true);
+    expect(isTokenEndpointAuthMethod('client_secret_post')).toBe(true);
+    expect(isTokenEndpointAuthMethod('none')).toBe(true);
+    expect(isTokenEndpointAuthMethod('private_key_jwt')).toBe(false);
+
+    const oauthConfig: ExternalOAuth2AuthConfig = {
+      authorizationUrl: 'https://idp.example.com/authorize',
+      tokenUrl: 'https://idp.example.com/token',
+      revokeUrl: 'https://idp.example.com/revoke',
+      clientId: 'client-123',
+      scopes: ['read', 'write'],
+      issuerVerificationMode: 'dedicated_redirect_uri',
+      expectedIssuer: 'https://idp.example.com',
+      tokenEndpointAuthMethod: 'client_secret_post',
+      rotatingRefreshTokens: true,
+    };
+    const publicMeta: ExternalOAuthPublicMeta = {
+      issuerKey: '0123456789abcdef',
+      issuerVerificationMode: 'dedicated_redirect_uri',
+      callbackPath: '/connections/external/11111111-1111-4111-8111-111111111111/0123456789abcdef/callback',
+      redirectUri:
+        'https://app.example.com/connections/external/11111111-1111-4111-8111-111111111111/0123456789abcdef/callback',
+      authorizeHost: 'idp.example.com',
+      tokenHost: 'idp.example.com',
+      resourceHost: 'api.example.com',
+      expectedIssuer: 'https://idp.example.com',
+      tokenEndpointAuthMethod: 'client_secret_post',
+      rotatingRefreshTokens: true,
+      requiresClientSecret: true,
+      hasClientSecret: false,
+    };
+
+    expect(oauthConfig.tokenEndpointAuthMethod).toBe('client_secret_post');
+    expect(publicMeta.requiresClientSecret).toBe(true);
   });
 });
