@@ -11,6 +11,7 @@ interface ScenarioEntry {
   grep: string;
   sandboxScenario?: string;
   schedulesEnabled?: boolean;
+  externalConnectorsEnabled?: boolean;
   executionMode?: 'mocked_browser_routes' | 'real_backend_sandbox';
 }
 
@@ -24,6 +25,7 @@ async function loadBrowserScenarioModule(): Promise<{
     grep?: string;
     sandboxScenario?: string;
     schedulesEnabled?: boolean;
+    externalConnectorsEnabled?: boolean;
     executionMode?: 'mocked_browser_routes' | 'real_backend_sandbox';
     passArgs?: string[];
   }>;
@@ -171,9 +173,9 @@ describe('CI Browser Scenario Selector (TRELLO-AUDIT-13 / AUTO-09)', () => {
     }
   });
 
-  it('XSVC-B (TRELLO-AUDIT-13 ∩ GAS-12): preserves all 25 scenario groups including sheets_digest_v2_recovery alongside Trello/Telegram groups', async () => {
+  it('XSVC-B (TRELLO-AUDIT-13 ∩ GAS-12 ∩ EXT-03): preserves all 26 scenario groups including external_connectors and sheets_digest_v2_recovery alongside Trello/Telegram groups', async () => {
     const mod = await loadBrowserScenarioModule();
-    expect(mod.scenarios).toHaveLength(25);
+    expect(mod.scenarios).toHaveLength(26);
 
     const sheetsRecovery = mod.scenarios.find((s) => s.name === 'sheets_digest_v2_recovery');
     expect(sheetsRecovery).toBeDefined();
@@ -199,11 +201,54 @@ describe('CI Browser Scenario Selector (TRELLO-AUDIT-13 / AUTO-09)', () => {
       schedulesEnabled: true,
     });
 
+    const externalConnectors = mod.scenarios.find((s) => s.name === 'external_connectors');
+    expect(externalConnectors).toBeDefined();
+    expect(externalConnectors).toMatchObject({
+      name: 'external_connectors',
+      sandboxScenario: 'external_connectors',
+      externalConnectorsEnabled: true,
+      executionMode: 'real_backend_sandbox',
+    });
+    expect(
+      new RegExp(externalConnectors!.grep).test(
+        'EXT-03: 2 accounts, 2 connectors, rug-pull, HTTP 202 stop-only, P1-01 restart'
+      )
+    ).toBe(true);
+
+    const filteredExternalByEnv = mod.resolveActiveScenarios!([], { SCENARIO: 'external_connectors' });
+    expect(filteredExternalByEnv).toHaveLength(1);
+    expect(filteredExternalByEnv[0]?.name).toBe('external_connectors');
+
+    const cliExternalByFile = mod.resolveActiveScenarios!(
+      ['apps/chat-web/tests/browser/external-connectors.spec.ts'],
+      {}
+    );
+    expect(cliExternalByFile).toHaveLength(1);
+    expect(cliExternalByFile[0]).toMatchObject({
+      name: 'external_connectors',
+      sandboxScenario: 'external_connectors',
+      externalConnectorsEnabled: true,
+    });
+
+    const cliExternalByGrep = mod.resolveActiveScenarios!(['-g', 'EXT-03:'], {});
+    expect(cliExternalByGrep).toHaveLength(1);
+    expect(cliExternalByGrep[0]).toMatchObject({
+      name: 'external_connectors',
+      sandboxScenario: 'external_connectors',
+      externalConnectorsEnabled: true,
+    });
+
     const scriptSource = readFileSync(SCRIPT_PATH, 'utf8');
     expect(scriptSource).toMatch(/GMAIL_ENABLED\s*=\s*\['gmail',\s*'sheets_digest_v2_recovery'\]\.includes\(scenario\.name\)/);
     expect(scriptSource).toMatch(/MYSHEETS_ENABLED\s*=\s*\['mysheets',\s*'sheets_digest_v2_recovery'\]\.includes\(scenario\.name\)/);
     expect(scriptSource).toMatch(
       /SCHEDULES_ENABLED\s*=\s*\(\['schedule',\s*'sheets_digest_v2_recovery'\]\.includes\(scenario\.name\)\s*\|\|\s*scenario\.schedulesEnabled\)/
+    );
+    expect(scriptSource).toMatch(
+      /env\.EXTERNAL_CONNECTORS_ENABLED\s*=\s*scenario\.name\s*===\s*'external_connectors'\s*\?\s*'on'\s*:\s*'off'/
+    );
+    expect(scriptSource).toMatch(
+      /env\.EXTERNAL_CONNECTOR_SANDBOX_ALLOW_LOOPBACK\s*=\s*scenario\.name\s*===\s*'external_connectors'\s*\?\s*'true'\s*:\s*'false'/
     );
   });
 });

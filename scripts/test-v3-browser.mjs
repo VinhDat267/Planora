@@ -80,10 +80,29 @@ export const scenarios = [
     grep: 'Browser UI E2E \\(Mocked API\\): Sheets Digest V2 Preview',
     executionMode: 'mocked_browser_routes',
   },
+  {
+    name: 'external_connectors',
+    sandboxScenario: 'external_connectors',
+    externalConnectorsEnabled: true,
+    grep: 'EXT-03:',
+    executionMode: 'real_backend_sandbox',
+  },
 ];
 
 export function resolveActiveScenarios(passArgs = process.argv.slice(2), envVars = process.env) {
   if (passArgs.length > 0) {
+    const needsExternal = passArgs.some((arg) => /external-connectors|EXT-03:/.test(arg));
+    if (needsExternal) {
+      return [
+        {
+          name: 'external_connectors',
+          sandboxScenario: envVars.SANDBOX_SCENARIO || 'external_connectors',
+          schedulesEnabled: envVars.SCHEDULES_ENABLED === 'on',
+          externalConnectorsEnabled: true,
+          passArgs,
+        },
+      ];
+    }
     const needsSchedule = passArgs.some((arg) =>
       /sched-03|github-oauth-and-digest|telegram-oauth-and-digest|trello-oauth|sheets-digest-v2-recovery|TRELLO:|TRELLO-E2E:|TELEGRAM-E2E-1:|TELEGRAM-E2E-2:/.test(
         arg
@@ -133,6 +152,14 @@ if (isMainModule) {
       env.SANDBOX_SCENARIO = env.SANDBOX_SCENARIO || 'schedule';
       env.SCHEDULES_ENABLED = env.SCHEDULES_ENABLED || 'on';
     }
+    if (passArgs.some(arg => /external-connectors|EXT-03:/.test(arg))) {
+      env.SANDBOX_SCENARIO = env.SANDBOX_SCENARIO || 'external_connectors';
+      env.EXTERNAL_CONNECTORS_ENABLED = 'on';
+      env.EXTERNAL_CONNECTOR_SANDBOX_ALLOW_LOOPBACK = 'true';
+    } else {
+      env.EXTERNAL_CONNECTORS_ENABLED = env.EXTERNAL_CONNECTORS_ENABLED || 'off';
+      env.EXTERNAL_CONNECTOR_SANDBOX_ALLOW_LOOPBACK = env.EXTERNAL_CONNECTOR_SANDBOX_ALLOW_LOOPBACK || 'false';
+    }
     let stopPassFixture;
     try {
       if (passArgs.some(arg => /github-oauth-and-digest/.test(arg))) {
@@ -177,6 +204,8 @@ if (isMainModule) {
     env.MYSLACK_ENABLED = ['slack_oauth','slack_read','slack_write','slack_assistant'].includes(scenario.name) ? 'on' : 'off';
     env.MYSLACK_AUTOMATION_ENABLED='off';
     env.MYSLACK_WRITES_ENABLED=scenario.name==='slack_write'?'on':'off';
+    env.EXTERNAL_CONNECTORS_ENABLED = scenario.name === 'external_connectors' ? 'on' : 'off';
+    env.EXTERNAL_CONNECTOR_SANDBOX_ALLOW_LOOPBACK = scenario.name === 'external_connectors' ? 'true' : 'false';
     if (scenario.name === 'answer') env.PLANNER_SEARCH_MODE = 'llm';
     if (scenario.name === 'auth02') env.AUTH_SIGNUP_ENABLED = 'true';
     let stopFixture;

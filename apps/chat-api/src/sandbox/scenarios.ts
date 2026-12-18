@@ -1,6 +1,288 @@
 import { MockLLMProvider } from '@wap/planner';
+import type { JSONSchema, ToolDefinition } from '@wap/tool-schemas';
+
+const FAULT_OR_DESTRUCTIVE_TOOL_RE = /^(?:trigger_|delete_)/i;
+const WRITE_TOOL_KEY_RE = /^(?:create_|add_|post_|update_|send_|append_|write_)/i;
+
+function extractExternalSlug(tool: Pick<ToolDefinition, 'name' | 'service'>): string {
+  if (tool.name.startsWith('ext.')) {
+    const parts = tool.name.split('.');
+    if (parts[1]?.trim()) return parts[1].trim();
+  }
+  if (tool.service.startsWith('ext.')) {
+    return tool.service.slice('ext.'.length).trim();
+  }
+  return tool.service;
+}
+
+function extractExternalToolKey(tool: Pick<ToolDefinition, 'name'>): string {
+  if (tool.name.startsWith('ext.')) {
+    const parts = tool.name.split('.');
+    if (parts.length >= 3) return parts.slice(2).join('.');
+  }
+  return tool.name;
+}
+
+function synthesizeSchemaValue(
+  schema: JSONSchema | undefined,
+  propName: string,
+  depth: number = 0,
+): unknown {
+  if (!schema || typeof schema !== 'object' || depth > 4) {
+    return 'sandbox-value';
+  }
+  if (schema.const !== undefined) {
+    return schema.const;
+  }
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    return schema.enum[0];
+  }
+  if (schema.default !== undefined) {
+    return schema.default;
+  }
+  const type = Array.isArray(schema.type) ? schema.type[0] : schema.type;
+  if (type === 'integer' || type === 'number') {
+    const min = typeof schema.minimum === 'number' ? schema.minimum : 1;
+    const max = typeof schema.maximum === 'number' ? schema.maximum : min + 10;
+    const base = Math.min(Math.max(1, min), max);
+    return type === 'integer' ? Math.ceil(base) : base;
+  }
+  if (type === 'boolean') {
+    return true;
+  }
+  if (type === 'array') {
+    const itemValue = synthesizeSchemaValue(schema.items, propName, depth + 1);
+    return [itemValue];
+  }
+  if (type === 'object') {
+    const obj: Record<string, unknown> = {};
+    const props = schema.properties ?? {};
+    const req = Array.isArray(schema.required) ? schema.required : [];
+    for (const key of req) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      obj[key] = synthesizeSchemaValue(props[key], key, depth + 1);
+    }
+    return obj;
+  }
+  const lower = propName.toLowerCase();
+  if (lower.includes('email')) return 'sandbox-contact@example.test';
+  if (lower === 'id' || lower.endsWith('id')) return 'item-1';
+  const base =
+    lower === 'name' || lower.includes('title')
+      ? 'Mục đồng bộ từ kết nối ngoài'
+      : 'sandbox-value';
+  const minLength = typeof schema.minLength === 'number' ? schema.minLength : 0;
+  return base.length >= minLength ? base : base.padEnd(minLength, 'x');
+}
+
+function buildExternalStepArgs(
+  tool: ToolDefinition,
+  preferredValues: Record<string, unknown>,
+): Record<string, unknown> {
+  const schema = tool.inputSchema;
+  const props = schema?.properties;
+  const required = Array.isArray(schema?.required) ? schema.required : [];
+  const args: Record<string, unknown> = {};
+
+  if (props && typeof props === 'object') {
+    for (const [key, val] of Object.entries(preferredValues)) {
+      if (Object.hasOwn(props, key) && val !== undefined) {
+        args[key] = val;
+      }
+    }
+    for (const reqKey of required) {
+      if (reqKey === '__proto__' || reqKey === 'constructor' || reqKey === 'prototype') continue;
+      if (!Object.hasOwn(args, reqKey)) {
+        args[reqKey] = synthesizeSchemaValue(props[reqKey], reqKey);
+      }
+    }
+    return args;
+  }
+
+  if (schema?.additionalProperties !== false) {
+    for (const [key, val] of Object.entries(preferredValues)) {
+      if (val !== undefined) {
+        args[key] = val;
+      }
+    }
+    for (const reqKey of required) {
+      if (reqKey === '__proto__' || reqKey === 'constructor' || reqKey === 'prototype') continue;
+      if (!Object.hasOwn(args, reqKey)) {
+        args[reqKey] = synthesizeSchemaValue(undefined, reqKey);
+      }
+    }
+  }
+  return args;
+}
+
+function pickPreferredExternalTool(tools: readonly ToolDefinition[], promptText: string): ToolDefinition {
+  const normalizedPrompt = promptText.toLowerCase();
+  const safeTools = tools.filter((t) => !FAULT_OR_DESTRUCTIVE_TOOL_RE.test(extractExternalToolKey(t)));
+  const candidates = safeTools.length > 0 ? safeTools : [...tools];
+
+  const explicitlyNamed = tools.find((tool) => {
+    const key = extractExternalToolKey(tool).toLowerCase();
+    return normalizedPrompt.includes(tool.name.toLowerCase()) || normalizedPrompt.includes(key);
+  });
+  if (explicitlyNamed) return explicitlyNamed;
+
+  const createContact = candidates.find((t) => /^create_contact$/i.test(extractExternalToolKey(t)));
+  if (createContact) return createContact;
+
+  const createItem = candidates.find((t) => /^create_?item$/i.test(extractExternalToolKey(t)));
+  if (createItem) return createItem;
+
+  const writeTool = candidates.find((t) => WRITE_TOOL_KEY_RE.test(extractExternalToolKey(t)));
+  if (writeTool) return writeTool;
+
+  return candidates[0]!;
+}
+
+function createExternalConnectorsSandboxProvider(): MockLLMProvider {
+  const mockProvider = new MockLLMProvider();
+  mockProvider.generatePlan = async (input) => {
+    const extTools = (input.toolCatalog ?? []).filter(
+      (tool) => tool.name.startsWith('ext.') || tool.service.startsWith('ext.'),
+    );
+
+    if (extTools.length === 0) {
+      return JSON.stringify({
+        kind: 'clarification',
+        question: 'Chưa có công cụ từ kết nối ngoài nào khả dụng trong không gian làm việc này.',
+      });
+    }
+
+    const rawUserMessage = (input as { userMessage?: unknown }).userMessage;
+    const userTexts = [
+      ...(input.conversationHistory ?? [])
+        .filter((message) => message.role === 'user')
+        .map((message) => message.content),
+      ...(typeof rawUserMessage === 'string' ? [rawUserMessage] : []),
+    ];
+    const promptText = userTexts.join('\n');
+
+    // (a) OpenAPI HTTP 202 async job -> 1-step terminal plan (no downstream dependencies)
+    if (/\b202\b|async|startAsyncJob|start_async_job|tác vụ bất đồng bộ/i.test(promptText)) {
+      const asyncTool =
+        extTools.find((t) => /^start_?async_?job$/i.test(extractExternalToolKey(t))) ??
+        extTools.find((t) => /async|job/i.test(extractExternalToolKey(t)));
+      if (asyncTool) {
+        const slug = extractExternalSlug(asyncTool);
+        const toolKey = extractExternalToolKey(asyncTool);
+        return JSON.stringify({
+          kind: 'plan',
+          thinking: 'Khởi tạo tác vụ bất đồng bộ trên kết nối ngoài để chờ đối chiếu HTTP 202.',
+          summary: `Khởi tạo tác vụ bất đồng bộ (${slug})`,
+          warnings: [],
+          steps: [
+            {
+              id: 'step_1',
+              tool: asyncTool.name,
+              description: `Chạy tác vụ bất đồng bộ (${toolKey}) qua ${slug}`,
+              args: buildExternalStepArgs(asyncTool, { jobKind: 'reconcile_demo' }),
+              dependsOn: [],
+            },
+          ],
+        });
+      }
+    }
+
+    // Group active ext.* tools cleanly by connector slug without hardcoding any slug name
+    const bySlug = new Map<string, ToolDefinition[]>();
+    for (const tool of extTools) {
+      const slug = extractExternalSlug(tool);
+      const list = bySlug.get(slug) ?? [];
+      list.push(tool);
+      bySlug.set(slug, list);
+    }
+
+    // (b) 2-connector workflow (MCP + OpenAPI, or any 2 distinct external connectors)
+    const slugEntries = [...bySlug.entries()];
+    if (slugEntries.length >= 2) {
+      const mcpGroup =
+        slugEntries.find(([, group]) =>
+          group.some((t) => /^create_contact$/i.test(extractExternalToolKey(t))),
+        ) ?? slugEntries[0]!;
+      const restGroup =
+        slugEntries.find(
+          ([slug, group]) =>
+            slug !== mcpGroup[0] &&
+            group.some((t) => /^create_?item$/i.test(extractExternalToolKey(t))),
+        ) ?? slugEntries.find(([slug]) => slug !== mcpGroup[0])!;
+
+      const step1Tool = pickPreferredExternalTool(mcpGroup[1], promptText);
+      const step2Tool = pickPreferredExternalTool(restGroup[1], promptText);
+
+      // Concrete schema-valid arguments satisfy AIPlanner & strict Task 3F approval validator
+      // (unresolved $ref/$template values on approval-required ext.* steps are rejected pre-approval).
+      const step1Args = buildExternalStepArgs(step1Tool, {
+        email: 'sandbox-contact@example.test',
+        name: 'Liên hệ Sandbox',
+        text: 'Ghi chú từ kết nối ngoài',
+      });
+      const step2Args = buildExternalStepArgs(step2Tool, {
+        name: 'Mục đồng bộ giữa 2 kết nối ngoài',
+        email: 'sandbox-item@example.test',
+        jobKind: 'reconcile_demo',
+        text: 'Đồng bộ từ bước 1',
+      });
+
+      return JSON.stringify({
+        kind: 'plan',
+        thinking: 'Thực hiện quy trình liên kết 2 kết nối ngoài qua công cụ đã được duyệt.',
+        summary: `Đồng bộ dữ liệu giữa ${mcpGroup[0]} và ${restGroup[0]}`,
+        warnings: [],
+        steps: [
+          {
+            id: 'step_1',
+            tool: step1Tool.name,
+            description: `Thực hiện ${extractExternalToolKey(step1Tool)} trên ${mcpGroup[0]}`,
+            args: step1Args,
+            dependsOn: [],
+          },
+          {
+            id: 'step_2',
+            tool: step2Tool.name,
+            description: `Thực hiện ${extractExternalToolKey(step2Tool)} trên ${restGroup[0]}`,
+            args: step2Args,
+            dependsOn: ['step_1'],
+          },
+        ],
+      });
+    }
+
+    // (c) Single external connector fallback
+    const [singleSlug, singleTools] = slugEntries[0]!;
+    const chosen = pickPreferredExternalTool(singleTools, promptText);
+    const chosenKey = extractExternalToolKey(chosen);
+    return JSON.stringify({
+      kind: 'plan',
+      thinking: 'Thực thi thao tác trên kết nối ngoài khả dụng trong không gian làm việc.',
+      summary: `Thực hiện ${chosenKey} trên ${singleSlug}`,
+      warnings: [],
+      steps: [
+        {
+          id: 'step_1',
+          tool: chosen.name,
+          description: `Thực hiện ${chosenKey} trên ${singleSlug}`,
+          args: buildExternalStepArgs(chosen, {
+            email: 'sandbox-contact@example.test',
+            name: 'Mục từ kết nối ngoài',
+            jobKind: 'reconcile_demo',
+            text: 'Ghi chú từ kết nối ngoài',
+          }),
+          dependsOn: [],
+        },
+      ],
+    });
+  };
+  return mockProvider;
+}
 
 export function createSandboxProvider(scenario?: string) {
+  if (scenario === 'external_connectors') {
+    return createExternalConnectorsSandboxProvider();
+  }
   const mockProvider = new MockLLMProvider();
   if(scenario==='slack_read'){
     mockProvider.generatePlan=async input=>{
