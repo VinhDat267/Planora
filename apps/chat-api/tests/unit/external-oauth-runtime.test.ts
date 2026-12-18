@@ -394,6 +394,9 @@ function createInMemoryExternalHarness() {
       const c = connectors.get(connectorId.toLowerCase());
       if (!c) throw new ExternalConnectorRepoError(404, 'CONNECTOR_NOT_FOUND', 'Not found');
       assertConnectorPermission(verified, c, 'crud');
+      if (patch.status) {
+        c.status = patch.status;
+      }
       if (patch.endpointUrl) {
         const parsed = new URL(patch.endpointUrl);
         c.endpointUrl = parsed.href;
@@ -531,19 +534,34 @@ function createInMemoryExternalHarness() {
       });
     },
     async hasActiveClientSecret(actor: ConnectorActor, connectorId: string): Promise<boolean> {
+      const ids = await vault.hasActiveClientSecrets(actor, [connectorId]);
+      return ids.has(connectorId.toLowerCase());
+    },
+    async hasActiveClientSecrets(
+      actor: ConnectorActor,
+      connectorIds: readonly string[],
+    ): Promise<Set<string>> {
       const verified = enrichActor(actor);
-      const c = connectors.get(connectorId.toLowerCase());
-      if (!c) return false;
-      assertConnectorPermission(verified, c, 'use_in_chat');
-      const list = creds.get(c.id) ?? [];
-      return list.some(
-        (cred) =>
-          cred.credentialKind === 'client_secret' &&
-          cred.status === 'active' &&
-          cred.encryptedSecret !== null &&
-          cred.boundEndpointOrigin === c.endpointOrigin &&
-          cred.boundAuthConfigHash === c.authConfigHash,
-      );
+      const found = new Set<string>();
+      for (const rawId of connectorIds) {
+        const c = connectors.get(rawId.toLowerCase());
+        if (!c || c.status !== 'active' || c.authType !== 'oauth2_pkce') continue;
+        assertConnectorPermission(verified, c, 'use_in_chat');
+        const list = creds.get(c.id) ?? [];
+        const hasSecret = list.some(
+          (cred) =>
+            cred.credentialKind === 'client_secret' &&
+            cred.userId === null &&
+            cred.status === 'active' &&
+            cred.encryptedSecret !== null &&
+            cred.boundEndpointOrigin === c.endpointOrigin &&
+            cred.boundAuthConfigHash === c.authConfigHash,
+        );
+        if (hasSecret) {
+          found.add(c.id.toLowerCase());
+        }
+      }
+      return found;
     },
     async listCredentialsMetadata(actor: ConnectorActor, connectorId: string): Promise<CredentialMetadataDto[]> {
       const verified = enrichActor(actor);
@@ -1903,6 +1921,334 @@ describe('Task 4C-1: ExternalConnectorHost OAuth2 runtime, reactive 401 zero-wri
       expect(adminDelSecret.status).toBe(200);
       expect(adminDelSecret.body.revokedCount).toBe(1);
     });
+
+    it('enforces exact equivalence between scalar/array iss and issValues on OAuth callback', async () => {
+      const harness = createInMemoryExternalHarness();
+      const stateStore = createMemoryStateStore();
+      const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanups.push(() => httpClient.close());
+      const sessionManager = new McpSessionManager();
+
+      let idpTokenHits = 0;
+      const idpServer = await startLoopbackServer((req, res) => {
+        if (req.url === '/token' && req.method === 'POST') {
+          idpTokenHits++;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              access_token: `iss-eq-at-${idpTokenHits}`,
+              token_type: 'Bearer',
+              refresh_token: `iss-eq-rt-${idpTokenHits}`,
+              expires_in: 3600,
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      cleanups.push(() => idpServer.close());
+
+      const oauthEngine = new PluginOAuthEngine({
+        stateRepo: stateStore,
+        httpClient,
+        appBaseUrl: APP_BASE_URL,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+
+      const owner = harness.registerUser(randomUUID().toLowerCase(), 'iss-owner@example.test');
+      const app = createApp({
+        jwtSecret: JWT_SECRET,
+        appBaseUrl: APP_BASE_URL,
+        sessionRepo: harness.sessionRepo,
+        workspaceRepo: harness.workspaceRepo,
+        externalConnectors: {
+          enabled: true,
+          oauthEnabled: true,
+          repo: harness.connectorRepo,
+          vault: harness.vault,
+          oauthEngine,
+          httpClient,
+          sessionManager,
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        },
+      });
+
+      const created = await request(app)
+        .post('/api/external-connectors')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({
+          slug: 'iss_eq_api',
+          displayName: 'Issuer Equivalence API',
+          driverType: 'openapi_rest',
+          baseUrl: `${idpServer.baseUrl}/api`,
+          authType: 'oauth2_pkce',
+          authConfig: {
+            authorizationUrl: `${idpServer.baseUrl}/authorize`,
+            tokenUrl: `${idpServer.baseUrl}/token`,
+            clientId: 'iss-eq-client',
+            scopes: ['read'],
+            issuerVerificationMode: 'rfc9207_iss',
+            expectedIssuer: idpServer.baseUrl,
+            tokenEndpointAuthMethod: 'none',
+            rotatingRefreshTokens: true,
+          },
+        });
+      expect(created.status).toBe(201);
+      const connectorId = created.body.connector.id as string;
+
+      const startFlow = async () => {
+        const res = await request(app)
+          .post(`/api/connections/external/${connectorId}/oauth/start`)
+          .set('Authorization', `Bearer ${owner.token}`)
+          .set('X-Workspace-Id', 'personal')
+          .send({
+            confirmedHosts: {
+              authorizeHost: idpServer.host,
+              tokenHost: idpServer.host,
+              resourceHost: idpServer.host,
+            },
+          });
+        expect(res.status).toBe(200);
+        const cookie = (res.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+        const state = new URL(res.body.authorizationUrl).searchParams.get('state')!;
+        return { cookie, state };
+      };
+
+      const flow1 = await startFlow();
+
+      // Conflicting scalar/array iss + issValues payloads -> all rejected 400 OAUTH_CALLBACK_INVALID before consuming state
+      const conflictingBodies: Array<Record<string, unknown>> = [
+        {
+          code: 'code-1',
+          state: flow1.state,
+          iss: 'https://evil.example.test',
+          issValues: [idpServer.baseUrl],
+        },
+        {
+          code: 'code-1',
+          state: flow1.state,
+          iss: idpServer.baseUrl,
+          issValues: [],
+        },
+        {
+          code: 'code-1',
+          state: flow1.state,
+          iss: idpServer.baseUrl,
+          issValues: [idpServer.baseUrl, 'https://extra.example.test'],
+        },
+        {
+          code: 'code-1',
+          state: flow1.state,
+          iss: [idpServer.baseUrl, 'https://extra.example.test'],
+          issValues: [idpServer.baseUrl],
+        },
+        {
+          code: 'code-1',
+          state: flow1.state,
+          iss: ['https://wrong.example.test'],
+          issValues: [idpServer.baseUrl],
+        },
+        {
+          code: 'code-1',
+          state: flow1.state,
+          iss: 12345,
+          issValues: [idpServer.baseUrl],
+        },
+      ];
+
+      for (const body of conflictingBodies) {
+        const badRes = await request(app)
+          .post('/api/connections/oauth/callback')
+          .set('Authorization', `Bearer ${owner.token}`)
+          .set('Cookie', flow1.cookie)
+          .send(body);
+        expect(badRes.status).toBe(400);
+        expect(badRes.body.code).toBe('OAUTH_CALLBACK_INVALID');
+      }
+      expect(idpTokenHits).toBe(0);
+
+      // Matching scalar iss + single-element issValues succeeds (state still intact!)
+      const matchScalarRes = await request(app)
+        .post('/api/connections/oauth/callback')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('Cookie', flow1.cookie)
+        .send({
+          code: 'code-scalar-match',
+          state: flow1.state,
+          iss: idpServer.baseUrl,
+          issValues: [idpServer.baseUrl],
+        });
+      expect(matchScalarRes.status).toBe(200);
+      expect(matchScalarRes.body.ok).toBe(true);
+      expect(idpTokenHits).toBe(1);
+
+      // Matching array iss + issValues also succeeds
+      const flow2 = await startFlow();
+      const matchArrayRes = await request(app)
+        .post('/api/connections/oauth/callback')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('Cookie', flow2.cookie)
+        .send({
+          code: 'code-array-match',
+          state: flow2.state,
+          iss: [idpServer.baseUrl],
+          issValues: [idpServer.baseUrl],
+        });
+      expect(matchArrayRes.status).toBe(200);
+      expect(matchArrayRes.body.ok).toBe(true);
+      expect(idpTokenHits).toBe(2);
+    });
+
+    it('reports consistent hasClientSecret=false on paused/error connectors across GET / and GET /:id, batches GET / in <= 1 call, and preserves Org Member privacy', async () => {
+      const harness = createInMemoryExternalHarness();
+      const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanups.push(() => httpClient.close());
+      const sessionManager = new McpSessionManager();
+
+      const orgId = randomUUID().toLowerCase();
+      const admin = harness.registerUser(randomUUID().toLowerCase(), 'batch-admin@example.test', {
+        workspaceId: orgId,
+        role: 'admin',
+      });
+      const member = harness.registerUser(randomUUID().toLowerCase(), 'batch-member@example.test', {
+        workspaceId: orgId,
+        role: 'member',
+      });
+
+      const app = createApp({
+        jwtSecret: JWT_SECRET,
+        appBaseUrl: APP_BASE_URL,
+        sessionRepo: harness.sessionRepo,
+        workspaceRepo: harness.workspaceRepo,
+        externalConnectors: {
+          enabled: true,
+          oauthEnabled: true,
+          repo: harness.connectorRepo,
+          vault: harness.vault,
+          httpClient,
+          sessionManager,
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        },
+      });
+
+      const createOAuthConnector = async (slug: string): Promise<string> => {
+        const res = await request(app)
+          .post('/api/external-connectors')
+          .set('Authorization', `Bearer ${admin.token}`)
+          .set('X-Workspace-Id', orgId)
+          .send({
+            slug,
+            displayName: `Connector ${slug}`,
+            driverType: 'openapi_rest',
+            baseUrl: 'https://api.example.com/v1',
+            authType: 'oauth2_pkce',
+            authOwnership: 'per_member',
+            authConfig: {
+              authorizationUrl: 'https://idp.example.com/authorize',
+              tokenUrl: 'https://idp.example.com/token',
+              clientId: `cid-${slug}`,
+              scopes: ['read'],
+              issuerVerificationMode: 'rfc9207_iss',
+              expectedIssuer: 'https://idp.example.com',
+              tokenEndpointAuthMethod: 'client_secret_post',
+              rotatingRefreshTokens: true,
+            },
+          });
+        expect(res.status).toBe(201);
+        return res.body.connector.id as string;
+      };
+
+      const activeWithSecretId = await createOAuthConnector('oauth_active_secret');
+      const activeNoSecretId = await createOAuthConnector('oauth_active_nosecret');
+      const pausedWithSecretId = await createOAuthConnector('oauth_paused_secret');
+      const errorWithSecretId = await createOAuthConnector('oauth_error_secret');
+
+      for (const id of [activeWithSecretId, pausedWithSecretId, errorWithSecretId]) {
+        await request(app)
+          .put(`/api/external-connectors/${id}/credential`)
+          .set('Authorization', `Bearer ${admin.token}`)
+          .set('X-Workspace-Id', orgId)
+          .send({ credentialKind: 'client_secret', secretPayload: { clientSecret: `cs-${id}` } })
+          .expect(200);
+      }
+
+      await request(app)
+        .patch(`/api/external-connectors/${pausedWithSecretId}`)
+        .set('Authorization', `Bearer ${admin.token}`)
+        .set('X-Workspace-Id', orgId)
+        .send({ status: 'paused' })
+        .expect(200);
+      await request(app)
+        .patch(`/api/external-connectors/${errorWithSecretId}`)
+        .set('Authorization', `Bearer ${admin.token}`)
+        .set('X-Workspace-Id', orgId)
+        .send({ status: 'error' })
+        .expect(200);
+
+      const batchSpy = vi.spyOn(harness.vault, 'hasActiveClientSecrets');
+      const singleSpy = vi.spyOn(harness.vault, 'hasActiveClientSecret');
+
+      // 1. Admin GET / uses <= 1 batched lookup (zero per-connector calls) and marks paused/error as false
+      const adminList = await request(app)
+        .get('/api/external-connectors')
+        .set('Authorization', `Bearer ${admin.token}`)
+        .set('X-Workspace-Id', orgId);
+      expect(adminList.status).toBe(200);
+      expect(batchSpy.mock.calls.length).toBe(1);
+      expect(singleSpy.mock.calls.length).toBe(0);
+
+      const byId = new Map<string, any>(
+        adminList.body.connectors.map((c: any) => [c.id, c]),
+      );
+      expect(byId.get(activeWithSecretId)?.authSummary?.oauthMeta?.hasClientSecret).toBe(true);
+      expect(byId.get(activeNoSecretId)?.authSummary?.oauthMeta?.hasClientSecret).toBe(false);
+      expect(byId.get(pausedWithSecretId)?.authSummary?.oauthMeta?.hasClientSecret).toBe(false);
+      expect(byId.get(errorWithSecretId)?.authSummary?.oauthMeta?.hasClientSecret).toBe(false);
+
+      // 2. Admin GET /:id matches GET / semantics for every status (including paused and error!)
+      for (const [id, expected] of [
+        [activeWithSecretId, true],
+        [activeNoSecretId, false],
+        [pausedWithSecretId, false],
+        [errorWithSecretId, false],
+      ] as const) {
+        const detail = await request(app)
+          .get(`/api/external-connectors/${id}`)
+          .set('Authorization', `Bearer ${admin.token}`)
+          .set('X-Workspace-Id', orgId);
+        expect(detail.status).toBe(200);
+        expect(detail.body.connector.authSummary.oauthMeta.hasClientSecret).toBe(expected);
+      }
+
+      // 3. Non-admin Org Member NEVER triggers client_secret lookup and NEVER sees hasClientSecret on GET / or GET /:id
+      batchSpy.mockClear();
+      singleSpy.mockClear();
+
+      const memberList = await request(app)
+        .get('/api/external-connectors')
+        .set('Authorization', `Bearer ${member.token}`)
+        .set('X-Workspace-Id', orgId);
+      expect(memberList.status).toBe(200);
+      expect(batchSpy).not.toHaveBeenCalled();
+      expect(singleSpy).not.toHaveBeenCalled();
+      for (const c of memberList.body.connectors) {
+        expect('hasClientSecret' in c.authSummary.oauthMeta).toBe(false);
+      }
+
+      for (const id of [activeWithSecretId, pausedWithSecretId]) {
+        const memberDetail = await request(app)
+          .get(`/api/external-connectors/${id}`)
+          .set('Authorization', `Bearer ${member.token}`)
+          .set('X-Workspace-Id', orgId);
+        expect(memberDetail.status).toBe(200);
+        expect('hasClientSecret' in memberDetail.body.connector.authSummary.oauthMeta).toBe(false);
+        expect(
+          memberDetail.body.credentials.some((cred: any) => cred.credentialKind === 'client_secret'),
+        ).toBe(false);
+      }
+    });
   });
 
   describe('Real ExternalConnectorRepo & ExternalCredentialVault SQL behavior (pool-stubbed)', () => {
@@ -2169,6 +2515,90 @@ describe('Task 4C-1: ExternalConnectorHost OAuth2 runtime, reactive 401 zero-wri
         }),
       ).rejects.toMatchObject({ status: 409, code: 'CONNECTOR_CONFIG_CHANGED' });
       expect(txEvents).toEqual(['BEGIN', 'ROLLBACK']);
+    });
+
+    it('ExternalCredentialVault.hasActiveClientSecrets batches lookup in one REPEATABLE READ READ ONLY ANY($1::uuid[]) query', async () => {
+      const userId = randomUUID().toLowerCase();
+      const workspaceId = randomUUID().toLowerCase();
+      const id1 = randomUUID().toLowerCase();
+      const id2 = randomUUID().toLowerCase();
+
+      let connectCalls = 0;
+      const executed: Array<{ sql: string; params?: any[] }> = [];
+      const stubClient = {
+        async query(sql: string, params?: any[]) {
+          executed.push({ sql, params });
+          if (sql.includes('FROM workspace_members')) {
+            return { rows: [{ role: 'admin', status: 'active' }], rowCount: 1 };
+          }
+          if (sql.includes('FROM users')) {
+            return { rows: [{ status: 'active' }], rowCount: 1 };
+          }
+          if (sql.includes('FROM external_connectors')) {
+            return { rows: [{ connector_id: id1 }], rowCount: 1 };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+        release() {},
+      };
+      const vault = new ExternalCredentialVault(
+        {
+          connect: async () => {
+            connectCalls++;
+            return stubClient;
+          },
+        } as any,
+        ENCRYPTION_KEY,
+      );
+
+      // Empty array short-circuits without opening a DB transaction
+      const empty = await vault.hasActiveClientSecrets(
+        { userId, workspaceMode: 'personal', workspaceId: null },
+        [],
+      );
+      expect(empty.size).toBe(0);
+      expect(connectCalls).toBe(0);
+
+      // Invalid UUID fails fast with 400 INVALID_CONNECTOR_ID
+      await expect(
+        vault.hasActiveClientSecrets(
+          { userId, workspaceMode: 'personal', workspaceId: null },
+          ['not-a-uuid'],
+        ),
+      ).rejects.toMatchObject({ status: 400, code: 'INVALID_CONNECTOR_ID' });
+      expect(connectCalls).toBe(0);
+
+      // Batched organization query deduplicates/normalizes IDs and executes ONE REPEATABLE READ READ ONLY JOIN
+      const orgResult = await vault.hasActiveClientSecrets(
+        { userId, workspaceMode: 'organization', workspaceId },
+        [id1.toUpperCase(), id2, id1],
+      );
+      expect(connectCalls).toBe(1);
+      expect(Array.from(orgResult)).toEqual([id1]);
+      expect(executed[0]?.sql).toContain('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      expect(executed[executed.length - 1]?.sql).toBe('COMMIT');
+      const joinQuery = executed.find((q) => q.sql.includes('FROM external_connectors'))!;
+      expect(joinQuery.sql).toContain('ANY($1::uuid[])');
+      expect(joinQuery.sql).toContain("c.status = 'active'");
+      expect(joinQuery.sql).toContain("c.auth_type = 'oauth2_pkce'");
+      expect(joinQuery.sql).toContain("cred.credential_kind = 'client_secret'");
+      expect(joinQuery.sql).toContain('cred.bound_endpoint_origin = c.endpoint_origin');
+      expect(joinQuery.sql).toContain('cred.bound_auth_config_hash = c.auth_config_hash');
+      expect(joinQuery.sql).toContain("c.owner_type = 'organization'");
+      expect(joinQuery.sql).toContain('c.workspace_id = $2');
+      expect(joinQuery.params).toEqual([[id1, id2], workspaceId]);
+
+      // Personal mode uses owner_user_id scope and singular hasActiveClientSecret delegates cleanly
+      executed.length = 0;
+      const single = await vault.hasActiveClientSecret(
+        { userId, workspaceMode: 'personal', workspaceId: null },
+        id1,
+      );
+      expect(single).toBe(true);
+      const personalJoin = executed.find((q) => q.sql.includes('FROM external_connectors'))!;
+      expect(personalJoin.sql).toContain("c.owner_type = 'personal'");
+      expect(personalJoin.sql).toContain('c.owner_user_id = $2');
+      expect(personalJoin.params).toEqual([[id1], userId]);
     });
   });
 });

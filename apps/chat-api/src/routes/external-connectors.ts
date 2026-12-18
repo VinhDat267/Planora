@@ -238,6 +238,28 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
     return false;
   };
 
+  const resolveHasClientSecrets = async (
+    actor: ConnectorActor,
+    connectorIds: readonly string[],
+  ): Promise<Set<string>> => {
+    if (connectorIds.length === 0) {
+      return new Set<string>();
+    }
+    if (typeof options.vault?.hasActiveClientSecrets === 'function') {
+      return options.vault.hasActiveClientSecrets(actor, connectorIds);
+    }
+    if (typeof options.vault?.hasActiveClientSecret === 'function') {
+      const results = await Promise.all(
+        connectorIds.map(async (id) => ({
+          id: id.toLowerCase(),
+          present: await options.vault!.hasActiveClientSecret(actor, id),
+        })),
+      );
+      return new Set(results.filter((r) => r.present).map((r) => r.id));
+    }
+    return new Set<string>();
+  };
+
   const buildSummary = (
     connector: ExternalConnectorDto,
     oauthEnabled: boolean,
@@ -305,18 +327,25 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
       const oauthEnabled = isOAuthEnabled();
       const includeHasClientSecret = canSeeClientSecret(actor);
       const connectors = await options.connectorRepo!.listConnectorsForActor(actor);
-      const enriched = await Promise.all(
-        connectors.map(async (c) => {
-          const hasClientSecret =
-            c.authType === 'oauth2_pkce' && includeHasClientSecret
-              ? await resolveHasClientSecret(actor, c.id)
-              : undefined;
-          return {
-            ...c,
-            authSummary: buildSummary(c, oauthEnabled, includeHasClientSecret, hasClientSecret),
-          };
-        }),
-      );
+      const activeOauthIds = includeHasClientSecret
+        ? connectors
+            .filter((c) => c.authType === 'oauth2_pkce' && c.status === 'active')
+            .map((c) => c.id)
+        : [];
+      const activeClientSecretIds =
+        activeOauthIds.length > 0
+          ? await resolveHasClientSecrets(actor, activeOauthIds)
+          : new Set<string>();
+      const enriched = connectors.map((c) => {
+        const hasClientSecret =
+          c.authType === 'oauth2_pkce' && includeHasClientSecret
+            ? c.status === 'active' && activeClientSecretIds.has(c.id.toLowerCase())
+            : undefined;
+        return {
+          ...c,
+          authSummary: buildSummary(c, oauthEnabled, includeHasClientSecret, hasClientSecret),
+        };
+      });
       res.status(200).json({
         connectors: enriched,
         oauthEnabled,
@@ -348,7 +377,8 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
       ]);
       const hasClientSecret =
         connector.authType === 'oauth2_pkce' && includeHasClientSecret
-          ? credentials.some(
+          ? connector.status === 'active' &&
+            credentials.some(
               (cred) =>
                 cred.credentialKind === 'client_secret' &&
                 cred.status === 'active' &&
@@ -448,7 +478,9 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
       const includeHasClientSecret = canSeeClientSecret(actor);
       const hasClientSecret =
         updated.authType === 'oauth2_pkce' && includeHasClientSecret
-          ? await resolveHasClientSecret(actor, updated.id)
+          ? updated.status === 'active'
+            ? await resolveHasClientSecret(actor, updated.id)
+            : false
           : undefined;
       res.status(200).json({
         connector: {

@@ -377,6 +377,47 @@ function parseCallbackParams(body: Record<string, unknown>): {
       }
     }
     issValues = [...body.issValues];
+
+    if (body.iss !== undefined) {
+      if (typeof body.iss === 'string') {
+        if (
+          CONTROL_CHAR_RE.test(body.iss) ||
+          issValues.length !== 1 ||
+          issValues[0] !== body.iss
+        ) {
+          throw new PluginOAuthError(
+            400,
+            'OAUTH_CALLBACK_INVALID',
+            'OAuth callback iss parameter is inconsistent with issValues.',
+            { requestSent: false },
+          );
+        }
+      } else if (Array.isArray(body.iss)) {
+        const matches =
+          body.iss.length === issValues.length &&
+          body.iss.every(
+            (item, idx) =>
+              typeof item === 'string' &&
+              !CONTROL_CHAR_RE.test(item) &&
+              item === issValues[idx],
+          );
+        if (!matches) {
+          throw new PluginOAuthError(
+            400,
+            'OAUTH_CALLBACK_INVALID',
+            'OAuth callback iss parameter is inconsistent with issValues.',
+            { requestSent: false },
+          );
+        }
+      } else {
+        throw new PluginOAuthError(
+          400,
+          'OAUTH_CALLBACK_INVALID',
+          'OAuth callback iss parameter is invalid.',
+          { requestSent: false },
+        );
+      }
+    }
   } else if (body.iss !== undefined) {
     if (typeof body.iss === 'string' && !CONTROL_CHAR_RE.test(body.iss)) {
       issValues = [body.iss];

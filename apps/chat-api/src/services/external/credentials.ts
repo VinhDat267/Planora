@@ -1161,12 +1161,48 @@ export class ExternalCredentialVault {
   }
 
   /**
-   * Checks whether an active, config-bound `client_secret` exists for an `oauth2_pkce` connector
-   * without ever decrypting or exposing secret material.
+   * Checks whether an active, config-bound `client_secret` exists for an active `oauth2_pkce`
+   * connector without ever decrypting or exposing secret material.
+   *
+   * Authorization note: `use_in_chat` gating is intentional so server-side boolean-only pre-flight
+   * checks (such as `POST /api/connections/external/:connectorId/oauth/start` initiated by an Org
+   * Member on a `per_member` connector) can verify secret readiness. Callers MUST NOT expose the
+   * resulting `hasClientSecret` boolean to non-admin Org Members.
    */
   async hasActiveClientSecret(actor: ConnectorActor, connectorId: string): Promise<boolean> {
     if (!UUID_REGEX.test(connectorId)) {
       throw new ConnectorCredentialError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
+    }
+    const found = await this.hasActiveClientSecrets(actor, [connectorId]);
+    return found.has(connectorId.toLowerCase());
+  }
+
+  /**
+   * Batched variant of {@link hasActiveClientSecret}: checks which of the provided connector IDs
+   * are active `oauth2_pkce` connectors in the actor's scope with an active, config-bound
+   * `client_secret` row, in a single `REPEATABLE READ READ ONLY` transaction without decrypting
+   * or exposing secret material.
+   *
+   * Authorization note: `use_in_chat` gating is intentional for server-side boolean-only
+   * pre-flight checks (such as `POST /oauth/start`). Callers MUST NOT expose `hasClientSecret`
+   * to non-admin Org Members.
+   */
+  async hasActiveClientSecrets(
+    actor: ConnectorActor,
+    connectorIds: readonly string[],
+  ): Promise<Set<string>> {
+    const uniqueIds = Array.from(
+      new Set(
+        connectorIds.map((id) => {
+          if (typeof id !== 'string' || !UUID_REGEX.test(id)) {
+            throw new ConnectorCredentialError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
+          }
+          return id.toLowerCase();
+        }),
+      ),
+    );
+    if (uniqueIds.length === 0) {
+      return new Set<string>();
     }
 
     const client = await this.pool.connect();
@@ -1175,31 +1211,34 @@ export class ExternalCredentialVault {
       await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
       inTx = true;
 
-      const { verifiedActor, ownerScope } = await resolveActorMembership(client, actor, 'use_in_chat');
-      const conn = await queryScopedConnector(client, connectorId, ownerScope, false);
-      if (!conn || conn.status !== 'active' || conn.auth_type !== 'oauth2_pkce') {
-        await client.query('COMMIT');
-        inTx = false;
-        return false;
-      }
-      assertConnectorPermission(verifiedActor, connectorRowToOwnership(conn), 'use_in_chat');
+      const { ownerScope } = await resolveActorMembership(client, actor, 'use_in_chat');
+      const ownerWhere =
+        ownerScope.ownerType === 'personal'
+          ? `c.owner_type = 'personal' AND c.owner_user_id = $2 AND c.workspace_id IS NULL`
+          : `c.owner_type = 'organization' AND c.workspace_id = $2 AND c.owner_user_id IS NULL`;
+      const ownerParam =
+        ownerScope.ownerType === 'personal' ? ownerScope.ownerUserId : ownerScope.workspaceId;
 
-      const res = await client.query<{ present: number }>(
-        `SELECT 1 AS present
-         FROM external_connector_credentials
-         WHERE connector_id = $1
-           AND credential_kind = 'client_secret'
-           AND user_id IS NULL
-           AND status = 'active'
-           AND encrypted_secret IS NOT NULL
-           AND bound_endpoint_origin = $2
-           AND bound_auth_config_hash = $3
-         LIMIT 1`,
-        [conn.id, conn.endpoint_origin, conn.auth_config_hash],
+      const res = await client.query<{ connector_id: string }>(
+        `SELECT DISTINCT c.id AS connector_id
+         FROM external_connectors c
+         INNER JOIN external_connector_credentials cred
+           ON cred.connector_id = c.id
+          AND cred.credential_kind = 'client_secret'
+          AND cred.user_id IS NULL
+          AND cred.status = 'active'
+          AND cred.encrypted_secret IS NOT NULL
+          AND cred.bound_endpoint_origin = c.endpoint_origin
+          AND cred.bound_auth_config_hash = c.auth_config_hash
+         WHERE c.id = ANY($1::uuid[])
+           AND ${ownerWhere}
+           AND c.status = 'active'
+           AND c.auth_type = 'oauth2_pkce'`,
+        [uniqueIds, ownerParam],
       );
       await client.query('COMMIT');
       inTx = false;
-      return (res.rowCount ?? 0) > 0;
+      return new Set(res.rows.map((row) => row.connector_id.toLowerCase()));
     } catch (err) {
       if (inTx) {
         await client.query('ROLLBACK').catch(() => {});
