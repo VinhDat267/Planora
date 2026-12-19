@@ -55,6 +55,7 @@ export interface RefreshLeaseSnapshot {
   authConfigVersion: number;
   boundEndpointOrigin: string;
   leaseExpiresAt: Date;
+  dbClockSkewMs?: number;
   tokenExpiresAt?: Date | null;
   decryptedSecret: Record<string, unknown>;
   actorUserId?: string;
@@ -1533,6 +1534,7 @@ export class ExternalCredentialVault {
         const updRes = await client.query<{
           refresh_attempt_id: string;
           refresh_lease_expires_at: Date;
+          db_now: Date;
         }>(
           `UPDATE external_connector_credentials
            SET refresh_state = 'refreshing',
@@ -1540,21 +1542,27 @@ export class ExternalCredentialVault {
                refresh_lease_expires_at = clock_timestamp() + ($3::integer * interval '1 millisecond'),
                updated_at = now()
            WHERE id = $1
-           RETURNING refresh_attempt_id, refresh_lease_expires_at`,
+           RETURNING refresh_attempt_id, refresh_lease_expires_at, clock_timestamp() AS db_now`,
           [cred.id, attemptId, leaseTtlMs],
         );
+        const updRow = updRes.rows[0]!;
+        const dbClockSkewMs =
+          updRow.db_now instanceof Date && Number.isFinite(updRow.db_now.getTime())
+            ? updRow.db_now.getTime() - Date.now()
+            : undefined;
 
         await client.query('COMMIT');
         encryptedSecret = cred.encrypted_secret;
         snapshotMeta = {
           credentialId: cred.id,
           connectorId: conn.id,
-          refreshAttemptId: updRes.rows[0]!.refresh_attempt_id,
+          refreshAttemptId: updRow.refresh_attempt_id,
           identityVersion: cred.identity_version,
           boundAuthConfigHash: cred.bound_auth_config_hash,
           authConfigVersion: conn.auth_config_version,
           boundEndpointOrigin: cred.bound_endpoint_origin,
-          leaseExpiresAt: updRes.rows[0]!.refresh_lease_expires_at,
+          leaseExpiresAt: updRow.refresh_lease_expires_at,
+          ...(dbClockSkewMs !== undefined ? { dbClockSkewMs } : {}),
           tokenExpiresAt: cred.token_expires_at,
           ...(actorUserIdForSnapshot ? { actorUserId: actorUserIdForSnapshot } : {}),
           ...(snapshotRefreshIntent ? { refreshIntent: snapshotRefreshIntent } : {}),

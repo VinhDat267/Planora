@@ -15,8 +15,8 @@ import { ExternalConnectorRepo } from '../../src/db/repositories/external-connec
 import type { ConnectorActor } from '../../src/services/external/policy.js';
 import {
   ConnectorCredentialError,
+  ExternalCredentialVault,
   type ActiveDispatchSecret,
-  type ExternalCredentialVault,
   type RefreshLeaseSnapshot,
 } from '../../src/services/external/credentials.js';
 import { computeSha256Hex } from '../../src/services/plugins/oauth-engine.js';
@@ -3530,6 +3530,389 @@ describe('Task 4B: LeaseTokenManager unit + loopback HTTP tests', () => {
       expect(natRes).toEqual({ kind: 'already_fresh' });
       expect(sqlLog.some((s) => s.includes('INSERT INTO credential_refresh_leases'))).toBe(false);
       expect(sqlLog.some((s) => s === 'COMMIT')).toBe(true);
+    }
+  });
+
+  it('24. P2-01: aborts refresh before HTTP when lease expired or below commit margin, clamps timeoutMs by remaining lease, and compensates dbClockSkewMs on system clock only', async () => {
+    let httpHits = 0;
+    const server = await startLoopbackServer((_req, res) => {
+      httpHits++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          access_token: `at-p201-${httpHits}`,
+          token_type: 'Bearer',
+          refresh_token: `rt-p201-${httpHits}`,
+          expires_in: 3600,
+        }),
+      );
+    });
+    cleanups.push(() => server.close());
+
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+
+    // --- Subcases A & B: default leaseTtlMs (30_000ms) delayed beyond TTL, below commitMargin (1_000ms), and below commitMargin + MIN_LEASE_DISPATCH_WINDOW_MS (50ms) ---
+    for (const delayMs of [31_000, 29_050, 28_951]) {
+      httpHits = 0;
+      let nowMs = 1_700_000_000_000;
+      const shared = createFakeLeaseStore(
+        {
+          tokenUrl: `${server.baseUrl}/token`,
+          rotatingRefreshTokens: true,
+          payload: { accessToken: 'at-exp', refreshToken: 'rt-rot-keep' },
+          tokenExpiresAt: new Date(nowMs - 5_000),
+        },
+        { nowMs: () => nowMs },
+      );
+      const delayedStore: TokenLeaseStore = {
+        ...shared.store,
+        async acquireLease(scope, ttl, opts) {
+          const res = await shared.store.acquireLease(scope, ttl, opts);
+          if (res.kind === 'acquired') {
+            nowMs += delayMs;
+          }
+          return res;
+        },
+      };
+
+      const mgr = new LeaseTokenManager({
+        externalStore: delayedStore,
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        clock: () => nowMs,
+      });
+
+      await expect(
+        mgr.access({ scope: makeExternalScope(), signal: AbortSignal.timeout(3_000) }),
+      ).rejects.toMatchObject({
+        category: 'NETWORK',
+        code: 'OAUTH_REFRESH_LEASE_EXPIRED',
+        statusCode: 503,
+        retryable: true,
+        details: { requestSent: false, code: 'OAUTH_REFRESH_LEASE_EXPIRED' },
+      });
+
+      expect(httpHits).toBe(0);
+      expect(shared.calls.releaseOrInvalidateOnFailure).toEqual([
+        expect.objectContaining({
+          rotatingRefreshTokens: false,
+          reason: 'refresh_lease_expired_before_dispatch',
+        }),
+      ]);
+      expect(shared.record.status).toBe('active');
+      expect(shared.record.refreshState).toBe('idle');
+      expect(shared.record.refreshAttemptId).toBeNull();
+      expect(shared.record.payload.refreshToken).toBe('rt-rot-keep');
+    }
+
+    // --- Subcase C: partial delay (22_000ms on 30_000ms lease) clamps timeoutMs to <= 7_000ms ---
+    {
+      httpHits = 0;
+      let nowMs = 1_700_000_000_000;
+      const shared = createFakeLeaseStore(
+        {
+          tokenUrl: `${server.baseUrl}/token`,
+          rotatingRefreshTokens: true,
+          payload: { accessToken: 'at-exp', refreshToken: 'rt-partial' },
+          tokenExpiresAt: new Date(nowMs - 5_000),
+        },
+        { nowMs: () => nowMs },
+      );
+      const delayedStore: TokenLeaseStore = {
+        ...shared.store,
+        async acquireLease(scope, ttl, opts) {
+          const res = await shared.store.acquireLease(scope, ttl, opts);
+          if (res.kind === 'acquired') {
+            nowMs += 22_000;
+          }
+          return res;
+        },
+      };
+
+      const reqSpy = vi.spyOn(httpClient, 'request');
+      try {
+        const mgr = new LeaseTokenManager({
+          externalStore: delayedStore,
+          httpClient,
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+          clock: () => nowMs,
+        });
+        const tok = await mgr.access({
+          scope: makeExternalScope(),
+          signal: AbortSignal.timeout(3_000),
+        });
+        expect(tok.accessToken).toBe('at-p201-1');
+        expect(httpHits).toBe(1);
+        expect(reqSpy).toHaveBeenCalledTimes(1);
+        const timeoutMs = reqSpy.mock.calls[0]?.[1]?.timeoutMs;
+        expect(timeoutMs).toBeLessThanOrEqual(7_000);
+        expect(timeoutMs).toBe(7_000);
+        expect(shared.record.refreshState).toBe('idle');
+      } finally {
+        reqSpy.mockRestore();
+      }
+    }
+
+    // --- Subcase D: dbClockSkewMs applies only on system clock; ignored with custom clock ---
+    {
+      httpHits = 0;
+      const realBase = Date.now();
+      const sysShared = createFakeLeaseStore(
+        {
+          tokenUrl: `${server.baseUrl}/token`,
+          rotatingRefreshTokens: true,
+          payload: { accessToken: 'at-exp', refreshToken: 'rt-skew-sys' },
+          tokenExpiresAt: new Date(realBase - 5_000),
+        },
+        { nowMs: Date.now },
+      );
+      const sysSkewStore: TokenLeaseStore = {
+        ...sysShared.store,
+        async acquireLease(scope, ttl, opts) {
+          const res = await sysShared.store.acquireLease(scope, ttl, opts);
+          if (res.kind === 'acquired') {
+            return {
+              kind: 'acquired',
+              lease: { ...res.lease, dbClockSkewMs: 29_500 },
+            };
+          }
+          return res;
+        },
+      };
+      const sysMgr = new LeaseTokenManager({
+        externalStore: sysSkewStore,
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+      await expect(
+        sysMgr.access({ scope: makeExternalScope(), signal: AbortSignal.timeout(3_000) }),
+      ).rejects.toMatchObject({
+        category: 'NETWORK',
+        code: 'OAUTH_REFRESH_LEASE_EXPIRED',
+        statusCode: 503,
+        retryable: true,
+        details: { requestSent: false, code: 'OAUTH_REFRESH_LEASE_EXPIRED' },
+      });
+      expect(httpHits).toBe(0);
+      expect(sysShared.record.status).toBe('active');
+      expect(sysShared.record.refreshState).toBe('idle');
+      expect(sysShared.record.payload.refreshToken).toBe('rt-skew-sys');
+
+      // Custom clock ignores dbClockSkewMs
+      const fakeNowMs = 1_700_000_000_000;
+      const fakeShared = createFakeLeaseStore(
+        {
+          tokenUrl: `${server.baseUrl}/token`,
+          rotatingRefreshTokens: true,
+          payload: { accessToken: 'at-exp', refreshToken: 'rt-skew-fake' },
+          tokenExpiresAt: new Date(fakeNowMs - 5_000),
+        },
+        { nowMs: () => fakeNowMs },
+      );
+      const fakeSkewStore: TokenLeaseStore = {
+        ...fakeShared.store,
+        async acquireLease(scope, ttl, opts) {
+          const res = await fakeShared.store.acquireLease(scope, ttl, opts);
+          if (res.kind === 'acquired') {
+            return {
+              kind: 'acquired',
+              lease: { ...res.lease, dbClockSkewMs: 50_000 },
+            };
+          }
+          return res;
+        },
+      };
+      const fakeMgr = new LeaseTokenManager({
+        externalStore: fakeSkewStore,
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        clock: () => fakeNowMs,
+      });
+      const tok = await fakeMgr.access({
+        scope: makeExternalScope(),
+        signal: AbortSignal.timeout(3_000),
+      });
+      expect(tok.accessToken).toBe('at-p201-1');
+      expect(httpHits).toBe(1);
+    }
+
+    // --- Subcase E: ExternalCredentialVault.acquireRefreshLease & CredentialRepo.acquireNativeRefreshLease compute dbClockSkewMs and lease stores forward it ---
+    {
+      const connectorId = '44444444-4444-4444-8444-444444444444';
+      const credId = '11111111-1111-4111-8111-111111111111';
+      const userId = '22222222-2222-4222-8222-222222222222';
+      const encSecret = encryptCredentials({ accessToken: 'at', refreshToken: 'rt' }, TEST_ENC_KEY);
+
+      const extSql: string[] = [];
+      const extDbNow = new Date(Date.now() + 5_000);
+      const extClient = {
+        query: vi.fn(async (sql: string) => {
+          const normalized = sql.replace(/\s+/g, ' ').trim();
+          extSql.push(normalized);
+          if (normalized.startsWith('SELECT * FROM external_connectors')) {
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  id: connectorId,
+                  owner_type: 'personal',
+                  workspace_id: null,
+                  owner_user_id: userId,
+                  slug: 'demo-ext',
+                  status: 'active',
+                  endpoint_origin: 'https://api.example.com',
+                  auth_type: 'oauth2_pkce',
+                  auth_ownership: 'shared',
+                  auth_config: {},
+                  auth_config_hash: 'h'.repeat(64),
+                  auth_config_version: 1,
+                  created_by: userId,
+                },
+              ],
+            };
+          }
+          if (normalized.includes('FROM external_connector_credentials')) {
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  id: credId,
+                  connector_id: connectorId,
+                  credential_kind: 'shared_secret',
+                  user_id: null,
+                  status: 'active',
+                  identity_version: 1,
+                  bound_endpoint_origin: 'https://api.example.com',
+                  bound_auth_config_hash: 'h'.repeat(64),
+                  encrypted_secret: encSecret,
+                  token_expires_at: new Date(Date.now() - 10_000),
+                  refresh_state: 'idle',
+                  refresh_attempt_id: null,
+                  refresh_lease_expires_at: null,
+                  lease_is_unexpired: false,
+                },
+              ],
+            };
+          }
+          if (normalized.startsWith('SELECT status FROM users')) {
+            return { rowCount: 1, rows: [{ status: 'active' }] };
+          }
+          if (normalized.startsWith('UPDATE external_connector_credentials')) {
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  refresh_attempt_id: randomUUID(),
+                  refresh_lease_expires_at: new Date(extDbNow.getTime() + 30_000),
+                  db_now: extDbNow,
+                },
+              ],
+            };
+          }
+          return { rowCount: 0, rows: [] };
+        }),
+        release: vi.fn(),
+      };
+      const realVault = new ExternalCredentialVault(
+        { connect: vi.fn(async () => extClient) } as unknown as pg.Pool,
+        TEST_ENC_KEY,
+      );
+      const extSnap = await realVault.acquireRefreshLease(connectorId, credId, 30_000);
+      expect(extSql.some((s) => s.includes('clock_timestamp() AS db_now'))).toBe(true);
+      expect(extSnap.dbClockSkewMs).toBeGreaterThan(4_500);
+      expect(extSnap.dbClockSkewMs).toBeLessThan(5_500);
+
+      const extStore = new ExternalVaultLeaseStore({
+        getActiveSecretForDispatch: vi.fn(async (): Promise<ActiveDispatchSecret> => ({
+          connectorId,
+          credentialId: credId,
+          credentialKind: 'shared_secret',
+          identityVersion: 1,
+          endpointOrigin: 'https://api.example.com',
+          authConfigHash: 'h'.repeat(64),
+          authConfigVersion: 1,
+          authType: 'oauth2_pkce',
+          authConfig: {
+            tokenUrl: `${server.baseUrl}/token`,
+            clientId: 'ext-c',
+            tokenEndpointAuthMethod: 'none',
+            rotatingRefreshTokens: true,
+          },
+          tokenExpiresAt: new Date(Date.now() - 10_000),
+          secret: { accessToken: 'at', refreshToken: 'rt' },
+        })),
+        acquireRefreshLease: vi.fn(async () => extSnap),
+      } as unknown as ExternalCredentialVault);
+      const extAcquired = await extStore.acquireLease(makeExternalScope(), 30_000);
+      expect(extAcquired.kind).toBe('acquired');
+      if (extAcquired.kind === 'acquired') {
+        expect(extAcquired.lease.dbClockSkewMs).toBe(extSnap.dbClockSkewMs);
+      }
+
+      const natSql: string[] = [];
+      const natDbNow = new Date(Date.now() - 3_000);
+      const natClient = {
+        query: vi.fn(async (sql: string) => {
+          const normalized = sql.replace(/\s+/g, ' ').trim();
+          natSql.push(normalized);
+          if (normalized.startsWith('SELECT id, service')) {
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  id: credId,
+                  service: 'demo_plugin',
+                  user_id: userId,
+                  workspace_id: null,
+                  config: encSecret,
+                  status: 'active',
+                },
+              ],
+            };
+          }
+          if (normalized.startsWith('INSERT INTO credential_refresh_leases')) {
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  refresh_attempt_id: randomUUID(),
+                  refresh_lease_expires_at: new Date(natDbNow.getTime() + 30_000),
+                  db_now: natDbNow,
+                },
+              ],
+            };
+          }
+          return { rowCount: 0, rows: [] };
+        }),
+        release: vi.fn(),
+      };
+      const natRepo = new CredentialRepo(
+        { connect: vi.fn(async () => natClient) } as unknown as pg.Pool,
+        TEST_ENC_KEY,
+      );
+      const natRes = await natRepo.acquireNativeRefreshLease(
+        { service: 'demo_plugin', userId, workspaceId: null },
+        30_000,
+      );
+      expect(natSql.some((s) => s.includes('clock_timestamp() AS db_now'))).toBe(true);
+      expect(natRes.kind).toBe('acquired');
+      if (natRes.kind === 'acquired') {
+        expect(natRes.snapshot.dbClockSkewMs).toBeLessThan(-2_500);
+        expect(natRes.snapshot.dbClockSkewMs).toBeGreaterThan(-3_500);
+
+        const natStore = new NativeServiceCredentialLeaseStore(natRepo, () => ({
+          tokenUrl: `${server.baseUrl}/token`,
+          clientId: 'nat-c',
+          tokenEndpointAuthMethod: 'none',
+          rotatingRefreshTokens: true,
+        }));
+        const natAcquired = await natStore.acquireLease(makeNativeScope({ userId }), 30_000);
+        expect(natAcquired.kind).toBe('acquired');
+        if (natAcquired.kind === 'acquired') {
+          expect(natAcquired.lease.dbClockSkewMs).toBe(natRes.snapshot.dbClockSkewMs);
+        }
+      }
     }
   });
 });

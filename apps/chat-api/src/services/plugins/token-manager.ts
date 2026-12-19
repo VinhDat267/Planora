@@ -33,6 +33,7 @@ const DEFAULT_LEASE_TTL_MS = 30_000;
 const DEFAULT_REFRESH_HTTP_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_WAIT_MS = 15_000;
 const DEFAULT_WAIT_SCHEDULE_MS: readonly number[] = [50, 100, 200, 400];
+const MIN_LEASE_DISPATCH_WINDOW_MS = 50;
 
 export type AcquireAccessTokenScope =
   | {
@@ -98,6 +99,7 @@ export interface AcquiredRefreshLease {
   identityVersion: number;
   refreshAttemptId: string;
   leaseExpiresAt: Date;
+  dbClockSkewMs?: number;
   tokenUrl: string;
   clientId: string;
   clientSecret?: string | null;
@@ -262,6 +264,17 @@ function createWaitTimeoutError(): StepError {
     statusCode: 504,
     retryable: true,
     details: { requestSent: false },
+  });
+}
+
+function createLeaseExpiredBeforeDispatchError(): StepError {
+  return new StepError({
+    message: 'OAuth refresh lease expired before token request dispatch.',
+    category: 'NETWORK',
+    code: 'OAUTH_REFRESH_LEASE_EXPIRED',
+    statusCode: 503,
+    retryable: true,
+    details: { requestSent: false, code: 'OAUTH_REFRESH_LEASE_EXPIRED' },
   });
 }
 
@@ -800,6 +813,7 @@ export class ExternalVaultLeaseStore implements TokenLeaseStore {
         identityVersion: snapshot.identityVersion,
         refreshAttemptId: snapshot.refreshAttemptId,
         leaseExpiresAt: snapshot.leaseExpiresAt,
+        ...(snapshot.dbClockSkewMs !== undefined ? { dbClockSkewMs: snapshot.dbClockSkewMs } : {}),
         tokenUrl: oauthConfig.tokenUrl,
         clientId: oauthConfig.clientId,
         ...(clientSecret !== undefined ? { clientSecret } : {}),
@@ -1006,6 +1020,9 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
           identityVersion: 1,
           refreshAttemptId: res.snapshot.refreshAttemptId,
           leaseExpiresAt: res.snapshot.leaseExpiresAt,
+          ...(res.snapshot.dbClockSkewMs !== undefined
+            ? { dbClockSkewMs: res.snapshot.dbClockSkewMs }
+            : {}),
           tokenUrl: cfg.tokenUrl,
           clientId: cfg.clientId,
           ...(cfg.clientSecret !== undefined ? { clientSecret: cfg.clientSecret } : {}),
@@ -1127,9 +1144,11 @@ export class LeaseTokenManager {
   private readonly nativeStore?: TokenLeaseStore;
   private readonly httpClient: SafeHttpClient;
   private readonly addressPolicy?: AddressPolicyConfig;
+  private readonly usesSystemClock: boolean;
   private readonly clock: () => number;
   private readonly expirySkewMs: number;
   private readonly leaseTtlMs: number;
+  private readonly leaseCommitMarginMs: number;
   private readonly refreshHttpTimeoutMs: number;
   private readonly maxWaitMs: number;
   private readonly waitScheduleMs: readonly number[];
@@ -1146,12 +1165,13 @@ export class LeaseTokenManager {
         : undefined);
     this.httpClient = options.httpClient;
     this.addressPolicy = options.addressPolicy;
+    this.usesSystemClock = options.clock === undefined;
     this.clock = options.clock ?? Date.now;
     this.expirySkewMs = options.expirySkewMs ?? DEFAULT_EXPIRY_SKEW_MS;
     this.leaseTtlMs = Math.max(100, options.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS);
+    this.leaseCommitMarginMs = this.leaseTtlMs > 1_000 ? 1_000 : 50;
     const rawTimeout = options.refreshHttpTimeoutMs ?? DEFAULT_REFRESH_HTTP_TIMEOUT_MS;
-    const maxSafeTimeout =
-      this.leaseTtlMs > 1_000 ? this.leaseTtlMs - 1_000 : Math.max(50, this.leaseTtlMs - 50);
+    const maxSafeTimeout = Math.max(50, this.leaseTtlMs - this.leaseCommitMarginMs);
     this.refreshHttpTimeoutMs = Math.max(50, Math.min(rawTimeout, maxSafeTimeout));
     this.maxWaitMs = options.maxWaitMs ?? DEFAULT_MAX_WAIT_MS;
     this.waitScheduleMs =
@@ -1652,6 +1672,27 @@ export class LeaseTokenManager {
     lease: AcquiredRefreshLease,
     leaderSignal: AbortSignal,
   ): Promise<LeaderOutcome> {
+    const nowMs = this.clock();
+    const effectiveNowMs =
+      this.usesSystemClock &&
+      typeof lease.dbClockSkewMs === 'number' &&
+      Number.isFinite(lease.dbClockSkewMs)
+        ? nowMs + lease.dbClockSkewMs
+        : nowMs;
+    const remainingLeaseMs = lease.leaseExpiresAt.getTime() - effectiveNowMs;
+    const remainingBudgetMs = remainingLeaseMs - this.leaseCommitMarginMs;
+    if (!Number.isFinite(remainingBudgetMs) || remainingBudgetMs < MIN_LEASE_DISPATCH_WINDOW_MS) {
+      // Zero HTTP refresh sent -> release our attempt without revoking an unsent rotating token
+      await store
+        .releaseOrInvalidateOnFailure(scope, lease, {
+          rotatingRefreshTokens: false,
+          reason: 'refresh_lease_expired_before_dispatch',
+        })
+        .catch(() => {});
+      throw createLeaseExpiredBeforeDispatchError();
+    }
+    const effectiveTimeoutMs = Math.min(this.refreshHttpTimeoutMs, Math.floor(remainingBudgetMs));
+
     const refreshController = new AbortController();
     const onAbort = () => refreshController.abort();
     if (leaderSignal.aborted) {
@@ -1673,9 +1714,9 @@ export class LeaseTokenManager {
           httpClient: this.httpClient,
           addressPolicy: this.addressPolicy,
           signal: refreshController.signal,
-          timeoutMs: this.refreshHttpTimeoutMs,
+          timeoutMs: effectiveTimeoutMs,
         },
-        this.clock(),
+        nowMs,
       );
     } catch (err) {
       if (isTerminalOAuthError(err)) {

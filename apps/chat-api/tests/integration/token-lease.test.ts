@@ -1381,5 +1381,112 @@ describe.skipIf(!process.env.DATABASE_URL)(
         expect(hits).toBe(1);
       }
     }, 30_000);
+
+    it('8. P2-01: aborts refresh before HTTP and business write when PG16 lease expires after acquireLease returns, leaving rotating lease clean', async () => {
+      let refreshHits = 0;
+      let businessWriteHits = 0;
+      const srv = await startLoopbackServer((_req, res) => {
+        refreshHits++;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            access_token: 'at-should-never-be-minted',
+            token_type: 'Bearer',
+            refresh_token: 'rt-should-never-be-rotated',
+            expires_in: 3600,
+          }),
+        );
+      });
+      cleanups.push(() => srv.close());
+
+      const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanups.push(() => httpClient.close());
+
+      const { adminActor, connector } = await setupOrgOAuthConnector({
+        tokenUrl: `${srv.baseUrl}/token`,
+        tokenEndpointAuthMethod: 'none',
+        rotatingRefreshTokens: true,
+      });
+      const cred = await vault.upsertSecret(adminActor, {
+        connectorId: connector.id,
+        credentialKind: 'shared_secret',
+        secretPayload: { accessToken: 'at-p201-pg-exp', refreshToken: 'rt-p201-pg-orig' },
+        tokenExpiresAt: new Date(Date.now() - 10_000),
+      });
+
+      const baseStore = new ExternalVaultLeaseStore(vault);
+      let capturedDbClockSkewMs: number | undefined;
+      const delayedStore: TokenLeaseStore = {
+        readCurrent: (scope) => baseStore.readCurrent(scope),
+        acquireLease: async (scope, leaseTtlMs, options) => {
+          const res = await baseStore.acquireLease(scope, leaseTtlMs, options);
+          if (res.kind === 'acquired') {
+            capturedDbClockSkewMs = res.lease.dbClockSkewMs;
+            // Simulate event-loop stall / post-acquire latency exceeding the 200ms PG16 lease TTL
+            await new Promise((r) => setTimeout(r, 260));
+          }
+          return res;
+        },
+        commitRefresh: (scope, lease, nextPayload, tokenExpiresAt) =>
+          baseStore.commitRefresh(scope, lease, nextPayload, tokenExpiresAt),
+        invalidateOnAuthError: (scope, lease, reason) =>
+          baseStore.invalidateOnAuthError(scope, lease, reason),
+        releaseOrInvalidateOnFailure: (scope, lease, opts) =>
+          baseStore.releaseOrInvalidateOnFailure(scope, lease, opts),
+        cleanupExpiredLease: (scope, credentialId) =>
+          baseStore.cleanupExpiredLease(scope, credentialId),
+      };
+
+      const mgr = new LeaseTokenManager({
+        externalStore: delayedStore,
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        leaseTtlMs: 200,
+      });
+
+      const runWithToken = async () => {
+        await mgr.access({
+          scope: { kind: 'external', actor: adminActor, connectorId: connector.id },
+          signal: AbortSignal.timeout(10_000),
+        });
+        businessWriteHits++;
+      };
+
+      await expect(runWithToken()).rejects.toMatchObject({
+        category: 'NETWORK',
+        code: 'OAUTH_REFRESH_LEASE_EXPIRED',
+        statusCode: 503,
+        retryable: true,
+        details: { requestSent: false, code: 'OAUTH_REFRESH_LEASE_EXPIRED' },
+      });
+
+      expect(typeof capturedDbClockSkewMs).toBe('number');
+      expect(Number.isFinite(capturedDbClockSkewMs)).toBe(true);
+      expect(refreshHits).toBe(0);
+      expect(businessWriteHits).toBe(0);
+
+      const dbRow = await db.query<{
+        status: string;
+        refresh_state: string;
+        refresh_attempt_id: string | null;
+        refresh_lease_expires_at: Date | null;
+        encrypted_secret: string | null;
+      }>(
+        `SELECT status, refresh_state, refresh_attempt_id, refresh_lease_expires_at, encrypted_secret
+         FROM external_connector_credentials WHERE id = $1`,
+        [cred.id],
+      );
+      expect(dbRow.rows[0]).toMatchObject({
+        status: 'active',
+        refresh_state: 'idle',
+        refresh_attempt_id: null,
+        refresh_lease_expires_at: null,
+      });
+      const decrypted = decryptCredentials<Record<string, unknown>>(
+        dbRow.rows[0]!.encrypted_secret!,
+        ENCRYPTION_KEY,
+      );
+      expect(decrypted.refreshToken).toBe('rt-p201-pg-orig');
+    }, 30_000);
   },
 );
