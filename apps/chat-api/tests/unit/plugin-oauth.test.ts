@@ -2362,18 +2362,47 @@ describe('Task 4A: PluginOAuthEngine & RFC 9700 §4.4.2 Mix-Up Protection (R2-05
     await expect(
       repo.deleteStatesForExternalGrant(connectorId, 'not-a-uuid'),
     ).rejects.toBeInstanceOf(PluginOAuthError);
+    for (const badBound of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(
+        repo.deleteStatesForExternalGrant(connectorId, { belowGrantIdentityVersion: badBound }),
+      ).rejects.toBeInstanceOf(PluginOAuthError);
+    }
     expect(queries).toHaveLength(0);
 
     expect(await repo.deleteStatesForExternalGrant(connectorId.toUpperCase())).toBe(2);
     expect(queries[0]!.sql).toContain("plugin_id = 'external'");
     expect(queries[0]!.sql).toContain('connector_id = $1');
     expect(queries[0]!.sql).not.toContain('user_id = $2');
+    expect(queries[0]!.sql).not.toContain('expected_grant_identity_version');
     expect(queries[0]!.params).toEqual([connectorId]);
 
     expect(
       await repo.deleteStatesForExternalGrant(connectorId.toUpperCase(), userId.toUpperCase()),
     ).toBe(2);
     expect(queries[1]!.sql).toContain('user_id = $2');
+    expect(queries[1]!.sql).not.toContain('expected_grant_identity_version');
     expect(queries[1]!.params).toEqual([connectorId, userId]);
+
+    expect(
+      await repo.deleteStatesForExternalGrant(connectorId.toUpperCase(), {
+        belowGrantIdentityVersion: 2,
+      }),
+    ).toBe(2);
+    expect(queries[2]!.sql).toContain(
+      '(expected_grant_identity_version IS NULL OR expected_grant_identity_version < $2)',
+    );
+    expect(queries[2]!.params).toEqual([connectorId, 2]);
+
+    expect(
+      await repo.deleteStatesForExternalGrant(connectorId.toUpperCase(), {
+        userId: userId.toUpperCase(),
+        belowGrantIdentityVersion: 3,
+      }),
+    ).toBe(2);
+    expect(queries[3]!.sql).toContain('user_id = $2');
+    expect(queries[3]!.sql).toContain(
+      '(expected_grant_identity_version IS NULL OR expected_grant_identity_version < $3)',
+    );
+    expect(queries[3]!.params).toEqual([connectorId, userId, 3]);
   });
 });

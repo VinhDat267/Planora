@@ -2904,6 +2904,9 @@ describe('Task 4C-1: ExternalConnectorHost OAuth2 runtime, reactive 401 zero-wri
           if (sql.includes('FROM external_connectors')) {
             return { rows: [makeConnectorRow({ auth_ownership: 'per_member' })], rowCount: 1 };
           }
+          if (sql.includes('SELECT identity_version')) {
+            return { rows: [{ identity_version: 2 }], rowCount: 1 };
+          }
           if (sql.includes('FROM external_connector_credentials')) {
             return { rows: [{ id: randomUUID(), credential_kind: 'member_grant' }], rowCount: 1 };
           }
@@ -2949,8 +2952,105 @@ describe('Task 4C-1: ExternalConnectorHost OAuth2 runtime, reactive 401 zero-wri
         'tx:release',
       ]);
       expect(events[5]).toContain('DELETE FROM plugin_oauth_states');
-      expect(events[5]).toContain(connectorId);
-      expect(events[5]).toContain(memberId);
+      expect(events[5]).toContain(
+        '(expected_grant_identity_version IS NULL OR expected_grant_identity_version < $3)',
+      );
+      expect(events[5]).toContain(JSON.stringify([connectorId, memberId, 2]));
+
+      // 6b. shared_secret disconnect with 0 existing rows passes belowGrantIdentityVersion = 1 (cleans v0/NULL, preserves v1+)
+      const runSharedDisconnect = async (opts: {
+        credentialKind?: 'shared_secret' | 'client_secret';
+        existingRows: boolean;
+        bumpedVersion?: number;
+      }) => {
+        const deletes: Array<{ sql: string; params?: unknown[] }> = [];
+        const scClient = {
+          async query(sql: string) {
+            if (sql.includes('DELETE FROM plugin_oauth_states')) {
+              throw new Error('Must NOT delete plugin_oauth_states inside transaction');
+            }
+            if (sql.includes('FROM workspace_members')) {
+              return { rows: [{ role: 'admin', status: 'active' }], rowCount: 1 };
+            }
+            if (sql.includes('FROM users')) {
+              return { rows: [{ status: 'active' }], rowCount: 1 };
+            }
+            if (sql.includes('FROM external_connectors')) {
+              return { rows: [makeConnectorRow({ auth_ownership: 'shared' })], rowCount: 1 };
+            }
+            if (sql.includes('SELECT identity_version')) {
+              return { rows: [{ identity_version: opts.bumpedVersion ?? 2 }], rowCount: 1 };
+            }
+            if (sql.includes('FROM external_connector_credentials')) {
+              return opts.existingRows
+                ? {
+                    rows: [
+                      {
+                        id: randomUUID(),
+                        credential_kind: opts.credentialKind ?? 'shared_secret',
+                      },
+                    ],
+                    rowCount: 1,
+                  }
+                : { rows: [], rowCount: 0 };
+            }
+            if (sql.includes('UPDATE external_connector_credentials')) {
+              return { rows: [], rowCount: 1 };
+            }
+            return { rows: [], rowCount: 0 };
+          },
+          release() {},
+        };
+        const scPool = {
+          connect: async () => scClient,
+          query: async (sql: string, params?: unknown[]) => {
+            if (sql.includes('DELETE FROM plugin_oauth_states')) {
+              deletes.push({ sql, params });
+              return { rows: [], rowCount: 1 };
+            }
+            if (sql.includes('FROM workspace_members')) {
+              return { rows: [{ role: 'admin', status: 'active' }], rowCount: 1 };
+            }
+            if (sql.includes('FROM users')) {
+              return { rows: [{ status: 'active' }], rowCount: 1 };
+            }
+            return { rows: [], rowCount: 0 };
+          },
+        };
+        const scVault = new ExternalCredentialVault(scPool as any, ENCRYPTION_KEY);
+        await scVault.disconnectGrant(
+          actor,
+          connectorId,
+          opts.credentialKind ? { credentialKind: opts.credentialKind } : undefined,
+        );
+        return deletes;
+      };
+
+      const noGrantDeletes = await runSharedDisconnect({ existingRows: false });
+      expect(noGrantDeletes).toHaveLength(1);
+      expect(noGrantDeletes[0]!.sql).toContain(
+        '(expected_grant_identity_version IS NULL OR expected_grant_identity_version < $2)',
+      );
+      expect(noGrantDeletes[0]!.params).toEqual([connectorId, 1]);
+
+      const bumpedSharedDeletes = await runSharedDisconnect({
+        existingRows: true,
+        bumpedVersion: 4,
+      });
+      expect(bumpedSharedDeletes).toHaveLength(1);
+      expect(bumpedSharedDeletes[0]!.params).toEqual([connectorId, 4]);
+
+      // client_secret disconnect: skips cleanup when 0 rows revoked; unbounded connector cleanup when >0 rows revoked
+      expect(
+        await runSharedDisconnect({ credentialKind: 'client_secret', existingRows: false }),
+      ).toHaveLength(0);
+      const csRevokedDeletes = await runSharedDisconnect({
+        credentialKind: 'client_secret',
+        existingRows: true,
+      });
+      expect(csRevokedDeletes).toHaveLength(1);
+      expect(csRevokedDeletes[0]!.sql).not.toContain('expected_grant_identity_version');
+      expect(csRevokedDeletes[0]!.params).toEqual([connectorId]);
     });
 
     it('P1-02: /oauth/start verifies startSnapshot drift and /callback rejects missing or stale expected_grant_identity_version with 0 /oauth/token hits', async () => {

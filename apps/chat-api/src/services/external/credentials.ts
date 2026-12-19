@@ -1520,7 +1520,11 @@ export class ExternalCredentialVault {
     const preScope = await resolveActorMembership(this.pool, actor, preAction);
 
     let resultCount = 0;
-    let cleanupScope: { connectorId: string; userId?: string } | null = null;
+    let cleanupScope: {
+      connectorId: string;
+      userId?: string;
+      belowGrantIdentityVersion?: number;
+    } | null = null;
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -1559,10 +1563,26 @@ export class ExternalCredentialVault {
           actorUserId: verifiedActor.userId,
           reason: options?.reason ?? 'member_disconnected',
         });
+        let belowGrantIdentityVersion = 1;
+        if (conn.auth_type === 'oauth2_pkce' && count > 0) {
+          const versionRes = await client.query<{ identity_version: number }>(
+            `SELECT identity_version
+             FROM external_connector_credentials
+             WHERE connector_id = $1
+               AND credential_kind = 'member_grant'
+               AND user_id = $2`,
+            [conn.id, verifiedActor.userId],
+          );
+          belowGrantIdentityVersion = versionRes.rows[0]?.identity_version ?? 1;
+        }
         await client.query('COMMIT');
         resultCount = count;
         if (conn.auth_type === 'oauth2_pkce') {
-          cleanupScope = { connectorId: conn.id, userId: verifiedActor.userId };
+          cleanupScope = {
+            connectorId: conn.id,
+            userId: verifiedActor.userId,
+            belowGrantIdentityVersion,
+          };
         }
       } else {
         if (conn.auth_ownership === 'shared' && options?.credentialKind === 'member_grant') {
@@ -1588,10 +1608,35 @@ export class ExternalCredentialVault {
           reason: options?.reason ?? 'admin_revoked',
           credentialKinds: kinds,
         });
+        let belowGrantIdentityVersion = 1;
+        if (
+          conn.auth_type === 'oauth2_pkce' &&
+          options?.credentialKind !== 'client_secret' &&
+          count > 0
+        ) {
+          const versionRes = await client.query<{ identity_version: number }>(
+            `SELECT identity_version
+             FROM external_connector_credentials
+             WHERE connector_id = $1
+               AND credential_kind = 'shared_secret'
+               AND user_id IS NULL`,
+            [conn.id],
+          );
+          belowGrantIdentityVersion = versionRes.rows[0]?.identity_version ?? 1;
+        }
         await client.query('COMMIT');
         resultCount = count;
         if (conn.auth_type === 'oauth2_pkce') {
-          cleanupScope = { connectorId: conn.id };
+          if (options?.credentialKind === 'client_secret') {
+            if (resultCount > 0) {
+              cleanupScope = { connectorId: conn.id };
+            }
+          } else {
+            cleanupScope = {
+              connectorId: conn.id,
+              belowGrantIdentityVersion,
+            };
+          }
         }
       }
     } catch (err) {
@@ -1604,12 +1649,15 @@ export class ExternalCredentialVault {
     if (cleanupScope) {
       try {
         // Best-effort post-commit cleanup outside the TX to avoid FK deadlocks with createState().
-        // expectedGrantIdentityVersion in upsertOAuthGrantFromCallback provides the atomic fence.
+        // expectedGrantIdentityVersion in upsertOAuthGrantFromCallback provides the atomic fence,
+        // and belowGrantIdentityVersion prevents wiping a newer reconnect started right after COMMIT.
         const stateRepo = new PluginOAuthStateRepo(this.pool);
-        await stateRepo.deleteStatesForExternalGrant(
-          cleanupScope.connectorId,
-          cleanupScope.userId,
-        );
+        await stateRepo.deleteStatesForExternalGrant(cleanupScope.connectorId, {
+          ...(cleanupScope.userId !== undefined ? { userId: cleanupScope.userId } : {}),
+          ...(cleanupScope.belowGrantIdentityVersion !== undefined
+            ? { belowGrantIdentityVersion: cleanupScope.belowGrantIdentityVersion }
+            : {}),
+        });
       } catch {
         // Intentionally ignored: disconnect already committed.
       }

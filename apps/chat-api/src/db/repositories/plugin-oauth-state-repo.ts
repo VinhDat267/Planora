@@ -56,6 +56,11 @@ export interface ConsumePluginOAuthStateInput {
   browserBindingHash: string;
 }
 
+export interface DeleteExternalGrantStatesOptions {
+  userId?: string;
+  belowGrantIdentityVersion?: number;
+}
+
 function assertValidation(condition: boolean, message: string, code = 'INVALID_OAUTH_STATE_INPUT'): void {
   if (!condition) {
     throw new PluginOAuthError(400, code, message, { requestSent: false });
@@ -391,31 +396,43 @@ export class PluginOAuthStateRepo {
     }
   }
 
-  async deleteStatesForExternalGrant(connectorId: string, userId?: string): Promise<number> {
+  async deleteStatesForExternalGrant(
+    connectorId: string,
+    optionsOrUserId?: string | DeleteExternalGrantStatesOptions,
+  ): Promise<number> {
     assertValidation(
       typeof connectorId === 'string' && UUID_REGEX.test(connectorId),
       'connectorId must be a valid UUID.',
     );
-    const normalizedConnectorId = connectorId.toLowerCase();
-    if (userId !== undefined) {
+    const options: DeleteExternalGrantStatesOptions =
+      typeof optionsOrUserId === 'string' ? { userId: optionsOrUserId } : (optionsOrUserId ?? {});
+    const params: Array<string | number> = [connectorId.toLowerCase()];
+    const clauses: string[] = [`plugin_id = 'external'`, `connector_id = $1`];
+
+    if (options.userId !== undefined) {
       assertValidation(
-        typeof userId === 'string' && UUID_REGEX.test(userId),
+        typeof options.userId === 'string' && UUID_REGEX.test(options.userId),
         'userId must be a valid UUID.',
       );
-      const res = await this.pool.query(
-        `DELETE FROM plugin_oauth_states
-         WHERE plugin_id = 'external'
-           AND connector_id = $1
-           AND user_id = $2`,
-        [normalizedConnectorId, userId.toLowerCase()],
-      );
-      return res.rowCount ?? 0;
+      params.push(options.userId.toLowerCase());
+      clauses.push(`user_id = $${params.length}`);
     }
+    if (options.belowGrantIdentityVersion !== undefined) {
+      assertValidation(
+        Number.isSafeInteger(options.belowGrantIdentityVersion) &&
+          options.belowGrantIdentityVersion >= 1,
+        'belowGrantIdentityVersion must be a positive safe integer.',
+      );
+      params.push(options.belowGrantIdentityVersion);
+      clauses.push(
+        `(expected_grant_identity_version IS NULL OR expected_grant_identity_version < $${params.length})`,
+      );
+    }
+
     const res = await this.pool.query(
       `DELETE FROM plugin_oauth_states
-       WHERE plugin_id = 'external'
-         AND connector_id = $1`,
-      [normalizedConnectorId],
+       WHERE ${clauses.join('\n         AND ')}`,
+      params,
     );
     return res.rowCount ?? 0;
   }
