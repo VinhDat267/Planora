@@ -1044,4 +1044,174 @@ describe('Task 5A.3: Generic digest v1 preview & history UI', () => {
       });
     });
   });
+
+  it('aligns isGenericDigestConfigV1 with tool-schemas and fails closed in ScheduleMoment and ScheduleSection', async () => {
+    const base = makeGenericConfig();
+    expect(useSchedulesHook.isGenericDigestConfigV1(base)).toBe(true);
+
+    const badCases: Array<[string, Record<string, unknown>]> = [
+      ['organization with null workspaceId', { ...base, workspaceMode: 'organization', workspaceId: null }],
+      ['organization with non-UUID workspaceId', { ...base, workspaceMode: 'organization', workspaceId: 'not-a-uuid' }],
+      ['personal with non-null workspaceId', { ...base, workspaceMode: 'personal', workspaceId: ORG_WS_ID }],
+      ['empty sources array', { ...base, sources: [] }],
+      ['non-string focus', { ...base, focus: { nested: 'boom' } }],
+      ['short bad configHash', { ...base, configHash: 'not-a-hash' }],
+      ['uppercase configHash', { ...base, configHash: 'A'.repeat(64) }],
+      [
+        'binding pluginId mismatch',
+        {
+          ...base,
+          sources: [
+            {
+              ...base.sources[0],
+              binding: { ...base.sources[0].binding, pluginId: 'trello' },
+            },
+          ],
+        },
+      ],
+      [
+        'ext: bindingKey',
+        {
+          ...base,
+          sources: [
+            {
+              ...base.sources[0],
+              binding: { ...base.sources[0].binding, bindingKey: 'ext:github' },
+            },
+          ],
+        },
+      ],
+      [
+        'connectorId present on binding',
+        {
+          ...base,
+          sources: [
+            {
+              ...base.sources[0],
+              binding: { ...base.sources[0].binding, connectorId: 'conn-1' },
+            },
+          ],
+        },
+      ],
+      [
+        'identityVersion 0',
+        {
+          ...base,
+          sources: [
+            {
+              ...base.sources[0],
+              binding: { ...base.sources[0].binding, identityVersion: 0 },
+            },
+          ],
+        },
+      ],
+      [
+        'missing credentialId',
+        {
+          ...base,
+          sources: [
+            {
+              ...base.sources[0],
+              binding: (() => {
+                const { credentialId: _omit, ...rest } = base.sources[0].binding;
+                return rest;
+              })(),
+            },
+          ],
+        },
+      ],
+      [
+        'external pluginId',
+        {
+          ...base,
+          sources: [
+            {
+              ...base.sources[0],
+              pluginId: 'ext:custom',
+              binding: { ...base.sources[0].binding, pluginId: 'ext:custom', bindingKey: 'native:ext:custom' },
+            },
+          ],
+        },
+      ],
+    ];
+
+    for (const [label, invalidConfig] of badCases) {
+      expect(useSchedulesHook.isGenericDigestConfigV1(invalidConfig), label).toBe(false);
+    }
+
+    const nonStringFocusConfig = { ...base, focus: { nested: 'boom' } } as any;
+    const { unmount } = render(
+      <ScheduleMoment message={makeProposalMessage(nonStringFocusConfig, { id: 'msg-bad-focus' })} convId="conv-1" />,
+    );
+    fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+    expect(screen.queryByTestId('generic-digest-v1-preview')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Xác nhận và bật tự gửi' })).toBeDisabled();
+    unmount();
+
+    const badHashConfig = { ...base, configHash: 'A'.repeat(64) } as any;
+    const mismatchedTopConfig = makeGenericConfig({ configHash: HASH_B });
+    vi.spyOn(useSchedulesHook, 'useSchedulesEnabled').mockReturnValue(true);
+    vi.spyOn(apiClient, 'getSchedules').mockResolvedValue({
+      schedules: [
+        {
+          id: 'sched-bad-hash',
+          convId: 'conv-bh',
+          version: 1,
+          name: 'Lịch hash viết hoa',
+          request: 'Tổng hợp',
+          recurrence: { type: 'daily', time: '08:00' },
+          services: ['github', 'slack'],
+          status: 'active',
+          pauseReason: null,
+          nextRuns: [],
+          lastRun: null,
+          kind: 'digest',
+          approvalMode: 'auto_digest',
+          digestConfig: base,
+          digest: { config: badHashConfig, approvedAt: NEXT_RUN_1 },
+        },
+        {
+          id: 'sched-mismatch-hash',
+          convId: 'conv-mm',
+          version: 1,
+          name: 'Lịch lệch hash',
+          request: 'Tổng hợp',
+          recurrence: { type: 'daily', time: '08:00' },
+          services: ['github', 'slack'],
+          status: 'active',
+          pauseReason: null,
+          nextRuns: [],
+          lastRun: null,
+          kind: 'digest',
+          approvalMode: 'auto_digest',
+          digestConfig: mismatchedTopConfig,
+          digest: { config: base, approvedAt: NEXT_RUN_1 },
+        },
+        {
+          id: 'sched-bad-focus',
+          convId: 'conv-bf',
+          version: 1,
+          name: 'Lịch focus sai kiểu',
+          request: 'Tổng hợp',
+          recurrence: { type: 'daily', time: '08:00' },
+          services: ['github', 'slack'],
+          status: 'active',
+          pauseReason: null,
+          nextRuns: [],
+          lastRun: null,
+          kind: 'digest',
+          approvalMode: 'auto_digest',
+          digestConfig: nonStringFocusConfig,
+          digest: { config: nonStringFocusConfig, approvedAt: NEXT_RUN_1 },
+        },
+      ],
+    });
+
+    render(<ScheduleSection user={user} navigate={vi.fn()} />);
+    for (const title of ['Lịch hash viết hoa', 'Lịch lệch hash', 'Lịch focus sai kiểu']) {
+      const card = (await screen.findByText(title)).closest('article')!;
+      expect(within(card).queryByTestId('generic-digest-history-summary')).not.toBeInTheDocument();
+      expect(within(card).getByText('Gửi định kỳ theo phạm vi đã xác nhận')).toBeInTheDocument();
+    }
+  });
 });

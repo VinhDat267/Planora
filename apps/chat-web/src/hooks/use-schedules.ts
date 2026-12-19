@@ -1,9 +1,10 @@
 import { createContext, createElement, useContext, useEffect, useState, type ReactNode } from 'react';
-import type {
-  GenericConnectionBinding,
-  GenericDigestCandidate,
-  GenericDigestConfigV1,
-  GenericDigestSourceEntry,
+import {
+  validateGenericDigestConfigV1,
+  type GenericConnectionBinding,
+  type GenericDigestCandidate,
+  type GenericDigestConfigV1,
+  type GenericDigestSourceEntry,
 } from '@wap/tool-schemas';
 import { apiClient } from '../services/api-client';
 import { subscribeAuthTokens } from '../services/auth-storage';
@@ -104,26 +105,6 @@ function cleanDestinationId(value: unknown): string | null {
   return cleanText(value);
 }
 
-function isValidGenericBinding(binding: unknown): binding is GenericConnectionBinding {
-  return Boolean(
-    isRecord(binding) &&
-      typeof binding.pluginId === 'string' &&
-      typeof binding.bindingKey === 'string' &&
-      typeof binding.credentialId === 'string' &&
-      typeof binding.identityVersion === 'number' &&
-      Number.isFinite(binding.identityVersion),
-  );
-}
-
-function isValidGenericSourceEntry(entry: unknown): entry is GenericDigestSourceEntry {
-  return Boolean(
-    isRecord(entry) &&
-      typeof entry.pluginId === 'string' &&
-      isValidGenericBinding(entry.binding) &&
-      isRecord(entry.params),
-  );
-}
-
 export function isGenericDigestCandidateV1(candidate: unknown): candidate is GenericDigestCandidate {
   return Boolean(
     isRecord(candidate) && candidate.kind === 'digest' && typeof candidate.canAutoDigest === 'boolean',
@@ -131,19 +112,8 @@ export function isGenericDigestCandidateV1(candidate: unknown): candidate is Gen
 }
 
 export function isGenericDigestConfigV1(config: unknown): config is GenericDigestConfigV1 {
-  return Boolean(
-    isRecord(config) &&
-      config.version === 1 &&
-      (config.workspaceMode === 'personal' || config.workspaceMode === 'organization') &&
-      Array.isArray(config.sources) &&
-      config.sources.every(isValidGenericSourceEntry) &&
-      isRecord(config.destination) &&
-      typeof config.destination.pluginId === 'string' &&
-      isValidGenericBinding(config.destination.binding) &&
-      isRecord(config.destination.target) &&
-      typeof config.includeAiSummary === 'boolean' &&
-      typeof config.configHash === 'string',
-  );
+  const result = validateGenericDigestConfigV1(config);
+  return result.ok && DIGEST_CONFIG_HASH_RE.test(result.value.configHash);
 }
 
 export function shortConfigHash(hash: string): string {

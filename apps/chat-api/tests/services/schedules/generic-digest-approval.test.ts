@@ -1592,7 +1592,7 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
         convId,
         'assistant',
         metadata.proposal.summary,
-        nextMeta as ScheduleProposalMetadata,
+        nextMeta as unknown as ScheduleProposalMetadata,
       );
 
       const r = await aliceApi.post(
@@ -1678,5 +1678,33 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
     );
     expect(r.status).toBe(200);
     expect(r.body.schedule).toMatchObject({ kind: 'plan', approvalMode: 'manual', digestConfig: null, version: 2 });
+  });
+
+  it('rejects replaying a manual-confirmed V1 proposal as auto_digest with 409 DIGEST_PREVIEW_CHANGED while keeping manual replay idempotent', async () => {
+    const convId = await makeConversation(alice);
+    const app = buildApp(makeService());
+    const aliceApi = apiFor(app, alice);
+
+    const { messageId, candidate } = await proposeV1(convId);
+    const confirmPath = `/api/conversations/${convId}/schedule-proposals/${messageId}/confirm`;
+
+    const manualRes = await aliceApi.post(confirmPath, { approvalMode: 'manual' });
+    expect(manualRes.status).toBe(200);
+    expect(manualRes.body.schedule).toMatchObject({ kind: 'plan', approvalMode: 'manual', version: 1 });
+    const schedId = manualRes.body.schedule.id as string;
+
+    const mismatchedReplay = await aliceApi.post(confirmPath, {
+      approvalMode: 'auto_digest',
+      expectedConfigHash: candidate.configHash,
+    });
+    expect(mismatchedReplay.status).toBe(409);
+    expect(mismatchedReplay.body.error?.code).toBe('DIGEST_PREVIEW_CHANGED');
+
+    const row = (await db.pool.query('SELECT kind, digest_config_hash, version FROM schedules WHERE id=$1', [schedId])).rows[0];
+    expect(row).toEqual({ kind: 'plan', digest_config_hash: null, version: 1 });
+
+    const manualReplay = await aliceApi.post(confirmPath, { approvalMode: 'manual' });
+    expect(manualReplay.status).toBe(200);
+    expect(manualReplay.body.schedule).toMatchObject({ id: schedId, kind: 'plan', approvalMode: 'manual', version: 1 });
   });
 });

@@ -722,9 +722,7 @@ export class ScheduleService {
             throw new ScheduleBadRequest('INVALID_CONFIG_HASH');
           }
           const appliedHash = existing.digest_config_hash;
-          const proposedHash =
-            genericProposalCandidate?.canAutoDigest ? genericProposalCandidate.configHash : null;
-          if (expectedConfigHash !== appliedHash && expectedConfigHash !== proposedHash) {
+          if (existing.kind !== 'digest' || appliedHash === null || expectedConfigHash !== appliedHash) {
             throw new ScheduleConflict(
               'DIGEST_PREVIEW_CHANGED',
               'Mã băm cấu hình không khớp với đề xuất đã được xác nhận.',

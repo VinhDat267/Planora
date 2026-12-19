@@ -3,6 +3,7 @@ import type { ScheduleRunView, ScheduleView } from '@wap/tool-schemas';
 import type { User } from '../../types';
 import { apiClient } from '../../services/api-client';
 import {
+  DIGEST_CONFIG_HASH_RE,
   extractGenericDigestDestinationDisplay,
   extractGenericDigestSourceDisplay,
   formatGenericDigestWorkspace,
@@ -132,13 +133,20 @@ function ScheduleRow({ schedule, navigate, reload, onChanged }: { schedule: Sche
       </p>
     )}
     {schedule.kind === 'digest' && (() => {
+      const digestCfg =
+        schedule.digest && 'config' in schedule.digest ? schedule.digest.config : undefined;
+      const topCfg = schedule.digestConfig;
+      const validDigestCfg = isGenericDigestConfigV1(digestCfg) ? digestCfg : null;
+      const validTopCfg = isGenericDigestConfigV1(topCfg) ? topCfg : null;
       const cfg =
-        schedule.digest && 'config' in schedule.digest && isGenericDigestConfigV1(schedule.digest.config)
-          ? schedule.digest.config
-          : isGenericDigestConfigV1(schedule.digestConfig)
-            ? schedule.digestConfig
-            : null;
-      if (!cfg) {
+        validDigestCfg && validTopCfg
+          ? validDigestCfg.configHash === validTopCfg.configHash
+            ? validDigestCfg
+            : null
+          : digestCfg !== undefined
+            ? validDigestCfg
+            : validTopCfg;
+      if (!cfg || !DIGEST_CONFIG_HASH_RE.test(cfg.configHash)) {
         return <p className="text-xs font-semibold text-emerald-700">Gửi định kỳ theo phạm vi đã xác nhận</p>;
       }
       const ws = formatGenericDigestWorkspace(cfg);
