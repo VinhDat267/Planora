@@ -396,6 +396,12 @@ describe('schedule routes over HTTP and PostgreSQL', () => {
       ['boolean', true],
       ['object', { text: 'focus' }],
       ['array', ['focus']],
+      ['NUL byte', 'blockers\u0000test'],
+      ['C0 BEL control char', 'alert\u0007bell'],
+      ['C0 ESC control char', 'esc\u001bseq'],
+      ['DEL control char', 'del\u007fchar'],
+      ['over 500 trimmed chars', 'a'.repeat(501)],
+      ['over 2000 raw whitespace chars', ' '.repeat(2001)],
     ])('returns 400 BAD_REQUEST when focus is %s', async (_label, focus) => {
       const convId = await conversation(alice);
       const messageId = await propose(convId, create());

@@ -1,6 +1,13 @@
 import { Router, type Request, type Response } from 'express';
 import type pg from 'pg';
-import { ScheduleBadRequest, ScheduleConflict, ScheduleNotFound, type ScheduleChange, type ScheduleService } from '../services/schedules/schedule-service.js';
+import {
+  ScheduleBadRequest,
+  ScheduleConflict,
+  ScheduleNotFound,
+  validateDigestPreviewFocus,
+  type ScheduleChange,
+  type ScheduleService,
+} from '../services/schedules/schedule-service.js';
 import { HEX_SHA256_RE } from '../services/schedules/generic-digest-candidate.js';
 import { assertConversationAccessWithFallback, ConversationAccessDeniedError } from '../services/conversation-access.js';
 import type { ConversationRepo } from '../db/repositories/conversation-repo.js';
@@ -207,12 +214,15 @@ export function createScheduleRoutes(options: ScheduleRoutesOptions): Router {
     }
     const hasFocus = Object.hasOwn(req.body, 'focus') && req.body.focus !== undefined;
     const rawFocus = hasFocus ? req.body.focus : undefined;
-    if (hasFocus && typeof rawFocus !== 'string') {
-      res.status(400).json({
-        error: { code: 'BAD_REQUEST', message: 'Tuỳ chọn trọng tâm (focus) phải là kiểu chuỗi.' },
-        code: 'BAD_REQUEST',
-      });
-      return;
+    if (hasFocus) {
+      const focusError = validateDigestPreviewFocus(rawFocus);
+      if (focusError) {
+        res.status(400).json({
+          error: { code: 'BAD_REQUEST', message: focusError },
+          code: 'BAD_REQUEST',
+        });
+        return;
+      }
     }
     const scope = req.workspace ? { workspaceMode: req.workspace.mode, workspaceId: req.workspace.workspaceId } : undefined;
     const refreshed = await service.refreshGenericDigestPreview({

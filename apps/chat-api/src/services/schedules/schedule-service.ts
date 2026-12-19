@@ -238,6 +238,26 @@ const REPLANNABLE = new Set(['expired', 'planning_failed', 'interrupted', 'misse
 /** Schedules that count toward the limit. */
 const OPEN = new Set(['active', 'paused']);
 
+const MAX_DIGEST_FOCUS_LENGTH = 500;
+const MAX_DIGEST_FOCUS_RAW_LENGTH = 2000;
+const DISALLOWED_FOCUS_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
+
+export function validateDigestPreviewFocus(focus: unknown): string | null {
+  if (typeof focus !== 'string') {
+    return 'Tuỳ chọn trọng tâm (focus) phải là kiểu chuỗi.';
+  }
+  if (DISALLOWED_FOCUS_CONTROL_RE.test(focus)) {
+    return 'Tuỳ chọn trọng tâm (focus) không được chứa ký tự điều khiển không hợp lệ.';
+  }
+  if (focus.length > MAX_DIGEST_FOCUS_RAW_LENGTH) {
+    return `Tuỳ chọn trọng tâm (focus) vượt quá độ dài tối đa cho phép (${MAX_DIGEST_FOCUS_LENGTH} ký tự).`;
+  }
+  if (focus.trim().length > MAX_DIGEST_FOCUS_LENGTH) {
+    return `Tuỳ chọn trọng tâm (focus) tối đa ${MAX_DIGEST_FOCUS_LENGTH} ký tự.`;
+  }
+  return null;
+}
+
 function matchesSchedulerTimeZone(proposalTimeZone: unknown, schedulerTimeZone: string): boolean {
   if (typeof proposalTimeZone !== 'string') return false;
   const trimmed = proposalTimeZone.trim();
@@ -3018,11 +3038,11 @@ export class ScheduleService {
         'Tuỳ chọn tóm tắt AI (includeAiSummary) phải là kiểu boolean.',
       );
     }
-    if (focus !== undefined && typeof focus !== 'string') {
-      throw new ScheduleBadRequest(
-        'BAD_REQUEST',
-        'Tuỳ chọn trọng tâm (focus) phải là kiểu chuỗi.',
-      );
+    if (focus !== undefined) {
+      const focusError = validateDigestPreviewFocus(focus);
+      if (focusError) {
+        throw new ScheduleBadRequest('BAD_REQUEST', focusError);
+      }
     }
 
     // Phase A (Strictly outside any PostgreSQL transaction):

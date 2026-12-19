@@ -2624,5 +2624,78 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
       expect(r.status).toBe(409);
       expect(r.body.error?.code).toBe('AUTO_DIGEST_NOT_ALLOWED');
     });
+
+    it('rejects NUL/control characters and over-length focus with 400 BAD_REQUEST while allowing 500-char focus and whitespace clearing', async () => {
+      const convId = await makeConversation(alice);
+      const propA = await proposeV1(convId, { includeAiSummary: false, focus: 'Initial' });
+      const svc = makeService();
+      const app = buildApp(svc);
+      const aliceApi = apiFor(app, alice);
+      const refreshPath = `/api/conversations/${convId}/schedule-proposals/${propA.messageId}/refresh-preview`;
+
+      const invalidFocusValues = [
+        'blockers\u0000test',
+        'bell\u0007char',
+        'del\u007fchar',
+        'x'.repeat(501),
+        ' '.repeat(2001),
+      ];
+
+      for (const badFocus of invalidFocusValues) {
+        const res = await aliceApi.post(refreshPath, {
+          expectedConfigHash: propA.candidate.configHash,
+          includeAiSummary: true,
+          focus: badFocus,
+        });
+        expect(res.status, JSON.stringify(res.body)).toBe(400);
+        expect(res.body.error?.code).toBe('BAD_REQUEST');
+
+        await expect(
+          svc.refreshGenericDigestPreview({
+            userId: alice.id,
+            convId,
+            messageId: propA.messageId,
+            expectedConfigHash: propA.candidate.configHash,
+            includeAiSummary: true,
+            focus: badFocus,
+            now,
+          }),
+        ).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+      }
+
+      expect(
+        (
+          await db.pool.query<{ n: number }>(
+            `SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_proposal'`,
+            [convId],
+          )
+        ).rows[0]!.n,
+      ).toBe(1);
+
+      // Exactly 500 trimmed chars (with surrounding whitespace & allowed newline) succeeds
+      const valid500 = `${'a'.repeat(249)}\n${'b'.repeat(250)}`;
+      expect(valid500.length).toBe(500);
+      const res500 = await aliceApi.post(refreshPath, {
+        expectedConfigHash: propA.candidate.configHash,
+        includeAiSummary: true,
+        focus: `  ${valid500}  `,
+      });
+      expect(res500.status, JSON.stringify(res500.body)).toBe(200);
+      expect(res500.body.metadata.digestCandidate.config.focus).toBe(valid500);
+
+      // Whitespace-only with tab still clears focus cleanly
+      const nextId = res500.body.proposalMessageId as string;
+      const nextHash = res500.body.metadata.digestCandidate.configHash as string;
+      const resClear = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${nextId}/refresh-preview`,
+        {
+          expectedConfigHash: nextHash,
+          includeAiSummary: true,
+          focus: '   \t  ',
+        },
+      );
+      expect(resClear.status, JSON.stringify(resClear.body)).toBe(200);
+      expect(resClear.body.metadata.digestCandidate.config.focus).toBeUndefined();
+    });
   });
 });
