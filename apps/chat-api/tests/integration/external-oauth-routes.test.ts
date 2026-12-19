@@ -1208,6 +1208,511 @@ describe.skipIf(!process.env.DATABASE_URL)(
       });
     });
 
+    it('P2-02a: first shared_secret disconnect mid-token-exchange persists revoked v1, returns 409 OAUTH_GRANT_SUPERSEDED, and keeps client_secret active', async () => {
+      let releaseFirstToken: (() => void) | undefined;
+      let firstTokenEntered!: () => void;
+      let tokenExchangeCount = 0;
+      const enteredPromise = new Promise<void>((resolve) => {
+        firstTokenEntered = resolve;
+      });
+      const gatePromise = new Promise<void>((resolve) => {
+        releaseFirstToken = resolve;
+      });
+
+      const server = await startLoopbackServer(async (req, res, bodyText) => {
+        if (req.url === '/token' && req.method === 'POST') {
+          const code = new URLSearchParams(bodyText).get('code');
+          if (code === 'code-first-shared') {
+            tokenExchangeCount++;
+            firstTokenEntered();
+            await gatePromise;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                access_token: 'first-shared-at',
+                token_type: 'Bearer',
+                refresh_token: 'first-shared-rt',
+                expires_in: 3600,
+              }),
+            );
+            return;
+          }
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      cleanups.push(() => server.close());
+
+      const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanups.push(() => httpClient.close());
+      const oauthEngine = new PluginOAuthEngine({
+        stateRepo,
+        httpClient,
+        appBaseUrl: APP_BASE_URL,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+      const app = createApp({
+        jwtSecret: JWT_SECRET,
+        appBaseUrl: APP_BASE_URL,
+        sessionRepo,
+        workspaceRepo,
+        externalConnectors: {
+          enabled: true,
+          oauthEnabled: true,
+          repo: connectorRepo,
+          vault,
+          oauthEngine,
+          httpClient,
+          sessionManager: new McpSessionManager(),
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        },
+      });
+
+      const owner = await createUserWithSession(db, sessionRepo, 'p202a-owner');
+      const created = await request(app)
+        .post('/api/external-connectors')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({
+          slug: 'p202a_api',
+          displayName: 'P202A API',
+          driverType: 'openapi_rest',
+          baseUrl: `${server.baseUrl}/v1`,
+          authType: 'oauth2_pkce',
+          authConfig: {
+            authorizationUrl: `${server.baseUrl}/authorize`,
+            tokenUrl: `${server.baseUrl}/token`,
+            clientId: 'p202a-client',
+            scopes: ['read'],
+            issuerVerificationMode: 'rfc9207_iss',
+            expectedIssuer: server.baseUrl,
+            tokenEndpointAuthMethod: 'client_secret_post',
+            rotatingRefreshTokens: true,
+          },
+        })
+        .expect(201);
+      const connectorId = created.body.connector.id as string;
+      const connBindingRes = await db.query<{
+        endpoint_origin: string;
+        auth_config_hash: string;
+      }>(
+        `SELECT endpoint_origin, auth_config_hash FROM external_connectors WHERE id = $1`,
+        [connectorId],
+      );
+      const connBinding = connBindingRes.rows[0]!;
+
+      await request(app)
+        .put(`/api/external-connectors/${connectorId}/credential`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({ credentialKind: 'client_secret', secretPayload: { clientSecret: 'p202a-cs' } })
+        .expect(200);
+
+      // First-time connect (no grant row exists yet; expected_grant_identity_version = 0)
+      const s1 = await request(app)
+        .post(`/api/connections/external/${connectorId}/oauth/start`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({ confirmedHosts: { authorizeHost: server.host, tokenHost: server.host, resourceHost: server.host } })
+        .expect(200);
+      const st1 = new URL(s1.body.authorizationUrl).searchParams.get('state')!;
+      const ck1 = (s1.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+
+      const cbPromise = new Promise<request.Response>((resolve, reject) => {
+        request(app)
+          .post('/api/connections/oauth/callback')
+          .set('Authorization', `Bearer ${owner.token}`)
+          .set('Cookie', ck1)
+          .send({ code: 'code-first-shared', state: st1, issValues: [server.baseUrl] })
+          .end((err, res) => (err ? reject(err) : resolve(res)));
+      });
+
+      const readGrants = () =>
+        db.query<{
+          user_id: string | null;
+          status: string;
+          identity_version: number;
+          bound_endpoint_origin: string;
+          bound_auth_config_hash: string;
+          encrypted_secret: string | null;
+          token_expires_at: Date | null;
+          refresh_state: string;
+          refresh_attempt_id: string | null;
+          refresh_lease_expires_at: Date | null;
+        }>(
+          `SELECT user_id, status, identity_version, bound_endpoint_origin, bound_auth_config_hash,
+                  encrypted_secret, token_expires_at, refresh_state, refresh_attempt_id, refresh_lease_expires_at
+           FROM external_connector_credentials
+           WHERE connector_id = $1 AND credential_kind = 'shared_secret'`,
+          [connectorId],
+        );
+
+      let delRes!: request.Response;
+      let preReleaseGrants!: Awaited<ReturnType<typeof readGrants>>;
+      try {
+        await enteredPromise;
+        delRes = await request(app)
+          .delete(`/api/external-connectors/${connectorId}/credential`)
+          .set('Authorization', `Bearer ${owner.token}`)
+          .set('X-Workspace-Id', 'personal');
+        preReleaseGrants = await readGrants();
+      } finally {
+        releaseFirstToken?.();
+      }
+
+      const cbLate = await cbPromise;
+      const postReleaseGrants = await readGrants();
+      const csRes = await db.query<{ status: string; identity_version: number; has_secret: boolean }>(
+        `SELECT status, identity_version, encrypted_secret IS NOT NULL AS has_secret
+         FROM external_connector_credentials
+         WHERE connector_id = $1 AND credential_kind = 'client_secret'`,
+        [connectorId],
+      );
+      const auditRes = await db.query<{
+        actor_user_id: string;
+        action: string;
+        details: Record<string, unknown>;
+      }>(
+        `SELECT actor_user_id, action, details
+         FROM external_connector_audit_log
+         WHERE connector_id = $1 AND action = 'credentials_revoked'
+         ORDER BY created_at ASC`,
+        [connectorId],
+      );
+
+      expect(delRes.status).toBe(200);
+      expect(delRes.body).toEqual({ ok: true, revokedCount: 0 });
+      expect(tokenExchangeCount).toBe(1);
+
+      const expectedRevokedRow = {
+        user_id: null,
+        status: 'revoked',
+        identity_version: 1,
+        bound_endpoint_origin: connBinding.endpoint_origin,
+        bound_auth_config_hash: connBinding.auth_config_hash,
+        encrypted_secret: null,
+        token_expires_at: null,
+        refresh_state: 'idle',
+        refresh_attempt_id: null,
+        refresh_lease_expires_at: null,
+      };
+      expect({
+        callbackStatus: cbLate.status,
+        callbackCode: cbLate.body?.code ?? null,
+        preReleaseGrants: preReleaseGrants.rows,
+        postReleaseGrants: postReleaseGrants.rows,
+        clientSecret: csRes.rows,
+      }).toEqual({
+        callbackStatus: 409,
+        callbackCode: 'OAUTH_GRANT_SUPERSEDED',
+        preReleaseGrants: [expectedRevokedRow],
+        postReleaseGrants: [expectedRevokedRow],
+        clientSecret: [{ status: 'active', identity_version: 1, has_secret: true }],
+      });
+
+      expect(auditRes.rows).toEqual([
+        {
+          actor_user_id: owner.userId,
+          action: 'credentials_revoked',
+          details: {
+            connectorId,
+            slug: 'p202a_api',
+            ownerType: 'personal',
+            workspaceId: null,
+            ownerUserId: owner.userId,
+            reason: 'api_credential_revoked',
+            nextStatus: 'revoked',
+            affectedCount: 0,
+            createdRevokedRecord: true,
+            credentialKinds: ['shared_secret'],
+          },
+        },
+      ]);
+      const auditJson = JSON.stringify(auditRes.rows);
+      expect(auditJson).not.toContain('first-shared-at');
+      expect(auditJson).not.toContain('first-shared-rt');
+      expect(auditJson).not.toContain('code-first-shared');
+      expect(auditJson).not.toContain(st1);
+      expect(auditJson).not.toContain('p202a-cs');
+    });
+
+    it('P2-02b: first per_member member_grant disconnect mid-token-exchange persists revoked v1 for member A, returns 409 OAUTH_GRANT_SUPERSEDED, and preserves member B grant and pending state', async () => {
+      let releaseFirstToken: (() => void) | undefined;
+      let firstTokenEntered!: () => void;
+      let memberATokenHits = 0;
+      const enteredPromise = new Promise<void>((resolve) => {
+        firstTokenEntered = resolve;
+      });
+      const gatePromise = new Promise<void>((resolve) => {
+        releaseFirstToken = resolve;
+      });
+
+      const server = await startLoopbackServer(async (req, res, bodyText) => {
+        if (req.url === '/token' && req.method === 'POST') {
+          const code = new URLSearchParams(bodyText).get('code');
+          if (code === 'member-a-first') {
+            memberATokenHits++;
+            firstTokenEntered();
+            await gatePromise;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              access_token: `at-${code}`,
+              token_type: 'Bearer',
+              refresh_token: `rt-${code}`,
+              expires_in: 3600,
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      cleanups.push(() => server.close());
+
+      const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanups.push(() => httpClient.close());
+      const oauthEngine = new PluginOAuthEngine({
+        stateRepo,
+        httpClient,
+        appBaseUrl: APP_BASE_URL,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+      const app = createApp({
+        jwtSecret: JWT_SECRET,
+        appBaseUrl: APP_BASE_URL,
+        sessionRepo,
+        workspaceRepo,
+        externalConnectors: {
+          enabled: true,
+          oauthEnabled: true,
+          repo: connectorRepo,
+          vault,
+          oauthEngine,
+          httpClient,
+          sessionManager: new McpSessionManager(),
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        },
+      });
+
+      const admin = await createUserWithSession(db, sessionRepo, 'p202b-admin');
+      const memberA = await createUserWithSession(db, sessionRepo, 'p202b-member-a');
+      const memberB = await createUserWithSession(db, sessionRepo, 'p202b-member-b');
+      const org = await workspaceRepo.create(admin.userId, 'P202B Org', true);
+      await db.query(
+        `INSERT INTO workspace_members (workspace_id, user_id, role, status)
+         VALUES ($1, $2, 'member', 'active'), ($1, $3, 'member', 'active')`,
+        [org.id, memberA.userId, memberB.userId],
+      );
+
+      const created = await request(app)
+        .post('/api/external-connectors')
+        .set('Authorization', `Bearer ${admin.token}`)
+        .set('X-Workspace-Id', org.id)
+        .send({
+          slug: 'p202b_org_api',
+          displayName: 'P202B Org API',
+          driverType: 'openapi_rest',
+          baseUrl: `${server.baseUrl}/v1`,
+          authType: 'oauth2_pkce',
+          authOwnership: 'per_member',
+          authConfig: {
+            authorizationUrl: `${server.baseUrl}/authorize`,
+            tokenUrl: `${server.baseUrl}/token`,
+            clientId: 'p202b-client',
+            scopes: ['read'],
+            issuerVerificationMode: 'rfc9207_iss',
+            expectedIssuer: server.baseUrl,
+            tokenEndpointAuthMethod: 'none',
+            rotatingRefreshTokens: true,
+          },
+        })
+        .expect(201);
+      const connectorId = created.body.connector.id as string;
+      const connBindingRes = await db.query<{
+        endpoint_origin: string;
+        auth_config_hash: string;
+      }>(
+        `SELECT endpoint_origin, auth_config_hash FROM external_connectors WHERE id = $1`,
+        [connectorId],
+      );
+      const connBinding = connBindingRes.rows[0]!;
+
+      // Member B: keep a pending v0 state AND establish an active v1 grant before disconnecting member A
+      const sBPending = await request(app)
+        .post(`/api/connections/external/${connectorId}/oauth/start`)
+        .set('Authorization', `Bearer ${memberB.token}`)
+        .set('X-Workspace-Id', org.id)
+        .send({ confirmedHosts: { authorizeHost: server.host, tokenHost: server.host, resourceHost: server.host } })
+        .expect(200);
+      const stBPending = new URL(sBPending.body.authorizationUrl).searchParams.get('state')!;
+      const sBInit = await request(app)
+        .post(`/api/connections/external/${connectorId}/oauth/start`)
+        .set('Authorization', `Bearer ${memberB.token}`)
+        .set('X-Workspace-Id', org.id)
+        .send({ confirmedHosts: { authorizeHost: server.host, tokenHost: server.host, resourceHost: server.host } })
+        .expect(200);
+      const stBInit = new URL(sBInit.body.authorizationUrl).searchParams.get('state')!;
+      const ckBInit = (sBInit.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+      await request(app)
+        .post('/api/connections/oauth/callback')
+        .set('Authorization', `Bearer ${memberB.token}`)
+        .set('Cookie', ckBInit)
+        .send({ code: 'member-b-init', state: stBInit, issValues: [server.baseUrl] })
+        .expect(200);
+
+      const readMemberGrants = (userId: string) =>
+        db.query<{
+          user_id: string | null;
+          status: string;
+          identity_version: number;
+          bound_endpoint_origin: string;
+          bound_auth_config_hash: string;
+          encrypted_secret: string | null;
+          token_expires_at: Date | null;
+          refresh_state: string;
+          refresh_attempt_id: string | null;
+          refresh_lease_expires_at: Date | null;
+        }>(
+          `SELECT user_id, status, identity_version, bound_endpoint_origin, bound_auth_config_hash,
+                  encrypted_secret, token_expires_at, refresh_state, refresh_attempt_id, refresh_lease_expires_at
+           FROM external_connector_credentials
+           WHERE connector_id = $1 AND credential_kind = 'member_grant' AND user_id = $2`,
+          [connectorId, userId],
+        );
+      const readMemberBStates = () =>
+        db.query<{
+          state_hash: string;
+          user_id: string;
+          expected_grant_identity_version: number | null;
+        }>(
+          `SELECT state_hash, user_id, expected_grant_identity_version
+           FROM plugin_oauth_states
+           WHERE plugin_id = 'external' AND connector_id = $1 AND user_id = $2
+           ORDER BY state_hash ASC`,
+          [connectorId, memberB.userId],
+        );
+
+      const memberBGrantBefore = await readMemberGrants(memberB.userId);
+      const memberBStatesBefore = await readMemberBStates();
+      expect(memberBGrantBefore.rows).toHaveLength(1);
+      expect(memberBGrantBefore.rows[0]!.status).toBe('active');
+      expect(memberBGrantBefore.rows[0]!.identity_version).toBe(1);
+      expect(memberBGrantBefore.rows[0]!.encrypted_secret).not.toBeNull();
+      expect(memberBStatesBefore.rows).toHaveLength(1);
+      expect(memberBStatesBefore.rows[0]!.expected_grant_identity_version).toBe(0);
+
+      // Member A first-time connect (no grant row exists yet; expected_grant_identity_version = 0)
+      const sA = await request(app)
+        .post(`/api/connections/external/${connectorId}/oauth/start`)
+        .set('Authorization', `Bearer ${memberA.token}`)
+        .set('X-Workspace-Id', org.id)
+        .send({ confirmedHosts: { authorizeHost: server.host, tokenHost: server.host, resourceHost: server.host } })
+        .expect(200);
+      const stA = new URL(sA.body.authorizationUrl).searchParams.get('state')!;
+      const ckA = (sA.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+
+      const cbPromise = new Promise<request.Response>((resolve, reject) => {
+        request(app)
+          .post('/api/connections/oauth/callback')
+          .set('Authorization', `Bearer ${memberA.token}`)
+          .set('Cookie', ckA)
+          .send({ code: 'member-a-first', state: stA, issValues: [server.baseUrl] })
+          .end((err, res) => (err ? reject(err) : resolve(res)));
+      });
+
+      let delRes!: request.Response;
+      let preReleaseMemberAGrants!: Awaited<ReturnType<typeof readMemberGrants>>;
+      try {
+        await enteredPromise;
+        delRes = await request(app)
+          .delete(`/api/external-connectors/${connectorId}/credential`)
+          .set('Authorization', `Bearer ${memberA.token}`)
+          .set('X-Workspace-Id', org.id);
+        preReleaseMemberAGrants = await readMemberGrants(memberA.userId);
+      } finally {
+        releaseFirstToken?.();
+      }
+
+      const cbLate = await cbPromise;
+      const postReleaseMemberAGrants = await readMemberGrants(memberA.userId);
+      const memberBGrantAfter = await readMemberGrants(memberB.userId);
+      const memberBStatesAfter = await readMemberBStates();
+      const auditRes = await db.query<{
+        actor_user_id: string;
+        action: string;
+        details: Record<string, unknown>;
+      }>(
+        `SELECT actor_user_id, action, details
+         FROM external_connector_audit_log
+         WHERE connector_id = $1 AND action = 'credentials_revoked'
+         ORDER BY created_at ASC`,
+        [connectorId],
+      );
+
+      expect(delRes.status).toBe(200);
+      expect(delRes.body).toEqual({ ok: true, revokedCount: 0 });
+      expect(memberATokenHits).toBe(1);
+
+      const expectedRevokedRow = {
+        user_id: memberA.userId,
+        status: 'revoked',
+        identity_version: 1,
+        bound_endpoint_origin: connBinding.endpoint_origin,
+        bound_auth_config_hash: connBinding.auth_config_hash,
+        encrypted_secret: null,
+        token_expires_at: null,
+        refresh_state: 'idle',
+        refresh_attempt_id: null,
+        refresh_lease_expires_at: null,
+      };
+      expect({
+        callbackStatus: cbLate.status,
+        callbackCode: cbLate.body?.code ?? null,
+        preReleaseMemberAGrants: preReleaseMemberAGrants.rows,
+        postReleaseMemberAGrants: postReleaseMemberAGrants.rows,
+        memberBGrantAfter: memberBGrantAfter.rows,
+        memberBStatesAfter: memberBStatesAfter.rows,
+      }).toEqual({
+        callbackStatus: 409,
+        callbackCode: 'OAUTH_GRANT_SUPERSEDED',
+        preReleaseMemberAGrants: [expectedRevokedRow],
+        postReleaseMemberAGrants: [expectedRevokedRow],
+        memberBGrantAfter: memberBGrantBefore.rows,
+        memberBStatesAfter: memberBStatesBefore.rows,
+      });
+
+      expect(auditRes.rows).toEqual([
+        {
+          actor_user_id: memberA.userId,
+          action: 'credentials_revoked',
+          details: {
+            connectorId,
+            slug: 'p202b_org_api',
+            ownerType: 'organization',
+            workspaceId: org.id,
+            ownerUserId: null,
+            reason: 'api_credential_revoked',
+            nextStatus: 'revoked',
+            affectedCount: 0,
+            createdRevokedRecord: true,
+            credentialKinds: ['member_grant'],
+            targetUserId: memberA.userId,
+          },
+        },
+      ]);
+      const auditJson = JSON.stringify(auditRes.rows);
+      expect(auditJson).not.toContain('at-member-a-first');
+      expect(auditJson).not.toContain('rt-member-a-first');
+      expect(auditJson).not.toContain('member-a-first');
+      expect(auditJson).not.toContain(stA);
+      expect(auditJson).not.toContain(stBPending);
+      expect(auditJson).not.toContain('at-member-b-init');
+      expect(auditJson).not.toContain('rt-member-b-init');
+      expect(auditJson).not.toContain('member-b-init');
+    });
+
     it('P1-02c: superseded concurrent reconnect rejects late flow A with 409 and preserves flow B token in active v2', async () => {
       let releaseFlowA: (() => void) | undefined;
       let flowAEntered!: () => void;

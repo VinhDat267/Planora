@@ -551,6 +551,61 @@ export async function invalidateGrants(
 }
 
 /**
+ * Persists a revoked v1 OAuth grant tombstone inside the caller's locked transaction
+ * when disconnecting a grant that has no row yet, fencing any in-flight first callback.
+ */
+async function insertRevokedOAuthGrant(
+  client: PoolClient,
+  conn: ConnectorRow,
+  actorUserId: string,
+  reason: string,
+): Promise<number> {
+  const isPerMember = conn.auth_ownership === 'per_member';
+  const credentialKind: CredentialKind = isPerMember ? 'member_grant' : 'shared_secret';
+  const targetUserId = isPerMember ? actorUserId : null;
+
+  const insertRes = await client.query<{ identity_version: number }>(
+    `INSERT INTO external_connector_credentials (
+       connector_id, credential_kind, user_id, status, identity_version,
+       bound_endpoint_origin, bound_auth_config_hash, encrypted_secret,
+       token_expires_at, refresh_state, refresh_attempt_id, refresh_lease_expires_at
+     )
+     VALUES ($1, $2, $3, 'revoked', 1, $4, $5, NULL, NULL, 'idle', NULL, NULL)
+     RETURNING identity_version`,
+    [conn.id, credentialKind, targetUserId, conn.endpoint_origin, conn.auth_config_hash],
+  );
+  const insertedRow = insertRes.rows[0];
+  if (insertRes.rowCount !== 1 || !insertedRow) {
+    throw new ConnectorCredentialError(
+      500,
+      'CREDENTIAL_REVOCATION_PERSIST_FAILED',
+      'Failed to persist revoked OAuth grant record.',
+    );
+  }
+
+  await client.query(
+    `INSERT INTO external_connector_audit_log (connector_id, actor_user_id, action, details)
+     VALUES ($1, $2, 'credentials_revoked', $3::jsonb)`,
+    [
+      conn.id,
+      actorUserId,
+      JSON.stringify(
+        buildConnectorAuditDetails(conn, {
+          reason,
+          nextStatus: 'revoked',
+          affectedCount: 0,
+          createdRevokedRecord: true,
+          credentialKinds: [credentialKind],
+          ...(targetUserId ? { targetUserId } : {}),
+        }),
+      ),
+    ],
+  );
+
+  return insertedRow.identity_version;
+}
+
+/**
  * Executes the Spec r3 §4.2 R2-04 conditional refresh UPDATE inside an existing transaction,
  * enforcing `external_connectors (FOR UPDATE) -> external_connector_credentials (FOR UPDATE)
  * -> workspace_members (FOR SHARE) -> users (FOR SHARE)`.
@@ -1558,22 +1613,32 @@ export class ExternalCredentialVault {
           'manage_member_grant',
           verifiedActor.userId,
         );
+        const reason = options?.reason ?? 'member_disconnected';
         const count = await invalidateGrants(client, conn.id, verifiedActor.userId, {
           nextStatus: 'revoked',
           actorUserId: verifiedActor.userId,
-          reason: options?.reason ?? 'member_disconnected',
+          reason,
         });
         let belowGrantIdentityVersion = 1;
-        if (conn.auth_type === 'oauth2_pkce' && count > 0) {
-          const versionRes = await client.query<{ identity_version: number }>(
-            `SELECT identity_version
-             FROM external_connector_credentials
-             WHERE connector_id = $1
-               AND credential_kind = 'member_grant'
-               AND user_id = $2`,
-            [conn.id, verifiedActor.userId],
-          );
-          belowGrantIdentityVersion = versionRes.rows[0]?.identity_version ?? 1;
+        if (conn.auth_type === 'oauth2_pkce') {
+          if (count > 0) {
+            const versionRes = await client.query<{ identity_version: number }>(
+              `SELECT identity_version
+               FROM external_connector_credentials
+               WHERE connector_id = $1
+                 AND credential_kind = 'member_grant'
+                 AND user_id = $2`,
+              [conn.id, verifiedActor.userId],
+            );
+            belowGrantIdentityVersion = versionRes.rows[0]?.identity_version ?? 1;
+          } else {
+            belowGrantIdentityVersion = await insertRevokedOAuthGrant(
+              client,
+              conn,
+              verifiedActor.userId,
+              reason,
+            );
+          }
         }
         await client.query('COMMIT');
         resultCount = count;
@@ -1602,27 +1667,33 @@ export class ExternalCredentialVault {
           : conn.auth_type === 'oauth2_pkce'
             ? ['shared_secret']
             : undefined;
+        const reason = options?.reason ?? 'admin_revoked';
         const count = await invalidateGrants(client, conn.id, undefined, {
           nextStatus: 'revoked',
           actorUserId: verifiedActor.userId,
-          reason: options?.reason ?? 'admin_revoked',
+          reason,
           credentialKinds: kinds,
         });
         let belowGrantIdentityVersion = 1;
-        if (
-          conn.auth_type === 'oauth2_pkce' &&
-          options?.credentialKind !== 'client_secret' &&
-          count > 0
-        ) {
-          const versionRes = await client.query<{ identity_version: number }>(
-            `SELECT identity_version
-             FROM external_connector_credentials
-             WHERE connector_id = $1
-               AND credential_kind = 'shared_secret'
-               AND user_id IS NULL`,
-            [conn.id],
-          );
-          belowGrantIdentityVersion = versionRes.rows[0]?.identity_version ?? 1;
+        if (conn.auth_type === 'oauth2_pkce' && options?.credentialKind !== 'client_secret') {
+          if (count > 0) {
+            const versionRes = await client.query<{ identity_version: number }>(
+              `SELECT identity_version
+               FROM external_connector_credentials
+               WHERE connector_id = $1
+                 AND credential_kind = 'shared_secret'
+                 AND user_id IS NULL`,
+              [conn.id],
+            );
+            belowGrantIdentityVersion = versionRes.rows[0]?.identity_version ?? 1;
+          } else {
+            belowGrantIdentityVersion = await insertRevokedOAuthGrant(
+              client,
+              conn,
+              verifiedActor.userId,
+              reason,
+            );
+          }
         }
         await client.query('COMMIT');
         resultCount = count;

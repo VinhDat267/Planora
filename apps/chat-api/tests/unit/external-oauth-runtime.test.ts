@@ -3378,15 +3378,17 @@ describe('Task 4C-1: ExternalConnectorHost OAuth2 runtime, reactive 401 zero-wri
       );
       expect(events[5]).toContain(JSON.stringify([connectorId, memberId, 2]));
 
-      // 6b. shared_secret disconnect with 0 existing rows passes belowGrantIdentityVersion = 1 (cleans v0/NULL, preserves v1+)
+      // 6b. shared_secret disconnect with 0 existing rows persists revoked v1 + audit and passes belowGrantIdentityVersion = 1 (cleans v0/NULL, preserves v1+)
       const runSharedDisconnect = async (opts: {
         credentialKind?: 'shared_secret' | 'client_secret';
         existingRows: boolean;
         bumpedVersion?: number;
       }) => {
         const deletes: Array<{ sql: string; params?: unknown[] }> = [];
+        const inserts: Array<{ sql: string; params?: unknown[] }> = [];
+        const audits: Array<{ sql: string; params?: unknown[] }> = [];
         const scClient = {
-          async query(sql: string) {
+          async query(sql: string, params?: unknown[]) {
             if (sql.includes('DELETE FROM plugin_oauth_states')) {
               throw new Error('Must NOT delete plugin_oauth_states inside transaction');
             }
@@ -3414,6 +3416,14 @@ describe('Task 4C-1: ExternalConnectorHost OAuth2 runtime, reactive 401 zero-wri
                     rowCount: 1,
                   }
                 : { rows: [], rowCount: 0 };
+            }
+            if (sql.includes('INSERT INTO external_connector_credentials')) {
+              inserts.push({ sql, params });
+              return { rows: [{ identity_version: 1 }], rowCount: 1 };
+            }
+            if (sql.includes('INSERT INTO external_connector_audit_log')) {
+              audits.push({ sql, params });
+              return { rows: [], rowCount: 1 };
             }
             if (sql.includes('UPDATE external_connector_credentials')) {
               return { rows: [], rowCount: 1 };
@@ -3444,34 +3454,66 @@ describe('Task 4C-1: ExternalConnectorHost OAuth2 runtime, reactive 401 zero-wri
           connectorId,
           opts.credentialKind ? { credentialKind: opts.credentialKind } : undefined,
         );
-        return deletes;
+        return { deletes, inserts, audits };
       };
 
-      const noGrantDeletes = await runSharedDisconnect({ existingRows: false });
-      expect(noGrantDeletes).toHaveLength(1);
-      expect(noGrantDeletes[0]!.sql).toContain(
+      const noGrant = await runSharedDisconnect({ existingRows: false });
+      expect(noGrant.deletes).toHaveLength(1);
+      expect(noGrant.deletes[0]!.sql).toContain(
         '(expected_grant_identity_version IS NULL OR expected_grant_identity_version < $2)',
       );
-      expect(noGrantDeletes[0]!.params).toEqual([connectorId, 1]);
+      expect(noGrant.deletes[0]!.params).toEqual([connectorId, 1]);
+      expect(noGrant.inserts).toHaveLength(1);
+      expect(noGrant.inserts[0]!.sql.replace(/\s+/g, ' ').trim()).toContain(
+        "VALUES ($1, $2, $3, 'revoked', 1, $4, $5, NULL, NULL, 'idle', NULL, NULL) RETURNING identity_version",
+      );
+      expect(noGrant.inserts[0]!.params).toEqual([
+        connectorId,
+        'shared_secret',
+        null,
+        'https://api.example.com',
+        validHash,
+      ]);
+      expect(noGrant.audits).toHaveLength(1);
+      expect(noGrant.audits[0]!.sql).toContain("'credentials_revoked'");
+      expect(noGrant.audits[0]!.params!.slice(0, 2)).toEqual([connectorId, actor.userId]);
+      expect(JSON.parse(noGrant.audits[0]!.params![2] as string)).toEqual({
+        connectorId,
+        slug: 'org_oauth',
+        ownerType: 'organization',
+        workspaceId,
+        ownerUserId: null,
+        reason: 'admin_revoked',
+        nextStatus: 'revoked',
+        affectedCount: 0,
+        createdRevokedRecord: true,
+        credentialKinds: ['shared_secret'],
+      });
 
-      const bumpedSharedDeletes = await runSharedDisconnect({
+      const bumpedShared = await runSharedDisconnect({
         existingRows: true,
         bumpedVersion: 4,
       });
-      expect(bumpedSharedDeletes).toHaveLength(1);
-      expect(bumpedSharedDeletes[0]!.params).toEqual([connectorId, 4]);
+      expect(bumpedShared.deletes).toHaveLength(1);
+      expect(bumpedShared.deletes[0]!.params).toEqual([connectorId, 4]);
+      expect(bumpedShared.inserts).toHaveLength(0);
 
-      // client_secret disconnect: skips cleanup when 0 rows revoked; unbounded connector cleanup when >0 rows revoked
-      expect(
-        await runSharedDisconnect({ credentialKind: 'client_secret', existingRows: false }),
-      ).toHaveLength(0);
-      const csRevokedDeletes = await runSharedDisconnect({
+      // client_secret disconnect: skips cleanup and does NOT insert a revoked grant when 0 rows revoked; unbounded connector cleanup when >0 rows revoked
+      const csNoGrant = await runSharedDisconnect({
+        credentialKind: 'client_secret',
+        existingRows: false,
+      });
+      expect(csNoGrant.deletes).toHaveLength(0);
+      expect(csNoGrant.inserts).toHaveLength(0);
+      expect(csNoGrant.audits).toHaveLength(0);
+      const csRevoked = await runSharedDisconnect({
         credentialKind: 'client_secret',
         existingRows: true,
       });
-      expect(csRevokedDeletes).toHaveLength(1);
-      expect(csRevokedDeletes[0]!.sql).not.toContain('expected_grant_identity_version');
-      expect(csRevokedDeletes[0]!.params).toEqual([connectorId]);
+      expect(csRevoked.deletes).toHaveLength(1);
+      expect(csRevoked.deletes[0]!.sql).not.toContain('expected_grant_identity_version');
+      expect(csRevoked.deletes[0]!.params).toEqual([connectorId]);
+      expect(csRevoked.inserts).toHaveLength(0);
     });
 
     it('P1-02: /oauth/start verifies startSnapshot drift and /callback rejects missing or stale expected_grant_identity_version with 0 /oauth/token hits', async () => {
