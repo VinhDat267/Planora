@@ -1531,6 +1531,7 @@ export class ExternalCredentialVault {
 
       if (!skippedAsFresh) {
         const attemptId = randomUUID();
+        const queryStartedAt = Date.now();
         const updRes = await client.query<{
           refresh_attempt_id: string;
           refresh_lease_expires_at: Date;
@@ -1548,7 +1549,7 @@ export class ExternalCredentialVault {
         const updRow = updRes.rows[0]!;
         const dbClockSkewMs =
           updRow.db_now instanceof Date && Number.isFinite(updRow.db_now.getTime())
-            ? updRow.db_now.getTime() - Date.now()
+            ? updRow.db_now.getTime() - queryStartedAt
             : undefined;
 
         await client.query('COMMIT');

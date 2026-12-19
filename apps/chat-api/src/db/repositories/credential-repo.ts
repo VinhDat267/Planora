@@ -910,6 +910,7 @@ export class CredentialRepo {
       }
 
       const attemptId = randomUUID();
+      const queryStartedAt = Date.now();
       const upsertRes = await client.query<{
         refresh_attempt_id: string;
         refresh_lease_expires_at: Date;
@@ -930,7 +931,7 @@ export class CredentialRepo {
       const upsertRow = upsertRes.rows[0]!;
       const dbClockSkewMs =
         upsertRow.db_now instanceof Date && Number.isFinite(upsertRow.db_now.getTime())
-          ? upsertRow.db_now.getTime() - Date.now()
+          ? upsertRow.db_now.getTime() - queryStartedAt
           : undefined;
 
       await client.query('COMMIT');

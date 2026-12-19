@@ -3901,18 +3901,284 @@ describe('Task 4B: LeaseTokenManager unit + loopback HTTP tests', () => {
         expect(natRes.snapshot.dbClockSkewMs).toBeLessThan(-2_500);
         expect(natRes.snapshot.dbClockSkewMs).toBeGreaterThan(-3_500);
 
-        const natStore = new NativeServiceCredentialLeaseStore(natRepo, () => ({
-          tokenUrl: `${server.baseUrl}/token`,
-          clientId: 'nat-c',
-          tokenEndpointAuthMethod: 'none',
-          rotatingRefreshTokens: true,
-        }));
+        const natStore = new NativeServiceCredentialLeaseStore(
+          {
+            acquireNativeRefreshLease: vi.fn(async () => natRes),
+          } as unknown as CredentialRepo,
+          () => ({
+            tokenUrl: `${server.baseUrl}/token`,
+            clientId: 'nat-c',
+            tokenEndpointAuthMethod: 'none',
+            rotatingRefreshTokens: true,
+          }),
+        );
         const natAcquired = await natStore.acquireLease(makeNativeScope({ userId }), 30_000);
         expect(natAcquired.kind).toBe('acquired');
         if (natAcquired.kind === 'acquired') {
           expect(natAcquired.lease.dbClockSkewMs).toBe(natRes.snapshot.dbClockSkewMs);
         }
       }
+    }
+  });
+
+  it('25. P2-01 causality bound: pre-resolution stall during acquireLease query does not rewind dbClockSkewMs and still aborts before HTTP', async () => {
+    let httpHits = 0;
+    const server = await startLoopbackServer((_req, res) => {
+      httpHits++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          access_token: 'at-should-not-dispatch',
+          token_type: 'Bearer',
+          refresh_token: 'rt-should-not-rotate',
+          expires_in: 3600,
+        }),
+      );
+    });
+    cleanups.push(() => server.close());
+
+    const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+    cleanups.push(() => httpClient.close());
+
+    const T = 1_700_000_000_000;
+    const connectorId = '44444444-4444-4444-8444-444444444444';
+    const credId = '11111111-1111-4111-8111-111111111111';
+    const userId = '22222222-2222-4222-8222-222222222222';
+    const encSecret = encryptCredentials(
+      { accessToken: 'at-expired', refreshToken: 'rt-unsent' },
+      TEST_ENC_KEY,
+    );
+
+    let fakeWallNow = T;
+    const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeWallNow);
+    try {
+      // --- ExternalCredentialVault.acquireRefreshLease ---
+      const extClient = {
+        query: vi.fn(async (sql: string) => {
+          const normalized = sql.replace(/\s+/g, ' ').trim();
+          if (normalized.startsWith('SELECT * FROM external_connectors')) {
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  id: connectorId,
+                  owner_type: 'personal',
+                  workspace_id: null,
+                  owner_user_id: userId,
+                  slug: 'demo-ext',
+                  status: 'active',
+                  endpoint_origin: 'https://api.example.com',
+                  auth_type: 'oauth2_pkce',
+                  auth_ownership: 'shared',
+                  auth_config: {},
+                  auth_config_hash: 'h'.repeat(64),
+                  auth_config_version: 1,
+                  created_by: userId,
+                },
+              ],
+            };
+          }
+          if (normalized.includes('FROM external_connector_credentials')) {
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  id: credId,
+                  connector_id: connectorId,
+                  credential_kind: 'shared_secret',
+                  user_id: null,
+                  status: 'active',
+                  identity_version: 1,
+                  bound_endpoint_origin: 'https://api.example.com',
+                  bound_auth_config_hash: 'h'.repeat(64),
+                  encrypted_secret: encSecret,
+                  token_expires_at: new Date(T - 10_000),
+                  refresh_state: 'idle',
+                  refresh_attempt_id: null,
+                  refresh_lease_expires_at: null,
+                  lease_is_unexpired: false,
+                },
+              ],
+            };
+          }
+          if (normalized.startsWith('SELECT status FROM users')) {
+            return { rowCount: 1, rows: [{ status: 'active' }] };
+          }
+          if (normalized.startsWith('UPDATE external_connector_credentials')) {
+            // PG executes at T (skew = 0), then response/event loop stalls 35s before resolving
+            fakeWallNow = T + 35_000;
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  refresh_attempt_id: randomUUID(),
+                  refresh_lease_expires_at: new Date(T + 30_000),
+                  db_now: new Date(T),
+                },
+              ],
+            };
+          }
+          return { rowCount: 0, rows: [] };
+        }),
+        release: vi.fn(),
+      };
+      const extVault = new ExternalCredentialVault(
+        { connect: vi.fn(async () => extClient) } as unknown as pg.Pool,
+        TEST_ENC_KEY,
+      );
+      const extSnap = await extVault.acquireRefreshLease(connectorId, credId, 30_000);
+      expect(extSnap.dbClockSkewMs).toBe(0);
+
+      const extReleaseSpy = vi.fn(async () => ({ action: 'released' as const }));
+      const extStore = new ExternalVaultLeaseStore({
+        getActiveSecretForDispatch: vi.fn(async (): Promise<ActiveDispatchSecret> => ({
+          connectorId,
+          credentialId: credId,
+          credentialKind: 'shared_secret',
+          identityVersion: 1,
+          endpointOrigin: 'https://api.example.com',
+          authConfigHash: 'h'.repeat(64),
+          authConfigVersion: 1,
+          authType: 'oauth2_pkce',
+          authConfig: {
+            tokenUrl: `${server.baseUrl}/token`,
+            clientId: 'ext-c',
+            tokenEndpointAuthMethod: 'none',
+            rotatingRefreshTokens: true,
+          },
+          tokenExpiresAt: new Date(T - 10_000),
+          secret: { accessToken: 'at-expired', refreshToken: 'rt-unsent' },
+        })),
+        acquireRefreshLease: vi.fn(async () => extSnap),
+        releaseOrInvalidateExpiredRefresh: extReleaseSpy,
+      } as unknown as ExternalCredentialVault);
+      const extMgr = new LeaseTokenManager({
+        externalStore: extStore,
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+      await expect(
+        extMgr.access({ scope: makeExternalScope(), signal: AbortSignal.timeout(3_000) }),
+      ).rejects.toMatchObject({
+        category: 'NETWORK',
+        code: 'OAUTH_REFRESH_LEASE_EXPIRED',
+        statusCode: 503,
+        retryable: true,
+        details: { requestSent: false, code: 'OAUTH_REFRESH_LEASE_EXPIRED' },
+      });
+      expect(httpHits).toBe(0);
+      expect(extReleaseSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          rotatingRefreshTokens: false,
+          reason: 'refresh_lease_expired_before_dispatch',
+        }),
+      );
+
+      // --- CredentialRepo.acquireNativeRefreshLease ---
+      fakeWallNow = T;
+      const natReleaseSpy = vi.fn(async () => ({ action: 'released' as const }));
+      const natClient = {
+        query: vi.fn(async (sql: string) => {
+          const normalized = sql.replace(/\s+/g, ' ').trim();
+          if (normalized.startsWith('SELECT id, service')) {
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  id: credId,
+                  service: 'demo_plugin',
+                  user_id: userId,
+                  workspace_id: null,
+                  config: encSecret,
+                  status: 'active',
+                },
+              ],
+            };
+          }
+          if (normalized.startsWith('INSERT INTO credential_refresh_leases')) {
+            // PG executes at T (skew = 0), then response/event loop stalls 35s before resolving
+            fakeWallNow = T + 35_000;
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  refresh_attempt_id: randomUUID(),
+                  refresh_lease_expires_at: new Date(T + 30_000),
+                  db_now: new Date(T),
+                },
+              ],
+            };
+          }
+          return { rowCount: 0, rows: [] };
+        }),
+        release: vi.fn(),
+      };
+      const natRepo = new CredentialRepo(
+        { connect: vi.fn(async () => natClient) } as unknown as pg.Pool,
+        TEST_ENC_KEY,
+      );
+      const natRes = await natRepo.acquireNativeRefreshLease(
+        { service: 'demo_plugin', userId, workspaceId: null },
+        30_000,
+      );
+      expect(natRes.kind).toBe('acquired');
+      if (natRes.kind === 'acquired') {
+        expect(natRes.snapshot.dbClockSkewMs).toBe(0);
+      }
+
+      const natReadSpy = vi.spyOn(natRepo, 'readNativeCredentialSnapshot').mockResolvedValue({
+        credentialId: credId,
+        service: 'demo_plugin',
+        userId,
+        workspaceId: null,
+        status: 'active',
+        decryptedConfig: {
+          accessToken: 'at-expired',
+          refreshToken: 'rt-unsent',
+          tokenExpiresAt: new Date(T - 10_000).toISOString(),
+        },
+        refreshState: 'idle',
+        leaseExpired: false,
+      });
+      const natAcquireSpy = vi.spyOn(natRepo, 'acquireNativeRefreshLease').mockResolvedValue(natRes);
+      const natReleaseMethodSpy = vi
+        .spyOn(natRepo, 'releaseOrInvalidateNativeRefreshLease')
+        .mockImplementation(natReleaseSpy);
+      try {
+        const natMgr = new LeaseTokenManager({
+          credentialRepo: natRepo,
+          nativeOAuthConfig: () => ({
+            tokenUrl: `${server.baseUrl}/token`,
+            clientId: 'nat-c',
+            tokenEndpointAuthMethod: 'none',
+            rotatingRefreshTokens: true,
+          }),
+          httpClient,
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        });
+        await expect(
+          natMgr.access({ scope: makeNativeScope({ userId }), signal: AbortSignal.timeout(3_000) }),
+        ).rejects.toMatchObject({
+          category: 'NETWORK',
+          code: 'OAUTH_REFRESH_LEASE_EXPIRED',
+          statusCode: 503,
+          retryable: true,
+          details: { requestSent: false, code: 'OAUTH_REFRESH_LEASE_EXPIRED' },
+        });
+        expect(httpHits).toBe(0);
+        expect(natReleaseMethodSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            credentialId: credId,
+            rotatingRefreshTokens: false,
+          }),
+        );
+      } finally {
+        natReadSpy.mockRestore();
+        natAcquireSpy.mockRestore();
+        natReleaseMethodSpy.mockRestore();
+      }
+    } finally {
+      dateNowSpy.mockRestore();
     }
   });
 });
