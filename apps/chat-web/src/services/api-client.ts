@@ -27,6 +27,10 @@ import type {
   UpdateExternalConnectorRequest,
   UpdateExternalToolPolicyRequest,
   SaveExternalCredentialRequest,
+  StartExternalOAuthRequest,
+  StartExternalOAuthResponse,
+  CompletePluginOAuthCallbackRequest,
+  CompletePluginOAuthCallbackResponse,
   ExternalConnectorListResponse,
   ExternalConnectorDetailResponse,
   ExternalConnectorSyncResponse,
@@ -1372,7 +1376,7 @@ export class ApiClient {
 
   deleteExternalConnectorCredential(
     connectorId: string,
-    body: { credentialKind?: 'shared_secret' | 'member_grant'; userId?: string } | undefined,
+    body: { credentialKind?: 'shared_secret' | 'member_grant' | 'client_secret'; userId?: string } | undefined,
     workspaceId: string,
     signal?: AbortSignal,
   ): Promise<{ ok: true; revokedCount: number }> {
@@ -1384,6 +1388,74 @@ export class ApiClient {
         ...(body ? { body: JSON.stringify(body) } : {}),
         signal,
       },
+    );
+  }
+
+  startExternalConnectorOAuth(
+    connectorId: string,
+    body: StartExternalOAuthRequest,
+    workspaceId?: string,
+    signal?: AbortSignal,
+  ): Promise<StartExternalOAuthResponse> {
+    return this.request<StartExternalOAuthResponse>(
+      `/api/connections/external/${encodeURIComponent(connectorId)}/oauth/start`,
+      {
+        method: 'POST',
+        credentials: 'include',
+        headers: this.externalConnectorHeaders(workspaceId ?? getActiveWorkspaceId()),
+        body: JSON.stringify(body),
+        signal,
+      },
+    );
+  }
+
+  completePluginOAuthCallback(
+    input: CompletePluginOAuthCallbackRequest,
+  ): Promise<CompletePluginOAuthCallbackResponse> {
+    let url: string;
+    if (input.callbackKind === 'shared') {
+      url = '/api/connections/oauth/callback';
+    } else if (input.callbackKind === 'external_dedicated') {
+      if (!input.connectorId || !input.issuerKey) {
+        return Promise.reject(
+          Object.assign(new Error('Invalid dedicated external OAuth callback parameters.'), {
+            status: 400,
+            code: 'OAUTH_CALLBACK_ROUTE_MISMATCH',
+            data: { code: 'OAUTH_CALLBACK_ROUTE_MISMATCH' },
+          }),
+        );
+      }
+      url = `/api/connections/external/${encodeURIComponent(input.connectorId)}/${encodeURIComponent(input.issuerKey)}/callback`;
+    } else {
+      if (!input.pluginId || !input.issuerKey) {
+        return Promise.reject(
+          Object.assign(new Error('Invalid dedicated native OAuth callback parameters.'), {
+            status: 400,
+            code: 'OAUTH_CALLBACK_ROUTE_MISMATCH',
+            data: { code: 'OAUTH_CALLBACK_ROUTE_MISMATCH' },
+          }),
+        );
+      }
+      url = `/api/connections/native/${encodeURIComponent(input.pluginId)}/${encodeURIComponent(input.issuerKey)}/callback`;
+    }
+
+    const payload: Record<string, unknown> = {
+      codeValues: input.codeValues,
+      stateValues: input.stateValues,
+      issValues: input.issValues,
+      ...(input.codeValues.length === 1 ? { code: input.codeValues[0] } : {}),
+      ...(input.stateValues.length === 1 ? { state: input.stateValues[0] } : {}),
+    };
+
+    // OAuth state is one-use. Never refresh or replay this POST on a 401.
+    return this.request<CompletePluginOAuthCallbackResponse>(
+      url,
+      {
+        method: 'POST',
+        credentials: 'include',
+        body: JSON.stringify(payload),
+      },
+      true,
     );
   }
 
