@@ -916,7 +916,16 @@ describe('Task 5A.3: Generic digest v1 preview & history UI', () => {
             boards: ['skeleton-backlog', 'skill-tracker', 'sketch-board'],
             noteWithGh: 'https://api.github.com?auth=ghp_1234567890abcdef',
             noteWithSk: 'prefix sk-proj_1234567890abcdef suffix',
-            noteWithBearer: 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9',
+            noteWithUpperSk: 'SK-1234567890abcdef',
+            noteWithSkUnderscore: 'sk_live_1234567890abcdef',
+            noteWithUpperGh: 'GHP_1234567890abcdef',
+            noteWithGhUnderscore: 'ghp_abc_1234567890',
+            noteWithSlackUnderscore: 'xoxb-123_abc456789',
+            noteWithPrefixedSk: 'token_sk-1234567890abcdef',
+            noteWithPrefixedGh: 'auth_ghp_1234567890abcdef',
+            headerSample: 'Authorization: Bearer secret-xyz-12345',
+            jwtHeaderSample: 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9',
+            benignTaskWord: 'task-1234567890abcdef',
           },
         },
       ],
@@ -929,10 +938,31 @@ describe('Task 5A.3: Generic digest v1 preview & history UI', () => {
     expect(preview).toHaveTextContent('skeleton-backlog');
     expect(preview).toHaveTextContent('skill-tracker');
     expect(preview).toHaveTextContent('sketch-board');
-    expect(preview.textContent).not.toContain('ghp_1234567890abcdef');
-    expect(preview.textContent).not.toContain('sk-proj_1234567890abcdef');
-    expect(preview.textContent).not.toContain('eyJhbGciOiJIUzI1NiJ9');
-    expect(preview.textContent).toContain('[đã ẩn]');
+    expect(preview).toHaveTextContent('task-1234567890abcdef');
+    expect(preview).toHaveTextContent('noteWithPrefixedSk: [đã ẩn]');
+    expect(preview).toHaveTextContent('noteWithPrefixedGh: [đã ẩn]');
+    expect(preview).toHaveTextContent('headerSample: [đã ẩn]');
+    expect(preview).toHaveTextContent('jwtHeaderSample: [đã ẩn]');
+    expect(preview).toHaveTextContent('noteWithUpperSk: [đã ẩn]');
+    expect(preview).toHaveTextContent('noteWithSkUnderscore: [đã ẩn]');
+    expect(preview).toHaveTextContent('noteWithUpperGh: [đã ẩn]');
+    expect(preview).toHaveTextContent('noteWithGhUnderscore: [đã ẩn]');
+    expect(preview).toHaveTextContent('noteWithSlackUnderscore: [đã ẩn]');
+    for (const secret of [
+      'ghp_1234567890abcdef',
+      'sk-proj_1234567890abcdef',
+      'SK-1234567890abcdef',
+      'sk_live_1234567890abcdef',
+      'GHP_1234567890abcdef',
+      'ghp_abc_1234567890',
+      'xoxb-123_abc456789',
+      'token_sk-1234567890abcdef',
+      'auth_ghp_1234567890abcdef',
+      'secret-xyz-12345',
+      'eyJhbGciOiJIUzI1NiJ9',
+    ]) {
+      expect(preview.textContent).not.toContain(secret);
+    }
   });
 
   it('renders V1 generic digest reauthorize banner copy (never Google Sheets v2) and fails closed when disabled', () => {

@@ -15,7 +15,7 @@ export const DIGEST_CONFIG_HASH_RE = /^[0-9a-f]{64}$/;
 const DIGEST_SECRET_KEY_RE =
   /(?:secret|token|password|passwd|pwd|api[_-]?key|private[_-]?key|authorization|auth[_-]?header|credential|cookie|bearer|webhook[_-]?url|signing[_-]?key)/i;
 const DIGEST_SECRET_VALUE_RE =
-  /(?:\b[Bb][Ee][Aa][Rr][Ee][Rr]\s+[A-Za-z0-9._~+/-]{8,}=*|\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|xox[bpasr]-[A-Za-z0-9-]{10,}|xapp-\d+-[A-Za-z0-9-]+|AIza[0-9A-Za-z_-]{16,})|[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,})/;
+  /(?<![A-Za-z0-9])(?:bearer\s+[A-Za-z0-9._~+/-]{8,}=*|sk[-_][A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|xox[bpasr]-[A-Za-z0-9_-]{10,}|xapp-\d+-[A-Za-z0-9_-]+|AIza[0-9A-Za-z_-]{16,}|[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,})/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const ACCOUNT_IDENTITY_KEYS = [
