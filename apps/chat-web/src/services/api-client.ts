@@ -3,11 +3,16 @@ import {
   getActiveWorkspaceId, getActiveWorkspaceSelection, getExplicitWorkspaceId, setActiveWorkspaceId,
 } from './workspace-storage';
 import type {
+  DigestPreviewChanges,
+  GenericDigestCandidate,
+  RefreshedDigestPreview,
   ScheduleApprovalMode,
   ScheduleProposalMetadata,
   ScheduleRunView,
   ScheduleView,
   SheetsDigestCandidate,
+  SlackDigestCandidate,
+  TelegramDigestCandidate,
 } from '@wap/tool-schemas';
 import type {
   ActivePlan,
@@ -911,21 +916,72 @@ export class ApiClient {
       }
     );
   }
+  refreshGenericDigestPreview(
+    convId: string,
+    messageId: string,
+    changes: DigestPreviewChanges,
+  ): Promise<RefreshedDigestPreview> {
+    if (typeof changes?.expectedConfigHash !== 'string' || !/^[0-9a-f]{64}$/.test(changes.expectedConfigHash)) {
+      return Promise.reject(
+        Object.assign(new Error('Mã băm cấu hình (expectedConfigHash) không hợp lệ.'), {
+          status: 400,
+          code: 'INVALID_CONFIG_HASH',
+        }),
+      );
+    }
+    if (typeof changes?.includeAiSummary !== 'boolean') {
+      return Promise.reject(
+        Object.assign(new Error('Tuỳ chọn tóm tắt AI (includeAiSummary) phải là kiểu boolean.'), {
+          status: 400,
+          code: 'BAD_REQUEST',
+        }),
+      );
+    }
+    if (changes.focus !== undefined && typeof changes.focus !== 'string') {
+      return Promise.reject(
+        Object.assign(new Error('Tuỳ chọn trọng tâm (focus) phải là kiểu chuỗi.'), {
+          status: 400,
+          code: 'BAD_REQUEST',
+        }),
+      );
+    }
+    const payload: DigestPreviewChanges = {
+      expectedConfigHash: changes.expectedConfigHash,
+      includeAiSummary: changes.includeAiSummary,
+      ...(changes.focus !== undefined ? { focus: changes.focus } : {}),
+    };
+    return this.request<RefreshedDigestPreview>(
+      `/api/conversations/${encodeURIComponent(convId)}/schedule-proposals/${encodeURIComponent(messageId)}/refresh-preview`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  }
   changeSchedule(id: string, action: 'pause' | 'resume' | 'cancel', version: number) { return this.request<{ schedule: ScheduleView }>(`/api/schedules/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: JSON.stringify({ version }) }); }
-  reauthorizeSchedulePreview(id: string, options?: { includeAiSummary?: boolean }) {
+  reauthorizeSchedulePreview(id: string, options?: { includeAiSummary?: boolean; focus?: string }) {
+    const payload: Record<string, unknown> = {};
+    if (typeof options?.includeAiSummary === 'boolean') {
+      payload.includeAiSummary = options.includeAiSummary;
+    }
+    if (typeof options?.focus === 'string') {
+      payload.focus = options.focus;
+    }
     return this.request<{
       proposalMessageId: string;
       convId: string;
       scheduleId: string;
       baseVersion: number;
       expiresAt: string;
-      candidate: SheetsDigestCandidate;
+      candidate:
+        | GenericDigestCandidate
+        | SheetsDigestCandidate
+        | TelegramDigestCandidate
+        | SlackDigestCandidate;
       metadata: ScheduleProposalMetadata;
     }>(`/api/schedules/${encodeURIComponent(id)}/reauthorize-preview`, {
       method: 'POST',
-      ...(typeof options?.includeAiSummary === 'boolean'
-        ? { body: JSON.stringify({ includeAiSummary: options.includeAiSummary }) }
-        : {}),
+      ...(Object.keys(payload).length > 0 ? { body: JSON.stringify(payload) } : {}),
     });
   }
   runScheduleNow(id: string) { return this.request<{ run: ScheduleRunView }>(`/api/schedules/${encodeURIComponent(id)}/run-now`, { method: 'POST' }); }

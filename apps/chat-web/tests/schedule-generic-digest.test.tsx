@@ -1,16 +1,20 @@
 /** @vitest-environment jsdom */
 import '@testing-library/jest-dom/vitest';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, cleanup, waitFor, within } from '@testing-library/react';
-import type { GenericDigestConfigV1, ScheduleView } from '@wap/tool-schemas';
+import { act, render, screen, fireEvent, cleanup, waitFor, within } from '@testing-library/react';
+import type { GenericDigestConfigV1, RefreshedDigestPreview, ScheduleProposalMetadata, ScheduleView } from '@wap/tool-schemas';
+import { Cockpit } from '../src/components/Cockpit';
 import { ScheduleMoment } from '../src/pages/Cockpit/ScheduleMoment';
 import { ScheduleSection } from '../src/pages/History/ScheduleSection';
 import { apiClient } from '../src/services/api-client';
+import { normalizeConversationMessages } from '../src/services/conversation-messages';
+import { useChatStore } from '../src/store/chat-store';
 import * as useSchedulesHook from '../src/hooks/use-schedules';
 import type { ChatMessage, User } from '../src/types';
 
 const HASH_A = 'a'.repeat(64);
 const HASH_B = 'b'.repeat(64);
+const HASH_C = 'c'.repeat(64);
 const ORG_WS_ID = '11111111-1111-4111-8111-111111111111';
 const OTHER_WS_ID = '22222222-2222-4222-8222-222222222222';
 const NEXT_RUN_1 = '2026-12-20T01:00:00.000Z';
@@ -130,10 +134,12 @@ describe('Task 5A.3: Generic digest v1 preview & history UI', () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    useChatStore.getState().reset();
   });
 
   afterEach(() => {
     cleanup();
+    useChatStore.getState().reset();
     vi.unstubAllGlobals();
   });
 
@@ -1633,5 +1639,619 @@ describe('Task 5A.3: Generic digest v1 preview & history UI', () => {
     expect(within(historyCard).queryByTestId('workflow-flow-canvas')).toBeNull();
     expect(within(historyCard).queryByTestId('generic-digest-history-summary')).toBeNull();
     expect(within(historyCard).getByRole('alert')).toHaveTextContent(/tải lại/i);
+  });
+
+  describe('Task 4 (P2-03): Refresh V1 digest preview for AI & focus edits before approval', () => {
+    function makeRefreshedResponse(
+      convId: string,
+      proposalMessageId: string,
+      config: GenericDigestConfigV1,
+      overrides: { timeZone?: string; nextRuns?: string[] } = {},
+    ): RefreshedDigestPreview {
+      const metadata: ScheduleProposalMetadata = {
+        type: 'schedule_proposal',
+        proposal: {
+          kind: 'schedule',
+          action: 'create',
+          name: 'Bản tin kỹ thuật buổi sáng',
+          request: 'Mỗi sáng 08:00 tổng hợp GitHub và Trello gửi vào Slack #bao-cao',
+          recurrence: { type: 'daily', time: '08:00' },
+          summary: 'Tổng hợp GitHub và Trello lúc 08:00 hằng ngày',
+        },
+        scheduleId: null,
+        baseVersion: null,
+        services: ['github', 'trello', 'slack'],
+        nextRuns: overrides.nextRuns ?? [NEXT_RUN_1, NEXT_RUN_2],
+        timeZone: overrides.timeZone ?? 'Asia/Ho_Chi_Minh',
+        previous: null,
+        expiresAt: '2026-12-20T01:15:00.000Z',
+        digestCandidate: {
+          kind: 'digest',
+          canAutoDigest: true,
+          config,
+          configHash: config.configHash,
+        },
+      };
+      return {
+        convId,
+        proposalMessageId,
+        expiresAt: metadata.expiresAt!,
+        metadata,
+      };
+    }
+
+    function renderCockpit() {
+      vi.spyOn(apiClient, 'getConversations').mockResolvedValue({ conversations: [] });
+      vi.spyOn(apiClient, 'getWorkspaces').mockResolvedValue({
+        personal: { id: 'personal', name: 'Không gian Cá nhân', role: 'admin', status: 'active' },
+        organizations: [],
+      });
+      vi.spyOn(apiClient, 'getAttention').mockResolvedValue({ pendingPlans: [], needsAttention: [] });
+      return render(
+        <Cockpit
+          user={user}
+          services={[]}
+          servicesLoading={false}
+          servicesError={null}
+          onSendMessage={vi.fn()}
+          onNewConversation={vi.fn()}
+          onSelectConversation={vi.fn()}
+          onSettings={vi.fn()}
+          onApprove={vi.fn()}
+          onCancel={vi.fn()}
+          recovery={null}
+        />,
+      );
+    }
+
+    it('editsAiWithoutApprovingOldHash', async () => {
+      const configA = makeGenericConfig({
+        includeAiSummary: false,
+        focus: 'Ưu tiên blocker release',
+        configHash: HASH_A,
+      });
+      const configB = makeGenericConfig({
+        includeAiSummary: true,
+        focus: undefined,
+        configHash: HASH_B,
+      });
+      const msgA = makeProposalMessage(configA, { id: 'msg-digest-a' });
+      // Even when prompt text mentions AI summary, UI must never infer AI opt-in from prompt text.
+      msgA.metadata!.proposal!.request =
+        'Mỗi sáng 08:00 tổng hợp GitHub và Trello và tóm tắt bằng AI gửi vào Slack #bao-cao';
+
+      const confirmSpy = vi.spyOn(apiClient, 'confirmSchedule');
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify(makeRefreshedResponse('conv-1', 'msg-digest-b', configB)), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      render(<ScheduleMoment message={msgA} convId="conv-1" navigate={vi.fn()} onEdit={vi.fn()} />);
+
+      fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+
+      const aiCheckbox = screen.getByTestId('checkbox-generic-include-ai-summary') as HTMLInputElement;
+      const focusInput = screen.getByTestId('input-generic-digest-focus') as HTMLInputElement;
+      const approveBtn = screen.getByRole('button', { name: 'Xác nhận và bật tự gửi' });
+
+      // Default AI stays OFF (from config, not prompt text), focus shows reviewed value, confirm enabled, refresh button hidden
+      expect(aiCheckbox).not.toBeChecked();
+      expect(focusInput.value).toBe('Ưu tiên blocker release');
+      expect(approveBtn).not.toBeDisabled();
+      expect(screen.queryByRole('button', { name: 'Cập nhật bản xem trước' })).toBeNull();
+
+      // 1. Toggle AI ON -> confirm locked, AI data warning shown, refresh button visible
+      fireEvent.click(aiCheckbox);
+      expect(aiCheckbox).toBeChecked();
+      expect(approveBtn).toBeDisabled();
+      expect(screen.getByTestId('generic-digest-ai-warning')).toHaveTextContent(/AI bên thứ ba/);
+      expect(screen.getByRole('button', { name: 'Cập nhật bản xem trước' })).toBeInTheDocument();
+      fireEvent.click(approveBtn);
+      expect(confirmSpy).not.toHaveBeenCalled();
+
+      // 2. Toggle AI OFF again -> back to initial config -> confirm unlocked
+      fireEvent.click(aiCheckbox);
+      expect(aiCheckbox).not.toBeChecked();
+      expect(approveBtn).not.toBeDisabled();
+      expect(screen.queryByRole('button', { name: 'Cập nhật bản xem trước' })).toBeNull();
+
+      // 3. Edit focus -> confirm locked, refresh button visible
+      fireEvent.change(focusInput, { target: { value: 'Chỉ xem PR chờ review' } });
+      expect(approveBtn).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Cập nhật bản xem trước' })).toBeInTheDocument();
+
+      // 4. Clear focus -> still differs from initial focus -> confirm locked
+      fireEvent.change(focusInput, { target: { value: '' } });
+      expect(approveBtn).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Cập nhật bản xem trước' })).toBeInTheDocument();
+
+      // 5. Turn AI ON with cleared focus and click "Cập nhật bản xem trước"
+      fireEvent.click(aiCheckbox);
+      expect(aiCheckbox).toBeChecked();
+      expect(approveBtn).toBeDisabled();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Cập nhật bản xem trước' }));
+
+      await waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      });
+
+      const [url, init] = fetchMock.mock.calls[0];
+      expect(url).toBe('/api/conversations/conv-1/schedule-proposals/msg-digest-a/refresh-preview');
+      expect(init?.method).toBe('POST');
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      expect(Object.keys(body).sort()).toEqual(['expectedConfigHash', 'focus', 'includeAiSummary']);
+      expect(body).toEqual({
+        expectedConfigHash: HASH_A,
+        includeAiSummary: true,
+        focus: '',
+      });
+      for (const forbidden of ['config', 'digestConfig', 'sources', 'destination', 'token', 'configHash']) {
+        expect(body).not.toHaveProperty(forbidden);
+      }
+
+      // Refresh must NEVER call confirm
+      expect(confirmSpy).not.toHaveBeenCalled();
+
+      // Direct apiClient hygiene: rejects malformed hash without calling fetch and strips extra keys
+      await expect(
+        apiClient.refreshGenericDigestPreview('conv-1', 'msg-digest-a', {
+          expectedConfigHash: 'invalid-hash',
+          includeAiSummary: true,
+        }),
+      ).rejects.toMatchObject({ status: 400, code: 'INVALID_CONFIG_HASH' });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      fetchMock.mockResolvedValueOnce(
+        new Response(JSON.stringify(makeRefreshedResponse('conv-1', 'msg-digest-c', configB)), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      await apiClient.refreshGenericDigestPreview(
+        'conv-1',
+        'msg-digest-a',
+        {
+          expectedConfigHash: HASH_A,
+          includeAiSummary: false,
+          focus: 'Trọng tâm sạch',
+          config: { hacked: true },
+          token: 'secret-leak',
+          sources: [],
+        } as any,
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      const body2 = JSON.parse(String(fetchMock.mock.calls[1][1]?.body ?? '{}'));
+      expect(Object.keys(body2).sort()).toEqual(['expectedConfigHash', 'focus', 'includeAiSummary']);
+      expect(body2).toEqual({
+        expectedConfigHash: HASH_A,
+        includeAiSummary: false,
+        focus: 'Trọng tâm sạch',
+      });
+    });
+
+    it('synchronizes refreshed proposal B into Cockpit conversation, preserves auto_digest, persists across reload, and requires separate confirm with hashB', async () => {
+      const configA = makeGenericConfig({
+        includeAiSummary: false,
+        focus: undefined,
+        configHash: HASH_A,
+      });
+      const configB = makeGenericConfig({
+        includeAiSummary: true,
+        focus: 'Ưu tiên sự cố P0',
+        configHash: HASH_B,
+      });
+      const userMsg: ChatMessage = {
+        id: 'msg-user-1',
+        role: 'user',
+        content: 'Lập lịch bản tin GitHub và Trello mỗi sáng',
+        timestamp: '2026-12-19T01:00:00.000Z',
+      };
+      const msgA = makeProposalMessage(configA, { id: 'msg-prop-a' });
+      const refreshedB = makeRefreshedResponse('conv-cockpit-1', 'msg-prop-b', configB);
+
+      vi.spyOn(apiClient, 'getRuntime').mockResolvedValue({
+        runtimeMode: 'live',
+        schedulesEnabled: true,
+      });
+      const refreshSpy = vi.spyOn(apiClient, 'refreshGenericDigestPreview').mockResolvedValue(refreshedB);
+      const confirmSpy = vi.spyOn(apiClient, 'confirmSchedule').mockResolvedValue({
+        schedule: {
+          id: 'sched-v1-b',
+          convId: 'conv-cockpit-1',
+          version: 1,
+          name: 'Bản tin kỹ thuật buổi sáng',
+          request: 'Mỗi sáng 08:00 tổng hợp GitHub và Trello gửi vào Slack #bao-cao',
+          recurrence: { type: 'daily', time: '08:00' },
+          timeZone: 'Asia/Ho_Chi_Minh',
+          services: ['github', 'trello', 'slack'],
+          status: 'active',
+          pauseReason: null,
+          nextRuns: [NEXT_RUN_1],
+          lastRun: null,
+          kind: 'digest',
+          approvalMode: 'auto_digest',
+          digestConfig: configB,
+          digest: { config: configB, approvedAt: NEXT_RUN_1 },
+        },
+      });
+
+      useChatStore.setState({
+        conversationId: 'conv-cockpit-1',
+        messages: [userMsg, msgA],
+        planStatus: 'idle',
+      });
+
+      const firstRender = renderCockpit();
+
+      await waitFor(() => {
+        expect(document.getElementById('schedule-mode-auto-digest')).toBeTruthy();
+      });
+
+      fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+      expect(screen.getByTestId('generic-digest-v1-preview')).toHaveAttribute('data-config-hash', HASH_A);
+
+      fireEvent.click(screen.getByTestId('checkbox-generic-include-ai-summary'));
+      fireEvent.change(screen.getByTestId('input-generic-digest-focus'), {
+        target: { value: '  Ưu tiên sự cố P0  ' },
+      });
+
+      expect(screen.getByRole('button', { name: 'Xác nhận và bật tự gửi' })).toBeDisabled();
+      fireEvent.click(screen.getByRole('button', { name: 'Cập nhật bản xem trước' }));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('generic-digest-v1-preview')).toHaveAttribute('data-config-hash', HASH_B);
+      });
+
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+      expect(refreshSpy).toHaveBeenCalledWith('conv-cockpit-1', 'msg-prop-a', {
+        expectedConfigHash: HASH_A,
+        includeAiSummary: true,
+        focus: 'Ưu tiên sự cố P0',
+      });
+      // Still not confirmed automatically!
+      expect(confirmSpy).not.toHaveBeenCalled();
+
+      // Conversation store keeps A in history and appends B as latest
+      const syncedMessages = useChatStore.getState().messages;
+      expect(syncedMessages.map((m) => m.id)).toEqual(['msg-user-1', 'msg-prop-a', 'msg-prop-b']);
+
+      // auto_digest mode preserved on B, full preview B visible, confirm unlocked
+      expect(document.getElementById('schedule-mode-auto-digest')).toBeChecked();
+      expect(screen.getByTestId('checkbox-generic-include-ai-summary')).toBeChecked();
+      expect((screen.getByTestId('input-generic-digest-focus') as HTMLInputElement).value).toBe('Ưu tiên sự cố P0');
+      expect(within(screen.getByTestId('generic-digest-v1-preview')).getByText('Ưu tiên sự cố P0')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Cập nhật bản xem trước' })).toBeNull();
+      expect(screen.getByRole('button', { name: 'Xác nhận và bật tự gửi' })).not.toBeDisabled();
+
+      // Simulate full page reload BEFORE confirming: backend getConversation returns [userMsg, msgA, msgB]
+      const persistedMessages = [...syncedMessages];
+      vi.spyOn(apiClient, 'getConversation').mockResolvedValue({
+        conversation: { id: 'conv-cockpit-1' },
+        messages: persistedMessages,
+      });
+
+      firstRender.unmount();
+      useChatStore.getState().reset();
+      const loaded = await apiClient.getConversation('conv-cockpit-1');
+      useChatStore.setState({
+        conversationId: 'conv-cockpit-1',
+        messages: normalizeConversationMessages(loaded.messages),
+        planStatus: 'idle',
+      });
+
+      renderCockpit();
+      await waitFor(() => {
+        expect(document.getElementById('schedule-mode-auto-digest')).toBeTruthy();
+      });
+      fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+
+      // Reload still shows B with HASH_B, updated AI and focus
+      expect(screen.getByTestId('generic-digest-v1-preview')).toHaveAttribute('data-config-hash', HASH_B);
+      expect(screen.getByTestId('checkbox-generic-include-ai-summary')).toBeChecked();
+      expect((screen.getByTestId('input-generic-digest-focus') as HTMLInputElement).value).toBe('Ưu tiên sự cố P0');
+
+      // Explicit separate confirm click sends B.id + HASH_B
+      fireEvent.click(screen.getByRole('button', { name: 'Xác nhận và bật tự gửi' }));
+      await waitFor(() => {
+        expect(confirmSpy).toHaveBeenCalledTimes(1);
+        expect(confirmSpy).toHaveBeenCalledWith('conv-cockpit-1', 'msg-prop-b', {
+          approvalMode: 'auto_digest',
+          expectedConfigHash: HASH_B,
+        });
+      });
+    });
+
+    it('unlocks confirm for original hash A when user reverts both AI and focus edits back to initial values', async () => {
+      const configA = makeGenericConfig({
+        includeAiSummary: false,
+        focus: 'Theo dõi blocker',
+        configHash: HASH_A,
+      });
+      const confirmSpy = vi.spyOn(apiClient, 'confirmSchedule').mockResolvedValue({
+        schedule: {
+          id: 'sched-a',
+          convId: 'conv-revert',
+          version: 1,
+          name: 'Bản tin kỹ thuật buổi sáng',
+          request: 'Tổng hợp',
+          recurrence: { type: 'daily', time: '08:00' },
+          services: ['github', 'trello', 'slack'],
+          status: 'active',
+          pauseReason: null,
+          nextRuns: [NEXT_RUN_1],
+          lastRun: null,
+          kind: 'digest',
+          approvalMode: 'auto_digest',
+        },
+      });
+      const refreshSpy = vi.spyOn(apiClient, 'refreshGenericDigestPreview');
+
+      render(<ScheduleMoment message={makeProposalMessage(configA, { id: 'msg-revert-a' })} convId="conv-revert" />);
+      fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+
+      const aiCheckbox = screen.getByTestId('checkbox-generic-include-ai-summary');
+      const focusInput = screen.getByTestId('input-generic-digest-focus');
+      const approveBtn = screen.getByRole('button', { name: 'Xác nhận và bật tự gửi' });
+
+      fireEvent.click(aiCheckbox);
+      fireEvent.change(focusInput, { target: { value: 'Trọng tâm tạm' } });
+      expect(approveBtn).toBeDisabled();
+
+      // Revert AI only -> still locked because focus changed
+      fireEvent.click(aiCheckbox);
+      expect(approveBtn).toBeDisabled();
+
+      // Revert focus with surrounding whitespace matching trimmed initial -> unlocked!
+      fireEvent.change(focusInput, { target: { value: '  Theo dõi blocker  ' } });
+      expect(approveBtn).not.toBeDisabled();
+      expect(screen.queryByRole('button', { name: 'Cập nhật bản xem trước' })).toBeNull();
+
+      fireEvent.click(approveBtn);
+      await waitFor(() => {
+        expect(confirmSpy).toHaveBeenCalledWith('conv-revert', 'msg-revert-a', {
+          approvalMode: 'auto_digest',
+          expectedConfigHash: HASH_A,
+        });
+      });
+      expect(refreshSpy).not.toHaveBeenCalled();
+    });
+
+    it('locks repeated clicks on "Cập nhật bản xem trước" while refresh is in flight', async () => {
+      const configA = makeGenericConfig({ includeAiSummary: false, configHash: HASH_A });
+      const configB = makeGenericConfig({ includeAiSummary: true, configHash: HASH_B });
+
+      let resolveRefresh!: (value: RefreshedDigestPreview) => void;
+      const refreshSpy = vi.spyOn(apiClient, 'refreshGenericDigestPreview').mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveRefresh = resolve;
+          }),
+      );
+
+      render(<ScheduleMoment message={makeProposalMessage(configA, { id: 'msg-dbl-a' })} convId="conv-dbl" />);
+      fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+
+      const aiCheckbox = screen.getByTestId('checkbox-generic-include-ai-summary');
+      fireEvent.click(aiCheckbox);
+
+      const refreshBtn = screen.getByRole('button', { name: 'Cập nhật bản xem trước' });
+      fireEvent.click(refreshBtn);
+      fireEvent.click(refreshBtn);
+
+      expect(refreshBtn).toBeDisabled();
+      expect(aiCheckbox).toBeDisabled();
+      expect(screen.getByTestId('input-generic-digest-focus')).toBeDisabled();
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+
+      resolveRefresh(makeRefreshedResponse('conv-dbl', 'msg-dbl-b', configB));
+      await waitFor(() => {
+        expect(screen.getByTestId('generic-digest-v1-preview')).toHaveAttribute('data-config-hash', HASH_B);
+      });
+    });
+
+    it('shows 409 reason, reloads latest proposal, and keeps stale hash A locked on refresh conflict', async () => {
+      const configA = makeGenericConfig({ includeAiSummary: false, configHash: HASH_A });
+      const msgA = makeProposalMessage(configA, { id: 'msg-409-a' });
+      const conflictErr = Object.assign(
+        new Error('Đề xuất lịch tổng hợp v1 đã hết hạn hoặc bị thay thế bởi đề xuất mới hơn.'),
+        { status: 409, code: 'STALE_PROPOSAL' },
+      );
+
+      vi.spyOn(apiClient, 'refreshGenericDigestPreview').mockRejectedValue(conflictErr);
+      const getConvSpy = vi.spyOn(apiClient, 'getConversation').mockResolvedValue({
+        conversation: { id: 'conv-409' },
+        messages: [msgA],
+      });
+      const confirmSpy = vi.spyOn(apiClient, 'confirmSchedule');
+
+      useChatStore.setState({
+        conversationId: 'conv-409',
+        messages: [msgA],
+        planStatus: 'idle',
+      });
+
+      render(<ScheduleMoment message={msgA} convId="conv-409" />);
+      fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+      fireEvent.click(screen.getByTestId('checkbox-generic-include-ai-summary'));
+      fireEvent.click(screen.getByRole('button', { name: 'Cập nhật bản xem trước' }));
+
+      await waitFor(() => {
+        expect(screen.getByRole('alert')).toHaveTextContent(/hết hạn|thay thế/i);
+        expect(getConvSpy).toHaveBeenCalledWith('conv-409');
+      });
+
+      // Stale hash A must remain locked even if user tries to click confirm
+      const approveBtn = screen.getByRole('button', { name: 'Xác nhận và bật tự gửi' });
+      expect(approveBtn).toBeDisabled();
+      fireEvent.click(approveBtn);
+      expect(confirmSpy).not.toHaveBeenCalled();
+    });
+
+    it('keeps draft edits intact and confirm locked on network error so user can retry without losing text', async () => {
+      const configA = makeGenericConfig({ includeAiSummary: false, focus: '', configHash: HASH_A });
+      const configB = makeGenericConfig({
+        includeAiSummary: true,
+        focus: 'Ghi chú quan trọng không được mất',
+        configHash: HASH_B,
+      });
+
+      const refreshSpy = vi
+        .spyOn(apiClient, 'refreshGenericDigestPreview')
+        .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+        .mockResolvedValueOnce(makeRefreshedResponse('conv-net', 'msg-net-b', configB));
+
+      render(<ScheduleMoment message={makeProposalMessage(configA, { id: 'msg-net-a' })} convId="conv-net" />);
+      fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+
+      const aiCheckbox = screen.getByTestId('checkbox-generic-include-ai-summary') as HTMLInputElement;
+      const focusInput = screen.getByTestId('input-generic-digest-focus') as HTMLInputElement;
+
+      fireEvent.click(aiCheckbox);
+      fireEvent.change(focusInput, { target: { value: 'Ghi chú quan trọng không được mất' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Cập nhật bản xem trước' }));
+
+      await waitFor(() => {
+        expect(screen.getByRole('alert')).toHaveTextContent(/không thể|kết nối|thử lại/i);
+      });
+
+      // Draft edits preserved intact, confirm still locked, refresh retryable
+      expect(aiCheckbox).toBeChecked();
+      expect(focusInput.value).toBe('Ghi chú quan trọng không được mất');
+      expect(screen.getByRole('button', { name: 'Xác nhận và bật tự gửi' })).toBeDisabled();
+
+      const retryRefreshBtn = screen.getByRole('button', { name: 'Cập nhật bản xem trước' });
+      expect(retryRefreshBtn).not.toBeDisabled();
+      fireEvent.click(retryRefreshBtn);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('generic-digest-v1-preview')).toHaveAttribute('data-config-hash', HASH_B);
+      });
+      expect(refreshSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('drops late refresh response when active conversation OR proposal switches mid-flight', async () => {
+      const configA = makeGenericConfig({ includeAiSummary: false, configHash: HASH_A });
+      const configB = makeGenericConfig({ includeAiSummary: true, configHash: HASH_B });
+      const configC = makeGenericConfig({ includeAiSummary: false, focus: 'Proposal mới hơn', configHash: HASH_C });
+
+      const msgA = makeProposalMessage(configA, { id: 'msg-race-a' });
+      const msgOtherConv = makeProposalMessage(configC, { id: 'msg-other-conv' });
+
+      vi.spyOn(apiClient, 'getRuntime').mockResolvedValue({
+        runtimeMode: 'live',
+        schedulesEnabled: true,
+      });
+
+      // Subcase 1: Conversation switches mid-flight
+      let resolveConvSwitch!: (value: RefreshedDigestPreview) => void;
+      const refreshSpy = vi.spyOn(apiClient, 'refreshGenericDigestPreview').mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveConvSwitch = resolve;
+          }),
+      );
+
+      useChatStore.setState({
+        conversationId: 'conv-race-1',
+        messages: [msgA],
+        planStatus: 'idle',
+      });
+
+      const mounted = renderCockpit();
+      await waitFor(() => {
+        expect(document.getElementById('schedule-mode-auto-digest')).toBeTruthy();
+      });
+      fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+      fireEvent.click(screen.getByTestId('checkbox-generic-include-ai-summary'));
+      fireEvent.click(screen.getByRole('button', { name: 'Cập nhật bản xem trước' }));
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+
+      // Switch to conv-race-2 while conv-race-1 refresh is still pending
+      act(() => {
+        useChatStore.setState({
+          conversationId: 'conv-race-2',
+          messages: [msgOtherConv],
+          planStatus: 'idle',
+        });
+      });
+
+      // Resolve stale conv-race-1 refresh
+      await act(async () => {
+        resolveConvSwitch(makeRefreshedResponse('conv-race-1', 'msg-race-b-stale', configB));
+        await Promise.resolve();
+      });
+
+      expect(useChatStore.getState().conversationId).toBe('conv-race-2');
+      expect(useChatStore.getState().messages.map((m) => m.id)).toEqual(['msg-other-conv']);
+      mounted.unmount();
+
+      // Subcase 2: Newer proposal arrives in the same conversation mid-flight
+      let resolveProposalSwitch!: (value: RefreshedDigestPreview) => void;
+      refreshSpy.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveProposalSwitch = resolve;
+          }),
+      );
+
+      act(() => {
+        useChatStore.setState({
+          conversationId: 'conv-race-1',
+          messages: [msgA],
+          planStatus: 'idle',
+        });
+      });
+
+      renderCockpit();
+      await waitFor(() => {
+        expect(document.getElementById('schedule-mode-auto-digest')).toBeTruthy();
+      });
+      fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+      fireEvent.click(screen.getByTestId('checkbox-generic-include-ai-summary'));
+      fireEvent.click(screen.getByRole('button', { name: 'Cập nhật bản xem trước' }));
+      expect(refreshSpy).toHaveBeenCalledTimes(2);
+
+      // Newer proposal C arrives in conv-race-1 before A's refresh resolves
+      const msgC = makeProposalMessage(configC, { id: 'msg-race-c' });
+      act(() => {
+        useChatStore.getState().addMessage(msgC);
+      });
+
+      // Stale refresh from A resolves now and must be dropped
+      await act(async () => {
+        resolveProposalSwitch(makeRefreshedResponse('conv-race-1', 'msg-race-b-late', configB));
+        await Promise.resolve();
+      });
+
+      expect(useChatStore.getState().messages.map((m) => m.id)).toEqual(['msg-race-a', 'msg-race-c']);
+    });
+
+    it('accepts V1 GenericDigestCandidate in reauthorizeSchedulePreview response typing', async () => {
+      const configV1 = makeGenericConfig({ configHash: HASH_A });
+      const reauthMetadata = makeRefreshedResponse('conv-reauth', 'msg-reauth-v1', configV1).metadata;
+      reauthMetadata.reauthorize = true;
+
+      vi.spyOn(apiClient, 'reauthorizeSchedulePreview').mockResolvedValue({
+        proposalMessageId: 'msg-reauth-v1',
+        convId: 'conv-reauth',
+        scheduleId: 'sched-v1',
+        baseVersion: 2,
+        expiresAt: reauthMetadata.expiresAt!,
+        candidate: {
+          kind: 'digest',
+          canAutoDigest: true,
+          config: configV1,
+          configHash: HASH_A,
+        },
+        metadata: reauthMetadata,
+      });
+
+      const res = await apiClient.reauthorizeSchedulePreview('sched-v1');
+      expect('kind' in res.candidate && res.candidate.kind === 'digest').toBe(true);
+    });
   });
 });

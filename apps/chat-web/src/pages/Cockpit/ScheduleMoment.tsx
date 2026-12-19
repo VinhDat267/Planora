@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import type { ScheduleApprovalMode, ScheduleView, SheetsDigestPreviewInfo, TelegramDigestSource } from '@wap/tool-schemas';
+import type { RefreshedDigestPreview, ScheduleApprovalMode, ScheduleView, SheetsDigestPreviewInfo, TelegramDigestSource } from '@wap/tool-schemas';
 import type { ChatMessage } from '../../types';
 import { apiClient } from '../../services/api-client';
 import { DEFAULT_SCHEDULE_TIME_ZONE, describeRecurrence, formatRunTime, resolveScheduleTimeZone, scheduleLabel } from '../../services/schedule-text';
@@ -45,8 +45,18 @@ export async function reloadScheduleConversation(id: string) {
   const current = useChatStore.getState();
   if (current.conversationId === id && current.messages === before.messages && current.planRevision === before.planRevision) useChatStore.setState({ messages: normalizeConversationMessages(messages) });
 }
-export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; navigate?: (path: string) => void; onEdit?: () => void; digestCandidate?: any }) {
-  const message: ChatMessage = props.message ?? {
+const MAX_GENERIC_DIGEST_FOCUS_LENGTH = 500;
+const DISALLOWED_FOCUS_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
+
+export function ScheduleMoment(props: {
+  message?: ChatMessage;
+  convId?: string;
+  navigate?: (path: string) => void;
+  onEdit?: () => void;
+  onPreviewRefreshed?: (refreshed: RefreshedDigestPreview) => void;
+  digestCandidate?: any;
+}) {
+  const baseMessage: ChatMessage = props.message ?? {
     id: 'msg-sched-test',
     role: 'assistant',
     content: '',
@@ -69,10 +79,29 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
   const convId = props.convId ?? 'conv-default';
   const navigate = props.navigate ?? (() => {});
   const onEdit = props.onEdit ?? (() => {});
+  const [localRefreshed, setLocalRefreshed] = useState<{
+    convId: string;
+    baseMessageId: string;
+    message: ChatMessage;
+  } | null>(null);
+  const activeLocalRefreshed =
+    !props.onPreviewRefreshed &&
+    localRefreshed &&
+    localRefreshed.convId === convId &&
+    localRefreshed.baseMessageId === baseMessage.id
+      ? localRefreshed.message
+      : null;
+  const message = activeLocalRefreshed ?? baseMessage;
   const isReauthorize = Boolean((message.metadata as any)?.reauthorize);
   const calendarAiId = useId();
   const calendarAiDescId = useId();
-  const rawCandidate = (props.digestCandidate ?? message.metadata?.digestCandidate) as any;
+  const genericFocusId = useId();
+  const genericFocusDescId = useId();
+  const rawCandidate = (
+    activeLocalRefreshed
+      ? activeLocalRefreshed.metadata?.digestCandidate
+      : (props.digestCandidate ?? message.metadata?.digestCandidate)
+  ) as any;
   const rawGenericCandidate = isGenericDigestCandidateV1(rawCandidate) ? rawCandidate : null;
   const rawGenericConfig =
     rawGenericCandidate && rawGenericCandidate.canAutoDigest && isGenericDigestConfigV1(rawGenericCandidate.config)
@@ -85,28 +114,54 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
     DIGEST_CONFIG_HASH_RE.test(rawGenericCandidate.configHash)
       ? rawGenericCandidate.configHash
       : null;
-  const initialIncludeAiSummary = Boolean(
-    rawGenericConfig?.includeAiSummary ??
-    rawCandidate?.preview?.includeAiSummary ??
-    rawCandidate?.config?.includeAiSummary ??
-    rawCandidate?.config?.includeSummary ??
-    true
-  );
+  const initialIncludeAiSummary = rawGenericCandidate
+    ? rawGenericConfig?.includeAiSummary === true
+    : Boolean(
+        rawCandidate?.preview?.includeAiSummary ??
+        rawCandidate?.config?.includeAiSummary ??
+        rawCandidate?.config?.includeSummary ??
+        true
+      );
   const [ignored, setIgnored] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
   const [confirmed, setConfirmed] = useState<ScheduleView | null>(null);
   const [selectedApprovalMode, setApprovalMode] = useState<ScheduleApprovalMode>(() => (isReauthorize ? 'auto_digest' : 'manual'));
   const [includeAiSummary, setIncludeAiSummary] = useState<boolean>(initialIncludeAiSummary);
+  const [draftIncludeAiSummary, setDraftIncludeAiSummary] = useState<boolean>(() => rawGenericConfig?.includeAiSummary === true);
+  const [draftFocus, setDraftFocus] = useState<string>(() => rawGenericConfig?.focus ?? '');
   const [reviewedHash, setReviewedHash] = useState<string | null>(() => rawGenericHash);
   const [conflictLocked, setConflictLocked] = useState(false);
   const locked = useRef(false);
+  const refreshLocked = useRef(false);
+  const refreshRequestSeq = useRef(0);
+  const preserveAutoDigestMessageId = useRef<string | null>(null);
+  const isMounted = useRef(true);
   const currentMessage = useRef(message.id); currentMessage.current = message.id;
+  const currentConvId = useRef(convId); currentConvId.current = convId;
   useEffect(() => {
+    isMounted.current = true;
+    return () => {
+      isMounted.current = false;
+      refreshRequestSeq.current += 1;
+    };
+  }, []);
+  const resetKey = `${convId}:${message.id}:${isReauthorize ? '1' : '0'}`;
+  const lastResetKey = useRef(resetKey);
+  useEffect(() => {
+    if (lastResetKey.current === resetKey) return;
+    lastResetKey.current = resetKey;
     setIgnored(false);
     setConfirmed(null);
     setError('');
     setConflictLocked(false);
-    setApprovalMode((message.metadata as any)?.reauthorize ? 'auto_digest' : 'manual');
-    const cand = (props.digestCandidate ?? message.metadata?.digestCandidate) as any;
+    setRefreshing(false);
+    refreshLocked.current = false;
+    refreshRequestSeq.current += 1;
+    const cand = (
+      activeLocalRefreshed
+        ? activeLocalRefreshed.metadata?.digestCandidate
+        : (props.digestCandidate ?? message.metadata?.digestCandidate)
+    ) as any;
     const genCand = isGenericDigestCandidateV1(cand) ? cand : null;
     const genCfg = genCand && genCand.canAutoDigest && isGenericDigestConfigV1(genCand.config) ? genCand.config : null;
     const genHash =
@@ -116,24 +171,38 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
       DIGEST_CONFIG_HASH_RE.test(genCand.configHash)
         ? genCand.configHash
         : null;
+    const preserveAuto =
+      preserveAutoDigestMessageId.current === message.id &&
+      Boolean(genCand?.canAutoDigest);
+    if (preserveAuto) {
+      preserveAutoDigestMessageId.current = null;
+    }
+    setApprovalMode((message.metadata as any)?.reauthorize || preserveAuto ? 'auto_digest' : 'manual');
     setReviewedHash(genHash);
+    setDraftIncludeAiSummary(genCfg?.includeAiSummary === true);
+    setDraftFocus(genCfg?.focus ?? '');
     setIncludeAiSummary(
-      Boolean(
-        genCfg?.includeAiSummary ??
-        cand?.preview?.includeAiSummary ??
-        cand?.config?.includeAiSummary ??
-        cand?.config?.includeSummary ??
-        true
-      )
+      genCand
+        ? genCfg?.includeAiSummary === true
+        : Boolean(
+            cand?.preview?.includeAiSummary ??
+            cand?.config?.includeAiSummary ??
+            cand?.config?.includeSummary ??
+            true
+          )
     );
-  }, [message.id, (message.metadata as any)?.reauthorize]);
+  }, [resetKey]);
   const metadata = message.metadata!;
   const schedule = confirmed ?? metadata.schedule;
   const proposal = metadata.proposal;
   const previous = metadata.previous;
   const proposalTimeZone = metadata.timeZone;
   const resolvedProposalTimeZone = resolveScheduleTimeZone(proposalTimeZone);
-  const digestCandidate = (props.digestCandidate ?? metadata.digestCandidate) as any;
+  const digestCandidate = (
+    activeLocalRefreshed
+      ? activeLocalRefreshed.metadata?.digestCandidate
+      : (props.digestCandidate ?? metadata.digestCandidate)
+  ) as any;
   const genericCandidate = isGenericDigestCandidateV1(digestCandidate) ? digestCandidate : null;
   const isGenericDigestCandidate = Boolean(genericCandidate);
   const genericConfig =
@@ -155,9 +224,15 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
       genericHashConsistent &&
       genericConfigHash !== reviewedHash
   );
+  const reviewedGenericFocus = (genericConfig?.focus ?? '').trim();
+  const trimmedDraftFocus = draftFocus.trim();
   const genericAiDiverged = Boolean(
-    genericConfig && includeAiSummary !== genericConfig.includeAiSummary
+    genericConfig && draftIncludeAiSummary !== genericConfig.includeAiSummary
   );
+  const genericFocusDiverged = Boolean(
+    genericConfig && trimmedDraftFocus !== reviewedGenericFocus
+  );
+  const genericDraftChanged = genericAiDiverged || genericFocusDiverged;
   const genericEgressWarnings = genericConfig ? getGenericDigestEgressWarnings(genericConfig) : [];
   const genericWorkspace = genericConfig ? formatGenericDigestWorkspace(genericConfig) : null;
   const genericDestination = genericConfig ? extractGenericDigestDestinationDisplay(genericConfig.destination) : null;
@@ -313,10 +388,21 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
   const genericAutoBlocked = Boolean(
     isGenericDigestCandidate &&
       approvalMode === 'auto_digest' &&
-      (genericAutoInvalidHash || genericPreviewDrifted || genericAiDiverged)
+      (genericAutoInvalidHash || genericPreviewDrifted || genericDraftChanged)
   );
   const genericConfirmLocked = Boolean((isGenericDigestCandidate && conflictLocked) || genericAutoBlocked);
   const manage = proposal && ['pause', 'resume', 'cancel'].includes(proposal.action);
+  const canRefreshGenericPreview = Boolean(
+    !schedule &&
+      !manage &&
+      isGenericDigestCandidate &&
+      approvalMode === 'auto_digest' &&
+      genericHashConsistent &&
+      !genericPreviewDrifted &&
+      !conflictLocked &&
+      Boolean(reviewedHash) &&
+      genericDraftChanged
+  );
   const genericBlockNotice =
     schedule || conflictLocked
       ? ''
@@ -327,8 +413,12 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
         : isGenericDigestCandidate && approvalMode === 'auto_digest'
           ? genericPreviewDrifted
             ? 'Bản xem trước đã thay đổi so với mã băm bạn đang xem. Hãy xem lại thông tin mới trước khi xác nhận.'
-            : genericAiDiverged
-              ? 'Tùy chọn tóm tắt AI đã thay đổi so với bản xem trước đã khóa mã băm. Hãy tạo đề xuất mới để xem lại trước khi xác nhận.'
+            : genericDraftChanged
+              ? genericAiDiverged && genericFocusDiverged
+                ? 'Tùy chọn tóm tắt AI và trọng tâm bản tin đã thay đổi so với bản xem trước đã khóa mã băm. Hãy bấm "Cập nhật bản xem trước" để xem lại trước khi xác nhận.'
+                : genericAiDiverged
+                  ? 'Tùy chọn tóm tắt AI đã thay đổi so với bản xem trước đã khóa mã băm. Hãy bấm "Cập nhật bản xem trước" để xem lại trước khi xác nhận.'
+                  : 'Trọng tâm bản tin đã thay đổi so với bản xem trước đã khóa mã băm. Hãy bấm "Cập nhật bản xem trước" để xem lại trước khi xác nhận.'
               : genericAutoInvalidHash
                 ? 'Mã băm cấu hình bản xem trước không hợp lệ hoặc không khớp. Không thể duyệt tự gửi.'
                 : ''
@@ -345,34 +435,132 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
         : `Telegram ${digestCandidate.config.destination.chatTitle ?? digestCandidate.config.destination.chatId}`
       : '';
   const previewWindowHours = digestCandidate?.config?.windowHours ?? 24;
+  const refreshPreview = async () => {
+    if (locked.current || refreshLocked.current || !canRefreshGenericPreview || !reviewedHash) return;
+    if (trimmedDraftFocus.length > MAX_GENERIC_DIGEST_FOCUS_LENGTH) {
+      setError(`Trọng tâm bản tin tối đa ${MAX_GENERIC_DIGEST_FOCUS_LENGTH} ký tự.`);
+      return;
+    }
+    if (DISALLOWED_FOCUS_CONTROL_RE.test(draftFocus)) {
+      setError('Trọng tâm bản tin chứa ký tự điều khiển không hợp lệ.');
+      return;
+    }
+    const requestConvId = convId;
+    const requestMessageId = message.id;
+    const requestBaseMessageId = baseMessage.id;
+    const requestSeq = ++refreshRequestSeq.current;
+    refreshLocked.current = true;
+    setRefreshing(true);
+    setError('');
+    try {
+      const refreshed = await apiClient.refreshGenericDigestPreview(requestConvId, requestMessageId, {
+        expectedConfigHash: reviewedHash,
+        includeAiSummary: draftIncludeAiSummary,
+        focus: trimmedDraftFocus,
+      });
+      if (
+        !isMounted.current ||
+        refreshRequestSeq.current !== requestSeq ||
+        currentConvId.current !== requestConvId ||
+        currentMessage.current !== requestMessageId
+      ) {
+        return;
+      }
+      if (
+        !refreshed ||
+        refreshed.convId !== requestConvId ||
+        typeof refreshed.proposalMessageId !== 'string' ||
+        !refreshed.proposalMessageId ||
+        refreshed.proposalMessageId === requestMessageId ||
+        !refreshed.metadata
+      ) {
+        setError('Phản hồi làm mới bản xem trước không hợp lệ. Vui lòng thử lại.');
+        return;
+      }
+      preserveAutoDigestMessageId.current = refreshed.proposalMessageId;
+      if (props.onPreviewRefreshed) {
+        props.onPreviewRefreshed(refreshed);
+      } else {
+        setLocalRefreshed({
+          convId: requestConvId,
+          baseMessageId: requestBaseMessageId,
+          message: {
+            id: refreshed.proposalMessageId,
+            role: 'assistant',
+            content: refreshed.metadata.proposal?.summary || message.content || '',
+            timestamp: new Date().toISOString(),
+            metadata: {
+              ...refreshed.metadata,
+              expiresAt: refreshed.metadata.expiresAt ?? refreshed.expiresAt,
+            },
+          },
+        });
+      }
+    } catch (reason: any) {
+      if (
+        !isMounted.current ||
+        refreshRequestSeq.current !== requestSeq ||
+        currentConvId.current !== requestConvId ||
+        currentMessage.current !== requestMessageId
+      ) {
+        return;
+      }
+      if (reason?.status === 409) {
+        setConflictLocked(true);
+        const rawMsg =
+          typeof reason?.message === 'string' && reason.message.trim()
+            ? reason.message.trim()
+            : 'Bản xem trước đã thay đổi hoặc hết hạn.';
+        setError(rawMsg);
+        await reloadScheduleConversation(requestConvId).catch(() => {});
+      } else if (typeof reason?.status === 'number') {
+        setError(
+          typeof reason?.message === 'string' && reason.message.trim()
+            ? reason.message.trim()
+            : 'Không thể cập nhật bản xem trước lúc này. Các thay đổi của bạn vẫn được giữ nguyên — hãy thử lại.',
+        );
+      } else {
+        setError(
+          'Không thể kết nối máy chủ để cập nhật bản xem trước. Các thay đổi của bạn vẫn được giữ nguyên — hãy thử lại.',
+        );
+      }
+    } finally {
+      if (isMounted.current && refreshRequestSeq.current === requestSeq) {
+        refreshLocked.current = false;
+        setRefreshing(false);
+      }
+    }
+  };
   const confirm = async () => {
-    if (locked.current || !canConfirm || genericConfirmLocked) return;
+    if (locked.current || refreshLocked.current || !canConfirm || genericConfirmLocked) return;
     if (isGenericDigestCandidate && !manage && approvalMode === 'auto_digest') {
-      if (!genericHashConsistent || !reviewedHash || reviewedHash !== genericConfigHash || genericAiDiverged) {
+      if (!genericHashConsistent || !reviewedHash || reviewedHash !== genericConfigHash || genericDraftChanged) {
         return;
       }
     }
+    const requestConvId = convId;
+    const requestMessageId = message.id;
     locked.current = true; setBusy(true); setError('');
     try {
       const result = isGenericDigestCandidate
         ? manage
-          ? await apiClient.confirmSchedule(convId, message.id)
+          ? await apiClient.confirmSchedule(requestConvId, requestMessageId)
           : approvalMode === 'auto_digest'
-            ? await apiClient.confirmSchedule(convId, message.id, {
+            ? await apiClient.confirmSchedule(requestConvId, requestMessageId, {
                 approvalMode: 'auto_digest',
                 expectedConfigHash: reviewedHash!,
               })
-            : await apiClient.confirmSchedule(convId, message.id, { approvalMode: 'manual' })
+            : await apiClient.confirmSchedule(requestConvId, requestMessageId, { approvalMode: 'manual' })
         : isGithubCandidate || isTrelloCandidate || isNotionCandidate
         ? await apiClient.confirmSchedule(
-            convId,
-            message.id,
+            requestConvId,
+            requestMessageId,
             !manage && approvalMode === 'auto_digest' ? { approvalMode: 'auto_digest' } : undefined
           )
         : isJiraCandidate
           ? await apiClient.confirmSchedule(
-              convId,
-              message.id,
+              requestConvId,
+              requestMessageId,
               !manage && approvalMode === 'auto_digest'
                 ? { approvalMode: 'auto_digest', includeAiSummary: preserveJiraAiSummary ? undefined : includeAiSummary }
                 : undefined
@@ -380,25 +568,26 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
         : isCalendarCandidate
           ? isEligible
             ? await apiClient.confirmSchedule(
-                convId,
-                message.id,
+                requestConvId,
+                requestMessageId,
                 approvalMode === 'auto_digest' && includeAiSummary !== initialIncludeAiSummary
                   ? { approvalMode: 'auto_digest', includeAiSummary }
                   : approvalMode,
               )
-            : await apiClient.confirmSchedule(convId, message.id)
+            : await apiClient.confirmSchedule(requestConvId, requestMessageId)
           : approvalMode === 'auto_digest' || isReauthorize
             ? (isSheetsCandidate || isMultiSourceCandidate) && includeAiSummary !== initialIncludeAiSummary
-              ? await apiClient.confirmSchedule(convId, message.id, {
+              ? await apiClient.confirmSchedule(requestConvId, requestMessageId, {
                   approvalMode: 'auto_digest',
                   includeAiSummary,
                 })
-              : await apiClient.confirmSchedule(convId, message.id, 'auto_digest')
+              : await apiClient.confirmSchedule(requestConvId, requestMessageId, 'auto_digest')
             : isMultiSourceCandidate
-              ? await apiClient.confirmSchedule(convId, message.id, 'manual')
-              : await apiClient.confirmSchedule(convId, message.id);
-      if (currentMessage.current === message.id) setConfirmed(result.schedule); schedulesChanged();
+              ? await apiClient.confirmSchedule(requestConvId, requestMessageId, 'manual')
+              : await apiClient.confirmSchedule(requestConvId, requestMessageId);
+      if (isMounted.current && currentConvId.current === requestConvId && currentMessage.current === requestMessageId) setConfirmed(result.schedule); schedulesChanged();
     } catch (reason: any) {
+      if (!isMounted.current || currentConvId.current !== requestConvId || currentMessage.current !== requestMessageId) return;
       if (reason?.status === 409) {
         if (isGenericDigestCandidate) {
           setConflictLocked(true);
@@ -411,11 +600,16 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
         } else {
           setError(reason?.message || 'Không thể xác nhận lịch.');
         }
-        await reloadScheduleConversation(convId).catch(() => {});
+        await reloadScheduleConversation(requestConvId).catch(() => {});
       } else {
         setError(reason?.message || 'Không thể xác nhận lịch.');
       }
-    } finally { locked.current = false; setBusy(false); }
+    } finally {
+      if (isMounted.current) {
+        locked.current = false;
+        setBusy(false);
+      }
+    }
   };
   if (ignored) return <p role="status" className="text-sm text-[#6A5F56]">Đã bỏ qua đề xuất trong phiên này.</p>;
   const change = (label: string, old: string | undefined, value: string | undefined) => value && <div className="v3-space-y-1"><p className="text-xs font-semibold text-[#6A5F56]">{label}</p>{proposal?.action === 'update' && old !== undefined && old !== value && <del className="block text-sm text-[#6A5F56] [overflow-wrap:anywhere]">{old}</del>}<p className="text-sm font-medium text-[#1a0e08] whitespace-pre-wrap [overflow-wrap:anywhere]">{value}</p></div>;
@@ -714,25 +908,78 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
                   )}
                   <div
                     data-testid="generic-digest-ai-warning"
-                    className={`p-3.5 min-w-0 ${includeAiSummary ? 'bg-[#F8F4EE]/70' : 'bg-white'}`}
+                    className={`p-3.5 v3-space-y-3 min-w-0 ${draftIncludeAiSummary ? 'bg-[#F8F4EE]/70' : 'bg-white'}`}
                   >
                     <label className="flex items-start gap-2.5 cursor-pointer text-xs text-[#1a0e08]">
                       <input
                         data-testid="checkbox-generic-include-ai-summary"
                         type="checkbox"
-                        checked={includeAiSummary}
-                        onChange={(e) => setIncludeAiSummary(e.target.checked)}
-                        className="mt-0.5 rounded border-[#D4C8BA] text-[#C84300] focus:ring-[#C84300]"
+                        checked={draftIncludeAiSummary}
+                        disabled={refreshing || busy || conflictLocked}
+                        onChange={(e) => {
+                          setDraftIncludeAiSummary(e.target.checked);
+                          if (error && !conflictLocked) setError('');
+                        }}
+                        className="mt-0.5 rounded border-[#D4C8BA] text-[#C84300] focus:ring-[#C84300] disabled:opacity-60"
                       />
                       <span className="v3-space-y-0.5 min-w-0">
                         <span className="block font-semibold">Tóm tắt bằng AI bên thứ ba</span>
                         <span className="block text-[#51463E] [overflow-wrap:anywhere]">
-                          {includeAiSummary
+                          {draftIncludeAiSummary
                             ? 'Tiêu đề, trạng thái và đoạn trích ngắn từ các nguồn đã chọn sẽ được chuyển tới nhà cung cấp AI bên thứ ba đã cấu hình để tạo phần tóm tắt.'
                             : 'Tắt AI: không gửi dữ liệu nguồn tới mô hình AI bên thứ ba; máy chủ Planora chỉ tổng hợp dữ liệu trực tiếp.'}
                         </span>
                       </span>
                     </label>
+                    <div className="v3-space-y-1.5 min-w-0">
+                      <div className="flex items-baseline justify-between gap-2">
+                        <label htmlFor={genericFocusId} className="font-semibold text-[#6A5F56]">
+                          Trọng tâm bản tin (tùy chọn)
+                        </label>
+                        <span className="text-[11px] text-[#6A5F56] tabular-nums">
+                          {trimmedDraftFocus.length}/{MAX_GENERIC_DIGEST_FOCUS_LENGTH}
+                        </span>
+                      </div>
+                      <input
+                        id={genericFocusId}
+                        data-testid="input-generic-digest-focus"
+                        type="text"
+                        maxLength={MAX_GENERIC_DIGEST_FOCUS_LENGTH}
+                        value={draftFocus}
+                        disabled={refreshing || busy || conflictLocked}
+                        aria-describedby={genericFocusDescId}
+                        placeholder="Ví dụ: Ưu tiên blocker release và thẻ sắp quá hạn"
+                        onChange={(e) => {
+                          setDraftFocus(e.target.value);
+                          if (error && !conflictLocked) setError('');
+                        }}
+                        className="w-full min-w-0 rounded-lg border border-[#D4C8BA] bg-white px-2.5 py-1.5 text-xs text-[#1a0e08] placeholder:text-[#8A7D72] focus:border-[#C84300] focus:outline-none disabled:opacity-60 disabled:bg-neutral-50"
+                      />
+                      <p id={genericFocusDescId} className="text-[11px] text-[#6A5F56] [overflow-wrap:anywhere]">
+                        Để trống nếu muốn xóa trọng tâm. Thay đổi AI hoặc trọng tâm cần cập nhật bản xem trước mới trước khi duyệt.
+                      </p>
+                    </div>
+                    {canRefreshGenericPreview && (
+                      <div
+                        data-testid="generic-digest-refresh-callout"
+                        className="rounded-lg border border-amber-200 bg-amber-50 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950 min-w-0"
+                      >
+                        <p className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                          {draftIncludeAiSummary
+                            ? 'Lưu ý: Bật AI sẽ gửi dữ liệu tóm tắt ngắn tới nhà cung cấp AI bên thứ ba. Hãy cập nhật bản xem trước để kiểm tra mã băm mới trước khi duyệt.'
+                            : 'Bạn vừa thay đổi tùy chọn so với bản xem trước đã khóa mã băm. Hãy cập nhật bản xem trước để xem lại trước khi duyệt.'}
+                        </p>
+                        <button
+                          type="button"
+                          data-testid="btn-refresh-generic-digest-preview"
+                          disabled={refreshing || busy || conflictLocked}
+                          onClick={() => void refreshPreview()}
+                          className={primaryScheduleButton}
+                        >
+                          {refreshing ? 'Đang cập nhật bản xem trước…' : 'Cập nhật bản xem trước'}
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -1234,7 +1481,7 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
           )}
         </>}
         {!canConfirm && !ineligibleReason && <p role="status" className="text-sm text-[#51463E]">Lịch Jira cần một bản tin tự gửi tới Slack hoặc Telegram.</p>}
-        <div className="flex flex-wrap gap-2"><button type="button" disabled={busy || !canConfirm || genericConfirmLocked} className={primaryScheduleButton} onClick={() => void confirm()}>{(isGenericDigestCandidate || isGithubCandidate || isTrelloCandidate || jiraDigestOnly) && !manage && approvalMode === 'auto_digest' ? 'Xác nhận và bật tự gửi' : 'Xác nhận'}</button>{isGenericDigestCandidate && genericPreviewDrifted && !conflictLocked && genericHashConsistent && genericConfig && (<button type="button" className={scheduleButton} onClick={() => { setReviewedHash(genericConfigHash); setIncludeAiSummary(genericConfig.includeAiSummary); setError(''); }}>Tôi đã xem bản xem trước mới</button>)}<button type="button" disabled={busy} className={scheduleButton} onClick={() => { try { if (proposal?.request) sessionStorage.setItem('ati_prefill_prompt', proposal.request); } catch { /* ignore */ } onEdit(); }}>Sửa</button><button type="button" disabled={busy} className={scheduleButton} onClick={() => setIgnored(true)}>Bỏ qua</button></div>
+        <div className="flex flex-wrap gap-2"><button type="button" disabled={busy || refreshing || !canConfirm || genericConfirmLocked} className={primaryScheduleButton} onClick={() => void confirm()}>{(isGenericDigestCandidate || isGithubCandidate || isTrelloCandidate || jiraDigestOnly) && !manage && approvalMode === 'auto_digest' ? 'Xác nhận và bật tự gửi' : 'Xác nhận'}</button>{isGenericDigestCandidate && genericPreviewDrifted && !conflictLocked && genericHashConsistent && genericConfig && (<button type="button" className={scheduleButton} onClick={() => { setReviewedHash(genericConfigHash); setDraftIncludeAiSummary(genericConfig.includeAiSummary); setDraftFocus(genericConfig.focus ?? ''); setIncludeAiSummary(genericConfig.includeAiSummary); setError(''); }}>Tôi đã xem bản xem trước mới</button>)}<button type="button" disabled={busy || refreshing} className={scheduleButton} onClick={() => { try { if (proposal?.request) sessionStorage.setItem('ati_prefill_prompt', proposal.request); } catch { /* ignore */ } onEdit(); }}>Sửa</button><button type="button" disabled={busy || refreshing} className={scheduleButton} onClick={() => setIgnored(true)}>Bỏ qua</button></div>
       </>}
       {alertMessage && <p role="alert" className="text-sm text-red-700 [overflow-wrap:anywhere]">{alertMessage}</p>}
       </div>

@@ -3,7 +3,7 @@ import { toolDefinition } from '../services/tool-definitions';
 import presentation from '../assets/cockpit-services.json';
 import { extractStepErrorInfo, useChatStore } from '../store/chat-store';
 import { selectMoment } from '../services/cockpit-moment';
-import type { ActivePlan, PlanStep, ServiceInfo, User } from '../types';
+import type { ActivePlan, PlanStep, RefreshedDigestPreview, ServiceInfo, User } from '../types';
 import { RecoveryMoment, type RecoveryControls } from '../pages/Cockpit/RecoveryMoment';
 import { apiClient } from '../services/api-client';
 import { ScheduleMoment } from '../pages/Cockpit/ScheduleMoment';
@@ -269,7 +269,23 @@ export function Cockpit(props: Props) {
     setDraft(text); setSelected(null); setDrawer(null); setEditingResponse(responseKey);
     queueMicrotask(() => { input.current?.focus(); input.current?.setSelectionRange(text.length, text.length); });
   };
-  const response = moment === 'schedule' && latestMessage && state.conversationId ? <ScheduleMoment key={state.conversationId} message={latestMessage} convId={state.conversationId} navigate={navigate} onEdit={() => { const reqText = latestMessage.metadata?.proposal?.request ?? latestMessage.metadata?.schedule?.request ?? ''; if (reqText) setDraft(reqText); input.current?.focus(); }} />
+  const syncRefreshedDigestPreview = (refreshed: RefreshedDigestPreview, sourceMessageId: string) => {
+    const current = useChatStore.getState();
+    if (current.conversationId !== refreshed.convId) return;
+    const currentLatest = current.messages.at(-1);
+    if (currentLatest?.id !== sourceMessageId) return;
+    current.addMessage({
+      id: refreshed.proposalMessageId,
+      role: 'assistant',
+      content: refreshed.metadata.proposal?.summary || currentLatest?.content || '',
+      timestamp: new Date().toISOString(),
+      metadata: {
+        ...refreshed.metadata,
+        expiresAt: refreshed.metadata.expiresAt ?? refreshed.expiresAt,
+      },
+    });
+  };
+  const response = moment === 'schedule' && latestMessage && state.conversationId ? <ScheduleMoment key={state.conversationId} message={latestMessage} convId={state.conversationId} navigate={navigate} onPreviewRefreshed={(refreshed) => syncRefreshedDigestPreview(refreshed, latestMessage.id)} onEdit={() => { const reqText = latestMessage.metadata?.proposal?.request ?? latestMessage.metadata?.schedule?.request ?? ''; if (reqText) setDraft(reqText); input.current?.focus(); }} />
     : moment === 'answer' && latestMessage ? <AnswerMoment key={latestMessage.id} message={latestMessage} request={request ?? ''} services={props.services}/>
     : moment === 'refusal' && latestMessage ? <RefusalMoment message={latestMessage} request={request ?? ''} services={props.services} canConfigure={canConfigure} navigate={navigate} onEdit={editRequest} connectFromChat={personalEnabled} conversationId={state.conversationId} onResend={send} servicesLoading={props.servicesLoading} onRefreshServices={props.onRefreshServices}/>
     : expanded && state.activeClarification && variant ? <ExpandedClarificationMoment clarification={state.activeClarification} variant={variant} request={request ?? ''} services={props.services} canConfigure={canConfigure} selected={selected} onSelect={setSelected} onSend={send} onEdit={editRequest} navigate={navigate} planning={state.isPlanning}/>

@@ -2,6 +2,7 @@ import type {
   AnswerLookup,
   CalendarDigestDelivery,
   DeliveryReceipt,
+  DigestPreviewChanges,
   GenericConnectionBinding,
   GenericDigestCandidate,
   GenericDigestConfigV1,
@@ -9,13 +10,21 @@ import type {
   JiraPlanConnection,
   PinnedStepPolicy,
   PluginUiManifest,
+  RefreshedDigestPreview,
   ReportEvidence,
   ScheduleResponse,
   ScheduleView,
   ScheduleProposalMetadata,
   SlackPlanBindings,
 } from '@wap/tool-schemas';
-export type { DeliveryReceipt, GenericDigestCandidate, GenericDigestConfigV1, GenericDigestSourceEntry };
+export type {
+  DeliveryReceipt,
+  DigestPreviewChanges,
+  GenericDigestCandidate,
+  GenericDigestConfigV1,
+  GenericDigestSourceEntry,
+  RefreshedDigestPreview,
+};
 export type MessageRole = 'user' | 'assistant' | 'system';
 export interface AuthMessageResponse {
   message: string;
@@ -54,6 +63,7 @@ export interface ChatMessage {
     options?: string[]; context?: string; lookups?: AnswerLookup[]; usedDirectory?: string[];
     proposal?: ScheduleResponse; schedule?: ScheduleView; previous?: ScheduleProposalMetadata['previous']; services?: string[]; nextRuns?: string[]; timeZone?: string;
     digestCandidate?: ScheduleProposalMetadata['digestCandidate']; delivery?: CalendarDigestDelivery;
+    reauthorize?: boolean; expiresAt?: string;
     scheduleId?: string | null; baseVersion?: number | null; runId?: string; name?: string; dueAt?: string; trigger?: string };
 }
 
