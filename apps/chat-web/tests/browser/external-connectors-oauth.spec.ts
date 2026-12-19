@@ -512,9 +512,21 @@ test.describe.serial('EXT-04: External Connectors OAuth2 + PKCE Real PG16 E2E', 
       oauthServer!.stats.issuedAccessTokens.at(-1),
     );
 
-    const bubble = receiptSection.getByTestId(`node-bubble-ext.${sharedSlug}`);
-    await expect(bubble).toHaveAttribute('data-status-icon', 'succeeded');
-    await expect(bubble).toHaveText('✓');
+    // Single-service 1-step receipt renders ReceiptCard inside #receipt-chain (WorkflowFlowCanvas is only for >= 2 services or data-flow edges)
+    await expect(receiptSection.locator('#heading-moment-6')).toHaveText(
+      'Đã xong 1 việc trên 1 công cụ',
+    );
+    const receiptChain = receiptSection.locator('#receipt-chain');
+    await expect(receiptChain).toContainText(sharedDisplayName);
+    await expect(receiptChain).toContainText('✓ Đã hoàn thành');
+    await expect(receiptChain).toContainText(`POST ${oaServer!.origin}/items · create_item`);
+    await receiptChain.getByText('Chi tiết kỹ thuật').click();
+    await expect(receiptChain).toContainText(`ext.${sharedSlug}.create_item`);
+    await expectNoPlaintextSecretsInBody(page, [
+      clientSecret,
+      ...oauthServer!.stats.issuedAccessTokens,
+      ...oauthServer!.stats.issuedRefreshTokens,
+    ]);
   });
 
   test('EXT-04: 2. blocks OAuth Mix-Up wrong iss on shared callback, burns single-use state, and blocks replay', async ({
@@ -896,9 +908,21 @@ test.describe.serial('EXT-04: External Connectors OAuth2 + PKCE Real PG16 E2E', 
       expect(dbLeaseRow.rows[0]?.refresh_state).toBe('idle');
       expect(dbLeaseRow.rows[0]?.expires_in_future).toBe(true);
 
-      const m1Bubble = m1Receipt.getByTestId(`node-bubble-ext.${pmSlug}`);
-      await expect(m1Bubble).toHaveAttribute('data-status-icon', 'succeeded');
-      await expect(m1Bubble).toHaveText('✓');
+      // Single-service 1-step receipt renders ReceiptCard inside #receipt-chain
+      await expect(m1Receipt.locator('#heading-moment-6')).toHaveText(
+        'Đã xong 1 việc trên 1 công cụ',
+      );
+      const m1ReceiptChain = m1Receipt.locator('#receipt-chain');
+      await expect(m1ReceiptChain).toContainText(pmDisplayName);
+      await expect(m1ReceiptChain).toContainText('✓ Đã hoàn thành');
+      await expect(m1ReceiptChain).toContainText(`POST ${oaServer!.origin}/items · create_item`);
+      await m1ReceiptChain.getByText('Chi tiết kỹ thuật').click();
+      await expect(m1ReceiptChain).toContainText(`ext.${pmSlug}.create_item`);
+      await expectNoPlaintextSecretsInBody(member1Page, [
+        clientSecret,
+        ...oauthServer!.stats.issuedAccessTokens,
+        ...oauthServer!.stats.issuedRefreshTokens,
+      ]);
     } finally {
       await member1Context.close();
     }
