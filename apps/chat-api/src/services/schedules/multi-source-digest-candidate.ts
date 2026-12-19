@@ -788,6 +788,7 @@ export async function selectScheduleDigestCandidate(
     includeAiSummary,
     ...(focus !== undefined ? { focus } : {}),
     existingConfig,
+    preserveParamsAndTarget: false,
     now: input.now,
     timeZone: input.timeZone,
     signal: input.signal,

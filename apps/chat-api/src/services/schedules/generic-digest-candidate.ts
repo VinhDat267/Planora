@@ -207,6 +207,8 @@ export interface ResolveGenericDigestCandidateInput {
   includeAiSummary: boolean;
   focus?: string;
   existingConfig?: GenericDigestConfigV1 | null;
+  /** When true (reauthorize/resume), preserve existing source params and destination target instead of taking resolver-returned values. */
+  preserveParamsAndTarget?: boolean;
   now?: Date;
   timeZone: string;
   signal?: AbortSignal;
@@ -289,10 +291,13 @@ export async function resolveGenericDigestCandidate(
     if (!bindingRes.ok) {
       return { kind: 'digest', canAutoDigest: false, disabledReason: bindingRes.reason };
     }
+    const preserveParams = input.preserveParamsAndTarget === true && Boolean(existingEntry);
     resolvedSources.push({
       pluginId,
       binding: bindingRes.binding,
-      params: existingEntry ? existingEntry.params : (bindingRes.params ?? {}),
+      params: preserveParams
+        ? existingEntry!.params
+        : (bindingRes.params ?? existingEntry?.params ?? {}),
     });
   }
 
@@ -361,7 +366,10 @@ export async function resolveGenericDigestCandidate(
     destination: {
       pluginId: input.destinationPluginId,
       binding: destBindingRes.binding,
-      target: existingDestination ? existingDestination.target : (destBindingRes.target ?? {}),
+      target:
+        input.preserveParamsAndTarget === true && existingDestination
+          ? existingDestination.target
+          : (destBindingRes.target ?? existingDestination?.target ?? {}),
     },
     includeAiSummary: input.includeAiSummary,
     ...(input.focus !== undefined && input.focus.trim().length > 0

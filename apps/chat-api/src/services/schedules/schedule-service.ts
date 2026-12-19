@@ -488,10 +488,15 @@ export class ScheduleService {
         ? preview.digestCandidate
         : undefined;
       const alreadyApplied = genericPreviewRow.existing_last_proposal_id === messageId;
-      const isExpiredPreview =
+      const hasValidFutureExpiry =
         Boolean(preview.expiresAt) &&
         !Number.isNaN(Date.parse(preview.expiresAt!)) &&
-        Date.parse(preview.expiresAt!) < now.getTime();
+        Date.parse(preview.expiresAt!) >= now.getTime();
+      const isExpiredPreview = genericPreviewCandidate
+        ? !hasValidFutureExpiry
+        : Boolean(preview.expiresAt) &&
+          !Number.isNaN(Date.parse(preview.expiresAt!)) &&
+          Date.parse(preview.expiresAt!) < now.getTime();
 
       if (
         genericPreviewCandidate &&
@@ -513,6 +518,10 @@ export class ScheduleService {
           this.options.pluginRegistry
         ) {
           const trustedPreviewScope = resolveTrustedScheduleScope(genericPreviewRow);
+          // Snapshot active UUID credentials BEFORE live provider calls to close TOCTOU deletion gaps.
+          const expectedCredentialIds = await this.snapshotGenericDigestCredentialIds(
+            genericPreviewCandidate.config,
+          );
           const live = await verifyGenericDigestLiveAuthority({
             userId,
             workspaceMode: trustedPreviewScope.workspaceMode,
@@ -526,7 +535,6 @@ export class ScheduleService {
             signal: AbortSignal.timeout(10_000),
           });
           if (live.ok) {
-            const expectedCredentialIds = await this.snapshotGenericDigestCredentialIds(live.config);
             genericLiveCheck = {
               ok: true,
               verifiedHash: live.configHash,
@@ -683,6 +691,17 @@ export class ScheduleService {
             'Đề xuất cấp quyền lại đã hết hạn (quá 15 phút). Vui lòng tạo lại bản xem trước.',
           );
         }
+      } else if (isGenericDigestProposal) {
+        if (
+          !metadata.expiresAt ||
+          Number.isNaN(Date.parse(metadata.expiresAt)) ||
+          Date.parse(metadata.expiresAt) < now.getTime()
+        ) {
+          throw new ScheduleConflict(
+            'STALE_PROPOSAL',
+            'Đề xuất lịch tổng hợp v1 đã hết hạn hoặc thiếu thời hạn hợp lệ. Vui lòng tạo lại bản xem trước.',
+          );
+        }
       } else if (
         metadata.expiresAt &&
         !Number.isNaN(Date.parse(metadata.expiresAt)) &&
@@ -750,8 +769,7 @@ export class ScheduleService {
       let persistedServices = metadata.services;
       const candidateConfig = (metadata.digestCandidate as any)?.config;
       const isGenericDigestSchedule =
-        isGenericDigestProposal ||
-        (existing?.kind === 'digest' && (Boolean(metadata.reauthorize) || !candidateConfig));
+        isGenericDigestProposal || existing?.kind === 'digest';
       const hasGithubDigestCandidate =
         !isGenericDigestSchedule &&
         Boolean(candidateConfig) &&
@@ -1806,7 +1824,7 @@ export class ScheduleService {
           fields.digest_approved_at = null;
         } else {
           const prevCfg = existing.kind === 'digest' ? existing.digest_config : null;
-          if (!prevCfg || !existing.digest_config_hash || isGenericDigestProposal || proposal.request !== existing.request) {
+          if (!prevCfg || !existing.digest_config_hash || isGenericDigestProposal || Boolean(candidateConfig) || proposal.request !== existing.request) {
             throw new ScheduleConflict('REAUTHORIZATION_REQUIRED');
           }
           let recomputed: string;
@@ -1990,14 +2008,27 @@ export class ScheduleService {
     }
   }
 
-  private async snapshotGenericDigestCredentialIds(config: GenericDigestConfigV1): Promise<Set<string>> {
-    const uuidIds = [...new Set(
-      [...config.sources.map((s) => s.binding.credentialId), config.destination.binding.credentialId]
-        .filter((id) => isUuid(id)),
-    )];
+  private extractGenericDigestCredentialIds(config: unknown): string[] {
+    if (!config || typeof config !== 'object') return [];
+    const cfg = config as {
+      sources?: Array<{ binding?: { credentialId?: unknown } }>;
+      destination?: { binding?: { credentialId?: unknown } };
+    };
+    const rawIds: unknown[] = [];
+    if (Array.isArray(cfg.sources)) {
+      for (const s of cfg.sources) {
+        rawIds.push(s?.binding?.credentialId);
+      }
+    }
+    rawIds.push(cfg.destination?.binding?.credentialId);
+    return [...new Set(rawIds.filter((id): id is string => typeof id === 'string' && isUuid(id)))].sort();
+  }
+
+  private async snapshotGenericDigestCredentialIds(config: unknown): Promise<Set<string>> {
+    const uuidIds = this.extractGenericDigestCredentialIds(config);
     if (uuidIds.length === 0) return new Set();
     const res = await this.options.pool.query<{ id: string }>(
-      `SELECT id FROM service_credentials WHERE id = ANY($1::uuid[]) AND status = 'active'`,
+      `SELECT id FROM service_credentials WHERE id = ANY($1::uuid[]) AND status = 'active' ORDER BY id ASC`,
       [uuidIds],
     );
     return new Set(res.rows.map((r) => r.id));
@@ -2022,6 +2053,8 @@ export class ScheduleService {
     if (!this.options.pluginRegistry) {
       return { ok: false, code: 'REAUTHORIZATION_REQUIRED', reason: GENERIC_DIGEST_DISABLED_ON_SERVER };
     }
+    // Snapshot active UUID credentials BEFORE live provider calls to close TOCTOU deletion gaps.
+    const expectedCredentialIds = await this.snapshotGenericDigestCredentialIds(input.digestConfig);
     const live = await verifyGenericDigestLiveAuthority({
       userId: input.userId,
       workspaceMode: input.workspaceMode,
@@ -2040,7 +2073,6 @@ export class ScheduleService {
     if (live.configHash !== input.digestConfigHash) {
       return { ok: false, code: 'REAUTHORIZATION_REQUIRED', reason: SCHEDULE_CONFLICTS.REAUTHORIZATION_REQUIRED };
     }
-    const expectedCredentialIds = await this.snapshotGenericDigestCredentialIds(live.config);
     return { ok: true, verifiedHash: live.configHash, expectedCredentialIds };
   }
 
@@ -2055,7 +2087,7 @@ export class ScheduleService {
     },
   ): Promise<void> {
     const userRes = await client.query<{ status: string }>(
-      'SELECT status FROM users WHERE id = $1',
+      'SELECT status FROM users WHERE id = $1 FOR SHARE',
       [input.userId],
     );
     if (userRes.rows[0]?.status !== 'active') {
@@ -2077,18 +2109,28 @@ export class ScheduleService {
       ...input.config.sources.map((s) => s.binding),
       input.config.destination.binding,
     ];
-    for (const binding of bindings) {
-      if (!isUuid(binding.credentialId)) continue;
+    const credIds = this.extractGenericDigestCredentialIds(input.config);
+    const credById = new Map<
+      string,
+      { id: string; user_id: string | null; workspace_id: string | null; status: string }
+    >();
+    if (credIds.length > 0) {
       const credRes = await client.query<{
         id: string;
         user_id: string | null;
         workspace_id: string | null;
         status: string;
       }>(
-        'SELECT id, user_id, workspace_id, status FROM service_credentials WHERE id = $1 FOR SHARE',
-        [binding.credentialId],
+        'SELECT id, user_id, workspace_id, status FROM service_credentials WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR SHARE',
+        [credIds],
       );
-      const credRow = credRes.rows[0];
+      for (const row of credRes.rows) {
+        credById.set(row.id, row);
+      }
+    }
+    for (const binding of bindings) {
+      if (!isUuid(binding.credentialId)) continue;
+      const credRow = credById.get(binding.credentialId);
       if (!credRow) {
         if (input.expectedCredentialIds.has(binding.credentialId)) {
           throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', `Kết nối '${binding.pluginId}' đã bị gỡ.`);
@@ -2314,6 +2356,8 @@ export class ScheduleService {
         throw new ScheduleConflict('REAUTHORIZATION_NOT_READY', prevValidated.error);
       }
       const prevGeneric = prevValidated.value;
+      // Snapshot active UUID credentials BEFORE live resolver calls to close TOCTOU deletion gaps.
+      genericExpectedCredIds = await this.snapshotGenericDigestCredentialIds(prevGeneric);
       const effectiveIncludeAi =
         typeof input.includeAiSummary === 'boolean'
           ? input.includeAiSummary
@@ -2336,6 +2380,7 @@ export class ScheduleService {
         includeAiSummary: effectiveIncludeAi,
         ...(effectiveFocus !== undefined ? { focus: effectiveFocus } : {}),
         existingConfig: prevGeneric,
+        preserveParamsAndTarget: true,
         now,
         timeZone: this.options.timeZone,
         signal: AbortSignal.timeout(10_000),
@@ -2346,7 +2391,17 @@ export class ScheduleService {
           genericCandidate.disabledReason ?? SCHEDULE_CONFLICTS.REAUTHORIZATION_NOT_READY,
         );
       }
-      genericExpectedCredIds = await this.snapshotGenericDigestCredentialIds(genericCandidate.config);
+      const prevIds = new Set(this.extractGenericDigestCredentialIds(prevGeneric));
+      const newOnlyIds = this.extractGenericDigestCredentialIds(genericCandidate.config).filter(
+        (id) => !prevIds.has(id),
+      );
+      if (newOnlyIds.length > 0) {
+        const extraRes = await this.options.pool.query<{ id: string }>(
+          `SELECT id FROM service_credentials WHERE id = ANY($1::uuid[]) AND status = 'active' ORDER BY id ASC`,
+          [newOnlyIds],
+        );
+        for (const r of extraRes.rows) genericExpectedCredIds.add(r.id);
+      }
     } else if (snap.kind === 'slack_digest') {
       const needsGmail =
         snap.services.includes('gmail') ||

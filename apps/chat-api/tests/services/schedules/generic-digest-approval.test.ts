@@ -1406,4 +1406,277 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
     expect(metadata.digestCandidate).toMatchObject({ kind: 'digest', canAutoDigest: true });
     expect(metadata.digestCandidate.config.destination.target.channelId).toBe('C12345');
   });
+
+  it('locks users FOR SHARE and locks service_credentials once in ascending UUID order', async () => {
+    const idA = randomUUID();
+    const idB = randomUUID();
+    const [idLow, idHigh] = [idA, idB].sort();
+    await db.pool.query(
+      `INSERT INTO service_credentials (id, service, user_id, config, status)
+       VALUES ($1, 'trello', $3, 'v1:enc', 'active'), ($2, 'github', $3, 'v1:enc', 'active')`,
+      [idHigh, idLow, alice.id],
+    );
+    // Deliberately put idHigh first (source 0) and idLow second (source 1)
+    liveState.bindings.trello = { ...liveState.bindings.trello!, credentialId: idHigh! };
+    liveState.bindings.github = { ...liveState.bindings.github!, credentialId: idLow! };
+
+    const convId = await makeConversation(alice);
+    const prop = await proposeV1(convId);
+    const capturedQueries: Array<{ sql: string; params: unknown[] }> = [];
+    const wrappedClients = new WeakSet<object>();
+    const origConnect = db.pool.connect.bind(db.pool);
+    const spy = vi.spyOn(db.pool, 'connect').mockImplementation(((...args: any[]) => {
+      if (typeof args[0] === 'function') return (origConnect as any)(...args);
+      return origConnect().then((client) => {
+        if (!wrappedClients.has(client)) {
+          wrappedClients.add(client);
+          const origQuery = client.query.bind(client);
+          client.query = ((...qArgs: any[]) => {
+            const sql = typeof qArgs[0] === 'string' ? qArgs[0] : qArgs[0]?.text ?? '';
+            const params = Array.isArray(qArgs[1]) ? qArgs[1] : [];
+            capturedQueries.push({ sql, params });
+            return (origQuery as any)(...qArgs);
+          }) as typeof client.query;
+        }
+        return client;
+      });
+    }) as any);
+
+    const svc = makeService();
+    let schedId: string;
+    try {
+      const confirmed = await svc.confirmProposal({
+        userId: alice.id,
+        convId,
+        messageId: prop.messageId,
+        now,
+        approvalMode: 'auto_digest',
+        expectedConfigHash: prop.candidate.configHash,
+      });
+      schedId = confirmed.schedule.id;
+
+      const credLocksConfirm = capturedQueries.filter((q) =>
+        /FROM\s+service_credentials\b[\s\S]*FOR\s+SHARE/i.test(q.sql),
+      );
+      expect(credLocksConfirm).toHaveLength(1);
+      expect(credLocksConfirm[0]!.sql).toMatch(/ORDER\s+BY\s+id\s+ASC\s+FOR\s+SHARE/i);
+      expect(credLocksConfirm[0]!.params[0]).toEqual([idLow, idHigh]);
+      expect(
+        capturedQueries.some((q) => /SELECT\s+status\s+FROM\s+users\s+WHERE\s+id\s*=\s*\$1\s+FOR\s+SHARE/i.test(q.sql)),
+      ).toBe(true);
+
+      // Pause then resume and confirm resume also locks users FOR SHARE and sorted credentials FOR SHARE once
+      await svc.setStatus({ userId: alice.id, scheduleId: schedId, action: 'pause', version: 1, now });
+      capturedQueries.length = 0;
+      await svc.setStatus({ userId: alice.id, scheduleId: schedId, action: 'resume', version: 2, now });
+      const credLocksResume = capturedQueries.filter((q) =>
+        /FROM\s+service_credentials\b[\s\S]*FOR\s+SHARE/i.test(q.sql),
+      );
+      expect(credLocksResume).toHaveLength(1);
+      expect(credLocksResume[0]!.sql).toMatch(/ORDER\s+BY\s+id\s+ASC\s+FOR\s+SHARE/i);
+      expect(credLocksResume[0]!.params[0]).toEqual([idLow, idHigh]);
+      expect(
+        capturedQueries.some((q) => /SELECT\s+status\s+FROM\s+users\s+WHERE\s+id\s*=\s*\$1\s+FOR\s+SHARE/i.test(q.sql)),
+      ).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('rejects confirm when a UUID credential is deleted during live check (TOCTOU gap closed)', async () => {
+    const credId = randomUUID();
+    await db.pool.query(
+      `INSERT INTO service_credentials (id, service, user_id, config, status)
+       VALUES ($1, 'trello', $2, 'v1:enc', 'active')`,
+      [credId, alice.id],
+    );
+    liveState.bindings.trello = { ...liveState.bindings.trello!, credentialId: credId };
+
+    const convId = await makeConversation(alice);
+    const prop = await proposeV1(convId);
+
+    // Delete the credential DURING the live check (after pre-TX snapshot, before TX executes)
+    let deleted = false;
+    liveState.onLiveCheck = (phase, pluginId) => {
+      if (phase === 'source' && pluginId === 'trello' && !deleted) {
+        deleted = true;
+      }
+    };
+    const origResolveSource = bindingResolver.resolveSource;
+    bindingResolver.resolveSource = async (ctx) => {
+      const res = await origResolveSource(ctx);
+      if (ctx.plugin.id === 'trello') {
+        await db.pool.query('DELETE FROM service_credentials WHERE id = $1', [credId]);
+      }
+      return res;
+    };
+
+    const app = buildApp(makeService());
+    const r = await apiFor(app, alice).post(
+      `/api/conversations/${convId}/schedule-proposals/${prop.messageId}/confirm`,
+      { approvalMode: 'auto_digest', expectedConfigHash: prop.candidate.configHash },
+    );
+    expect(deleted).toBe(true);
+    expect(r.status).toBe(409);
+    expect(r.body.error?.code).toBe('REAUTHORIZATION_REQUIRED');
+  });
+
+  it('allows scope edits on update while keeping params and target pinned on reauthorize-preview', async () => {
+    const convId = await makeConversation(alice);
+    const app = buildApp(makeService());
+    const aliceApi = apiFor(app, alice);
+
+    const p1 = await proposeV1(convId);
+    let r = await aliceApi.post(
+      `/api/conversations/${convId}/schedule-proposals/${p1.messageId}/confirm`,
+      { approvalMode: 'auto_digest', expectedConfigHash: p1.candidate.configHash },
+    );
+    expect(r.status).toBe(200);
+    const currentSchedule = r.body.schedule;
+
+    // Resolver now returns new board/limit/channel
+    liveState.paramsByPlugin.trello = { boardId: 'BOARD2', limit: 25 };
+    liveState.targetByPlugin.slack = { channelId: 'C67890' };
+
+    // Chat update selection picks up updated resolver params and target
+    const updateProposal: ScheduleResponse = {
+      kind: 'schedule',
+      action: 'update',
+      name: 'Bản tin đổi phạm vi',
+      request: 'Tổng hợp Trello BOARD2 gửi Slack #ops',
+      recurrence: baseRecurrence,
+      summary: 'Đổi phạm vi sang BOARD2 và #ops.',
+    };
+    const updateSelection = await selectScheduleDigestCandidate({
+      genericDigestCreateEnabled: true,
+      pluginRegistry: registry,
+      genericDigestBindingResolver: bindingResolver,
+      proposal: updateProposal,
+      services: ['trello', 'github', 'slack'],
+      uniqueServices: ['trello', 'github', 'slack'],
+      recurrence: baseRecurrence,
+      actor: { userId: alice.id, workspaceMode: 'personal', workspaceId: null },
+      trustedScope: { workspaceMode: 'personal', workspaceId: null },
+      current: currentSchedule,
+      timeZone: APP_TIME_ZONE,
+      now,
+      legacyFallback: async () => ({ services: ['trello', 'github', 'slack'] }),
+    });
+    expect(updateSelection.digestCandidate).toMatchObject({ kind: 'digest', canAutoDigest: true });
+    const updateCand = updateSelection.digestCandidate as Extract<GenericDigestCandidate, { canAutoDigest: true }>;
+    expect(updateCand.config.sources[0]!.params).toEqual({ boardId: 'BOARD2', limit: 25 });
+    expect(updateCand.config.destination.target).toEqual({ channelId: 'C67890' });
+    expect(updateCand.configHash).not.toBe(p1.candidate.configHash);
+
+    // Reauthorize preview keeps pinned BOARD1 (limit 10) and C12345 unchanged
+    r = await aliceApi.post(`/api/schedules/${currentSchedule.id}/reauthorize-preview`, {});
+    expect(r.status).toBe(200);
+    expect(r.body.candidate.config.sources[0].params).toEqual({ boardId: 'BOARD1', limit: 10 });
+    expect(r.body.candidate.config.destination.target).toEqual({ channelId: 'C12345' });
+  });
+
+  it('fails closed with 409 STALE_PROPOSAL when non-reauthorize V1 proposal has missing or invalid expiresAt', async () => {
+    const app = buildApp(makeService());
+    const aliceApi = apiFor(app, alice);
+
+    for (const badExpiry of [undefined, 'not-a-valid-date']) {
+      const convId = await makeConversation(alice);
+      const { candidate, metadata } = await proposeV1(convId);
+      const nextMeta: Record<string, unknown> = { ...metadata };
+      if (badExpiry === undefined) {
+        delete nextMeta.expiresAt;
+      } else {
+        nextMeta.expiresAt = badExpiry;
+      }
+      const badMsg = await new MessageRepo(db.pool).createMessage(
+        convId,
+        'assistant',
+        metadata.proposal.summary,
+        nextMeta as ScheduleProposalMetadata,
+      );
+
+      const r = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${badMsg.id}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: candidate.configHash },
+      );
+      expect(r.status).toBe(409);
+      expect(r.body.error?.code).toBe('STALE_PROPOSAL');
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convId])).rows[0].n).toBe(0);
+    }
+  });
+
+  it('never lets an existing kind=digest schedule fall through into legacy branches on a legacy candidateConfig', async () => {
+    const convId = await makeConversation(alice);
+    const app = buildApp(makeService());
+    const aliceApi = apiFor(app, alice);
+
+    const p1 = await proposeV1(convId);
+    let r = await aliceApi.post(
+      `/api/conversations/${convId}/schedule-proposals/${p1.messageId}/confirm`,
+      { approvalMode: 'auto_digest', expectedConfigHash: p1.candidate.configHash },
+    );
+    expect(r.status).toBe(200);
+    const schedId = r.body.schedule.id as string;
+
+    // Insert an update proposal carrying a legacy telegram-like candidateConfig (no kind='digest')
+    const legacyProposal: ScheduleResponse = {
+      kind: 'schedule',
+      action: 'update',
+      name: 'Bản tin cũ',
+      request: 'Tổng hợp Trello và GitHub gửi Telegram',
+      recurrence: baseRecurrence,
+      summary: 'Cập nhật thử qua legacy candidate.',
+    };
+    const legacyMsg = await new MessageRepo(db.pool).createMessage(convId, 'assistant', legacyProposal.summary, {
+      type: 'schedule_proposal',
+      proposal: legacyProposal,
+      scheduleId: schedId,
+      baseVersion: 1,
+      services: ['trello', 'github', 'telegram'],
+      nextRuns: [],
+      previous: null,
+      digestCandidate: {
+        canAutoDigest: true,
+        configHash: 'c'.repeat(64),
+        config: {
+          credentialId: randomUUID(),
+          telegramUserId: '12345',
+          username: 'alice',
+          chatId: '12345',
+          chatTitle: 'Alice',
+          sources: [{ service: 'github', tool: 'github.search_issues', label: 'GitHub' }],
+          recurrence: baseRecurrence,
+          timeZone: APP_TIME_ZONE,
+        },
+      },
+    } as ScheduleProposalMetadata);
+
+    // auto_digest must fail closed inside V1 branch, never falling into telegram_digest
+    r = await aliceApi.post(
+      `/api/conversations/${convId}/schedule-proposals/${legacyMsg.id}/confirm`,
+      { approvalMode: 'auto_digest', expectedConfigHash: 'c'.repeat(64) },
+    );
+    expect(r.status).toBe(409);
+    expect(r.body.error?.code).toBe('AUTO_DIGEST_NOT_ALLOWED');
+    expect((await db.pool.query('SELECT kind, version FROM schedules WHERE id=$1', [schedId])).rows[0]).toEqual({
+      kind: 'digest',
+      version: 1,
+    });
+
+    // Omitting approvalMode also demands reauthorization instead of falling through
+    r = await aliceApi.post(
+      `/api/conversations/${convId}/schedule-proposals/${legacyMsg.id}/confirm`,
+      {},
+    );
+    expect(r.status).toBe(409);
+    expect(r.body.error?.code).toBe('REAUTHORIZATION_REQUIRED');
+
+    // Explicit manual downgrade still works
+    r = await aliceApi.post(
+      `/api/conversations/${convId}/schedule-proposals/${legacyMsg.id}/confirm`,
+      { approvalMode: 'manual' },
+    );
+    expect(r.status).toBe(200);
+    expect(r.body.schedule).toMatchObject({ kind: 'plan', approvalMode: 'manual', digestConfig: null, version: 2 });
+  });
 });
