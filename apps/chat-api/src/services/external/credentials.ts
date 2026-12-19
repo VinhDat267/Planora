@@ -3,6 +3,7 @@ import type pg from 'pg';
 import type { PoolClient } from 'pg';
 import { decryptCredentials, encryptCredentials, StepError } from '@wap/tool-adapters';
 import { isPlainObject, isUnsafeObjectKey, type CredentialBinding } from '@wap/tool-schemas';
+import { PluginOAuthStateRepo } from '../../db/repositories/plugin-oauth-state-repo.js';
 import {
   assertConnectorPermission,
   ConnectorPolicyError,
@@ -86,6 +87,15 @@ export interface UpsertSecretInput {
   expectedEndpointOrigin?: string;
 }
 
+export interface OAuthStartSnapshot {
+  connectorId: string;
+  authConfigVersion: number;
+  authConfigHash: string;
+  endpointOrigin: string;
+  grantIdentityVersion: number;
+  hasActiveClientSecret: boolean;
+}
+
 export interface UpsertOAuthGrantFromCallbackInput {
   actor: ConnectorActor;
   connectorId: string;
@@ -94,6 +104,7 @@ export interface UpsertOAuthGrantFromCallbackInput {
   expectedAuthConfigVersion: number;
   expectedAuthConfigHash: string;
   expectedEndpointOrigin?: string;
+  expectedGrantIdentityVersion: number;
 }
 
 export interface InvalidateGrantsOptions {
@@ -1009,6 +1020,16 @@ export class ExternalCredentialVault {
         'Valid expectedAuthConfigVersion and expectedAuthConfigHash are required.',
       );
     }
+    if (
+      !Number.isSafeInteger(input.expectedGrantIdentityVersion) ||
+      input.expectedGrantIdentityVersion < 0
+    ) {
+      throw new ConnectorCredentialError(
+        409,
+        'OAUTH_GRANT_SUPERSEDED',
+        'Expected grant identity version is missing or invalid.',
+      );
+    }
 
     const preScope = await resolveActorMembership(this.pool, input.actor, 'use_in_chat');
     const tokenExpiresAt = validateOptionalDate(input.tokenExpiresAt, 'tokenExpiresAt');
@@ -1086,6 +1107,38 @@ export class ExternalCredentialVault {
             );
 
       const existing = existingRes.rows[0];
+      const currentGrantVersion = existing ? existing.identity_version : 0;
+      if (currentGrantVersion !== input.expectedGrantIdentityVersion) {
+        throw new ConnectorCredentialError(
+          409,
+          'OAUTH_GRANT_SUPERSEDED',
+          'Connector grant was disconnected or superseded before OAuth callback completed.',
+        );
+      }
+
+      if (conn.auth_config?.tokenEndpointAuthMethod !== 'none') {
+        const clientSecretRes = await client.query<{ id: string }>(
+          `SELECT id
+           FROM external_connector_credentials
+           WHERE connector_id = $1
+             AND credential_kind = 'client_secret'
+             AND user_id IS NULL
+             AND status = 'active'
+             AND encrypted_secret IS NOT NULL
+             AND bound_endpoint_origin = $2
+             AND bound_auth_config_hash = $3
+           FOR SHARE`,
+          [conn.id, conn.endpoint_origin, conn.auth_config_hash],
+        );
+        if ((clientSecretRes.rowCount ?? 0) === 0) {
+          throw new ConnectorCredentialError(
+            409,
+            'CLIENT_SECRET_REQUIRED',
+            'Connector client_secret was removed or invalidated before OAuth callback completed.',
+          );
+        }
+      }
+
       let saved: CredentialRow;
       if (existing) {
         const upd = await client.query<CredentialRow>(
@@ -1155,6 +1208,180 @@ export class ExternalCredentialVault {
       return toMetadataDto(saved, conn.auth_config_version);
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Reads a consistent OAuth start snapshot (config binding, current grant identity_version,
+   * and boolean client_secret readiness) inside a single `REPEATABLE READ READ ONLY` transaction.
+   * Callers MUST NOT expose `hasActiveClientSecret` to non-admin Org Members.
+   */
+  async getOAuthStartSnapshot(
+    actor: ConnectorActor,
+    connectorId: string,
+  ): Promise<OAuthStartSnapshot> {
+    if (!UUID_REGEX.test(connectorId)) {
+      throw new ConnectorCredentialError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
+    }
+
+    const client = await this.pool.connect();
+    let inTx = false;
+    try {
+      await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      inTx = true;
+
+      const { verifiedActor, ownerScope } = await resolveActorMembership(client, actor, 'use_in_chat');
+      const conn = await queryScopedConnector(client, connectorId, ownerScope, false);
+      if (!conn) {
+        throw new ConnectorCredentialError(404, 'CONNECTOR_NOT_FOUND', 'External connector not found.');
+      }
+
+      const credentialKind: CredentialKind =
+        conn.auth_ownership === 'per_member' ? 'member_grant' : 'shared_secret';
+      const action: ConnectorAction =
+        credentialKind === 'member_grant' ? 'manage_member_grant' : 'manage_shared_secret';
+      assertConnectorPermission(
+        verifiedActor,
+        connectorRowToOwnership(conn),
+        action,
+        credentialKind === 'member_grant' ? verifiedActor.userId : undefined,
+      );
+
+      if (conn.status !== 'active') {
+        throw new ConnectorCredentialError(
+          409,
+          'CONNECTOR_NOT_ACTIVE',
+          'Cannot start OAuth while connector is not active.',
+        );
+      }
+      if (conn.auth_type !== 'oauth2_pkce') {
+        throw new ConnectorCredentialError(
+          400,
+          'OAUTH_NOT_CONFIGURED',
+          'Connector is not configured for oauth2_pkce authentication.',
+        );
+      }
+
+      const targetUserId = credentialKind === 'member_grant' ? verifiedActor.userId : null;
+      const grantRes =
+        targetUserId !== null
+          ? await client.query<{ identity_version: number }>(
+              `SELECT identity_version
+               FROM external_connector_credentials
+               WHERE connector_id = $1
+                 AND credential_kind = 'member_grant'
+                 AND user_id = $2`,
+              [conn.id, targetUserId],
+            )
+          : await client.query<{ identity_version: number }>(
+              `SELECT identity_version
+               FROM external_connector_credentials
+               WHERE connector_id = $1
+                 AND credential_kind = 'shared_secret'
+                 AND user_id IS NULL`,
+              [conn.id],
+            );
+
+      const clientSecretRes = await client.query<{ ok: number }>(
+        `SELECT 1 AS ok
+         FROM external_connector_credentials
+         WHERE connector_id = $1
+           AND credential_kind = 'client_secret'
+           AND user_id IS NULL
+           AND status = 'active'
+           AND encrypted_secret IS NOT NULL
+           AND bound_endpoint_origin = $2
+           AND bound_auth_config_hash = $3
+         LIMIT 1`,
+        [conn.id, conn.endpoint_origin, conn.auth_config_hash],
+      );
+
+      await client.query('COMMIT');
+      inTx = false;
+      return {
+        connectorId: conn.id,
+        authConfigVersion: conn.auth_config_version,
+        authConfigHash: conn.auth_config_hash,
+        endpointOrigin: conn.endpoint_origin,
+        grantIdentityVersion: grantRes.rows[0]?.identity_version ?? 0,
+        hasActiveClientSecret: (clientSecretRes.rowCount ?? 0) > 0,
+      };
+    } catch (err) {
+      if (inTx) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Reads the current monotonic grant `identity_version` (`0` when no row exists yet)
+   * inside a `REPEATABLE READ READ ONLY` transaction so OAuth callbacks can fail fast
+   * before calling `/oauth/token`.
+   */
+  async getCurrentGrantIdentityVersion(
+    actor: ConnectorActor,
+    connectorId: string,
+  ): Promise<number> {
+    if (!UUID_REGEX.test(connectorId)) {
+      throw new ConnectorCredentialError(400, 'INVALID_CONNECTOR_ID', 'Invalid connectorId.');
+    }
+
+    const client = await this.pool.connect();
+    let inTx = false;
+    try {
+      await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      inTx = true;
+
+      const { verifiedActor, ownerScope } = await resolveActorMembership(client, actor, 'use_in_chat');
+      const conn = await queryScopedConnector(client, connectorId, ownerScope, false);
+      if (!conn) {
+        throw new ConnectorCredentialError(404, 'CONNECTOR_NOT_FOUND', 'External connector not found.');
+      }
+
+      const credentialKind: CredentialKind =
+        conn.auth_ownership === 'per_member' ? 'member_grant' : 'shared_secret';
+      const action: ConnectorAction =
+        credentialKind === 'member_grant' ? 'manage_member_grant' : 'manage_shared_secret';
+      assertConnectorPermission(
+        verifiedActor,
+        connectorRowToOwnership(conn),
+        action,
+        credentialKind === 'member_grant' ? verifiedActor.userId : undefined,
+      );
+
+      const targetUserId = credentialKind === 'member_grant' ? verifiedActor.userId : null;
+      const grantRes =
+        targetUserId !== null
+          ? await client.query<{ identity_version: number }>(
+              `SELECT identity_version
+               FROM external_connector_credentials
+               WHERE connector_id = $1
+                 AND credential_kind = 'member_grant'
+                 AND user_id = $2`,
+              [conn.id, targetUserId],
+            )
+          : await client.query<{ identity_version: number }>(
+              `SELECT identity_version
+               FROM external_connector_credentials
+               WHERE connector_id = $1
+                 AND credential_kind = 'shared_secret'
+                 AND user_id IS NULL`,
+              [conn.id],
+            );
+
+      await client.query('COMMIT');
+      inTx = false;
+      return grantRes.rows[0]?.identity_version ?? 0;
+    } catch (err) {
+      if (inTx) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
       throw err;
     } finally {
       client.release();
@@ -1292,6 +1519,8 @@ export class ExternalCredentialVault {
           : 'use_in_chat';
     const preScope = await resolveActorMembership(this.pool, actor, preAction);
 
+    let resultCount = 0;
+    let cleanupScope: { connectorId: string; userId?: string } | null = null;
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -1331,40 +1560,61 @@ export class ExternalCredentialVault {
           reason: options?.reason ?? 'member_disconnected',
         });
         await client.query('COMMIT');
-        return count;
+        resultCount = count;
+        if (conn.auth_type === 'oauth2_pkce') {
+          cleanupScope = { connectorId: conn.id, userId: verifiedActor.userId };
+        }
+      } else {
+        if (conn.auth_ownership === 'shared' && options?.credentialKind === 'member_grant') {
+          throw new ConnectorCredentialError(
+            400,
+            'CREDENTIAL_KIND_MISMATCH',
+            'member_grant is not valid when auth_ownership is shared.',
+          );
+        }
+
+        const action: ConnectorAction =
+          options?.credentialKind === 'client_secret' ? 'manage_client_secret' : 'manage_shared_secret';
+        assertConnectorPermission(verifiedActor, connectorRowToOwnership(conn), action);
+
+        const kinds: CredentialKind[] | undefined = options?.credentialKind
+          ? [options.credentialKind]
+          : conn.auth_type === 'oauth2_pkce'
+            ? ['shared_secret']
+            : undefined;
+        const count = await invalidateGrants(client, conn.id, undefined, {
+          nextStatus: 'revoked',
+          actorUserId: verifiedActor.userId,
+          reason: options?.reason ?? 'admin_revoked',
+          credentialKinds: kinds,
+        });
+        await client.query('COMMIT');
+        resultCount = count;
+        if (conn.auth_type === 'oauth2_pkce') {
+          cleanupScope = { connectorId: conn.id };
+        }
       }
-
-      if (conn.auth_ownership === 'shared' && options?.credentialKind === 'member_grant') {
-        throw new ConnectorCredentialError(
-          400,
-          'CREDENTIAL_KIND_MISMATCH',
-          'member_grant is not valid when auth_ownership is shared.',
-        );
-      }
-
-      const action: ConnectorAction =
-        options?.credentialKind === 'client_secret' ? 'manage_client_secret' : 'manage_shared_secret';
-      assertConnectorPermission(verifiedActor, connectorRowToOwnership(conn), action);
-
-      const kinds: CredentialKind[] | undefined = options?.credentialKind
-        ? [options.credentialKind]
-        : conn.auth_type === 'oauth2_pkce'
-          ? ['shared_secret']
-          : undefined;
-      const count = await invalidateGrants(client, conn.id, undefined, {
-        nextStatus: 'revoked',
-        actorUserId: verifiedActor.userId,
-        reason: options?.reason ?? 'admin_revoked',
-        credentialKinds: kinds,
-      });
-      await client.query('COMMIT');
-      return count;
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
       throw err;
     } finally {
       client.release();
     }
+
+    if (cleanupScope) {
+      try {
+        // Best-effort post-commit cleanup outside the TX to avoid FK deadlocks with createState().
+        // expectedGrantIdentityVersion in upsertOAuthGrantFromCallback provides the atomic fence.
+        const stateRepo = new PluginOAuthStateRepo(this.pool);
+        await stateRepo.deleteStatesForExternalGrant(
+          cleanupScope.connectorId,
+          cleanupScope.userId,
+        );
+      } catch {
+        // Intentionally ignored: disconnect already committed.
+      }
+    }
+    return resultCount;
   }
 
   /**

@@ -197,7 +197,11 @@ export interface PluginOAuthRouterOptions {
   connectorRepo?: Pick<ExternalConnectorRepo, 'getConnectorForOAuth'>;
   vault?: Pick<
     ExternalCredentialVault,
-    'getActiveSecretForDispatch' | 'upsertOAuthGrantFromCallback' | 'hasActiveClientSecret'
+    | 'getActiveSecretForDispatch'
+    | 'upsertOAuthGrantFromCallback'
+    | 'hasActiveClientSecret'
+    | 'getOAuthStartSnapshot'
+    | 'getCurrentGrantIdentityVersion'
   >;
   sessionManager?: Pick<McpSessionManager, 'invalidateConnectorSessions'>;
   addressPolicy?: AddressPolicyConfig;
@@ -697,6 +701,20 @@ export function createPluginOAuthRouter(options: PluginOAuthRouterOptions): Rout
           return;
         }
 
+        if (
+          typeof stateRow.expected_grant_identity_version !== 'number' ||
+          !Number.isSafeInteger(stateRow.expected_grant_identity_version) ||
+          stateRow.expected_grant_identity_version < 0
+        ) {
+          res.status(409).json({
+            code: 'OAUTH_GRANT_SUPERSEDED',
+            error: 'OAUTH_GRANT_SUPERSEDED',
+            message: 'OAuth state is missing a valid grant identity version binding.',
+          });
+          return;
+        }
+        const expectedGrantIdentityVersion = stateRow.expected_grant_identity_version;
+
         const actor: ConnectorActor = {
           userId: req.user!.id,
           workspaceMode: stateRow.workspace_mode,
@@ -735,6 +753,19 @@ export function createPluginOAuthRouter(options: PluginOAuthRouterOptions): Rout
           connector.authConfig,
           options.addressPolicy,
         );
+
+        const currentGrantVersion = await options.vault.getCurrentGrantIdentityVersion(
+          actor,
+          connector.id,
+        );
+        if (currentGrantVersion !== expectedGrantIdentityVersion) {
+          res.status(409).json({
+            code: 'OAUTH_GRANT_SUPERSEDED',
+            error: 'OAUTH_GRANT_SUPERSEDED',
+            message: 'Connector grant was disconnected or superseded before token exchange.',
+          });
+          return;
+        }
 
         let clientSecret: string | undefined;
         if (oauthConfig.tokenEndpointAuthMethod !== 'none') {
@@ -811,6 +842,7 @@ export function createPluginOAuthRouter(options: PluginOAuthRouterOptions): Rout
           expectedAuthConfigVersion: stateRow.auth_config_version,
           expectedAuthConfigHash: stateRow.auth_config_hash,
           expectedEndpointOrigin: connector.endpointOrigin,
+          expectedGrantIdentityVersion,
         });
 
         await options.sessionManager?.invalidateConnectorSessions(connector.id);
@@ -961,16 +993,27 @@ export function createPluginOAuthRouter(options: PluginOAuthRouterOptions): Rout
           return;
         }
 
-        if (oauthConfig.tokenEndpointAuthMethod !== 'none') {
-          const hasSecret = await options.vault.hasActiveClientSecret(actor, connector.id);
-          if (!hasSecret) {
-            res.status(400).json({
-              code: 'CLIENT_SECRET_REQUIRED',
-              error: 'CLIENT_SECRET_REQUIRED',
-              message: 'Connector client_secret must be configured before starting OAuth.',
-            });
-            return;
-          }
+        const startSnapshot = await options.vault.getOAuthStartSnapshot(actor, connector.id);
+        if (
+          startSnapshot.authConfigVersion !== connector.authConfigVersion ||
+          startSnapshot.authConfigHash !== connector.authConfigHash ||
+          startSnapshot.endpointOrigin !== connector.endpointOrigin
+        ) {
+          res.status(409).json({
+            code: 'CONNECTOR_CONFIG_CHANGED',
+            error: 'CONNECTOR_CONFIG_CHANGED',
+            message: 'Connector configuration changed before OAuth flow started.',
+          });
+          return;
+        }
+
+        if (oauthConfig.tokenEndpointAuthMethod !== 'none' && !startSnapshot.hasActiveClientSecret) {
+          res.status(400).json({
+            code: 'CLIENT_SECRET_REQUIRED',
+            error: 'CLIENT_SECRET_REQUIRED',
+            message: 'Connector client_secret must be configured before starting OAuth.',
+          });
+          return;
         }
 
         const started = await options.oauthEngine.startAuthorization({
@@ -987,8 +1030,9 @@ export function createPluginOAuthRouter(options: PluginOAuthRouterOptions): Rout
           scopes: oauthConfig.scopes,
           issuerVerificationMode: oauthConfig.issuerVerificationMode,
           expectedIssuer: oauthConfig.expectedIssuer,
-          authConfigHash: connector.authConfigHash,
-          authConfigVersion: connector.authConfigVersion,
+          authConfigHash: startSnapshot.authConfigHash,
+          authConfigVersion: startSnapshot.authConfigVersion,
+          expectedGrantIdentityVersion: startSnapshot.grantIdentityVersion,
           existingBrowserCookie: readPluginOAuthBrowserCookie(req.headers.cookie),
           returnTo,
         });

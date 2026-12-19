@@ -392,6 +392,12 @@ describe('Plugin OAuth callback routing, Trap 1 issValues preservation, and Plug
       expectedIss: ['https://idp.example'],
       pattern: /cấu hình.*thay đổi/i,
     },
+    {
+      query: 'code=C1&state=S1&iss=https%3A%2F%2Fidp.example',
+      code: 'OAUTH_GRANT_SUPERSEDED',
+      expectedIss: ['https://idp.example'],
+      pattern: /bị huỷ|thay thế/i,
+    },
   ])(
     'sends callback to server to atomically consume single-use state and renders Vietnamese alert for $code',
     async ({ query, code, expectedIss, pattern }) => {

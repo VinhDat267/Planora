@@ -9,6 +9,7 @@ import request from 'supertest';
 import {
   McpSessionManager,
   SafeHttpClient,
+  decryptCredentials,
   type AddressPolicyConfig,
 } from '@wap/tool-adapters';
 import { createApp } from '../../src/app.js';
@@ -21,7 +22,7 @@ import { WorkspaceRepo } from '../../src/db/repositories/workspace-repo.js';
 import { ExternalCredentialVault } from '../../src/services/external/credentials.js';
 import { ExternalConnectorHost } from '../../src/services/external/host.js';
 import type { ConnectorActor } from '../../src/services/external/policy.js';
-import { PluginOAuthEngine } from '../../src/services/plugins/oauth-engine.js';
+import { PluginOAuthEngine, computeSha256Hex } from '../../src/services/plugins/oauth-engine.js';
 import { LeaseTokenManager } from '../../src/services/plugins/token-manager.js';
 
 const MIGRATE_SCRIPT = fileURLToPath(new URL('../../../../db/v3/migrate.mjs', import.meta.url));
@@ -579,6 +580,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         expectedAuthConfigVersion: conn.authConfigVersion,
         expectedAuthConfigHash: conn.authConfigHash,
         expectedEndpointOrigin: conn.endpointOrigin,
+        expectedGrantIdentityVersion: 0,
       });
 
       // Change ONLY scopes -> shared_secret becomes reconnect_required (wiped), client_secret stays active with rebound hash!
@@ -767,6 +769,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         expectedAuthConfigVersion: conn.authConfigVersion,
         expectedAuthConfigHash: conn.authConfigHash,
         expectedEndpointOrigin: conn.endpointOrigin,
+        expectedGrantIdentityVersion: 0,
       });
 
       const synced = await connectorRepo.syncDiscoveredTools(actor, conn.id, [
@@ -868,6 +871,694 @@ describe.skipIf(!process.env.DATABASE_URL)(
       ).rejects.toMatchObject({ statusCode: 401 });
       expect(writeHits).toBe(1);
       expect(refreshHits).toBe(1);
+    });
+
+    it('P1-02a: shared_secret disconnect mid-token-exchange returns 409 OAUTH_GRANT_SUPERSEDED and keeps revoked v2 in PG16', async () => {
+      let releaseReconnectToken: (() => void) | undefined;
+      let reconnectTokenEntered!: () => void;
+      const enteredPromise = new Promise<void>((resolve) => {
+        reconnectTokenEntered = resolve;
+      });
+      const gatePromise = new Promise<void>((resolve) => {
+        releaseReconnectToken = resolve;
+      });
+
+      const server = await startLoopbackServer(async (req, res, bodyText) => {
+        if (req.url === '/token' && req.method === 'POST') {
+          const form = new URLSearchParams(bodyText);
+          const code = form.get('code');
+          if (code === 'code-reconnect') {
+            reconnectTokenEntered();
+            await gatePromise;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                access_token: 'late-shared-at',
+                token_type: 'Bearer',
+                refresh_token: 'late-shared-rt',
+                expires_in: 3600,
+              }),
+            );
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              access_token: 'initial-shared-at',
+              token_type: 'Bearer',
+              refresh_token: 'initial-shared-rt',
+              expires_in: 3600,
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      cleanups.push(() => server.close());
+
+      const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanups.push(() => httpClient.close());
+      const oauthEngine = new PluginOAuthEngine({
+        stateRepo,
+        httpClient,
+        appBaseUrl: APP_BASE_URL,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+      const app = createApp({
+        jwtSecret: JWT_SECRET,
+        appBaseUrl: APP_BASE_URL,
+        sessionRepo,
+        workspaceRepo,
+        externalConnectors: {
+          enabled: true,
+          oauthEnabled: true,
+          repo: connectorRepo,
+          vault,
+          oauthEngine,
+          httpClient,
+          sessionManager: new McpSessionManager(),
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        },
+      });
+
+      const owner = await createUserWithSession(db, sessionRepo, 'p102a-owner');
+      const created = await request(app)
+        .post('/api/external-connectors')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({
+          slug: 'p102a_api',
+          displayName: 'P102A API',
+          driverType: 'openapi_rest',
+          baseUrl: `${server.baseUrl}/v1`,
+          authType: 'oauth2_pkce',
+          authConfig: {
+            authorizationUrl: `${server.baseUrl}/authorize`,
+            tokenUrl: `${server.baseUrl}/token`,
+            clientId: 'p102a-client',
+            scopes: ['read'],
+            issuerVerificationMode: 'rfc9207_iss',
+            expectedIssuer: server.baseUrl,
+            tokenEndpointAuthMethod: 'client_secret_post',
+            rotatingRefreshTokens: true,
+          },
+        })
+        .expect(201);
+      const connectorId = created.body.connector.id as string;
+
+      await request(app)
+        .put(`/api/external-connectors/${connectorId}/credential`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({ credentialKind: 'client_secret', secretPayload: { clientSecret: 'p102a-cs' } })
+        .expect(200);
+
+      // Initial connect -> active v1
+      const s1 = await request(app)
+        .post(`/api/connections/external/${connectorId}/oauth/start`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({ confirmedHosts: { authorizeHost: server.host, tokenHost: server.host, resourceHost: server.host } })
+        .expect(200);
+      const st1 = new URL(s1.body.authorizationUrl).searchParams.get('state')!;
+      const ck1 = (s1.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+      await request(app)
+        .post('/api/connections/oauth/callback')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('Cookie', ck1)
+        .send({ code: 'code-init', state: st1, issValues: [server.baseUrl] })
+        .expect(200);
+
+      // Start reconnect (binds expected_grant_identity_version = 1)
+      const s2 = await request(app)
+        .post(`/api/connections/external/${connectorId}/oauth/start`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({ confirmedHosts: { authorizeHost: server.host, tokenHost: server.host, resourceHost: server.host } })
+        .expect(200);
+      const st2 = new URL(s2.body.authorizationUrl).searchParams.get('state')!;
+      const ck2 = (s2.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+
+      const cbPromise = new Promise<request.Response>((resolve, reject) => {
+        request(app)
+          .post('/api/connections/oauth/callback')
+          .set('Authorization', `Bearer ${owner.token}`)
+          .set('Cookie', ck2)
+          .send({ code: 'code-reconnect', state: st2, issValues: [server.baseUrl] })
+          .end((err, res) => (err ? reject(err) : resolve(res)));
+      });
+
+      try {
+        await enteredPromise;
+        await request(app)
+          .delete(`/api/external-connectors/${connectorId}/credential`)
+          .set('Authorization', `Bearer ${owner.token}`)
+          .set('X-Workspace-Id', 'personal')
+          .expect(200);
+      } finally {
+        releaseReconnectToken?.();
+      }
+
+      const cbLate = await cbPromise;
+      expect(cbLate.status).toBe(409);
+      expect(cbLate.body.code).toBe('OAUTH_GRANT_SUPERSEDED');
+
+      const grantRes = await db.query<{
+        status: string;
+        identity_version: number;
+        encrypted_secret: string | null;
+      }>(
+        `SELECT status, identity_version, encrypted_secret
+         FROM external_connector_credentials
+         WHERE connector_id = $1 AND credential_kind = 'shared_secret'`,
+        [connectorId],
+      );
+      expect(grantRes.rows[0]).toEqual({
+        status: 'revoked',
+        identity_version: 2,
+        encrypted_secret: null,
+      });
+
+      const csRes = await db.query<{ status: string }>(
+        `SELECT status
+         FROM external_connector_credentials
+         WHERE connector_id = $1 AND credential_kind = 'client_secret'`,
+        [connectorId],
+      );
+      expect(csRes.rows[0]?.status).toBe('active');
+    });
+
+    it('P1-02b: per_member member_grant disconnect mid-token-exchange returns 409 OAUTH_GRANT_SUPERSEDED and keeps revoked v2 in PG16', async () => {
+      let releaseReconnectToken: (() => void) | undefined;
+      let reconnectTokenEntered!: () => void;
+      const enteredPromise = new Promise<void>((resolve) => {
+        reconnectTokenEntered = resolve;
+      });
+      const gatePromise = new Promise<void>((resolve) => {
+        releaseReconnectToken = resolve;
+      });
+
+      const server = await startLoopbackServer(async (req, res, bodyText) => {
+        if (req.url === '/token' && req.method === 'POST') {
+          const code = new URLSearchParams(bodyText).get('code');
+          if (code === 'member-reconnect') {
+            reconnectTokenEntered();
+            await gatePromise;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              access_token: `at-${code}`,
+              token_type: 'Bearer',
+              refresh_token: `rt-${code}`,
+              expires_in: 3600,
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      cleanups.push(() => server.close());
+
+      const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanups.push(() => httpClient.close());
+      const oauthEngine = new PluginOAuthEngine({
+        stateRepo,
+        httpClient,
+        appBaseUrl: APP_BASE_URL,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+      const app = createApp({
+        jwtSecret: JWT_SECRET,
+        appBaseUrl: APP_BASE_URL,
+        sessionRepo,
+        workspaceRepo,
+        externalConnectors: {
+          enabled: true,
+          oauthEnabled: true,
+          repo: connectorRepo,
+          vault,
+          oauthEngine,
+          httpClient,
+          sessionManager: new McpSessionManager(),
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        },
+      });
+
+      const admin = await createUserWithSession(db, sessionRepo, 'p102b-admin');
+      const member = await createUserWithSession(db, sessionRepo, 'p102b-member');
+      const org = await workspaceRepo.create(admin.userId, 'P102B Org', true);
+      await db.query(
+        `INSERT INTO workspace_members (workspace_id, user_id, role, status)
+         VALUES ($1, $2, 'member', 'active')`,
+        [org.id, member.userId],
+      );
+
+      const created = await request(app)
+        .post('/api/external-connectors')
+        .set('Authorization', `Bearer ${admin.token}`)
+        .set('X-Workspace-Id', org.id)
+        .send({
+          slug: 'p102b_org_api',
+          displayName: 'P102B Org API',
+          driverType: 'openapi_rest',
+          baseUrl: `${server.baseUrl}/v1`,
+          authType: 'oauth2_pkce',
+          authOwnership: 'per_member',
+          authConfig: {
+            authorizationUrl: `${server.baseUrl}/authorize`,
+            tokenUrl: `${server.baseUrl}/token`,
+            clientId: 'p102b-client',
+            scopes: ['read'],
+            issuerVerificationMode: 'rfc9207_iss',
+            expectedIssuer: server.baseUrl,
+            tokenEndpointAuthMethod: 'none',
+            rotatingRefreshTokens: true,
+          },
+        })
+        .expect(201);
+      const connectorId = created.body.connector.id as string;
+
+      // Member initial connect -> active v1
+      const s1 = await request(app)
+        .post(`/api/connections/external/${connectorId}/oauth/start`)
+        .set('Authorization', `Bearer ${member.token}`)
+        .set('X-Workspace-Id', org.id)
+        .send({ confirmedHosts: { authorizeHost: server.host, tokenHost: server.host, resourceHost: server.host } })
+        .expect(200);
+      const st1 = new URL(s1.body.authorizationUrl).searchParams.get('state')!;
+      const ck1 = (s1.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+      await request(app)
+        .post('/api/connections/oauth/callback')
+        .set('Authorization', `Bearer ${member.token}`)
+        .set('Cookie', ck1)
+        .send({ code: 'member-init', state: st1, issValues: [server.baseUrl] })
+        .expect(200);
+
+      // Member starts reconnect (v1)
+      const s2 = await request(app)
+        .post(`/api/connections/external/${connectorId}/oauth/start`)
+        .set('Authorization', `Bearer ${member.token}`)
+        .set('X-Workspace-Id', org.id)
+        .send({ confirmedHosts: { authorizeHost: server.host, tokenHost: server.host, resourceHost: server.host } })
+        .expect(200);
+      const st2 = new URL(s2.body.authorizationUrl).searchParams.get('state')!;
+      const ck2 = (s2.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+
+      const cbPromise = new Promise<request.Response>((resolve, reject) => {
+        request(app)
+          .post('/api/connections/oauth/callback')
+          .set('Authorization', `Bearer ${member.token}`)
+          .set('Cookie', ck2)
+          .send({ code: 'member-reconnect', state: st2, issValues: [server.baseUrl] })
+          .end((err, res) => (err ? reject(err) : resolve(res)));
+      });
+
+      try {
+        await enteredPromise;
+        await request(app)
+          .delete(`/api/external-connectors/${connectorId}/credential`)
+          .set('Authorization', `Bearer ${member.token}`)
+          .set('X-Workspace-Id', org.id)
+          .expect(200);
+      } finally {
+        releaseReconnectToken?.();
+      }
+
+      const cbLate = await cbPromise;
+      expect(cbLate.status).toBe(409);
+      expect(cbLate.body.code).toBe('OAUTH_GRANT_SUPERSEDED');
+
+      const memberGrantRes = await db.query<{
+        status: string;
+        identity_version: number;
+        encrypted_secret: string | null;
+      }>(
+        `SELECT status, identity_version, encrypted_secret
+         FROM external_connector_credentials
+         WHERE connector_id = $1 AND credential_kind = 'member_grant' AND user_id = $2`,
+        [connectorId, member.userId],
+      );
+      expect(memberGrantRes.rows[0]).toEqual({
+        status: 'revoked',
+        identity_version: 2,
+        encrypted_secret: null,
+      });
+    });
+
+    it('P1-02c: superseded concurrent reconnect rejects late flow A with 409 and preserves flow B token in active v2', async () => {
+      let releaseFlowA: (() => void) | undefined;
+      let flowAEntered!: () => void;
+      const enteredA = new Promise<void>((resolve) => {
+        flowAEntered = resolve;
+      });
+      const gateA = new Promise<void>((resolve) => {
+        releaseFlowA = resolve;
+      });
+
+      const server = await startLoopbackServer(async (req, res, bodyText) => {
+        if (req.url === '/token' && req.method === 'POST') {
+          const code = new URLSearchParams(bodyText).get('code');
+          if (code === 'code-A') {
+            flowAEntered();
+            await gateA;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              access_token: code === 'code-B' ? 'token-B' : code === 'code-A' ? 'token-A' : 'token-init',
+              token_type: 'Bearer',
+              refresh_token: `rt-${code}`,
+              expires_in: 3600,
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      cleanups.push(() => server.close());
+
+      const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanups.push(() => httpClient.close());
+      const oauthEngine = new PluginOAuthEngine({
+        stateRepo,
+        httpClient,
+        appBaseUrl: APP_BASE_URL,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+      const app = createApp({
+        jwtSecret: JWT_SECRET,
+        appBaseUrl: APP_BASE_URL,
+        sessionRepo,
+        workspaceRepo,
+        externalConnectors: {
+          enabled: true,
+          oauthEnabled: true,
+          repo: connectorRepo,
+          vault,
+          oauthEngine,
+          httpClient,
+          sessionManager: new McpSessionManager(),
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        },
+      });
+
+      const owner = await createUserWithSession(db, sessionRepo, 'p102c-owner');
+      const created = await request(app)
+        .post('/api/external-connectors')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({
+          slug: 'p102c_api',
+          displayName: 'P102C API',
+          driverType: 'openapi_rest',
+          baseUrl: `${server.baseUrl}/v1`,
+          authType: 'oauth2_pkce',
+          authConfig: {
+            authorizationUrl: `${server.baseUrl}/authorize`,
+            tokenUrl: `${server.baseUrl}/token`,
+            clientId: 'p102c-client',
+            scopes: ['read'],
+            issuerVerificationMode: 'rfc9207_iss',
+            expectedIssuer: server.baseUrl,
+            tokenEndpointAuthMethod: 'none',
+            rotatingRefreshTokens: true,
+          },
+        })
+        .expect(201);
+      const connectorId = created.body.connector.id as string;
+
+      // Initial connect -> active v1
+      const sInit = await request(app)
+        .post(`/api/connections/external/${connectorId}/oauth/start`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({ confirmedHosts: { authorizeHost: server.host, tokenHost: server.host, resourceHost: server.host } })
+        .expect(200);
+      const ckInit = (sInit.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+      await request(app)
+        .post('/api/connections/oauth/callback')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('Cookie', ckInit)
+        .send({
+          code: 'code-init',
+          state: new URL(sInit.body.authorizationUrl).searchParams.get('state')!,
+          issValues: [server.baseUrl],
+        })
+        .expect(200);
+
+      // Start reconnect A and reconnect B concurrently at v1 sharing the same browser cookie
+      const sA = await request(app)
+        .post(`/api/connections/external/${connectorId}/oauth/start`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({ confirmedHosts: { authorizeHost: server.host, tokenHost: server.host, resourceHost: server.host } })
+        .expect(200);
+      const ck = (sA.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+      const stA = new URL(sA.body.authorizationUrl).searchParams.get('state')!;
+
+      const sB = await request(app)
+        .post(`/api/connections/external/${connectorId}/oauth/start`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .set('Cookie', ck)
+        .send({ confirmedHosts: { authorizeHost: server.host, tokenHost: server.host, resourceHost: server.host } })
+        .expect(200);
+      const stB = new URL(sB.body.authorizationUrl).searchParams.get('state')!;
+
+      const cbAPromise = new Promise<request.Response>((resolve, reject) => {
+        request(app)
+          .post('/api/connections/oauth/callback')
+          .set('Authorization', `Bearer ${owner.token}`)
+          .set('Cookie', ck)
+          .send({ code: 'code-A', state: stA, issValues: [server.baseUrl] })
+          .end((err, res) => (err ? reject(err) : resolve(res)));
+      });
+
+      try {
+        await enteredA;
+        const cbB = await request(app)
+          .post('/api/connections/oauth/callback')
+          .set('Authorization', `Bearer ${owner.token}`)
+          .set('Cookie', ck)
+          .send({ code: 'code-B', state: stB, issValues: [server.baseUrl] });
+        expect(cbB.status).toBe(200);
+        expect(cbB.body.identityVersion).toBe(2);
+      } finally {
+        releaseFlowA?.();
+      }
+
+      const cbA = await cbAPromise;
+      expect(cbA.status).toBe(409);
+      expect(cbA.body.code).toBe('OAUTH_GRANT_SUPERSEDED');
+
+      const grantRes = await db.query<{
+        status: string;
+        identity_version: number;
+        encrypted_secret: string;
+      }>(
+        `SELECT status, identity_version, encrypted_secret
+         FROM external_connector_credentials
+         WHERE connector_id = $1 AND credential_kind = 'shared_secret'`,
+        [connectorId],
+      );
+      expect(grantRes.rows[0]?.status).toBe('active');
+      expect(grantRes.rows[0]?.identity_version).toBe(2);
+      const decrypted = decryptCredentials<{ accessToken: string }>(
+        grantRes.rows[0]!.encrypted_secret,
+        ENCRYPTION_KEY,
+      );
+      expect(decrypted.accessToken).toBe('token-B');
+    });
+
+    it('P1-02d: concurrent background token refresh does NOT block reconnect because identity_version stays unchanged', async () => {
+      let releaseReconnect: (() => void) | undefined;
+      let reconnectEntered!: () => void;
+      const enteredPromise = new Promise<void>((resolve) => {
+        reconnectEntered = resolve;
+      });
+      const gatePromise = new Promise<void>((resolve) => {
+        releaseReconnect = resolve;
+      });
+      let refreshCount = 0;
+
+      const server = await startLoopbackServer(async (req, res, bodyText) => {
+        if (req.url === '/token' && req.method === 'POST') {
+          const form = new URLSearchParams(bodyText);
+          const grantType = form.get('grant_type');
+          if (grantType === 'refresh_token') {
+            refreshCount++;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                access_token: 'refreshed-bg-at',
+                token_type: 'Bearer',
+                refresh_token: 'refreshed-bg-rt',
+                expires_in: 3600,
+              }),
+            );
+            return;
+          }
+          const code = form.get('code');
+          if (code === 'code-reconnect') {
+            reconnectEntered();
+            await gatePromise;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              access_token: code === 'code-reconnect' ? 'reconnect-final-at' : 'initial-at',
+              token_type: 'Bearer',
+              refresh_token: code === 'code-reconnect' ? 'reconnect-final-rt' : 'initial-rt',
+              expires_in: 3600,
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      cleanups.push(() => server.close());
+
+      const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanups.push(() => httpClient.close());
+      const oauthEngine = new PluginOAuthEngine({
+        stateRepo,
+        httpClient,
+        appBaseUrl: APP_BASE_URL,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+      const tokenManager = new LeaseTokenManager({
+        externalVault: vault,
+        credentialRepo: credRepo,
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+      const app = createApp({
+        jwtSecret: JWT_SECRET,
+        appBaseUrl: APP_BASE_URL,
+        sessionRepo,
+        workspaceRepo,
+        externalConnectors: {
+          enabled: true,
+          oauthEnabled: true,
+          repo: connectorRepo,
+          vault,
+          oauthEngine,
+          tokenManager,
+          httpClient,
+          sessionManager: new McpSessionManager(),
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        },
+      });
+
+      const owner = await createUserWithSession(db, sessionRepo, 'p102d-owner');
+      const actor: ConnectorActor = {
+        userId: owner.userId,
+        workspaceMode: 'personal',
+        workspaceId: null,
+      };
+      const created = await request(app)
+        .post('/api/external-connectors')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({
+          slug: 'p102d_api',
+          displayName: 'P102D API',
+          driverType: 'openapi_rest',
+          baseUrl: `${server.baseUrl}/v1`,
+          authType: 'oauth2_pkce',
+          authConfig: {
+            authorizationUrl: `${server.baseUrl}/authorize`,
+            tokenUrl: `${server.baseUrl}/token`,
+            clientId: 'p102d-client',
+            scopes: ['read'],
+            issuerVerificationMode: 'rfc9207_iss',
+            expectedIssuer: server.baseUrl,
+            tokenEndpointAuthMethod: 'none',
+            rotatingRefreshTokens: true,
+          },
+        })
+        .expect(201);
+      const connectorId = created.body.connector.id as string;
+
+      // Initial connect -> active v1
+      const sInit = await request(app)
+        .post(`/api/connections/external/${connectorId}/oauth/start`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({ confirmedHosts: { authorizeHost: server.host, tokenHost: server.host, resourceHost: server.host } })
+        .expect(200);
+      const ckInit = (sInit.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+      await request(app)
+        .post('/api/connections/oauth/callback')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('Cookie', ckInit)
+        .send({
+          code: 'code-init',
+          state: new URL(sInit.body.authorizationUrl).searchParams.get('state')!,
+          issValues: [server.baseUrl],
+        })
+        .expect(200);
+
+      // Start reconnect (binds expected_grant_identity_version = 1)
+      const sRe = await request(app)
+        .post(`/api/connections/external/${connectorId}/oauth/start`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({ confirmedHosts: { authorizeHost: server.host, tokenHost: server.host, resourceHost: server.host } })
+        .expect(200);
+      const ckRe = (sRe.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+      const stRe = new URL(sRe.body.authorizationUrl).searchParams.get('state')!;
+
+      const cbPromise = new Promise<request.Response>((resolve, reject) => {
+        request(app)
+          .post('/api/connections/oauth/callback')
+          .set('Authorization', `Bearer ${owner.token}`)
+          .set('Cookie', ckRe)
+          .send({ code: 'code-reconnect', state: stRe, issValues: [server.baseUrl] })
+          .end((err, res) => (err ? reject(err) : resolve(res)));
+      });
+
+      try {
+        await enteredPromise;
+        const refreshed = await tokenManager.access({
+          scope: { kind: 'external', actor, connectorId },
+          signal: AbortSignal.timeout(5000),
+          forceRefresh: true,
+          failedAccessTokenHash: computeSha256Hex('initial-at'),
+        });
+        expect(refreshed.accessToken).toBe('refreshed-bg-at');
+        expect(refreshed.identityVersion).toBe(1);
+        expect(refreshCount).toBe(1);
+      } finally {
+        releaseReconnect?.();
+      }
+
+      const cbRes = await cbPromise;
+      expect(cbRes.status).toBe(200);
+      expect(cbRes.body.identityVersion).toBe(2);
+
+      const grantRes = await db.query<{
+        status: string;
+        identity_version: number;
+        encrypted_secret: string;
+      }>(
+        `SELECT status, identity_version, encrypted_secret
+         FROM external_connector_credentials
+         WHERE connector_id = $1 AND credential_kind = 'shared_secret'`,
+        [connectorId],
+      );
+      expect(grantRes.rows[0]?.status).toBe('active');
+      expect(grantRes.rows[0]?.identity_version).toBe(2);
+      const decrypted = decryptCredentials<{ accessToken: string }>(
+        grantRes.rows[0]!.encrypted_secret,
+        ENCRYPTION_KEY,
+      );
+      expect(decrypted.accessToken).toBe('reconnect-final-at');
     });
   },
 );

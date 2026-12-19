@@ -69,6 +69,8 @@ const CALLBACK_ERROR_MESSAGES: Record<string, string> = {
     'Tham số phản hồi OAuth 2.0 thiếu hoặc không hợp lệ. Hãy quay lại Cài đặt và thử kết nối lại.',
   CONNECTOR_CONFIG_CHANGED:
     'Cấu hình OAuth của kết nối đã thay đổi trước khi hoàn tất cấp quyền. Hãy kiểm tra lại cấu hình và kết nối lại.',
+  OAUTH_GRANT_SUPERSEDED:
+    'Phiên kết nối OAuth này đã bị huỷ hoặc bị thay thế bởi lần ngắt kết nối hay cấp quyền mới hơn. Vui lòng quay lại Cài đặt và thử kết nối lại.',
   CLIENT_SECRET_REQUIRED:
     'Kết nối yêu cầu Client Secret trước khi trao đổi mã OAuth. Quản trị viên cần lưu Client Secret rồi thử lại.',
   EXTERNAL_OAUTH_DISABLED:

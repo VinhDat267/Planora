@@ -113,6 +113,7 @@ function createMemoryStateStore(): PluginOAuthStateStore & { rows: Map<string, P
         redirect_uri: input.redirectUri,
         auth_config_hash: input.authConfigHash,
         auth_config_version: input.authConfigVersion,
+        expected_grant_identity_version: input.expectedGrantIdentityVersion ?? null,
         return_to: input.returnTo,
         expires_at: input.expiresAt,
         created_at: new Date(nowMs),
@@ -526,12 +527,85 @@ function createInMemoryExternalHarness() {
       ) {
         throw new ConnectorCredentialError(409, 'CONNECTOR_CONFIG_CHANGED', 'Connector config drifted.');
       }
+      if (
+        !Number.isSafeInteger(input.expectedGrantIdentityVersion) ||
+        input.expectedGrantIdentityVersion < 0
+      ) {
+        throw new ConnectorCredentialError(
+          409,
+          'OAUTH_GRANT_SUPERSEDED',
+          'Expected grant identity version is missing or invalid.',
+        );
+      }
+      const list = creds.get(c.id) ?? [];
+      const targetUserId = kind === 'member_grant' ? verified.userId : null;
+      const existing = list.find(
+        (item) => item.credentialKind === kind && item.userId === targetUserId,
+      );
+      const currentVersion = existing ? existing.identityVersion : 0;
+      if (currentVersion !== input.expectedGrantIdentityVersion) {
+        throw new ConnectorCredentialError(
+          409,
+          'OAUTH_GRANT_SUPERSEDED',
+          'Connector grant was disconnected or superseded before OAuth callback completed.',
+        );
+      }
       return vault.upsertSecret(verified, {
         connectorId: c.id,
         credentialKind: kind,
         secretPayload: input.secretPayload,
         tokenExpiresAt: input.tokenExpiresAt,
       });
+    },
+    async getOAuthStartSnapshot(actor: ConnectorActor, connectorId: string) {
+      const verified = enrichActor(actor);
+      const c = connectors.get(connectorId.toLowerCase());
+      if (!c) throw new ConnectorCredentialError(404, 'CONNECTOR_NOT_FOUND', 'Not found');
+      const kind: CredentialKind = c.authOwnership === 'per_member' ? 'member_grant' : 'shared_secret';
+      const action = kind === 'member_grant' ? 'manage_member_grant' : 'manage_shared_secret';
+      assertConnectorPermission(verified, c, action, kind === 'member_grant' ? verified.userId : undefined);
+      if (c.status !== 'active') {
+        throw new ConnectorCredentialError(409, 'CONNECTOR_NOT_ACTIVE', 'Connector is not active.');
+      }
+      if (c.authType !== 'oauth2_pkce') {
+        throw new ConnectorCredentialError(400, 'OAUTH_NOT_CONFIGURED', 'Connector is not oauth2_pkce.');
+      }
+      const list = creds.get(c.id) ?? [];
+      const targetUserId = kind === 'member_grant' ? verified.userId : null;
+      const existing = list.find(
+        (item) => item.credentialKind === kind && item.userId === targetUserId,
+      );
+      const hasActiveClientSecret = list.some(
+        (cred) =>
+          cred.credentialKind === 'client_secret' &&
+          cred.userId === null &&
+          cred.status === 'active' &&
+          cred.encryptedSecret !== null &&
+          cred.boundEndpointOrigin === c.endpointOrigin &&
+          cred.boundAuthConfigHash === c.authConfigHash,
+      );
+      return {
+        connectorId: c.id,
+        authConfigVersion: c.authConfigVersion,
+        authConfigHash: c.authConfigHash,
+        endpointOrigin: c.endpointOrigin,
+        grantIdentityVersion: existing ? existing.identityVersion : 0,
+        hasActiveClientSecret,
+      };
+    },
+    async getCurrentGrantIdentityVersion(actor: ConnectorActor, connectorId: string): Promise<number> {
+      const verified = enrichActor(actor);
+      const c = connectors.get(connectorId.toLowerCase());
+      if (!c) throw new ConnectorCredentialError(404, 'CONNECTOR_NOT_FOUND', 'Not found');
+      const kind: CredentialKind = c.authOwnership === 'per_member' ? 'member_grant' : 'shared_secret';
+      const action = kind === 'member_grant' ? 'manage_member_grant' : 'manage_shared_secret';
+      assertConnectorPermission(verified, c, action, kind === 'member_grant' ? verified.userId : undefined);
+      const list = creds.get(c.id) ?? [];
+      const targetUserId = kind === 'member_grant' ? verified.userId : null;
+      const existing = list.find(
+        (item) => item.credentialKind === kind && item.userId === targetUserId,
+      );
+      return existing ? existing.identityVersion : 0;
     },
     async hasActiveClientSecret(actor: ConnectorActor, connectorId: string): Promise<boolean> {
       const ids = await vault.hasActiveClientSecrets(actor, [connectorId]);
@@ -2512,6 +2586,7 @@ describe('Task 4C-1: ExternalConnectorHost OAuth2 runtime, reactive 401 zero-wri
           expectedAuthConfigVersion: 1,
           expectedAuthConfigHash: validHash,
           expectedEndpointOrigin: 'https://api.example.com',
+          expectedGrantIdentityVersion: 0,
         }),
       ).rejects.toMatchObject({ status: 409, code: 'CONNECTOR_CONFIG_CHANGED' });
       expect(txEvents).toEqual(['BEGIN', 'ROLLBACK']);
@@ -2599,6 +2674,436 @@ describe('Task 4C-1: ExternalConnectorHost OAuth2 runtime, reactive 401 zero-wri
       expect(personalJoin.sql).toContain("c.owner_type = 'personal'");
       expect(personalJoin.sql).toContain('c.owner_user_id = $2');
       expect(personalJoin.params).toEqual([[id1], userId]);
+    });
+
+    it('P1-02: getOAuthStartSnapshot & getCurrentGrantIdentityVersion use REPEATABLE READ READ ONLY, upsertOAuthGrantFromCallback fences identity_version and checks client_secret FOR SHARE, and disconnectGrant cleans states post-commit', async () => {
+      const workspaceId = randomUUID().toLowerCase();
+      const adminId = randomUUID().toLowerCase();
+      const memberId = randomUUID().toLowerCase();
+      const connectorId = randomUUID().toLowerCase();
+      const validHash = 'a'.repeat(64);
+      const actor: ConnectorActor = { userId: adminId, workspaceMode: 'organization', workspaceId };
+
+      const makeConnectorRow = (overrides: Record<string, unknown> = {}) => ({
+        id: connectorId,
+        owner_type: 'organization',
+        workspace_id: workspaceId,
+        owner_user_id: null,
+        slug: 'org_oauth',
+        status: 'active',
+        endpoint_origin: 'https://api.example.com',
+        auth_type: 'oauth2_pkce',
+        auth_ownership: 'shared',
+        auth_config: { tokenEndpointAuthMethod: 'client_secret_post' },
+        auth_config_hash: validHash,
+        auth_config_version: 2,
+        created_by: adminId,
+        ...overrides,
+      });
+
+      // 1. getOAuthStartSnapshot returns consistent snapshot (grant 0 + hasActiveClientSecret true)
+      const snapSql: string[] = [];
+      const snapClient = {
+        async query(sql: string) {
+          snapSql.push(sql);
+          if (sql.includes('FROM workspace_members')) {
+            return { rows: [{ role: 'admin', status: 'active' }], rowCount: 1 };
+          }
+          if (sql.includes('FROM users')) {
+            return { rows: [{ status: 'active' }], rowCount: 1 };
+          }
+          if (sql.includes('FROM external_connectors')) {
+            return { rows: [makeConnectorRow()], rowCount: 1 };
+          }
+          if (sql.includes("credential_kind = 'client_secret'")) {
+            return { rows: [{ ok: 1 }], rowCount: 1 };
+          }
+          if (sql.includes("credential_kind = 'shared_secret'")) {
+            return { rows: [], rowCount: 0 };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+        release() {},
+      };
+      const snapVault = new ExternalCredentialVault(
+        { connect: async () => snapClient } as any,
+        ENCRYPTION_KEY,
+      );
+      const snap = await snapVault.getOAuthStartSnapshot(actor, connectorId);
+      expect(snap).toEqual({
+        connectorId,
+        authConfigVersion: 2,
+        authConfigHash: validHash,
+        endpointOrigin: 'https://api.example.com',
+        grantIdentityVersion: 0,
+        hasActiveClientSecret: true,
+      });
+      expect(snapSql[0]).toContain('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      expect(snapSql[snapSql.length - 1]).toBe('COMMIT');
+
+      // 2. getCurrentGrantIdentityVersion returns existing.identity_version (e.g. 2) in REPEATABLE READ READ ONLY
+      const verSql: string[] = [];
+      const verClient = {
+        async query(sql: string) {
+          verSql.push(sql);
+          if (sql.includes('FROM workspace_members')) {
+            return { rows: [{ role: 'admin', status: 'active' }], rowCount: 1 };
+          }
+          if (sql.includes('FROM users')) {
+            return { rows: [{ status: 'active' }], rowCount: 1 };
+          }
+          if (sql.includes('FROM external_connectors')) {
+            return { rows: [makeConnectorRow()], rowCount: 1 };
+          }
+          if (sql.includes('FROM external_connector_credentials')) {
+            return { rows: [{ identity_version: 2 }], rowCount: 1 };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+        release() {},
+      };
+      const verVault = new ExternalCredentialVault(
+        { connect: async () => verClient } as any,
+        ENCRYPTION_KEY,
+      );
+      expect(await verVault.getCurrentGrantIdentityVersion(actor, connectorId)).toBe(2);
+      expect(verSql[0]).toContain('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+
+      // 3. upsertOAuthGrantFromCallback rejects missing/negative expectedGrantIdentityVersion before connect
+      let connectCalls = 0;
+      const noConnectVault = new ExternalCredentialVault(
+        { connect: async () => { connectCalls++; throw new Error('unexpected connect'); } } as any,
+        ENCRYPTION_KEY,
+      );
+      for (const badVersion of [undefined, null, -1, 1.5] as any[]) {
+        await expect(
+          noConnectVault.upsertOAuthGrantFromCallback({
+            actor,
+            connectorId,
+            secretPayload: { accessToken: 'at-1', tokenType: 'Bearer' },
+            tokenExpiresAt: null,
+            expectedAuthConfigVersion: 2,
+            expectedAuthConfigHash: validHash,
+            expectedGrantIdentityVersion: badVersion,
+          }),
+        ).rejects.toMatchObject({ status: 409, code: 'OAUTH_GRANT_SUPERSEDED' });
+      }
+      expect(connectCalls).toBe(0);
+
+      // 4. upsertOAuthGrantFromCallback rejects 409 OAUTH_GRANT_SUPERSEDED when existing.identity_version !== expectedGrantIdentityVersion
+      const supersededTx: string[] = [];
+      const supersededClient = {
+        async query(sql: string) {
+          if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') {
+            supersededTx.push(sql);
+            return { rows: [], rowCount: 0 };
+          }
+          if (sql.includes('FROM workspace_members')) {
+            return { rows: [{ role: 'admin', status: 'active' }], rowCount: 1 };
+          }
+          if (sql.includes('FROM users')) {
+            return { rows: [{ status: 'active' }], rowCount: 1 };
+          }
+          if (sql.includes('FROM external_connectors')) {
+            return { rows: [makeConnectorRow()], rowCount: 1 };
+          }
+          if (sql.includes('FROM external_connector_credentials') && sql.includes("credential_kind = 'shared_secret'")) {
+            return { rows: [{ id: randomUUID(), identity_version: 2, status: 'revoked' }], rowCount: 1 };
+          }
+          throw new Error(`Unexpected SQL: ${sql}`);
+        },
+        release() {},
+      };
+      const supersededVault = new ExternalCredentialVault(
+        { query: supersededClient.query.bind(supersededClient), connect: async () => supersededClient } as any,
+        ENCRYPTION_KEY,
+      );
+      await expect(
+        supersededVault.upsertOAuthGrantFromCallback({
+          actor,
+          connectorId,
+          secretPayload: { accessToken: 'late-at', tokenType: 'Bearer' },
+          tokenExpiresAt: null,
+          expectedAuthConfigVersion: 2,
+          expectedAuthConfigHash: validHash,
+          expectedEndpointOrigin: 'https://api.example.com',
+          expectedGrantIdentityVersion: 1,
+        }),
+      ).rejects.toMatchObject({ status: 409, code: 'OAUTH_GRANT_SUPERSEDED' });
+      expect(supersededTx).toEqual(['BEGIN', 'ROLLBACK']);
+
+      // 5. upsertOAuthGrantFromCallback checks client_secret FOR SHARE and rejects 409 CLIENT_SECRET_REQUIRED if removed mid-exchange
+      const missingCsTx: string[] = [];
+      const missingCsQueries: string[] = [];
+      const missingCsClient = {
+        async query(sql: string) {
+          missingCsQueries.push(sql);
+          if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') {
+            missingCsTx.push(sql);
+            return { rows: [], rowCount: 0 };
+          }
+          if (sql.includes('FROM workspace_members')) {
+            return { rows: [{ role: 'admin', status: 'active' }], rowCount: 1 };
+          }
+          if (sql.includes('FROM users')) {
+            return { rows: [{ status: 'active' }], rowCount: 1 };
+          }
+          if (sql.includes('FROM external_connectors')) {
+            return { rows: [makeConnectorRow()], rowCount: 1 };
+          }
+          if (sql.includes("credential_kind = 'shared_secret'")) {
+            return { rows: [{ id: randomUUID(), identity_version: 1, status: 'active' }], rowCount: 1 };
+          }
+          if (sql.includes("credential_kind = 'client_secret'")) {
+            return { rows: [], rowCount: 0 };
+          }
+          throw new Error(`Unexpected SQL: ${sql}`);
+        },
+        release() {},
+      };
+      const missingCsVault = new ExternalCredentialVault(
+        { query: missingCsClient.query.bind(missingCsClient), connect: async () => missingCsClient } as any,
+        ENCRYPTION_KEY,
+      );
+      await expect(
+        missingCsVault.upsertOAuthGrantFromCallback({
+          actor,
+          connectorId,
+          secretPayload: { accessToken: 'late-at', tokenType: 'Bearer' },
+          tokenExpiresAt: null,
+          expectedAuthConfigVersion: 2,
+          expectedAuthConfigHash: validHash,
+          expectedEndpointOrigin: 'https://api.example.com',
+          expectedGrantIdentityVersion: 1,
+        }),
+      ).rejects.toMatchObject({ status: 409, code: 'CLIENT_SECRET_REQUIRED' });
+      expect(missingCsTx).toEqual(['BEGIN', 'ROLLBACK']);
+      expect(
+        missingCsQueries.some((q) => q.includes("credential_kind = 'client_secret'") && q.includes('FOR SHARE')),
+      ).toBe(true);
+
+      // 6. disconnectGrant deletes pending plugin_oauth_states AFTER COMMIT and OUTSIDE the transaction
+      const events: string[] = [];
+      let released = false;
+      const memberActor: ConnectorActor = { userId: memberId, workspaceMode: 'organization', workspaceId };
+      const discClient = {
+        async query(sql: string) {
+          if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') {
+            events.push(`tx:${sql}`);
+            return { rows: [], rowCount: 0 };
+          }
+          if (sql.includes('DELETE FROM plugin_oauth_states')) {
+            throw new Error('Must NOT delete plugin_oauth_states inside transaction');
+          }
+          if (sql.includes('FROM workspace_members')) {
+            return { rows: [{ role: 'member', status: 'active' }], rowCount: 1 };
+          }
+          if (sql.includes('FROM users')) {
+            return { rows: [{ status: 'active' }], rowCount: 1 };
+          }
+          if (sql.includes('FROM external_connectors')) {
+            return { rows: [makeConnectorRow({ auth_ownership: 'per_member' })], rowCount: 1 };
+          }
+          if (sql.includes('FROM external_connector_credentials')) {
+            return { rows: [{ id: randomUUID(), credential_kind: 'member_grant' }], rowCount: 1 };
+          }
+          if (sql.includes('UPDATE external_connector_credentials')) {
+            events.push('tx:update_revoked');
+            return { rows: [], rowCount: 1 };
+          }
+          if (sql.includes('INSERT INTO external_connector_audit_log')) {
+            events.push('tx:audit');
+            return { rows: [], rowCount: 1 };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+        release() {
+          released = true;
+          events.push('tx:release');
+        },
+      };
+      const discPool = {
+        connect: async () => discClient,
+        query: async (sql: string, params?: unknown[]) => {
+          if (sql.includes('DELETE FROM plugin_oauth_states')) {
+            expect(released).toBe(true);
+            events.push(`pool:${sql.replace(/\s+/g, ' ').trim()}:${JSON.stringify(params)}`);
+            return { rows: [], rowCount: 1 };
+          }
+          if (sql.includes('FROM workspace_members')) {
+            return { rows: [{ role: 'member', status: 'active' }], rowCount: 1 };
+          }
+          if (sql.includes('FROM users')) {
+            return { rows: [{ status: 'active' }], rowCount: 1 };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+      };
+      const discVault = new ExternalCredentialVault(discPool as any, ENCRYPTION_KEY);
+      expect(await discVault.disconnectGrant(memberActor, connectorId)).toBe(1);
+      expect(events.slice(0, 5)).toEqual([
+        'tx:BEGIN',
+        'tx:update_revoked',
+        'tx:audit',
+        'tx:COMMIT',
+        'tx:release',
+      ]);
+      expect(events[5]).toContain('DELETE FROM plugin_oauth_states');
+      expect(events[5]).toContain(connectorId);
+      expect(events[5]).toContain(memberId);
+    });
+
+    it('P1-02: /oauth/start verifies startSnapshot drift and /callback rejects missing or stale expected_grant_identity_version with 0 /oauth/token hits', async () => {
+      let tokenHits = 0;
+      const server = await startLoopbackServer((req, res) => {
+        if (req.url === '/token' && req.method === 'POST') {
+          tokenHits++;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ access_token: 'late-at', token_type: 'Bearer', expires_in: 3600 }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      cleanups.push(() => server.close());
+
+      const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanups.push(() => httpClient.close());
+      const stateStore = createMemoryStateStore();
+      const oauthEngine = new PluginOAuthEngine({
+        stateRepo: stateStore,
+        httpClient,
+        appBaseUrl: APP_BASE_URL,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+      const harness = createInMemoryExternalHarness();
+      const owner = harness.registerUser(randomUUID(), 'p102-owner@example.test');
+      const app = createApp({
+        jwtSecret: JWT_SECRET,
+        appBaseUrl: APP_BASE_URL,
+        sessionRepo: harness.sessionRepo,
+        workspaceRepo: harness.workspaceRepo,
+        externalConnectors: {
+          enabled: true,
+          oauthEnabled: true,
+          repo: harness.connectorRepo,
+          vault: harness.vault,
+          oauthEngine,
+          httpClient,
+          sessionManager: new McpSessionManager(),
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        },
+      });
+
+      const created = await request(app)
+        .post('/api/external-connectors')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({
+          slug: 'p102_api',
+          displayName: 'P102 API',
+          driverType: 'openapi_rest',
+          baseUrl: `${server.baseUrl}/v1`,
+          authType: 'oauth2_pkce',
+          authConfig: {
+            authorizationUrl: `${server.baseUrl}/authorize`,
+            tokenUrl: `${server.baseUrl}/token`,
+            clientId: 'p102-client',
+            scopes: ['read'],
+            issuerVerificationMode: 'rfc9207_iss',
+            expectedIssuer: server.baseUrl,
+            tokenEndpointAuthMethod: 'none',
+            rotatingRefreshTokens: true,
+          },
+        })
+        .expect(201);
+      const connectorId = created.body.connector.id as string;
+
+      // 1. startSnapshot drift between getConnectorForOAuth and getOAuthStartSnapshot -> 409 CONNECTOR_CONFIG_CHANGED
+      const origSnap = harness.vault.getOAuthStartSnapshot.bind(harness.vault);
+      vi.spyOn(harness.vault, 'getOAuthStartSnapshot').mockImplementationOnce(async (a, id) => {
+        const s = await origSnap(a, id);
+        return { ...s, authConfigVersion: s.authConfigVersion + 1 };
+      });
+      const driftedStart = await request(app)
+        .post(`/api/connections/external/${connectorId}/oauth/start`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({
+          confirmedHosts: { authorizeHost: server.host, tokenHost: server.host, resourceHost: server.host },
+        });
+      expect(driftedStart.status).toBe(409);
+      expect(driftedStart.body.code).toBe('CONNECTOR_CONFIG_CHANGED');
+
+      // 2. Callback with NULL expected_grant_identity_version -> 409 OAUTH_GRANT_SUPERSEDED, 0 /token hits
+      const sNull = await request(app)
+        .post(`/api/connections/external/${connectorId}/oauth/start`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({
+          confirmedHosts: { authorizeHost: server.host, tokenHost: server.host, resourceHost: server.host },
+        })
+        .expect(200);
+      const stNull = new URL(sNull.body.authorizationUrl).searchParams.get('state')!;
+      const ckNull = (sNull.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+      stateStore.rows.get(computeSha256Hex(stNull))!.expected_grant_identity_version = null;
+
+      const cbNull = await request(app)
+        .post('/api/connections/oauth/callback')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('Cookie', ckNull)
+        .send({ code: 'c-null', state: stNull, issValues: [server.baseUrl] });
+      expect(cbNull.status).toBe(409);
+      expect(cbNull.body.code).toBe('OAUTH_GRANT_SUPERSEDED');
+      expect(tokenHits).toBe(0);
+
+      // 3. Initial grant connects at expected v0 -> becomes active v1; start reconnect at v1 -> disconnect to revoked v2 -> callback returns 409 with 0 /token hits
+      const s0 = await request(app)
+        .post(`/api/connections/external/${connectorId}/oauth/start`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({
+          confirmedHosts: { authorizeHost: server.host, tokenHost: server.host, resourceHost: server.host },
+        })
+        .expect(200);
+      const st0 = new URL(s0.body.authorizationUrl).searchParams.get('state')!;
+      const ck0 = (s0.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+      expect(stateStore.rows.get(computeSha256Hex(st0))!.expected_grant_identity_version).toBe(0);
+
+      await request(app)
+        .post('/api/connections/oauth/callback')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('Cookie', ck0)
+        .send({ code: 'c-0', state: st0, issValues: [server.baseUrl] })
+        .expect(200);
+      expect(tokenHits).toBe(1);
+
+      const s1 = await request(app)
+        .post(`/api/connections/external/${connectorId}/oauth/start`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({
+          confirmedHosts: { authorizeHost: server.host, tokenHost: server.host, resourceHost: server.host },
+        })
+        .expect(200);
+      const st1 = new URL(s1.body.authorizationUrl).searchParams.get('state')!;
+      const ck1 = (s1.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+      expect(stateStore.rows.get(computeSha256Hex(st1))!.expected_grant_identity_version).toBe(1);
+
+      await request(app)
+        .delete(`/api/external-connectors/${connectorId}/credential`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .expect(200);
+
+      const cbLate = await request(app)
+        .post('/api/connections/oauth/callback')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('Cookie', ck1)
+        .send({ code: 'c-late', state: st1, issValues: [server.baseUrl] });
+      expect(cbLate.status).toBe(409);
+      expect(cbLate.body.code).toBe('OAUTH_GRANT_SUPERSEDED');
+      expect(tokenHits).toBe(1);
     });
   });
 });
