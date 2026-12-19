@@ -664,7 +664,14 @@ function createInMemoryExternalHarness() {
     async getActiveSecretForDispatch(
       actor: ConnectorActor,
       connectorId: string,
-      _expectedBinding?: any,
+      expectedBinding?: {
+        connectorId: string;
+        credentialId: string;
+        identityVersion: number;
+        endpointOrigin: string;
+        authConfigHash: string;
+        authConfigVersion: number;
+      },
       opts?: { credentialKindOverride?: 'client_secret' },
     ): Promise<ActiveDispatchSecret> {
       const verified = enrichActor(actor);
@@ -700,6 +707,24 @@ function createInMemoryExternalHarness() {
           statusCode: 401,
           retryable: false,
           details: { requestSent: false, reason: 'credential_missing_or_inactive' },
+        });
+      }
+      if (
+        expectedBinding &&
+        (expectedBinding.connectorId.toLowerCase() !== c.id ||
+          expectedBinding.credentialId.toLowerCase() !== found.id.toLowerCase() ||
+          expectedBinding.identityVersion !== found.identityVersion ||
+          expectedBinding.endpointOrigin !== c.endpointOrigin ||
+          expectedBinding.authConfigHash !== c.authConfigHash ||
+          expectedBinding.authConfigVersion !== c.authConfigVersion)
+      ) {
+        throw new StepError({
+          message: 'Binding mismatch',
+          category: 'AUTH_ERROR',
+          code: 'CREDENTIAL_BINDING_MISMATCH',
+          statusCode: 401,
+          retryable: false,
+          details: { requestSent: false, reason: 'pinned_binding_mismatch' },
         });
       }
       return {
@@ -1304,6 +1329,363 @@ describe('Task 4C-1: ExternalConnectorHost OAuth2 runtime, reactive 401 zero-wri
       expect(writeToolCalls).toBe(1);
       expect(forceRefreshCount).toBe(0);
     });
+
+    it('P1-01: revalidates live policy post-refresh, pre-401-retry, and before MCP tools/call', async () => {
+      let writeHits = 0;
+      let readHits = 0;
+      let mcpToolsCalls = 0;
+      let disableMcpBeforeToolsCall: (() => void) | null = null;
+
+      const server = await startLoopbackServer((req, res, bodyText) => {
+        if (req.url?.startsWith('/v1/orders') && req.method === 'POST') {
+          writeHits++;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (req.url === '/v1/items' && req.method === 'GET') {
+          readHits++;
+          if (req.headers.authorization === 'Bearer stale-read-tok') {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'expired' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ items: [] }));
+          return;
+        }
+        if (req.url === '/mcp' && req.method === 'POST') {
+          const parsed = JSON.parse(bodyText);
+          if (parsed.method === 'initialize') {
+            res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'p101-sess' });
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: parsed.id,
+                result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'mcp', version: '1' } },
+              }),
+            );
+            return;
+          }
+          if (parsed.method === 'notifications/initialized') {
+            disableMcpBeforeToolsCall?.();
+            res.writeHead(202);
+            res.end();
+            return;
+          }
+          if (parsed.method === 'tools/call') {
+            mcpToolsCalls++;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: parsed.id,
+                result: { content: [{ type: 'text', text: 'should-not-run' }], isError: false },
+              }),
+            );
+            return;
+          }
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      cleanups.push(() => server.close());
+
+      const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanups.push(() => httpClient.close());
+      const sessionManager = new McpSessionManager();
+
+      const makeWriteTool = (hashChar: string) => ({
+        id: randomUUID(),
+        connectorId: 'ignored',
+        toolKey: 'create_order',
+        fullToolName: 'ext.oauth_api.create_order',
+        title: 'Create Order',
+        description: 'Creates an order',
+        inputSchema: { type: 'object', properties: { env: { type: 'string' } } },
+        outputSchema: { type: 'object', properties: { statusCode: { type: 'number' }, deliveryState: { type: 'string' }, data: {} } },
+        transportSpec: {
+          driverType: 'openapi_rest',
+          baseUrl: `${server.baseUrl}/v1`,
+          method: 'POST',
+          pathTemplate: '/orders',
+          parameters: [{ name: 'env', in: 'query', required: false, schema: { type: 'string' } }],
+        },
+        serverHints: {},
+        definitionHash: hashChar.repeat(64),
+        approvedDefinitionHash: hashChar.repeat(64),
+        sideEffect: 'write' as const,
+        riskLevel: 'medium' as const,
+        allowPostRead: false,
+        paramAllowlists: {} as ExternalRuntimeConnectorSnapshot['tools'][number]['paramAllowlists'],
+      });
+
+      // (a) Tool disabled during tokenManager.access() -> 0 write HTTP requests, CONNECTOR_DRIFT_DETECTED
+      {
+        const snap = makeOAuthSnapshot(`${server.baseUrl}/v1`, 'openapi_rest', [makeWriteTool('a')]);
+        let currentTools = [...snap.tools];
+        const tokenManager = {
+          async access(): Promise<ManagedAccessToken> {
+            currentTools = [];
+            return {
+              accessToken: 'refreshed-tok',
+              accessTokenHash: computeSha256Hex('refreshed-tok'),
+              credentialId: snap.credentialId,
+              identityVersion: snap.identityVersion,
+              tokenExpiresAt: new Date(Date.now() + 3600_000),
+            };
+          },
+        };
+        const host = new ExternalConnectorHost({
+          connectorRepo: {
+            async loadRuntimeSnapshotForActor() {
+              return [{ ...snap, tools: currentTools }];
+            },
+          } as any,
+          vault: { async getActiveSecretForDispatch() { throw new Error('unexpected'); } } as any,
+          isEnabled: () => true,
+          isOAuthEnabled: () => true,
+          tokenManager,
+          httpClient,
+          sessionManager,
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        });
+        const resolved = await host.resolveRuntime({
+          userId: snap.ownerUserId!,
+          workspaceMode: 'personal',
+          rawWorkspaceMode: 'personal',
+          workspaceId: null,
+          phase: 'execution',
+        });
+        const bindingKey = `ext:${snap.id}`;
+        const adapter = await resolved!.createAdapter(bindingKey, {
+          userId: snap.ownerUserId!,
+          workspaceMode: 'personal',
+          rawWorkspaceMode: 'personal',
+          workspaceId: null,
+          binding: resolved!.bindings[bindingKey],
+        });
+        await expect(
+          adapter.execute('ext.oauth_api.create_order', { env: 'prod' }, { signal: AbortSignal.timeout(5000) }),
+        ).rejects.toMatchObject({
+          code: 'CONNECTOR_DRIFT_DETECTED',
+          statusCode: 409,
+          details: expect.objectContaining({ requestSent: false }),
+        });
+        expect(writeHits).toBe(0);
+      }
+
+      // (b) paramAllowlists narrowed during tokenManager.access() -> 0 write HTTP requests, PARAM_ALLOWLIST_DENIED
+      {
+        const tool = makeWriteTool('b');
+        const snap = makeOAuthSnapshot(`${server.baseUrl}/v1`, 'openapi_rest', [tool]);
+        const tokenManager = {
+          async access(): Promise<ManagedAccessToken> {
+            tool.paramAllowlists = { env: ['staging'] };
+            return {
+              accessToken: 'refreshed-tok',
+              accessTokenHash: computeSha256Hex('refreshed-tok'),
+              credentialId: snap.credentialId,
+              identityVersion: snap.identityVersion,
+              tokenExpiresAt: new Date(Date.now() + 3600_000),
+            };
+          },
+        };
+        const host = new ExternalConnectorHost({
+          connectorRepo: {
+            async loadRuntimeSnapshotForActor() {
+              return [snap];
+            },
+          } as any,
+          vault: { async getActiveSecretForDispatch() { throw new Error('unexpected'); } } as any,
+          isEnabled: () => true,
+          isOAuthEnabled: () => true,
+          tokenManager,
+          httpClient,
+          sessionManager,
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        });
+        const resolved = await host.resolveRuntime({
+          userId: snap.ownerUserId!,
+          workspaceMode: 'personal',
+          rawWorkspaceMode: 'personal',
+          workspaceId: null,
+          phase: 'execution',
+        });
+        const bindingKey = `ext:${snap.id}`;
+        const adapter = await resolved!.createAdapter(bindingKey, {
+          userId: snap.ownerUserId!,
+          workspaceMode: 'personal',
+          rawWorkspaceMode: 'personal',
+          workspaceId: null,
+          binding: resolved!.bindings[bindingKey],
+        });
+        await expect(
+          adapter.execute('ext.oauth_api.create_order', { env: 'prod' }, { signal: AbortSignal.timeout(5000) }),
+        ).rejects.toMatchObject({
+          code: 'PARAM_ALLOWLIST_DENIED',
+          details: expect.objectContaining({ requestSent: false }),
+        });
+        expect(writeHits).toBe(0);
+      }
+
+      // (c) Reactive 401 on read tool: disabled during forceRefresh AND changed read -> write during forceRefresh
+      for (const mutation of ['disable', 'flip_to_write'] as const) {
+        readHits = 0;
+        const tool = {
+          id: randomUUID(),
+          connectorId: 'ignored',
+          toolKey: 'list_items',
+          fullToolName: 'ext.oauth_api.list_items',
+          title: 'List Items',
+          description: 'Lists items',
+          inputSchema: { type: 'object', properties: {} },
+          outputSchema: { type: 'object', properties: { statusCode: { type: 'number' }, deliveryState: { type: 'string' }, data: {} } },
+          transportSpec: { driverType: 'openapi_rest', baseUrl: `${server.baseUrl}/v1`, method: 'GET', pathTemplate: '/items', parameters: [] },
+          serverHints: {},
+          definitionHash: 'c'.repeat(64),
+          approvedDefinitionHash: 'c'.repeat(64),
+          sideEffect: 'read' as 'read' | 'write',
+          riskLevel: 'low' as const,
+          allowPostRead: false,
+          paramAllowlists: {},
+        };
+        const snap = makeOAuthSnapshot(`${server.baseUrl}/v1`, 'openapi_rest', [tool]);
+        let currentTools = [tool];
+        const tokenManager = {
+          async access(req: AcquireAccessTokenRequest): Promise<ManagedAccessToken> {
+            if (req.forceRefresh) {
+              if (mutation === 'disable') {
+                currentTools = [];
+              } else {
+                tool.sideEffect = 'write';
+              }
+            }
+            const tok = req.forceRefresh ? 'fresh-read-tok' : 'stale-read-tok';
+            return {
+              accessToken: tok,
+              accessTokenHash: computeSha256Hex(tok),
+              credentialId: snap.credentialId,
+              identityVersion: snap.identityVersion,
+              tokenExpiresAt: new Date(Date.now() + 3600_000),
+            };
+          },
+        };
+        const host = new ExternalConnectorHost({
+          connectorRepo: {
+            async loadRuntimeSnapshotForActor() {
+              return [{ ...snap, tools: currentTools }];
+            },
+          } as any,
+          vault: { async getActiveSecretForDispatch() { throw new Error('unexpected'); } } as any,
+          isEnabled: () => true,
+          isOAuthEnabled: () => true,
+          tokenManager,
+          httpClient,
+          sessionManager,
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        });
+        const resolved = await host.resolveRuntime({
+          userId: snap.ownerUserId!,
+          workspaceMode: 'personal',
+          rawWorkspaceMode: 'personal',
+          workspaceId: null,
+          phase: 'execution',
+        });
+        const bindingKey = `ext:${snap.id}`;
+        const adapter = await resolved!.createAdapter(bindingKey, {
+          userId: snap.ownerUserId!,
+          workspaceMode: 'personal',
+          rawWorkspaceMode: 'personal',
+          workspaceId: null,
+          binding: resolved!.bindings[bindingKey],
+        });
+        await expect(
+          adapter.execute('ext.oauth_api.list_items', {}, { signal: AbortSignal.timeout(5000) }),
+        ).rejects.toMatchObject({
+          code: 'CONNECTOR_DRIFT_DETECTED',
+          statusCode: 409,
+          details: expect.objectContaining({ requestSent: false }),
+        });
+        expect(readHits).toBe(1);
+      }
+
+      // (d) MCP tool disabled between initialize/notifications/initialized and tools/call -> 0 tools/call
+      {
+        const snap = makeOAuthSnapshot(`${server.baseUrl}/mcp`, 'mcp_http', [
+          {
+            id: randomUUID(),
+            connectorId: 'ignored',
+            toolKey: 'write_doc',
+            fullToolName: 'ext.oauth_mcp.write_doc',
+            title: 'Write Doc',
+            description: 'Writes a doc',
+            inputSchema: { type: 'object', properties: {} },
+            outputSchema: { type: 'object', properties: { contentText: { type: 'string' }, isError: { type: 'boolean' } } },
+            transportSpec: { driverType: 'mcp_http', mcpToolName: 'write_doc', protocolVersion: '2025-06-18' },
+            serverHints: {},
+            definitionHash: 'd'.repeat(64),
+            approvedDefinitionHash: 'd'.repeat(64),
+            sideEffect: 'write',
+            riskLevel: 'high',
+            allowPostRead: false,
+            paramAllowlists: {},
+          },
+        ]);
+        let currentTools = [...snap.tools];
+        disableMcpBeforeToolsCall = () => {
+          currentTools = [];
+        };
+        const tokenManager = {
+          async access(): Promise<ManagedAccessToken> {
+            return {
+              accessToken: 'mcp-live-tok',
+              accessTokenHash: computeSha256Hex('mcp-live-tok'),
+              credentialId: snap.credentialId,
+              identityVersion: snap.identityVersion,
+              tokenExpiresAt: new Date(Date.now() + 3600_000),
+            };
+          },
+        };
+        const host = new ExternalConnectorHost({
+          connectorRepo: {
+            async loadRuntimeSnapshotForActor() {
+              return [{ ...snap, tools: currentTools }];
+            },
+          } as any,
+          vault: { async getActiveSecretForDispatch() { throw new Error('unexpected'); } } as any,
+          isEnabled: () => true,
+          isOAuthEnabled: () => true,
+          tokenManager,
+          httpClient,
+          sessionManager,
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        });
+        const resolved = await host.resolveRuntime({
+          userId: snap.ownerUserId!,
+          workspaceMode: 'personal',
+          rawWorkspaceMode: 'personal',
+          workspaceId: null,
+          phase: 'execution',
+        });
+        const bindingKey = `ext:${snap.id}`;
+        const adapter = await resolved!.createAdapter(bindingKey, {
+          userId: snap.ownerUserId!,
+          workspaceMode: 'personal',
+          rawWorkspaceMode: 'personal',
+          workspaceId: null,
+          binding: resolved!.bindings[bindingKey],
+        });
+        await expect(
+          adapter.execute('ext.oauth_mcp.write_doc', {}, { signal: AbortSignal.timeout(5000) }),
+        ).rejects.toMatchObject({
+          code: 'CONNECTOR_DRIFT_DETECTED',
+          statusCode: 409,
+          details: expect.objectContaining({ requestSent: false }),
+        });
+        expect(mcpToolsCalls).toBe(0);
+      }
+    });
   });
 
   describe('Express HTTP routes: /api/connections/*, /api/external-connectors/*, CORS & /api/health', () => {
@@ -1695,12 +2077,51 @@ describe('Task 4C-1: ExternalConnectorHost OAuth2 runtime, reactive 401 zero-wri
 
       const tokenManager = {
         async access(req: AcquireAccessTokenRequest): Promise<ManagedAccessToken> {
+          if (req.scope.kind !== 'external') {
+            throw new Error('Unexpected native scope');
+          }
+          const list = harness.vault._creds.get(req.scope.connectorId) ?? [];
+          const active = list.find(
+            (c) =>
+              c.credentialKind === 'shared_secret' &&
+              c.status === 'active' &&
+              c.encryptedSecret !== null,
+          );
+          if (!active) {
+            throw new StepError({
+              message: 'Missing credential',
+              category: 'AUTH_ERROR',
+              code: 'CREDENTIAL_BINDING_MISMATCH',
+              statusCode: 401,
+              retryable: false,
+              details: { requestSent: false, code: 'CREDENTIAL_BINDING_MISMATCH' },
+            });
+          }
+          const expected = req.scope.expectedBinding;
+          if (
+            expected &&
+            (expected.credentialId.toLowerCase() !== active.id.toLowerCase() ||
+              expected.identityVersion !== active.identityVersion)
+          ) {
+            throw new StepError({
+              message: 'Binding mismatch',
+              category: 'AUTH_ERROR',
+              code: 'CREDENTIAL_BINDING_MISMATCH',
+              statusCode: 401,
+              retryable: false,
+              details: { requestSent: false, code: 'CREDENTIAL_BINDING_MISMATCH' },
+            });
+          }
           const tok = req.forceRefresh ? 'fresh-sync-tok' : 'stale-sync-tok';
+          active.encryptedSecret = encryptCredentials(
+            { accessToken: tok, refreshToken: 'ded-rt-1', tokenType: 'Bearer' },
+            ENCRYPTION_KEY,
+          );
           return {
             accessToken: tok,
             accessTokenHash: computeSha256Hex(tok),
-            credentialId: randomUUID(),
-            identityVersion: 1,
+            credentialId: active.id,
+            identityVersion: active.identityVersion,
             tokenExpiresAt: new Date(Date.now() + 3600_000),
           };
         },
@@ -3204,6 +3625,196 @@ describe('Task 4C-1: ExternalConnectorHost OAuth2 runtime, reactive 401 zero-wri
       expect(cbLate.status).toBe(409);
       expect(cbLate.body.code).toBe('OAUTH_GRANT_SUPERSEDED');
       expect(tokenHits).toBe(1);
+    });
+
+    it('P1-03 unit: revoking credential between paginated MCP tools/list pages stops before page 2 and never calls syncDiscoveredTools', async () => {
+      const harness = createInMemoryExternalHarness();
+      const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanups.push(() => httpClient.close());
+      const sessionManager = new McpSessionManager();
+      const syncSpy = vi.spyOn(harness.connectorRepo, 'syncDiscoveredTools');
+
+      let page1Entered!: () => void;
+      const page1EnteredPromise = new Promise<void>((resolve) => {
+        page1Entered = resolve;
+      });
+      let releasePage1!: () => void;
+      const page1Gate = new Promise<void>((resolve) => {
+        releasePage1 = resolve;
+      });
+      let disconnected = false;
+      let requestsAfterDisconnect = 0;
+      let page2Hits = 0;
+
+      const server = await startLoopbackServer(async (req, res, bodyText) => {
+        if (disconnected) {
+          requestsAfterDisconnect++;
+        }
+        if (req.url === '/mcp' && req.method === 'POST') {
+          const parsed = JSON.parse(bodyText);
+          if (parsed.method === 'initialize') {
+            res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'p103-sess' });
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: parsed.id,
+                result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'mcp', version: '1' } },
+              }),
+            );
+            return;
+          }
+          if (parsed.method === 'notifications/initialized') {
+            res.writeHead(202);
+            res.end();
+            return;
+          }
+          if (parsed.method === 'tools/list') {
+            if (!parsed.params?.cursor) {
+              page1Entered();
+              await page1Gate;
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: parsed.id,
+                  result: {
+                    tools: [{ name: 'tool_page_1', description: 'Page 1', inputSchema: { type: 'object', properties: {} } }],
+                    nextCursor: 'page-2',
+                  },
+                }),
+              );
+              return;
+            }
+            page2Hits++;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: parsed.id,
+                result: {
+                  tools: [{ name: 'tool_page_2', description: 'Page 2', inputSchema: { type: 'object', properties: {} } }],
+                },
+              }),
+            );
+            return;
+          }
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      cleanups.push(() => server.close());
+
+      const owner = harness.registerUser(randomUUID().toLowerCase(), 'p103-owner@example.test');
+      const ownerActor: ConnectorActor = {
+        userId: owner.userId,
+        workspaceMode: 'personal',
+        workspaceId: null,
+      };
+      const tokenManager = {
+        async access(req: AcquireAccessTokenRequest): Promise<ManagedAccessToken> {
+          const list = harness.vault._creds.get(req.scope.kind === 'external' ? req.scope.connectorId : '') ?? [];
+          const active = list.find((c) => c.credentialKind === 'shared_secret' && c.status === 'active' && c.encryptedSecret);
+          if (!active) {
+            throw new StepError({
+              message: 'Missing credential',
+              category: 'AUTH_ERROR',
+              code: 'CREDENTIAL_BINDING_MISMATCH',
+              statusCode: 401,
+              retryable: false,
+              details: { requestSent: false, code: 'CREDENTIAL_BINDING_MISMATCH' },
+            });
+          }
+          const secret = decryptCredentials<{ accessToken: string }>(active.encryptedSecret!, ENCRYPTION_KEY);
+          return {
+            accessToken: secret.accessToken,
+            accessTokenHash: computeSha256Hex(secret.accessToken),
+            credentialId: active.id,
+            identityVersion: active.identityVersion,
+            tokenExpiresAt: active.tokenExpiresAt,
+          };
+        },
+      } as unknown as LeaseTokenManager;
+
+      const app = createApp({
+        jwtSecret: JWT_SECRET,
+        appBaseUrl: APP_BASE_URL,
+        sessionRepo: harness.sessionRepo,
+        workspaceRepo: harness.workspaceRepo,
+        externalConnectors: {
+          enabled: true,
+          oauthEnabled: true,
+          repo: harness.connectorRepo,
+          vault: harness.vault,
+          tokenManager,
+          httpClient,
+          sessionManager,
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        },
+      });
+
+      const created = await request(app)
+        .post('/api/external-connectors')
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({
+          slug: 'p103_mcp',
+          displayName: 'P103 MCP',
+          driverType: 'mcp_http',
+          endpointUrl: `${server.baseUrl}/mcp`,
+          authType: 'oauth2_pkce',
+          authConfig: {
+            authorizationUrl: `${server.baseUrl}/authorize`,
+            tokenUrl: `${server.baseUrl}/token`,
+            clientId: 'p103-client',
+            scopes: ['tools:read'],
+            issuerVerificationMode: 'rfc9207_iss',
+            expectedIssuer: server.baseUrl,
+            tokenEndpointAuthMethod: 'none',
+            rotatingRefreshTokens: true,
+          },
+        })
+        .expect(201);
+      const connectorId = created.body.connector.id as string;
+      const conn = harness.connectorRepo._connectors.get(connectorId)!;
+
+      await harness.vault.upsertOAuthGrantFromCallback({
+        actor: ownerActor,
+        connectorId,
+        secretPayload: { accessToken: 'p103-live-at', refreshToken: 'p103-rt', tokenType: 'Bearer' },
+        tokenExpiresAt: new Date(Date.now() + 3600_000),
+        expectedAuthConfigVersion: conn.authConfigVersion,
+        expectedAuthConfigHash: conn.authConfigHash,
+        expectedEndpointOrigin: conn.endpointOrigin,
+        expectedGrantIdentityVersion: 0,
+      });
+
+      const syncPromise = new Promise<request.Response>((resolve, reject) => {
+        request(app)
+          .post(`/api/external-connectors/${connectorId}/sync`)
+          .set('Authorization', `Bearer ${owner.token}`)
+          .set('X-Workspace-Id', 'personal')
+          .send({})
+          .end((err, res) => (err ? reject(err) : resolve(res)));
+      });
+
+      try {
+        await page1EnteredPromise;
+        await request(app)
+          .delete(`/api/external-connectors/${connectorId}/credential`)
+          .set('Authorization', `Bearer ${owner.token}`)
+          .set('X-Workspace-Id', 'personal')
+          .expect(200);
+        disconnected = true;
+      } finally {
+        releasePage1();
+      }
+
+      const syncRes = await syncPromise;
+      expect(syncRes.status).toBe(401);
+      expect(syncRes.body.code).toBe('CREDENTIAL_BINDING_MISMATCH');
+      expect(page2Hits).toBe(0);
+      expect(requestsAfterDisconnect).toBe(0);
+      expect(syncSpy).not.toHaveBeenCalled();
     });
   });
 });

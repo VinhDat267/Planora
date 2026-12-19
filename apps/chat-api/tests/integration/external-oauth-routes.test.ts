@@ -1560,5 +1560,485 @@ describe.skipIf(!process.env.DATABASE_URL)(
       );
       expect(decrypted.accessToken).toBe('reconnect-final-at');
     });
+
+    it('P1-01: disabling write tool in PG16 while OAuth refresh is paused blocks dispatch with 409 CONNECTOR_DRIFT_DETECTED and 0 write calls', async () => {
+      let refreshCount = 0;
+      let writeCalls = 0;
+      let refreshEntered!: () => void;
+      const enteredPromise = new Promise<void>((resolve) => {
+        refreshEntered = resolve;
+      });
+      let releaseRefresh!: () => void;
+      const gatePromise = new Promise<void>((resolve) => {
+        releaseRefresh = resolve;
+      });
+
+      const server = await startLoopbackServer(async (req, res, bodyText) => {
+        if (req.url === '/token' && req.method === 'POST') {
+          const form = new URLSearchParams(bodyText);
+          if (form.get('grant_type') === 'refresh_token') {
+            refreshCount++;
+            refreshEntered();
+            await gatePromise;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                access_token: 'p101-refreshed-at',
+                token_type: 'Bearer',
+                refresh_token: 'p101-rt-2',
+                expires_in: 3600,
+              }),
+            );
+            return;
+          }
+        }
+        if (req.url?.startsWith('/api/orders') && req.method === 'POST') {
+          writeCalls++;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ created: true }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      cleanups.push(() => server.close());
+
+      const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanups.push(() => httpClient.close());
+      const sessionManager = new McpSessionManager();
+      const tokenManager = new LeaseTokenManager({
+        externalVault: vault,
+        credentialRepo: credRepo,
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+
+      const owner = await createUserWithSession(db, sessionRepo, 'p101-pg-owner');
+      const actor: ConnectorActor = {
+        userId: owner.userId,
+        workspaceMode: 'personal',
+        workspaceId: null,
+      };
+      const conn = await connectorRepo.createConnector(actor, {
+        slug: 'p101_orders',
+        displayName: 'P101 Orders',
+        driverType: 'openapi_rest',
+        baseUrl: `${server.baseUrl}/api`,
+        authType: 'oauth2_pkce',
+        authConfig: {
+          authorizationUrl: `${server.baseUrl}/authorize`,
+          tokenUrl: `${server.baseUrl}/token`,
+          clientId: 'p101-client',
+          scopes: ['write:orders'],
+          issuerVerificationMode: 'rfc9207_iss',
+          expectedIssuer: server.baseUrl,
+          tokenEndpointAuthMethod: 'none',
+          rotatingRefreshTokens: true,
+        },
+      });
+      await vault.upsertOAuthGrantFromCallback({
+        actor,
+        connectorId: conn.id,
+        secretPayload: { accessToken: 'p101-expired-at', refreshToken: 'p101-rt-1', tokenType: 'Bearer' },
+        tokenExpiresAt: new Date(Date.now() - 10_000),
+        expectedAuthConfigVersion: conn.authConfigVersion,
+        expectedAuthConfigHash: conn.authConfigHash,
+        expectedEndpointOrigin: conn.endpointOrigin,
+        expectedGrantIdentityVersion: 0,
+      });
+
+      const synced = await connectorRepo.syncDiscoveredTools(actor, conn.id, [
+        {
+          toolKey: 'create_order',
+          title: 'Create Order',
+          description: 'Creates an order',
+          inputSchema: { type: 'object', properties: {} },
+          outputSchema: { type: 'object', properties: { statusCode: { type: 'number' }, deliveryState: { type: 'string' }, data: {} } },
+          transportSpec: { driverType: 'openapi_rest', baseUrl: `${server.baseUrl}/api`, method: 'POST', pathTemplate: '/orders', parameters: [] },
+          httpMethod: 'POST',
+        },
+      ]);
+      const createTool = synced.tools[0]!;
+      await connectorRepo.approveToolPolicy(actor, conn.id, 'create_order', {
+        expectedDefinitionHash: createTool.definitionHash,
+        expectedPolicyVersion: synced.policyVersion,
+        sideEffect: 'write',
+        riskLevel: 'medium',
+      });
+
+      const host = new ExternalConnectorHost({
+        connectorRepo,
+        vault,
+        isEnabled: () => true,
+        isOAuthEnabled: () => true,
+        tokenManager,
+        httpClient,
+        sessionManager,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+
+      const runtime = await host.resolveRuntime({
+        userId: owner.userId,
+        workspaceMode: 'personal',
+        rawWorkspaceMode: 'personal',
+        workspaceId: null,
+        phase: 'execution',
+      });
+      const bindingKey = `ext:${conn.id}`;
+      const adapter = await runtime!.createAdapter(bindingKey, {
+        userId: owner.userId,
+        workspaceMode: 'personal',
+        rawWorkspaceMode: 'personal',
+        workspaceId: null,
+        binding: runtime!.bindings[bindingKey],
+        stepPolicy: {
+          pluginId: 'external',
+          toolName: 'ext.p101_orders.create_order',
+          bindingKey,
+          approvedDefinitionHash: createTool.definitionHash,
+          sideEffect: 'write',
+          riskLevel: 'medium',
+          requiresApproval: true,
+        },
+      });
+
+      const execPromise = adapter.execute(
+        'ext.p101_orders.create_order',
+        {},
+        { signal: AbortSignal.timeout(10_000) },
+      );
+
+      try {
+        await enteredPromise;
+        await connectorRepo.setToolStatus(actor, conn.id, 'create_order', 'disabled');
+      } finally {
+        releaseRefresh();
+      }
+
+      await expect(execPromise).rejects.toMatchObject({
+        code: 'CONNECTOR_DRIFT_DETECTED',
+        statusCode: 409,
+        details: expect.objectContaining({ requestSent: false }),
+      });
+      expect(refreshCount).toBe(1);
+      expect(writeCalls).toBe(0);
+
+      const toolRow = await db.query<{ policy_status: string }>(
+        `SELECT policy_status FROM external_connector_tools WHERE connector_id = $1 AND tool_key = 'create_order'`,
+        [conn.id],
+      );
+      expect(toolRow.rows[0]?.policy_status).toBe('disabled');
+    });
+
+    it.each(['oauth2_pkce', 'bearer'] as const)(
+      'P1-03a (%s): disconnecting credential mid-pagination stops before page 2 and persists 0 tools in PG16',
+      async (authType) => {
+        let page1Entered!: () => void;
+        const page1EnteredPromise = new Promise<void>((resolve) => {
+          page1Entered = resolve;
+        });
+        let releasePage1!: () => void;
+        const page1Gate = new Promise<void>((resolve) => {
+          releasePage1 = resolve;
+        });
+        let disconnected = false;
+        let requestsAfterDisconnect = 0;
+        let page2Hits = 0;
+
+        const server = await startLoopbackServer(async (req, res, bodyText) => {
+          if (disconnected) {
+            requestsAfterDisconnect++;
+          }
+          if (req.url === '/mcp' && req.method === 'POST') {
+            const parsed = JSON.parse(bodyText);
+            if (parsed.method === 'initialize') {
+              res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': `p103a-${authType}` });
+              res.end(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: parsed.id,
+                  result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'mcp', version: '1' } },
+                }),
+              );
+              return;
+            }
+            if (parsed.method === 'notifications/initialized') {
+              res.writeHead(202);
+              res.end();
+              return;
+            }
+            if (parsed.method === 'tools/list') {
+              if (!parsed.params?.cursor) {
+                page1Entered();
+                await page1Gate;
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: '2.0',
+                    id: parsed.id,
+                    result: {
+                      tools: [{ name: 'page_1_tool', description: 'Page 1', inputSchema: { type: 'object', properties: {} } }],
+                      nextCursor: 'page-2',
+                    },
+                  }),
+                );
+                return;
+              }
+              page2Hits++;
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: parsed.id,
+                  result: {
+                    tools: [{ name: 'page_2_tool', description: 'Page 2', inputSchema: { type: 'object', properties: {} } }],
+                  },
+                }),
+              );
+              return;
+            }
+          }
+          res.writeHead(404);
+          res.end();
+        });
+        cleanups.push(() => server.close());
+
+        const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+        cleanups.push(() => httpClient.close());
+        const sessionManager = new McpSessionManager();
+        const tokenManager = new LeaseTokenManager({
+          externalVault: vault,
+          credentialRepo: credRepo,
+          httpClient,
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        });
+        const app = createApp({
+          jwtSecret: JWT_SECRET,
+          appBaseUrl: APP_BASE_URL,
+          sessionRepo,
+          workspaceRepo,
+          externalConnectors: {
+            enabled: true,
+            oauthEnabled: true,
+            repo: connectorRepo,
+            vault,
+            tokenManager,
+            httpClient,
+            sessionManager,
+            addressPolicy: SANDBOX_LOOPBACK_POLICY,
+          },
+        });
+
+        const owner = await createUserWithSession(db, sessionRepo, `p103a-${authType}`);
+        const actor: ConnectorActor = {
+          userId: owner.userId,
+          workspaceMode: 'personal',
+          workspaceId: null,
+        };
+        const conn = await connectorRepo.createConnector(actor, {
+          slug: `p103a_${authType}`,
+          displayName: `P103A ${authType}`,
+          driverType: 'mcp_http',
+          endpointUrl: `${server.baseUrl}/mcp`,
+          authType,
+          ...(authType === 'oauth2_pkce'
+            ? {
+                authConfig: {
+                  authorizationUrl: `${server.baseUrl}/authorize`,
+                  tokenUrl: `${server.baseUrl}/token`,
+                  clientId: 'p103a-client',
+                  scopes: ['tools:read'],
+                  issuerVerificationMode: 'rfc9207_iss',
+                  expectedIssuer: server.baseUrl,
+                  tokenEndpointAuthMethod: 'none',
+                  rotatingRefreshTokens: true,
+                },
+              }
+            : {}),
+        });
+
+        if (authType === 'oauth2_pkce') {
+          await vault.upsertOAuthGrantFromCallback({
+            actor,
+            connectorId: conn.id,
+            secretPayload: { accessToken: 'p103a-oauth-at', refreshToken: 'p103a-rt', tokenType: 'Bearer' },
+            tokenExpiresAt: new Date(Date.now() + 3600_000),
+            expectedAuthConfigVersion: conn.authConfigVersion,
+            expectedAuthConfigHash: conn.authConfigHash,
+            expectedEndpointOrigin: conn.endpointOrigin,
+            expectedGrantIdentityVersion: 0,
+          });
+        } else {
+          await request(app)
+            .put(`/api/external-connectors/${conn.id}/credential`)
+            .set('Authorization', `Bearer ${owner.token}`)
+            .set('X-Workspace-Id', 'personal')
+            .send({ credentialKind: 'shared_secret', secretPayload: { token: 'p103a-bearer-tok' } })
+            .expect(200);
+        }
+
+        const syncPromise = new Promise<request.Response>((resolve, reject) => {
+          request(app)
+            .post(`/api/external-connectors/${conn.id}/sync`)
+            .set('Authorization', `Bearer ${owner.token}`)
+            .set('X-Workspace-Id', 'personal')
+            .send({})
+            .end((err, res) => (err ? reject(err) : resolve(res)));
+        });
+
+        try {
+          await page1EnteredPromise;
+          await request(app)
+            .delete(`/api/external-connectors/${conn.id}/credential`)
+            .set('Authorization', `Bearer ${owner.token}`)
+            .set('X-Workspace-Id', 'personal')
+            .expect(200);
+          disconnected = true;
+        } finally {
+          releasePage1();
+        }
+
+        const syncRes = await syncPromise;
+        expect(syncRes.status).toBe(401);
+        expect(syncRes.body.code).toBe('CREDENTIAL_BINDING_MISMATCH');
+        expect(page2Hits).toBe(0);
+        expect(requestsAfterDisconnect).toBe(0);
+
+        const toolCount = await db.query<{ cnt: number }>(
+          `SELECT count(*)::int AS cnt FROM external_connector_tools WHERE connector_id = $1`,
+          [conn.id],
+        );
+        expect(toolCount.rows[0]?.cnt).toBe(0);
+      },
+    );
+
+    it('P1-03b: disconnecting credential immediately before syncDiscoveredTools rolls back commit and saves 0 tools in PG16', async () => {
+      const server = await startLoopbackServer((req, res, bodyText) => {
+        if (req.url === '/mcp' && req.method === 'POST') {
+          const parsed = JSON.parse(bodyText);
+          if (parsed.method === 'initialize') {
+            res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'p103b-sess' });
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: parsed.id,
+                result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'mcp', version: '1' } },
+              }),
+            );
+            return;
+          }
+          if (parsed.method === 'notifications/initialized') {
+            res.writeHead(202);
+            res.end();
+            return;
+          }
+          if (parsed.method === 'tools/list') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: parsed.id,
+                result: {
+                  tools: [{ name: 'final_page_tool', description: 'Should roll back', inputSchema: { type: 'object', properties: {} } }],
+                },
+              }),
+            );
+            return;
+          }
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      cleanups.push(() => server.close());
+
+      const httpClient = new SafeHttpClient({ policy: SANDBOX_LOOPBACK_POLICY });
+      cleanups.push(() => httpClient.close());
+      const sessionManager = new McpSessionManager();
+      const tokenManager = new LeaseTokenManager({
+        externalVault: vault,
+        credentialRepo: credRepo,
+        httpClient,
+        addressPolicy: SANDBOX_LOOPBACK_POLICY,
+      });
+
+      const owner = await createUserWithSession(db, sessionRepo, 'p103b-owner');
+      const actor: ConnectorActor = {
+        userId: owner.userId,
+        workspaceMode: 'personal',
+        workspaceId: null,
+      };
+      const conn = await connectorRepo.createConnector(actor, {
+        slug: 'p103b_mcp',
+        displayName: 'P103B MCP',
+        driverType: 'mcp_http',
+        endpointUrl: `${server.baseUrl}/mcp`,
+        authType: 'oauth2_pkce',
+        authConfig: {
+          authorizationUrl: `${server.baseUrl}/authorize`,
+          tokenUrl: `${server.baseUrl}/token`,
+          clientId: 'p103b-client',
+          scopes: ['tools:read'],
+          issuerVerificationMode: 'rfc9207_iss',
+          expectedIssuer: server.baseUrl,
+          tokenEndpointAuthMethod: 'none',
+          rotatingRefreshTokens: true,
+        },
+      });
+      await vault.upsertOAuthGrantFromCallback({
+        actor,
+        connectorId: conn.id,
+        secretPayload: { accessToken: 'p103b-oauth-at', refreshToken: 'p103b-rt', tokenType: 'Bearer' },
+        tokenExpiresAt: new Date(Date.now() + 3600_000),
+        expectedAuthConfigVersion: conn.authConfigVersion,
+        expectedAuthConfigHash: conn.authConfigHash,
+        expectedEndpointOrigin: conn.endpointOrigin,
+        expectedGrantIdentityVersion: 0,
+      });
+
+      let syncRepoCalled = false;
+      let app!: ReturnType<typeof createApp>;
+      const wrappedRepo = Object.create(connectorRepo) as ExternalConnectorRepo;
+      wrappedRepo.syncDiscoveredTools = async (callActor, callConnectorId, tools, syncOpts) => {
+        syncRepoCalled = true;
+        await request(app)
+          .delete(`/api/external-connectors/${conn.id}/credential`)
+          .set('Authorization', `Bearer ${owner.token}`)
+          .set('X-Workspace-Id', 'personal')
+          .expect(200);
+        return connectorRepo.syncDiscoveredTools(callActor, callConnectorId, tools, syncOpts);
+      };
+
+      app = createApp({
+        jwtSecret: JWT_SECRET,
+        appBaseUrl: APP_BASE_URL,
+        sessionRepo,
+        workspaceRepo,
+        externalConnectors: {
+          enabled: true,
+          oauthEnabled: true,
+          repo: wrappedRepo,
+          vault,
+          tokenManager,
+          httpClient,
+          sessionManager,
+          addressPolicy: SANDBOX_LOOPBACK_POLICY,
+        },
+      });
+
+      const syncRes = await request(app)
+        .post(`/api/external-connectors/${conn.id}/sync`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .set('X-Workspace-Id', 'personal')
+        .send({});
+      expect(syncRepoCalled).toBe(true);
+      expect(syncRes.status).toBe(401);
+      expect(syncRes.body.code).toBe('CREDENTIAL_BINDING_MISMATCH');
+
+      const toolCount = await db.query<{ cnt: number }>(
+        `SELECT count(*)::int AS cnt FROM external_connector_tools WHERE connector_id = $1`,
+        [conn.id],
+      );
+      expect(toolCount.rows[0]?.cnt).toBe(0);
+    });
   },
 );

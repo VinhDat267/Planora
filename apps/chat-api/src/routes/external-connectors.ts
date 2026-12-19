@@ -2,6 +2,7 @@ import { Router, type NextFunction, type Request, type Response } from 'express'
 import {
   isPlainObject,
   isUnsafeObjectKey,
+  type CredentialBinding,
   type ExternalAuthType,
   type ExternalStaticAuthType,
 } from '@wap/tool-schemas';
@@ -21,6 +22,7 @@ import {
   type DiscoveredConnectorToolInput,
   type ExternalConnectorDto,
   type ExternalConnectorRepo,
+  type SyncExpectedCredential,
   type UpdateConnectorConfigPatch,
 } from '../db/repositories/external-connector-repo.js';
 import { ExternalConnectorWorkspaceError } from '../middleware/workspace-context.js';
@@ -523,6 +525,13 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
           'MCP sync requires a connector with driverType=mcp_http.',
         );
       }
+      if (snapshot.status !== 'active') {
+        throw new ExternalConnectorRepoError(
+          409,
+          'CONNECTOR_SYNC_STALE',
+          'External connector must be active to run MCP sync.',
+        );
+      }
       const oauthEnabled = isOAuthEnabled();
       assertSupportedExternalAuthType(snapshot.authType, { oauthEnabled });
 
@@ -533,12 +542,168 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
           ? `org:${actor.workspaceId!.toLowerCase()}`
           : `personal:${actor.userId.toLowerCase()}`;
 
+      const createSyncBindingError = (reason: string): StepError =>
+        new StepError({
+          message: `External connector sync credential check failed (${reason})`,
+          category: 'AUTH_ERROR',
+          code: 'CREDENTIAL_BINDING_MISMATCH',
+          statusCode: 401,
+          retryable: false,
+          details: {
+            code: 'CREDENTIAL_BINDING_MISMATCH',
+            reason,
+            requestSent: false,
+          },
+        });
+
+      const readLiveAccessToken = (secret: Record<string, unknown> | null): string | null => {
+        if (!secret || !isPlainObject(secret)) return null;
+        for (const key of ['accessToken', 'access_token'] as const) {
+          const val = Object.hasOwn(secret, key) ? secret[key] : undefined;
+          if (typeof val === 'string' && val.trim().length > 0) {
+            return val;
+          }
+        }
+        return null;
+      };
+
+      const verifyLiveSyncCredential = async (
+        reqSignal: AbortSignal,
+        pinnedBinding: CredentialBinding | undefined,
+      ): Promise<VerifiedStaticCredential> => {
+        if (reqSignal.aborted) {
+          throw new StepError({
+            message: 'External connector sync aborted before request',
+            category: 'NETWORK',
+            code: 'ABORTED',
+            statusCode: 499,
+            retryable: false,
+            details: { requestSent: false, aborted: true, code: 'ABORTED' },
+          });
+        }
+        if (!options.isEnabled()) {
+          throw new StepError({
+            message: 'External connectors are disabled',
+            category: 'AUTH_ERROR',
+            code: 'EXTERNAL_CONNECTORS_DISABLED',
+            statusCode: 503,
+            retryable: false,
+            details: { requestSent: false, code: 'EXTERNAL_CONNECTORS_DISABLED' },
+          });
+        }
+        if (snapshot.authType === 'oauth2_pkce' && !isOAuthEnabled()) {
+          throw new StepError({
+            message: 'External OAuth2 is disabled',
+            category: 'AUTH_ERROR',
+            code: 'EXTERNAL_OAUTH_DISABLED',
+            statusCode: 503,
+            retryable: false,
+            details: { requestSent: false, code: 'EXTERNAL_OAUTH_DISABLED' },
+          });
+        }
+
+        let liveSnapshot: Awaited<ReturnType<ExternalConnectorRepo['getConnectorForSync']>>;
+        try {
+          liveSnapshot = await options.connectorRepo!.getConnectorForSync(actor, snapshot.id);
+        } catch (err) {
+          if (err instanceof ExternalConnectorRepoError || err instanceof ConnectorPolicyError) {
+            throw new StepError({
+              message: err.message,
+              category: 'AUTH_ERROR',
+              code: err.code,
+              statusCode: err.status,
+              retryable: false,
+              details: { requestSent: false, code: err.code },
+            });
+          }
+          throw err;
+        }
+
+        if (
+          liveSnapshot.status !== 'active' ||
+          liveSnapshot.driverType !== 'mcp_http' ||
+          liveSnapshot.authType !== snapshot.authType ||
+          liveSnapshot.endpointUrl !== snapshot.endpointUrl ||
+          liveSnapshot.endpointOrigin !== snapshot.endpointOrigin ||
+          liveSnapshot.authConfigVersion !== snapshot.authConfigVersion ||
+          liveSnapshot.authConfigHash !== snapshot.authConfigHash
+        ) {
+          throw new StepError({
+            message: 'Connector configuration or status changed while discovery sync was running.',
+            category: 'AUTH_ERROR',
+            code: 'CONNECTOR_SYNC_STALE',
+            statusCode: 409,
+            retryable: false,
+            details: { requestSent: false, code: 'CONNECTOR_SYNC_STALE' },
+          });
+        }
+
+        if (snapshot.authType === 'none') {
+          return {
+            authType: 'none',
+            authConfig: liveSnapshot.authConfig,
+            secret: null,
+          };
+        }
+
+        if (!pinnedBinding) {
+          throw createSyncBindingError('missing_pinned_sync_binding');
+        }
+
+        let liveSecret: Awaited<ReturnType<ExternalCredentialVault['getActiveSecretForDispatch']>>;
+        try {
+          liveSecret = await options.vault!.getActiveSecretForDispatch(
+            actor,
+            snapshot.id,
+            pinnedBinding,
+          );
+        } catch (err) {
+          if (err instanceof StepError) {
+            throw err;
+          }
+          if (
+            err instanceof ConnectorCredentialError ||
+            err instanceof ConnectorPolicyError ||
+            err instanceof ExternalConnectorRepoError
+          ) {
+            throw new StepError({
+              message: err.message,
+              category: 'AUTH_ERROR',
+              code: err.code,
+              statusCode: err.status,
+              retryable: false,
+              details: { requestSent: false, code: err.code },
+            });
+          }
+          throw err;
+        }
+
+        if (snapshot.authType === 'oauth2_pkce') {
+          const liveAccessToken = readLiveAccessToken(liveSecret.secret);
+          if (!liveAccessToken) {
+            throw createSyncBindingError('missing_oauth_access_token');
+          }
+          return {
+            authType: 'bearer',
+            authConfig: { headerName: 'Authorization', prefix: 'Bearer' },
+            secret: { token: liveAccessToken },
+          };
+        }
+
+        assertSupportedExternalAuthType(liveSecret.authType, { oauthEnabled: false });
+        return {
+          authType: liveSecret.authType as ExternalStaticAuthType,
+          authConfig: liveSecret.authConfig,
+          secret: liveSecret.secret,
+        };
+      };
+
       const buildMcpSyncDriver = (params: {
         credentialId: string;
         identityVersion: number;
         authConfigHash: string;
         authConfigVersion: number;
-        credential: VerifiedStaticCredential;
+        pinnedBinding?: CredentialBinding;
       }) =>
         new McpStreamableHttpDriver({
           slug: snapshot.slug,
@@ -558,10 +723,15 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
           sessionManager: options.sessionManager,
           addressPolicy: options.addressPolicy,
           extraReservedSlugs: options.extraReservedSlugs,
-          credentialProvider: async () => params.credential,
+          credentialProvider: (reqSignal) =>
+            verifyLiveSyncCredential(reqSignal, params.pinnedBinding),
         });
 
+      const expectedCredentialKind: 'shared_secret' | 'member_grant' =
+        snapshot.authOwnership === 'per_member' ? 'member_grant' : 'shared_secret';
+      let expectedCredential: SyncExpectedCredential | undefined;
       let discovered: Awaited<ReturnType<McpStreamableHttpDriver['discover']>>;
+
       if (snapshot.authType === 'oauth2_pkce') {
         if (!oauthEnabled || !options.tokenManager) {
           throw new ExternalConnectorRepoError(
@@ -579,16 +749,26 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
           scope: tokenScope,
           signal: abortHandle.signal,
         });
+        const pinnedSyncCredentialBinding: CredentialBinding = {
+          connectorId: snapshot.id,
+          credentialId: managed.credentialId,
+          identityVersion: managed.identityVersion,
+          endpointOrigin: snapshot.endpointOrigin,
+          authConfigHash: snapshot.authConfigHash,
+          authConfigVersion: snapshot.authConfigVersion,
+        };
+        expectedCredential = {
+          credentialId: managed.credentialId,
+          identityVersion: managed.identityVersion,
+          credentialKind: expectedCredentialKind,
+          userId: expectedCredentialKind === 'member_grant' ? actor.userId.toLowerCase() : null,
+        };
         const driver = buildMcpSyncDriver({
           credentialId: managed.credentialId,
           identityVersion: managed.identityVersion,
           authConfigHash: snapshot.authConfigHash,
           authConfigVersion: snapshot.authConfigVersion,
-          credential: {
-            authType: 'bearer',
-            authConfig: { headerName: 'Authorization', prefix: 'Bearer' },
-            secret: { token: managed.accessToken },
-          },
+          pinnedBinding: pinnedSyncCredentialBinding,
         });
         try {
           discovered = await driver.discover(abortHandle.signal);
@@ -596,25 +776,32 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
           if (
             err instanceof StepError &&
             err.category === 'AUTH_ERROR' &&
-            err.statusCode === 401
+            err.statusCode === 401 &&
+            err.code !== 'CREDENTIAL_BINDING_MISMATCH'
           ) {
             managed = await options.tokenManager.access({
-              scope: tokenScope,
+              scope: {
+                ...tokenScope,
+                expectedBinding: pinnedSyncCredentialBinding,
+              },
               signal: abortHandle.signal,
               forceRefresh: true,
               failedAccessTokenHash: managed.accessTokenHash,
             });
+            if (
+              managed.credentialId.toLowerCase() !==
+                pinnedSyncCredentialBinding.credentialId.toLowerCase() ||
+              managed.identityVersion !== pinnedSyncCredentialBinding.identityVersion
+            ) {
+              throw createSyncBindingError('credential_changed_during_sync_refresh');
+            }
             await options.sessionManager?.invalidateConnectorSessions(snapshot.id);
             const retryDriver = buildMcpSyncDriver({
               credentialId: managed.credentialId,
               identityVersion: managed.identityVersion,
               authConfigHash: snapshot.authConfigHash,
               authConfigVersion: snapshot.authConfigVersion,
-              credential: {
-                authType: 'bearer',
-                authConfig: { headerName: 'Authorization', prefix: 'Bearer' },
-                secret: { token: managed.accessToken },
-              },
+              pinnedBinding: pinnedSyncCredentialBinding,
             });
             discovered = await retryDriver.discover(abortHandle.signal);
           } else {
@@ -626,18 +813,32 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
         let identityVersion = 0;
         let authConfigHash = snapshot.authConfigHash;
         let authConfigVersion = snapshot.authConfigVersion;
-        let authConfig = snapshot.authConfig;
-        let secret: Record<string, unknown> | null = null;
+        let pinnedSyncCredentialBinding: CredentialBinding | undefined;
 
         if (snapshot.authType !== 'none') {
           const dispatchSecret = await options.vault!.getActiveSecretForDispatch(actor, snapshot.id);
           assertSupportedExternalAuthType(dispatchSecret.authType, { oauthEnabled: false });
+          if (dispatchSecret.credentialKind !== expectedCredentialKind) {
+            throw createSyncBindingError('credential_kind_mismatch');
+          }
           credentialId = dispatchSecret.credentialId;
           identityVersion = dispatchSecret.identityVersion;
           authConfigHash = dispatchSecret.authConfigHash;
           authConfigVersion = dispatchSecret.authConfigVersion;
-          authConfig = dispatchSecret.authConfig;
-          secret = dispatchSecret.secret;
+          pinnedSyncCredentialBinding = {
+            connectorId: snapshot.id,
+            credentialId: dispatchSecret.credentialId,
+            identityVersion: dispatchSecret.identityVersion,
+            endpointOrigin: dispatchSecret.endpointOrigin,
+            authConfigHash: dispatchSecret.authConfigHash,
+            authConfigVersion: dispatchSecret.authConfigVersion,
+          };
+          expectedCredential = {
+            credentialId: dispatchSecret.credentialId,
+            identityVersion: dispatchSecret.identityVersion,
+            credentialKind: expectedCredentialKind,
+            userId: expectedCredentialKind === 'member_grant' ? actor.userId.toLowerCase() : null,
+          };
         }
 
         const driver = buildMcpSyncDriver({
@@ -645,11 +846,7 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
           identityVersion,
           authConfigHash,
           authConfigVersion,
-          credential: {
-            authType: snapshot.authType as ExternalStaticAuthType,
-            authConfig,
-            secret,
-          },
+          pinnedBinding: pinnedSyncCredentialBinding,
         });
         discovered = await driver.discover(abortHandle.signal);
       }
@@ -669,6 +866,8 @@ export function createExternalConnectorsRouter(options: ExternalConnectorsRouter
         discoveredInputs,
         {
           truncated: discovered.truncated,
+          requireActiveConnector: true,
+          ...(expectedCredential ? { expectedCredential } : {}),
           expectedSyncEpoch:
             body.expectedSyncEpoch !== undefined
               ? (body.expectedSyncEpoch as string | null)

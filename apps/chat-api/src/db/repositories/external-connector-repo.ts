@@ -185,6 +185,13 @@ export interface ApproveToolPolicyInput {
   paramAllowlists?: ParamAllowlists;
 }
 
+export interface SyncExpectedCredential {
+  credentialId: string;
+  identityVersion: number;
+  credentialKind: 'shared_secret' | 'member_grant';
+  userId: string | null;
+}
+
 export interface SyncDiscoveredToolsOptions {
   truncated?: boolean;
   expectedSyncEpoch?: string | null;
@@ -193,6 +200,8 @@ export interface SyncDiscoveredToolsOptions {
   expectedEndpointUrl?: string | null;
   expectedBaseUrl?: string | null;
   expectedPolicyVersion?: number;
+  expectedCredential?: SyncExpectedCredential;
+  requireActiveConnector?: boolean;
   specUpdate?: {
     specSha256: string;
     rawSpecJson: Record<string, unknown>;
@@ -1694,6 +1703,14 @@ export class ExternalConnectorRepo {
 
       assertConnectorPermission(verifiedActor, rowToOwnership(connector), 'sync');
 
+      if (options?.requireActiveConnector === true && connector.status !== 'active') {
+        throw new ExternalConnectorRepoError(
+          409,
+          'CONNECTOR_SYNC_STALE',
+          'Connector is no longer active.',
+        );
+      }
+
       if (
         (options?.expectedSyncEpoch !== undefined &&
           (connector.sync_epoch ?? null) !== options.expectedSyncEpoch) ||
@@ -1713,6 +1730,61 @@ export class ExternalConnectorRepo {
           'CONNECTOR_SYNC_STALE',
           'Connector configuration or sync state changed while discovery was running.',
         );
+      }
+
+      if (options?.expectedCredential) {
+        const expected = options.expectedCredential;
+        if (
+          !UUID_REGEX.test(expected.credentialId) ||
+          (expected.userId !== null && !UUID_REGEX.test(expected.userId))
+        ) {
+          throw new ExternalConnectorRepoError(
+            401,
+            'CREDENTIAL_BINDING_MISMATCH',
+            'External credential binding check failed during discovery sync.',
+          );
+        }
+        const expectedUserId = expected.userId ? expected.userId.toLowerCase() : null;
+        const expectedConnKind =
+          connector.auth_ownership === 'per_member' ? 'member_grant' : 'shared_secret';
+        const credRes = await client.query<{
+          id: string;
+          credential_kind: string;
+          user_id: string | null;
+          status: string;
+          identity_version: number;
+          bound_endpoint_origin: string;
+          bound_auth_config_hash: string;
+          has_secret: boolean;
+        }>(
+          `SELECT id, credential_kind, user_id, status, identity_version,
+                  bound_endpoint_origin, bound_auth_config_hash,
+                  (encrypted_secret IS NOT NULL) AS has_secret
+           FROM external_connector_credentials
+           WHERE id = $1 AND connector_id = $2
+           FOR SHARE`,
+          [expected.credentialId.toLowerCase(), connectorId],
+        );
+        const cred = credRes.rows[0];
+        if (
+          !cred ||
+          cred.status !== 'active' ||
+          !cred.has_secret ||
+          cred.credential_kind !== expected.credentialKind ||
+          cred.credential_kind !== expectedConnKind ||
+          (cred.user_id ? cred.user_id.toLowerCase() : null) !== expectedUserId ||
+          (expectedConnKind === 'member_grant' && expectedUserId !== verifiedActor.userId) ||
+          (expectedConnKind === 'shared_secret' && expectedUserId !== null) ||
+          cred.identity_version !== expected.identityVersion ||
+          cred.bound_endpoint_origin !== connector.endpoint_origin ||
+          cred.bound_auth_config_hash !== connector.auth_config_hash
+        ) {
+          throw new ExternalConnectorRepoError(
+            401,
+            'CREDENTIAL_BINDING_MISMATCH',
+            'External credential changed or was revoked while discovery sync was running.',
+          );
+        }
       }
 
       const existingRes = await client.query<ToolRow>(
