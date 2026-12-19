@@ -1950,4 +1950,679 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
     expect(reauthRes.body.error?.code).toBe('DIGEST_PREVIEW_CHANGED');
     expect((await db.pool.query('SELECT version FROM schedules WHERE id=$1', [schedId])).rows[0].version).toBe(1);
   });
+
+  describe('refresh-preview before explicit confirm (P2-03)', () => {
+    it('refreshThenExplicitConfirm: creates a new reviewed proposal B without side effects and only allows confirming B with hashB', async () => {
+      const readTrelloSpy = vi.fn(async () => ({ items: [] }));
+      const readGithubSpy = vi.fn(async () => ({ items: [] }));
+      const deliverSlackSpy = vi.fn(async () => ({ externalId: 'ts-never' }));
+      const planNowSpy = vi.fn(async () => undefined);
+
+      const spyPlugins = makePlugins();
+      spyPlugins.get('trello')!.digestSource!.readItems = readTrelloSpy;
+      spyPlugins.get('github')!.digestSource!.readItems = readGithubSpy;
+      spyPlugins.get('slack')!.digestDestination!.deliver = deliverSlackSpy;
+      registry = new PluginRegistry();
+      for (const plugin of spyPlugins.values()) registry.register(plugin);
+
+      const convId = await makeConversation(alice);
+      const propA = await proposeV1(convId, {
+        includeAiSummary: false,
+      });
+      const hashA = propA.candidate.configHash;
+      expect(propA.candidate.config.includeAiSummary).toBe(false);
+      expect(propA.candidate.config.focus).toBeUndefined();
+
+      const originalMsgBefore = (
+        await db.pool.query('SELECT content, metadata FROM messages WHERE id=$1', [propA.messageId])
+      ).rows[0];
+
+      const app = buildApp(makeService({ runner: { planNow: planNowSpy } }));
+      const aliceApi = apiFor(app, alice);
+
+      // Advance clock by 2 minutes (still well within A's 15-min TTL)
+      now = new Date(NOW.getTime() + 2 * 60_000);
+      const refreshRes = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${propA.messageId}/refresh-preview`,
+        {
+          expectedConfigHash: hashA,
+          includeAiSummary: true,
+          focus: '  Focus on urgent blockers  ',
+        },
+      );
+      expect(refreshRes.status, JSON.stringify(refreshRes.body)).toBe(200);
+      expect(refreshRes.body).toMatchObject({
+        convId,
+        expiresAt: new Date(now.getTime() + 15 * 60_000).toISOString(),
+        metadata: {
+          type: 'schedule_proposal',
+          scheduleId: null,
+          baseVersion: null,
+          timeZone: APP_TIME_ZONE,
+          expiresAt: new Date(now.getTime() + 15 * 60_000).toISOString(),
+          digestCandidate: {
+            kind: 'digest',
+            canAutoDigest: true,
+            config: {
+              includeAiSummary: true,
+              focus: 'Focus on urgent blockers',
+            },
+          },
+        },
+      });
+      const propBId = refreshRes.body.proposalMessageId as string;
+      const hashB = refreshRes.body.metadata.digestCandidate.configHash as string;
+      expect(propBId).not.toBe(propA.messageId);
+      expect(hashB).toMatch(/^[0-9a-f]{64}$/);
+      expect(hashB).not.toBe(hashA);
+      expect(refreshRes.body.metadata.digestCandidate.config.configHash).toBe(hashB);
+      expect(refreshRes.body.metadata.nextRuns).toHaveLength(3);
+
+      // Proposal A must NOT be edited in place
+      const originalMsgAfter = (
+        await db.pool.query('SELECT content, metadata FROM messages WHERE id=$1', [propA.messageId])
+      ).rows[0];
+      expect(originalMsgAfter).toEqual(originalMsgBefore);
+
+      // Zero schedules, zero runs, zero deliveries, zero reads, zero runner calls, zero SSE schedule events
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convId])).rows[0].n).toBe(0);
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedule_runs')).rows[0].n).toBe(0);
+      expect(readTrelloSpy).not.toHaveBeenCalled();
+      expect(readGithubSpy).not.toHaveBeenCalled();
+      expect(deliverSlackSpy).not.toHaveBeenCalled();
+      expect(planNowSpy).not.toHaveBeenCalled();
+      expect(events).toHaveLength(0);
+
+      // Proposal A is now stale -> 409 STALE_PROPOSAL
+      const confirmA = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${propA.messageId}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: hashA },
+      );
+      expect(confirmA.status).toBe(409);
+      expect(confirmA.body.error?.code).toBe('STALE_PROPOSAL');
+
+      // Proposal B with old hashA -> 409 DIGEST_PREVIEW_CHANGED
+      const confirmBWithHashA = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${propBId}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: hashA },
+      );
+      expect(confirmBWithHashA.status).toBe(409);
+      expect(confirmBWithHashA.body.error?.code).toBe('DIGEST_PREVIEW_CHANGED');
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convId])).rows[0].n).toBe(0);
+
+      // Only Proposal B + hashB creates strictly 1 schedule with updated AI + focus
+      const confirmB = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${propBId}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: hashB },
+      );
+      expect(confirmB.status, JSON.stringify(confirmB.body)).toBe(200);
+      expect(confirmB.body.schedule).toMatchObject({
+        kind: 'digest',
+        approvalMode: 'auto_digest',
+        version: 1,
+        status: 'active',
+      });
+      expect(confirmB.body.schedule.digestConfig).toMatchObject({
+        includeAiSummary: true,
+        focus: 'Focus on urgent blockers',
+        configHash: hashB,
+      });
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convId])).rows[0].n).toBe(1);
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedule_runs')).rows[0].n).toBe(0);
+      expect(deliverSlackSpy).not.toHaveBeenCalled();
+      expect(readTrelloSpy).not.toHaveBeenCalled();
+      expect(readGithubSpy).not.toHaveBeenCalled();
+    });
+
+    it('preserves scheduleId, baseVersion, reauthorize flag, source order, params, target, and recurrence on update and reauthorize proposals even when resolver returns a different default destination', async () => {
+      const convId = await makeConversation(alice);
+      const app = buildApp(makeService());
+      const aliceApi = apiFor(app, alice);
+
+      // Create initial schedule with explicit source order ['github', 'trello'], pinned target C12345
+      const createProp = await proposeV1(convId, {
+        services: ['github', 'trello', 'slack'],
+        recurrence: { type: 'weekly', time: '08:00', days: [1, 3, 5] },
+        includeAiSummary: false,
+        focus: 'Initial focus',
+      });
+      expect(createProp.candidate.config.sources.map((s) => s.pluginId)).toEqual(['github', 'trello']);
+      const created = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${createProp.messageId}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: createProp.candidate.configHash },
+      );
+      expect(created.status).toBe(200);
+      const schedId = created.body.schedule.id as string;
+
+      // Update proposal with custom previous metadata and source order ['github', 'trello']
+      const updateProp = await proposeV1(convId, {
+        action: 'update',
+        name: 'Bản tin cập nhật',
+        scheduleId: schedId,
+        baseVersion: 1,
+        services: ['github', 'trello', 'slack'],
+        recurrence: { type: 'weekly', time: '09:15', days: [2, 4] },
+        includeAiSummary: false,
+        focus: 'Keep this focus',
+      });
+
+      // Resolver now returns DIFFERENT default destination & params! Refresh MUST keep pinned config!
+      liveState.targetByPlugin.slack = { channelId: 'C99999' };
+      liveState.paramsByPlugin.trello = { boardId: 'BOARD99', limit: 99 };
+      liveState.paramsByPlugin.github = { repo: 'other/repo', state: 'closed' };
+
+      // 1. Omitting focus keeps original preview's focus
+      const rKeepFocus = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${updateProp.messageId}/refresh-preview`,
+        {
+          expectedConfigHash: updateProp.candidate.configHash,
+          includeAiSummary: true,
+        },
+      );
+      expect(rKeepFocus.status, JSON.stringify(rKeepFocus.body)).toBe(200);
+      const keepMeta = rKeepFocus.body.metadata as ScheduleProposalMetadata;
+      expect(keepMeta.scheduleId).toBe(schedId);
+      expect(keepMeta.baseVersion).toBe(1);
+      expect(keepMeta.reauthorize).toBeUndefined();
+      expect(keepMeta.proposal.recurrence).toEqual({ type: 'weekly', time: '09:15', days: [2, 4] });
+      const keepCand = keepMeta.digestCandidate as Extract<GenericDigestCandidate, { canAutoDigest: true }>;
+      expect(keepCand.config.includeAiSummary).toBe(true);
+      expect(keepCand.config.focus).toBe('Keep this focus');
+      expect(keepCand.config.sources.map((s) => s.pluginId)).toEqual(['github', 'trello']);
+      expect(keepCand.config.sources[0]!.params).toEqual({ repo: 'acme/api', state: 'open' });
+      expect(keepCand.config.sources[1]!.params).toEqual({ boardId: 'BOARD1', limit: 10 });
+      expect(keepCand.config.destination.target).toEqual({ channelId: 'C12345' });
+
+      // 2. Sending whitespace focus clears focus
+      const rClearFocus = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${rKeepFocus.body.proposalMessageId}/refresh-preview`,
+        {
+          expectedConfigHash: keepCand.configHash,
+          includeAiSummary: true,
+          focus: '   \t  ',
+        },
+      );
+      expect(rClearFocus.status, JSON.stringify(rClearFocus.body)).toBe(200);
+      const clearMeta = rClearFocus.body.metadata as ScheduleProposalMetadata;
+      const clearCand = clearMeta.digestCandidate as Extract<GenericDigestCandidate, { canAutoDigest: true }>;
+      expect(clearCand.config.includeAiSummary).toBe(true);
+      expect(clearCand.config.focus).toBeUndefined();
+      expect(clearCand.configHash).not.toBe(keepCand.configHash);
+      expect(clearCand.config.destination.target).toEqual({ channelId: 'C12345' });
+      expect(clearCand.config.sources.map((s) => s.pluginId)).toEqual(['github', 'trello']);
+
+      // Confirm refreshed update proposal
+      const updated = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${rClearFocus.body.proposalMessageId}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: clearCand.configHash },
+      );
+      expect(updated.status, JSON.stringify(updated.body)).toBe(200);
+      expect(updated.body.schedule).toMatchObject({ version: 2, status: 'active' });
+      expect(updated.body.schedule.digestConfig.focus).toBeUndefined();
+      expect(updated.body.schedule.digestConfig.includeAiSummary).toBe(true);
+      expect(updated.body.schedule.digestConfig.destination.target).toEqual({ channelId: 'C12345' });
+
+      // 3. Reauthorize proposal flow: pause -> mutate binding -> reauthorize-preview -> refresh-preview -> confirm
+      const paused = await aliceApi.post(`/api/schedules/${schedId}/pause`, { version: 2 });
+      expect(paused.status).toBe(200);
+      liveState.bindings.trello = { ...liveState.bindings.trello!, scopeHash: 'scope-trello-v2', identityVersion: 2 };
+
+      const reauthPreview = await aliceApi.post(`/api/schedules/${schedId}/reauthorize-preview`, {
+        includeAiSummary: true,
+        focus: 'Reauth focus',
+      });
+      expect(reauthPreview.status, JSON.stringify(reauthPreview.body)).toBe(200);
+      expect(reauthPreview.body.metadata.reauthorize).toBe(true);
+      expect(reauthPreview.body.metadata.baseVersion).toBe(3);
+
+      // Resolver still points elsewhere -> refresh on reauth proposal keeps C12345, source order, params, reauthorize: true
+      liveState.targetByPlugin.slack = { channelId: 'C77777' };
+      const rReauth = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${reauthPreview.body.proposalMessageId}/refresh-preview`,
+        {
+          expectedConfigHash: reauthPreview.body.candidate.configHash,
+          includeAiSummary: false,
+        },
+      );
+      expect(rReauth.status, JSON.stringify(rReauth.body)).toBe(200);
+      const reauthRefreshedMeta = rReauth.body.metadata as ScheduleProposalMetadata;
+      const reauthRefreshedCand = reauthRefreshedMeta.digestCandidate as Extract<
+        GenericDigestCandidate,
+        { canAutoDigest: true }
+      >;
+      expect(reauthRefreshedMeta.reauthorize).toBe(true);
+      expect(reauthRefreshedMeta.scheduleId).toBe(schedId);
+      expect(reauthRefreshedMeta.baseVersion).toBe(3);
+      expect(reauthRefreshedMeta.previous).toEqual(reauthPreview.body.metadata.previous);
+      expect(reauthRefreshedMeta.proposal.recurrence).toEqual({ type: 'weekly', time: '09:15', days: [2, 4] });
+      expect(reauthRefreshedCand.config.includeAiSummary).toBe(false);
+      expect(reauthRefreshedCand.config.focus).toBe('Reauth focus');
+      expect(reauthRefreshedCand.config.sources.map((s) => s.pluginId)).toEqual(['github', 'trello']);
+      expect(reauthRefreshedCand.config.sources[0]!.params).toEqual({ repo: 'acme/api', state: 'open' });
+      expect(reauthRefreshedCand.config.sources[1]!.params).toEqual({ boardId: 'BOARD1', limit: 10 });
+      expect(reauthRefreshedCand.config.destination.target).toEqual({ channelId: 'C12345' });
+
+      // Confirm refreshed reauthorize proposal reactivates schedule
+      const reauthed = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${rReauth.body.proposalMessageId}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: reauthRefreshedCand.configHash },
+      );
+      expect(reauthed.status, JSON.stringify(reauthed.body)).toBe(200);
+      expect(reauthed.body.schedule).toMatchObject({ kind: 'digest', version: 4, status: 'active' });
+      expect(reauthed.body.schedule.digestConfig.includeAiSummary).toBe(false);
+      expect(reauthed.body.schedule.digestConfig.focus).toBe('Reauth focus');
+      expect(reauthed.body.schedule.digestConfig.destination.target).toEqual({ channelId: 'C12345' });
+    });
+
+    it('serializes two concurrent refreshes against the same proposal A so strictly one succeeds and only one new proposal is valid', async () => {
+      const convId = await makeConversation(alice);
+      const propA = await proposeV1(convId, { includeAiSummary: false });
+      const app = buildApp(makeService());
+      const aliceApi = apiFor(app, alice);
+      const refreshPath = `/api/conversations/${convId}/schedule-proposals/${propA.messageId}/refresh-preview`;
+
+      const [res1, res2] = await Promise.all([
+        aliceApi.post(refreshPath, {
+          expectedConfigHash: propA.candidate.configHash,
+          includeAiSummary: true,
+          focus: 'Branch one',
+        }),
+        aliceApi.post(refreshPath, {
+          expectedConfigHash: propA.candidate.configHash,
+          includeAiSummary: true,
+          focus: 'Branch two',
+        }),
+      ]);
+
+      const statuses = [res1.status, res2.status].sort((a, b) => a - b);
+      expect(statuses).toEqual([200, 409]);
+
+      const winner = res1.status === 200 ? res1 : res2;
+      const loser = res1.status === 409 ? res1 : res2;
+      expect(loser.body.error?.code).toBe('STALE_PROPOSAL');
+
+      // Only 2 proposal messages exist in DB: original A and the single winning B
+      const proposalRows = (
+        await db.pool.query<{ id: string }>(
+          `SELECT id FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_proposal' ORDER BY created_at ASC, id ASC`,
+          [convId],
+        )
+      ).rows;
+      expect(proposalRows.map((r) => r.id)).toEqual([propA.messageId, winner.body.proposalMessageId]);
+
+      // Confirming A fails with 409 STALE_PROPOSAL
+      const confirmA = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${propA.messageId}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: propA.candidate.configHash },
+      );
+      expect(confirmA.status).toBe(409);
+      expect(confirmA.body.error?.code).toBe('STALE_PROPOSAL');
+
+      // Confirming the winning B succeeds and creates strictly 1 schedule
+      const winnerHash = winner.body.metadata.digestCandidate.configHash as string;
+      const confirmWinner = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${winner.body.proposalMessageId}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: winnerHash },
+      );
+      expect(confirmWinner.status, JSON.stringify(confirmWinner.body)).toBe(200);
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convId])).rows[0].n).toBe(1);
+    });
+
+    it('runs live checks strictly outside PostgreSQL TX, enforces canonical lock ordering, and blocks TOCTOU credential deletion', async () => {
+      const wsId = await makeOrgWorkspace(alice);
+      const idA = randomUUID();
+      const idB = randomUUID();
+      const [idLow, idHigh] = [idA, idB].sort();
+      await db.pool.query(
+        `INSERT INTO service_credentials (id, service, user_id, workspace_id, config, status)
+         VALUES ($1, 'trello', $3, $4, 'v1:enc', 'active'), ($2, 'github', $3, $4, 'v1:enc', 'active')`,
+        [idHigh, idLow, alice.id, wsId],
+      );
+      liveState.bindings.trello = { ...liveState.bindings.trello!, credentialId: idHigh! };
+      liveState.bindings.github = { ...liveState.bindings.github!, credentialId: idLow! };
+
+      const convId = await makeConversation(alice, wsId);
+      const app = buildApp(makeService());
+      const aliceApi = apiFor(app, alice, wsId);
+
+      // Create schedule first, then create an update proposal so schedules FOR UPDATE is also exercised
+      const p1 = await proposeV1(convId, { workspaceMode: 'organization', workspaceId: wsId });
+      const created = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${p1.messageId}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: p1.candidate.configHash },
+      );
+      expect(created.status).toBe(200);
+      const schedId = created.body.schedule.id as string;
+      const pUpdate = await proposeV1(convId, {
+        action: 'update',
+        scheduleId: schedId,
+        baseVersion: 1,
+        workspaceMode: 'organization',
+        workspaceId: wsId,
+        includeAiSummary: false,
+      });
+
+      let openTxCount = 0;
+      const liveChecks: string[] = [];
+      const lockEvents: string[] = [];
+      const credParams: unknown[] = [];
+      const origConnect = db.pool.connect.bind(db.pool);
+      const spy = vi.spyOn(db.pool, 'connect').mockImplementation(((...args: any[]) => {
+        if (typeof args[0] === 'function') return (origConnect as any)(...args);
+        return origConnect().then((client) => {
+          const origQuery = client.query.bind(client);
+          let inTx = false;
+          client.query = ((...qArgs: any[]) => {
+            const sql = typeof qArgs[0] === 'string' ? qArgs[0] : qArgs[0]?.text ?? '';
+            const params = Array.isArray(qArgs[1]) ? qArgs[1] : [];
+            if (/^\s*BEGIN\b/i.test(sql)) {
+              inTx = true;
+              openTxCount++;
+            } else if (/^\s*(COMMIT|ROLLBACK)\b/i.test(sql) && inTx) {
+              inTx = false;
+              openTxCount--;
+            }
+            if (/FROM\s+conversations\b[\s\S]*FOR\s+UPDATE/i.test(sql)) lockEvents.push('conversations');
+            if (/FROM\s+schedules\b[\s\S]*FOR\s+UPDATE/i.test(sql)) lockEvents.push('schedules');
+            if (/FROM\s+users\b[\s\S]*FOR\s+SHARE/i.test(sql)) lockEvents.push('users');
+            if (/FROM\s+workspace_members\b[\s\S]*FOR\s+SHARE/i.test(sql)) lockEvents.push('workspace_members');
+            if (/FROM\s+service_credentials\b[\s\S]*ORDER\s+BY\s+id\s+ASC\s+FOR\s+SHARE/i.test(sql)) {
+              lockEvents.push('service_credentials');
+              credParams.push(params[0]);
+            }
+            return (origQuery as any)(...qArgs);
+          }) as typeof client.query;
+          return client;
+        });
+      }) as any);
+
+      liveState.onLiveCheck = (phase, pluginId) => {
+        liveChecks.push(`${phase}:${pluginId}:openTx=${openTxCount}`);
+      };
+
+      try {
+        const res = await aliceApi.post(
+          `/api/conversations/${convId}/schedule-proposals/${pUpdate.messageId}/refresh-preview`,
+          { expectedConfigHash: pUpdate.candidate.configHash, includeAiSummary: true, focus: 'Ops' },
+        );
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(liveChecks).toHaveLength(3);
+        expect(liveChecks.every((entry) => entry.endsWith(':openTx=0'))).toBe(true);
+
+        const convIdx = lockEvents.indexOf('conversations');
+        const schedIdx = lockEvents.indexOf('schedules');
+        const userIdx = lockEvents.indexOf('users');
+        const memberIdx = lockEvents.indexOf('workspace_members');
+        const credIdx = lockEvents.indexOf('service_credentials');
+        expect(convIdx).toBeGreaterThanOrEqual(0);
+        expect(schedIdx).toBeGreaterThan(convIdx);
+        expect(userIdx).toBeGreaterThan(schedIdx);
+        expect(memberIdx).toBeGreaterThan(userIdx);
+        expect(credIdx).toBeGreaterThan(memberIdx);
+        expect(credParams).toEqual([[idLow, idHigh]]);
+
+        // TOCTOU deletion during live check must reject with 409 REAUTHORIZATION_REQUIRED
+        const nextPropId = res.body.proposalMessageId as string;
+        const nextHash = res.body.metadata.digestCandidate.configHash as string;
+        const origResolveSource = bindingResolver.resolveSource;
+        bindingResolver.resolveSource = async (ctx) => {
+          const out = await origResolveSource(ctx);
+          if (ctx.plugin.id === 'trello') {
+            await db.pool.query('DELETE FROM service_credentials WHERE id = $1', [idHigh]);
+          }
+          return out;
+        };
+        const toctouRes = await aliceApi.post(
+          `/api/conversations/${convId}/schedule-proposals/${nextPropId}/refresh-preview`,
+          { expectedConfigHash: nextHash, includeAiSummary: false },
+        );
+        expect(toctouRes.status).toBe(409);
+        expect(toctouRes.body.error?.code).toBe('REAUTHORIZATION_REQUIRED');
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('rejects missing/changed timeZone, past-due once, revoked permission, changed binding, wrong owner/workspace, cancelled schedule, and disabled flag', async () => {
+      const app = buildApp(makeService());
+      const aliceApi = apiFor(app, alice);
+      const countProposals = async (convId: string) =>
+        (
+          await db.pool.query<{ n: number }>(
+            `SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_proposal'`,
+            [convId],
+          )
+        ).rows[0]!.n;
+
+      // 1. Disabled server flag -> 409 DIGEST_NOT_ELIGIBLE
+      const convDisabled = await makeConversation(alice);
+      const propDisabled = await proposeV1(convDisabled);
+      const disabledApp = buildApp(new ScheduleService({ pool: db.pool, timeZone: APP_TIME_ZONE }));
+      let r = await apiFor(disabledApp, alice).post(
+        `/api/conversations/${convDisabled}/schedule-proposals/${propDisabled.messageId}/refresh-preview`,
+        { expectedConfigHash: propDisabled.candidate.configHash, includeAiSummary: false },
+      );
+      expect(r.status).toBe(409);
+      expect(r.body.error?.code).toBe('DIGEST_NOT_ELIGIBLE');
+      expect(await countProposals(convDisabled)).toBe(1);
+
+      // 2. Missing, invalid, and changed timeZone -> 409 DIGEST_PREVIEW_CHANGED
+      const convMissingTz = await makeConversation(alice);
+      const propMissingTz = await proposeV1(convMissingTz, { timeZone: null });
+      r = await aliceApi.post(
+        `/api/conversations/${convMissingTz}/schedule-proposals/${propMissingTz.messageId}/refresh-preview`,
+        { expectedConfigHash: propMissingTz.candidate.configHash, includeAiSummary: false },
+      );
+      expect(r.status).toBe(409);
+      expect(r.body.error?.code).toBe('DIGEST_PREVIEW_CHANGED');
+      expect(await countProposals(convMissingTz)).toBe(1);
+
+      const convChangedTz = await makeConversation(alice);
+      const propUtcTz = await proposeV1(convChangedTz, { timeZone: 'UTC' });
+      r = await aliceApi.post(
+        `/api/conversations/${convChangedTz}/schedule-proposals/${propUtcTz.messageId}/refresh-preview`,
+        { expectedConfigHash: propUtcTz.candidate.configHash, includeAiSummary: false },
+      );
+      expect(r.status).toBe(409);
+      expect(r.body.error?.code).toBe('DIGEST_PREVIEW_CHANGED');
+      expect(await countProposals(convChangedTz)).toBe(1);
+
+      const convInvalidTz = await makeConversation(alice);
+      const propValidForInvalid = await proposeV1(convInvalidTz);
+      const invalidTzMsg = await new MessageRepo(db.pool).createMessage(
+        convInvalidTz,
+        'assistant',
+        propValidForInvalid.metadata.proposal.summary,
+        { ...propValidForInvalid.metadata, timeZone: 'Not/A_Real_Zone' },
+      );
+      r = await aliceApi.post(
+        `/api/conversations/${convInvalidTz}/schedule-proposals/${invalidTzMsg.id}/refresh-preview`,
+        { expectedConfigHash: propValidForInvalid.candidate.configHash, includeAiSummary: false },
+      );
+      expect(r.status).toBe(409);
+      expect(r.body.error?.code).toBe('DIGEST_PREVIEW_CHANGED');
+      expect(await countProposals(convInvalidTz)).toBe(2);
+
+      // 3. Past-due once (still within 15-min proposal expiresAt!) and < 60s lead time -> 409 SCHEDULE_IN_PAST
+      const convOnce = await makeConversation(alice);
+      // NOW is 2026-12-20T01:00:00.000Z = 08:00 Asia/Ho_Chi_Minh; set once for 08:05
+      const propOnce = await proposeV1(convOnce, {
+        recurrence: { type: 'once', date: '2026-12-20', time: '08:05' },
+      });
+      // Advance clock to 08:04:30 (< 60s lead time, expiresAt is 08:15)
+      now = new Date('2026-12-20T01:04:30.000Z');
+      r = await aliceApi.post(
+        `/api/conversations/${convOnce}/schedule-proposals/${propOnce.messageId}/refresh-preview`,
+        { expectedConfigHash: propOnce.candidate.configHash, includeAiSummary: false },
+      );
+      expect(r.status).toBe(409);
+      expect(r.body.error?.code).toBe('SCHEDULE_IN_PAST');
+      expect(await countProposals(convOnce)).toBe(1);
+
+      // Advance clock to 08:06:00 (strictly past due, expiresAt is still 08:15)
+      now = new Date('2026-12-20T01:06:00.000Z');
+      r = await aliceApi.post(
+        `/api/conversations/${convOnce}/schedule-proposals/${propOnce.messageId}/refresh-preview`,
+        { expectedConfigHash: propOnce.candidate.configHash, includeAiSummary: false },
+      );
+      expect(r.status).toBe(409);
+      expect(r.body.error?.code).toBe('SCHEDULE_IN_PAST');
+      expect(await countProposals(convOnce)).toBe(1);
+      now = NOW;
+
+      // 4. Revoked permission and changed live binding -> 409 REAUTHORIZATION_REQUIRED
+      const convPerm = await makeConversation(alice);
+      const propPerm = await proposeV1(convPerm);
+      liveState.revokedPlugins.add('github');
+      r = await aliceApi.post(
+        `/api/conversations/${convPerm}/schedule-proposals/${propPerm.messageId}/refresh-preview`,
+        { expectedConfigHash: propPerm.candidate.configHash, includeAiSummary: false },
+      );
+      expect(r.status).toBe(409);
+      expect(r.body.error?.code).toBe('REAUTHORIZATION_REQUIRED');
+      liveState.revokedPlugins.delete('github');
+
+      const origTrelloBinding = { ...liveState.bindings.trello! };
+      liveState.bindings.trello = { ...origTrelloBinding, scopeHash: 'scope-changed' };
+      r = await aliceApi.post(
+        `/api/conversations/${convPerm}/schedule-proposals/${propPerm.messageId}/refresh-preview`,
+        { expectedConfigHash: propPerm.candidate.configHash, includeAiSummary: false },
+      );
+      expect(r.status).toBe(409);
+      expect(r.body.error?.code).toBe('REAUTHORIZATION_REQUIRED');
+      liveState.bindings.trello = origTrelloBinding;
+      expect(await countProposals(convPerm)).toBe(1);
+
+      // 5. Wrong owner and wrong workspace -> 404
+      const wsA = await makeOrgWorkspace(alice);
+      const wsB = await makeOrgWorkspace(alice);
+      const convOrg = await makeConversation(alice, wsA);
+      const propOrg = await proposeV1(convOrg, { workspaceMode: 'organization', workspaceId: wsA });
+      const bodyOrg = { expectedConfigHash: propOrg.candidate.configHash, includeAiSummary: false };
+      const wrongOwner = await apiFor(app, bob, wsA).post(
+        `/api/conversations/${convOrg}/schedule-proposals/${propOrg.messageId}/refresh-preview`,
+        bodyOrg,
+      );
+      expect([403, 404]).toContain(wrongOwner.status);
+      const wrongWs = await apiFor(app, alice, wsB).post(
+        `/api/conversations/${convOrg}/schedule-proposals/${propOrg.messageId}/refresh-preview`,
+        bodyOrg,
+      );
+      expect(wrongWs.status).toBe(404);
+      const personalForOrg = await apiFor(app, alice).post(
+        `/api/conversations/${convOrg}/schedule-proposals/${propOrg.messageId}/refresh-preview`,
+        bodyOrg,
+      );
+      expect(personalForOrg.status).toBe(404);
+      expect(await countProposals(convOrg)).toBe(1);
+
+      // 6. Cancelled and completed schedules -> 409 SCHEDULE_CLOSED
+      const convCancel = await makeConversation(alice);
+      const propCancelCreate = await proposeV1(convCancel);
+      const createdCancel = await aliceApi.post(
+        `/api/conversations/${convCancel}/schedule-proposals/${propCancelCreate.messageId}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: propCancelCreate.candidate.configHash },
+      );
+      expect(createdCancel.status).toBe(200);
+      const cancelSchedId = createdCancel.body.schedule.id as string;
+      const propCancelUpdate = await proposeV1(convCancel, {
+        action: 'update',
+        scheduleId: cancelSchedId,
+        baseVersion: 1,
+      });
+      const cancelled = await aliceApi.post(`/api/schedules/${cancelSchedId}/cancel`, { version: 1 });
+      expect(cancelled.status).toBe(200);
+      r = await aliceApi.post(
+        `/api/conversations/${convCancel}/schedule-proposals/${propCancelUpdate.messageId}/refresh-preview`,
+        { expectedConfigHash: propCancelUpdate.candidate.configHash, includeAiSummary: false },
+      );
+      expect(r.status).toBe(409);
+      expect(r.body.error?.code).toBe('SCHEDULE_CLOSED');
+      expect(await countProposals(convCancel)).toBe(2);
+
+      const convCompleted = await makeConversation(alice);
+      const propCompCreate = await proposeV1(convCompleted, {
+        recurrence: { type: 'once', date: '2026-12-20', time: '10:00' },
+      });
+      const createdComp = await aliceApi.post(
+        `/api/conversations/${convCompleted}/schedule-proposals/${propCompCreate.messageId}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: propCompCreate.candidate.configHash },
+      );
+      expect(createdComp.status).toBe(200);
+      const compSchedId = createdComp.body.schedule.id as string;
+      const propCompUpdate = await proposeV1(convCompleted, {
+        action: 'update',
+        scheduleId: compSchedId,
+        baseVersion: 1,
+        recurrence: { type: 'once', date: '2026-12-20', time: '12:00' },
+      });
+      await db.pool.query("UPDATE schedules SET status='completed', next_run_at=NULL WHERE id=$1", [compSchedId]);
+      r = await aliceApi.post(
+        `/api/conversations/${convCompleted}/schedule-proposals/${propCompUpdate.messageId}/refresh-preview`,
+        { expectedConfigHash: propCompUpdate.candidate.configHash, includeAiSummary: false },
+      );
+      expect(r.status).toBe(409);
+      expect(r.body.error?.code).toBe('SCHEDULE_CLOSED');
+      expect(await countProposals(convCompleted)).toBe(2);
+
+      // 7. Expired proposal & already-applied proposal & wrong expectedConfigHash
+      const convExp = await makeConversation(alice);
+      const propExp = await proposeV1(convExp, { expiresAt: new Date(NOW.getTime() - 1000).toISOString() });
+      r = await aliceApi.post(
+        `/api/conversations/${convExp}/schedule-proposals/${propExp.messageId}/refresh-preview`,
+        { expectedConfigHash: propExp.candidate.configHash, includeAiSummary: false },
+      );
+      expect(r.status).toBe(409);
+      expect(r.body.error?.code).toBe('STALE_PROPOSAL');
+
+      const convApplied = await makeConversation(alice);
+      const propApplied = await proposeV1(convApplied);
+      const appliedRes = await aliceApi.post(
+        `/api/conversations/${convApplied}/schedule-proposals/${propApplied.messageId}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: propApplied.candidate.configHash },
+      );
+      expect(appliedRes.status).toBe(200);
+      r = await aliceApi.post(
+        `/api/conversations/${convApplied}/schedule-proposals/${propApplied.messageId}/refresh-preview`,
+        { expectedConfigHash: propApplied.candidate.configHash, includeAiSummary: false },
+      );
+      expect(r.status).toBe(409);
+      expect(r.body.error?.code).toBe('STALE_PROPOSAL');
+
+      r = await aliceApi.post(
+        `/api/conversations/${convPerm}/schedule-proposals/${propPerm.messageId}/refresh-preview`,
+        { expectedConfigHash: '0'.repeat(64), includeAiSummary: false },
+      );
+      expect(r.status).toBe(409);
+      expect(r.body.error?.code).toBe('DIGEST_PREVIEW_CHANGED');
+
+      // 8. Non-V1 / ineligible proposal -> 409 AUTO_DIGEST_NOT_ALLOWED
+      const convIneligible = await makeConversation(alice);
+      const ineligibleMsg = await new MessageRepo(db.pool).createMessage(convIneligible, 'assistant', 'Ineligible', {
+        type: 'schedule_proposal',
+        proposal: {
+          kind: 'schedule',
+          action: 'create',
+          name: 'Ineligible',
+          request: 'Test',
+          recurrence: baseRecurrence,
+          summary: 'Ineligible',
+        },
+        scheduleId: null,
+        baseVersion: null,
+        services: ['trello', 'slack'],
+        nextRuns: [],
+        timeZone: APP_TIME_ZONE,
+        previous: null,
+        expiresAt: new Date(NOW.getTime() + 15 * 60_000).toISOString(),
+        digestCandidate: { kind: 'digest', canAutoDigest: false, disabledReason: 'Not ready' },
+      } as ScheduleProposalMetadata);
+      r = await aliceApi.post(
+        `/api/conversations/${convIneligible}/schedule-proposals/${ineligibleMsg.id}/refresh-preview`,
+        { expectedConfigHash: 'a'.repeat(64), includeAiSummary: false },
+      );
+      expect(r.status).toBe(409);
+      expect(r.body.error?.code).toBe('AUTO_DIGEST_NOT_ALLOWED');
+    });
+  });
 });

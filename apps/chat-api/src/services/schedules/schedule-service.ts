@@ -9,10 +9,13 @@ import {
   type CalendarDigestCandidate,
   type CalendarDigestConfig,
   type CalendarDigestDelivery,
+  type DigestInput,
+  type DigestPreviewChanges,
   type GenericDigestCandidate,
   type GenericDigestConfigV1,
   type GithubDigestConfig,
   type GithubDigestDelivery,
+  type RefreshedDigestPreview,
   type ScheduleApprovalMode,
   type ScheduleDigestCandidate,
   type ScheduleKind,
@@ -103,11 +106,13 @@ import { canonicalizeJiraDigestConfig, computeJiraDigestConfigHash, type JiraDig
 import type { EvaluateJiraDigestInput } from './jira-digest-candidate.js';
 import { buildConfirmedJiraDigestDelivery, isValidJiraDigestConfig } from './jira-digest-runner.js';
 import {
+  buildGenericDigestCandidate,
   digestHash,
   GENERIC_DIGEST_DISABLED_ON_SERVER,
   HEX_SHA256_RE,
   isGenericDigestCandidate,
   resolveGenericDigestCandidate,
+  stripRootConfigHash,
   verifyGenericDigestLiveAuthority,
   type GenericDigestBindingResolver,
 } from './generic-digest-candidate.js';
@@ -2990,6 +2995,513 @@ export class ScheduleService {
         metadata,
       };
     });
+  }
+
+  async refreshGenericDigestPreview(
+    input: DigestPreviewChanges & {
+      userId: string;
+      convId: string;
+      messageId: string;
+      now?: Date;
+      scope?: ScheduleScope;
+    },
+  ): Promise<RefreshedDigestPreview> {
+    const { userId, convId, messageId, expectedConfigHash, includeAiSummary, focus, scope } = input;
+    const now = input.now ?? new Date();
+    if (!isUuid(userId) || !isUuid(convId) || !isUuid(messageId)) throw new ScheduleNotFound();
+    if (typeof expectedConfigHash !== 'string' || !HEX_SHA256_RE.test(expectedConfigHash)) {
+      throw new ScheduleBadRequest('INVALID_CONFIG_HASH');
+    }
+    if (typeof includeAiSummary !== 'boolean') {
+      throw new ScheduleBadRequest(
+        'BAD_REQUEST',
+        'Tuỳ chọn tóm tắt AI (includeAiSummary) phải là kiểu boolean.',
+      );
+    }
+    if (focus !== undefined && typeof focus !== 'string') {
+      throw new ScheduleBadRequest(
+        'BAD_REQUEST',
+        'Tuỳ chọn trọng tâm (focus) phải là kiểu chuỗi.',
+      );
+    }
+
+    // Phase A (Strictly outside any PostgreSQL transaction):
+    // Read proposal snapshot, verify V1 eligibility/hash/timeZone, snapshot active credentials,
+    // verify live authority on the pinned bindings, and rebuild candidate with AI/focus updates.
+    const snap = (
+      await this.options.pool.query<{
+        id: string;
+        role: string;
+        content: string;
+        metadata: ScheduleProposalMetadata;
+        workspace_id: string | null;
+        workspace_mode: string | null;
+        existing_id: string | null;
+        existing_kind: ScheduleKind | null;
+        existing_status: string | null;
+        existing_version: number | null;
+        existing_last_proposal_id: string | null;
+      }>(
+        `SELECT m.id,
+                m.role,
+                m.content,
+                m.metadata,
+                c.workspace_id,
+                c.workspace_mode,
+                s.id AS existing_id,
+                s.kind AS existing_kind,
+                s.status AS existing_status,
+                s.version AS existing_version,
+                s.last_proposal_id AS existing_last_proposal_id
+           FROM messages m
+           JOIN conversations c ON c.id = m.conv_id
+           LEFT JOIN schedules s ON s.conv_id = c.id
+          WHERE m.id = $1 AND c.id = $2 AND c.user_id = $3`,
+        [messageId, convId, userId],
+      )
+    ).rows[0];
+
+    if (!snap) throw new ScheduleNotFound();
+    if (
+      scope?.workspaceMode === 'organization' &&
+      (!scope.workspaceId || snap.workspace_id !== scope.workspaceId)
+    ) {
+      throw new ScheduleNotFound();
+    }
+    if (
+      (scope?.workspaceMode === 'personal' || scope?.workspaceMode === 'legacy') &&
+      snap.workspace_id
+    ) {
+      throw new ScheduleNotFound();
+    }
+    if (snap.role !== 'assistant' || snap.metadata?.type !== 'schedule_proposal') {
+      throw new ScheduleNotFound();
+    }
+
+    if (!this.options.genericDigestCreateEnabled || !this.options.pluginRegistry) {
+      throw new ScheduleConflict('DIGEST_NOT_ELIGIBLE', GENERIC_DIGEST_DISABLED_ON_SERVER);
+    }
+
+    const preview = snap.metadata;
+    const candidate = isGenericDigestCandidate(preview.digestCandidate)
+      ? preview.digestCandidate
+      : undefined;
+    if (!candidate || candidate.canAutoDigest !== true || !candidate.config || !candidate.configHash) {
+      throw new ScheduleConflict(
+        'AUTO_DIGEST_NOT_ALLOWED',
+        candidate && !candidate.canAutoDigest
+          ? candidate.disabledReason
+          : 'Chỉ đề xuất bản tin tổng hợp v1 đủ điều kiện tự gửi mới hỗ trợ làm mới bản xem trước.',
+      );
+    }
+    const proposal = preview.proposal;
+    if (
+      !proposal ||
+      (proposal.action !== 'create' && proposal.action !== 'update') ||
+      !proposal.recurrence
+    ) {
+      throw new ScheduleConflict(
+        'DIGEST_NOT_ELIGIBLE',
+        'Đề xuất lịch này không hỗ trợ làm mới bản xem trước.',
+      );
+    }
+    if (!Array.isArray(preview.services) || preview.services.some((s) => typeof s !== 'string')) {
+      throw new ScheduleConflict(
+        'DIGEST_PREVIEW_CHANGED',
+        'Danh sách dịch vụ trong bản xem trước không hợp lệ.',
+      );
+    }
+    if (snap.existing_last_proposal_id === messageId) {
+      throw new ScheduleConflict('STALE_PROPOSAL', 'Đề xuất này đã được xác nhận.');
+    }
+    const latestSnap = await this.options.pool.query<{ id: string }>(
+      `SELECT id FROM messages
+        WHERE conv_id = $1 AND metadata->>'type' = 'schedule_proposal'
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1`,
+      [convId],
+    );
+    if (latestSnap.rows[0]?.id !== messageId) {
+      throw new ScheduleConflict('STALE_PROPOSAL');
+    }
+    if (
+      !preview.expiresAt ||
+      Number.isNaN(Date.parse(preview.expiresAt)) ||
+      Date.parse(preview.expiresAt) < now.getTime()
+    ) {
+      throw new ScheduleConflict(
+        'STALE_PROPOSAL',
+        'Đề xuất lịch tổng hợp v1 đã hết hạn hoặc thiếu thời hạn hợp lệ. Vui lòng tạo lại bản xem trước.',
+      );
+    }
+    if (proposal.action === 'create') {
+      if (snap.existing_id) throw new ScheduleConflict('CONVERSATION_HAS_SCHEDULE');
+      if (preview.scheduleId !== null) throw new ScheduleConflict('STALE_PROPOSAL');
+    } else {
+      if (!snap.existing_id || preview.scheduleId !== snap.existing_id) {
+        throw new ScheduleConflict('STALE_PROPOSAL');
+      }
+      if (snap.existing_status === 'cancelled' || snap.existing_status === 'completed') {
+        throw new ScheduleConflict('SCHEDULE_CLOSED');
+      }
+      if (preview.reauthorize && snap.existing_kind !== 'digest') {
+        throw new ScheduleConflict(
+          'REAUTHORIZATION_NOT_READY',
+          'Chỉ lịch tổng hợp v1 mới hỗ trợ làm mới bản xem trước cấp quyền lại.',
+        );
+      }
+      if (preview.baseVersion !== snap.existing_version) {
+        throw new ScheduleConflict('STALE_PROPOSAL');
+      }
+    }
+    if (!matchesSchedulerTimeZone(preview.timeZone, this.options.timeZone)) {
+      throw new ScheduleConflict(
+        'DIGEST_PREVIEW_CHANGED',
+        'Múi giờ của bản xem trước không hợp lệ hoặc khác cấu hình hiện hành. Hãy tạo đề xuất mới từ hội thoại và xác nhận lại.',
+      );
+    }
+
+    const trustedSnapScope = resolveTrustedScheduleScope(snap);
+    const snapWsMode: 'personal' | 'organization' =
+      trustedSnapScope.workspaceMode === 'organization' ? 'organization' : 'personal';
+    const snapWsId = snapWsMode === 'organization' ? trustedSnapScope.workspaceId : null;
+    if (snapWsMode === 'organization' && (!snapWsId || !isUuid(snapWsId))) {
+      throw new ScheduleConflict('DIGEST_NOT_ELIGIBLE');
+    }
+    if (snapWsMode !== 'organization' && snapWsId !== null) {
+      throw new ScheduleConflict('DIGEST_NOT_ELIGIBLE');
+    }
+
+    const validated = validateGenericDigestConfigV1(candidate.config, {
+      plugins: this.options.pluginRegistry.list(),
+    });
+    if (!validated.ok) {
+      throw new ScheduleConflict('DIGEST_PREVIEW_CHANGED', validated.error);
+    }
+    if (
+      validated.value.workspaceMode !== snapWsMode ||
+      validated.value.workspaceId !== snapWsId
+    ) {
+      throw new ScheduleConflict(
+        'DIGEST_PREVIEW_CHANGED',
+        'Không gian làm việc không khớp với bản xem trước.',
+      );
+    }
+
+    let originalHash: string;
+    try {
+      originalHash = digestHash(validated.value, proposal.recurrence);
+    } catch (err) {
+      throw new ScheduleConflict(
+        'DIGEST_PREVIEW_CHANGED',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+    if (
+      candidate.configHash !== originalHash ||
+      validated.value.configHash !== originalHash ||
+      expectedConfigHash !== originalHash
+    ) {
+      throw new ScheduleConflict(
+        'DIGEST_PREVIEW_CHANGED',
+        'Mã băm cấu hình không khớp với bản xem trước đã duyệt. Hãy tạo đề xuất mới và xác nhận lại.',
+      );
+    }
+
+    // Snapshot active UUID credentials BEFORE live provider calls to close TOCTOU deletion gaps.
+    const expectedCredentialIds = await this.snapshotGenericDigestCredentialIds(validated.value);
+    const live = await verifyGenericDigestLiveAuthority({
+      userId,
+      workspaceMode: snapWsMode,
+      workspaceId: snapWsId,
+      config: validated.value,
+      recurrence: proposal.recurrence,
+      request: proposal.request ?? '',
+      services: preview.services,
+      plugins: this.options.pluginRegistry.list(),
+      bindingResolver: this.options.genericDigestBindingResolver,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!live.ok) {
+      throw new ScheduleConflict(live.code, live.reason);
+    }
+    if (live.configHash !== originalHash) {
+      throw new ScheduleConflict('DIGEST_PREVIEW_CHANGED');
+    }
+
+    // Rebuild candidate on trusted config (with old root configHash stripped),
+    // mutating ONLY includeAiSummary and focus while keeping bindings, params,
+    // source order, pinned destination target, workspace scope, and recurrence intact.
+    const strippedConfig = stripRootConfigHash(live.config);
+    delete strippedConfig.focus;
+    const effectiveFocus =
+      focus !== undefined
+        ? focus.trim().length > 0
+          ? focus.trim()
+          : undefined
+        : live.config.focus;
+    const nextConfigInput: DigestInput = {
+      ...(strippedConfig as Omit<DigestInput, 'includeAiSummary' | 'focus'>),
+      includeAiSummary,
+      ...(effectiveFocus !== undefined ? { focus: effectiveFocus } : {}),
+    };
+
+    const firstRun = this.next({ recurrence: proposal.recurrence }, now);
+    const rebuilt = buildGenericDigestCandidate({
+      config: nextConfigInput,
+      recurrence: proposal.recurrence,
+      plugins: this.options.pluginRegistry.list(),
+      now,
+      timeZone: this.options.timeZone,
+    });
+    if (!rebuilt.canAutoDigest) {
+      if (proposal.recurrence.type === 'once' && firstRun.getTime() - now.getTime() < 60_000) {
+        throw new ScheduleConflict('SCHEDULE_IN_PAST', rebuilt.disabledReason);
+      }
+      throw new ScheduleConflict('DIGEST_PREVIEW_CHANGED', rebuilt.disabledReason);
+    }
+
+    const timeZone = this.options.timeZone;
+    const upcoming = [
+      firstRun,
+      ...nextRuns(proposal.recurrence, firstRun, timeZone, 2),
+    ].map((d) => d.toISOString());
+    const expiresAt = new Date(now.getTime() + 15 * 60_000).toISOString();
+
+    // Phase B (Short DB Transaction): Lock in canonical order:
+    // Slack sources -> conversations FOR UPDATE -> schedules FOR UPDATE (if any) ->
+    // users FOR SHARE -> workspace_members FOR SHARE -> service_credentials ORDER BY id ASC FOR SHARE.
+    return this.transaction(async (client) => {
+      const proposed = await captureScheduleArtifact(client, this.registry, 'messages', messageId);
+      const existingId = (
+        await client.query<{ id: string }>('SELECT id FROM schedules WHERE conv_id=$1', [convId])
+      ).rows[0]?.id;
+      let saved = existingId
+        ? await captureScheduleArtifact(client, this.registry, 'schedules', existingId)
+        : null;
+      if (!proposed || proposed.convId !== convId || proposed.owner !== userId) {
+        throw new ScheduleNotFound();
+      }
+      await prelockScheduleArtifacts(client, this.registry, [proposed, saved]);
+
+      const owner = await client.query<{
+        id: string;
+        user_id: string;
+        workspace_id: string | null;
+        workspace_mode: string | null;
+      }>(
+        'SELECT id, user_id, workspace_id, workspace_mode FROM conversations WHERE id=$1 AND user_id=$2 FOR UPDATE',
+        [convId, userId],
+      );
+      if (!owner.rows[0]) throw new ScheduleNotFound();
+      if (
+        scope?.workspaceMode === 'organization' &&
+        (!scope.workspaceId || owner.rows[0].workspace_id !== scope.workspaceId)
+      ) {
+        throw new ScheduleNotFound();
+      }
+      if (
+        (scope?.workspaceMode === 'personal' || scope?.workspaceMode === 'legacy') &&
+        owner.rows[0].workspace_id
+      ) {
+        throw new ScheduleNotFound();
+      }
+
+      if (saved) {
+        await client.query('SELECT id FROM schedules WHERE id=$1 FOR UPDATE', [saved.id]);
+      } else {
+        const arrived = (
+          await client.query<{ id: string }>('SELECT id FROM schedules WHERE conv_id=$1', [convId])
+        ).rows[0];
+        if (arrived) {
+          saved = await captureScheduleArtifact(client, this.registry, 'schedules', arrived.id);
+          if (
+            saved?.segments.some(
+              (s) => !proposed.segments.some((p) => JSON.stringify(p) === JSON.stringify(s)),
+            )
+          ) {
+            throw new ScheduleConflict('STALE_PROPOSAL');
+          }
+          if (saved) {
+            await client.query('SELECT id FROM schedules WHERE id=$1 FOR UPDATE', [saved.id]);
+          }
+        }
+      }
+
+      const guarded = await guardScheduleArtifact(client, this.registry, proposed, 'planning', 'UPDATE');
+      if (!guarded.allowed) throw new ScheduleConflict('SCHEDULE_SOURCE_PURGED');
+      const checked = saved
+        ? await guardScheduleArtifact(client, this.registry, saved, 'planning', 'UPDATE')
+        : null;
+      if (checked && !checked.allowed) throw new ScheduleConflict('SCHEDULE_SOURCE_PURGED');
+
+      const existing: ScheduleRow | undefined = checked?.row;
+      const segments = [...guarded.segments, ...(checked?.segments ?? [])];
+
+      if (!this.options.genericDigestCreateEnabled || !this.options.pluginRegistry) {
+        throw new ScheduleConflict('DIGEST_NOT_ELIGIBLE', GENERIC_DIGEST_DISABLED_ON_SERVER);
+      }
+      if (guarded.row.role !== 'assistant') throw new ScheduleNotFound();
+      const txMetadata = guarded.row.metadata as ScheduleProposalMetadata;
+      if (txMetadata?.type !== 'schedule_proposal') throw new ScheduleNotFound();
+
+      if (existing?.last_proposal_id === messageId) {
+        throw new ScheduleConflict('STALE_PROPOSAL', 'Đề xuất này đã được xác nhận.');
+      }
+
+      const latest = await client.query<{ id: string }>(
+        `SELECT id FROM messages
+          WHERE conv_id = $1 AND metadata->>'type' = 'schedule_proposal'
+          ORDER BY created_at DESC, id DESC
+          LIMIT 1`,
+        [convId],
+      );
+      if (latest.rows[0]?.id !== messageId) {
+        throw new ScheduleConflict('STALE_PROPOSAL');
+      }
+
+      if (
+        !txMetadata.expiresAt ||
+        Number.isNaN(Date.parse(txMetadata.expiresAt)) ||
+        Date.parse(txMetadata.expiresAt) < now.getTime()
+      ) {
+        throw new ScheduleConflict(
+          'STALE_PROPOSAL',
+          'Đề xuất lịch tổng hợp v1 đã hết hạn hoặc thiếu thời hạn hợp lệ. Vui lòng tạo lại bản xem trước.',
+        );
+      }
+
+      const txProposal = txMetadata.proposal;
+      if (
+        !txProposal ||
+        (txProposal.action !== 'create' && txProposal.action !== 'update') ||
+        !txProposal.recurrence
+      ) {
+        throw new ScheduleConflict(
+          'DIGEST_NOT_ELIGIBLE',
+          'Đề xuất lịch này không hỗ trợ làm mới bản xem trước.',
+        );
+      }
+      if (!Array.isArray(txMetadata.services) || txMetadata.services.some((s) => typeof s !== 'string')) {
+        throw new ScheduleConflict(
+          'DIGEST_PREVIEW_CHANGED',
+          'Danh sách dịch vụ trong bản xem trước không hợp lệ.',
+        );
+      }
+
+      if (!matchesSchedulerTimeZone(txMetadata.timeZone, this.options.timeZone)) {
+        throw new ScheduleConflict(
+          'DIGEST_PREVIEW_CHANGED',
+          'Múi giờ của bản xem trước không hợp lệ hoặc khác cấu hình hiện hành. Hãy tạo đề xuất mới từ hội thoại và xác nhận lại.',
+        );
+      }
+
+      const txCandidate = isGenericDigestCandidate(txMetadata.digestCandidate)
+        ? txMetadata.digestCandidate
+        : undefined;
+      if (
+        !txCandidate ||
+        txCandidate.canAutoDigest !== true ||
+        txCandidate.configHash !== originalHash ||
+        txCandidate.config.configHash !== originalHash
+      ) {
+        throw new ScheduleConflict('DIGEST_PREVIEW_CHANGED');
+      }
+
+      if (txProposal.action === 'create') {
+        if (existing) throw new ScheduleConflict('CONVERSATION_HAS_SCHEDULE');
+        if (txMetadata.scheduleId !== null) throw new ScheduleConflict('STALE_PROPOSAL');
+      } else {
+        if (!existing || txMetadata.scheduleId !== existing.id) {
+          throw new ScheduleConflict('STALE_PROPOSAL');
+        }
+        if (existing.status === 'cancelled' || existing.status === 'completed') {
+          throw new ScheduleConflict('SCHEDULE_CLOSED');
+        }
+        if (txMetadata.reauthorize && existing.kind !== 'digest') {
+          throw new ScheduleConflict(
+            'REAUTHORIZATION_NOT_READY',
+            'Chỉ lịch tổng hợp v1 mới hỗ trợ làm mới bản xem trước cấp quyền lại.',
+          );
+        }
+        if (txMetadata.baseVersion !== existing.version) {
+          throw new ScheduleConflict('STALE_PROPOSAL');
+        }
+      }
+
+      const txTrustedScope = resolveTrustedScheduleScope(owner.rows[0]);
+      const effectiveWsMode: 'personal' | 'organization' =
+        txTrustedScope.workspaceMode === 'organization' ? 'organization' : 'personal';
+      const effectiveWsId = effectiveWsMode === 'organization' ? txTrustedScope.workspaceId : null;
+      if (
+        rebuilt.config.workspaceMode !== effectiveWsMode ||
+        rebuilt.config.workspaceId !== effectiveWsId
+      ) {
+        throw new ScheduleConflict(
+          'DIGEST_PREVIEW_CHANGED',
+          'Không gian làm việc không khớp với bản xem trước.',
+        );
+      }
+
+      await this.assertGenericDigestLocalInTx(client, {
+        userId,
+        workspaceMode: effectiveWsMode,
+        workspaceId: effectiveWsId,
+        config: rebuilt.config,
+        expectedCredentialIds,
+      });
+
+      const sanitizedProposal: ScheduleResponse = {
+        kind: 'schedule',
+        action: txProposal.action,
+        ...(txProposal.name !== undefined ? { name: txProposal.name } : {}),
+        ...(txProposal.request !== undefined ? { request: txProposal.request } : {}),
+        ...(txProposal.recurrence !== undefined ? { recurrence: txProposal.recurrence } : {}),
+        summary: txProposal.summary,
+      };
+      const refreshedMetadata: ScheduleProposalMetadata = {
+        type: 'schedule_proposal',
+        proposal: sanitizedProposal,
+        scheduleId: txMetadata.scheduleId ?? null,
+        baseVersion: txMetadata.baseVersion ?? null,
+        services: [...txMetadata.services],
+        nextRuns: upcoming,
+        timeZone,
+        previous: txMetadata.previous ?? null,
+        digestCandidate: rebuilt,
+        expiresAt,
+        ...(txMetadata.reauthorize ? { reauthorize: true } : {}),
+      };
+
+      const content = sanitizedProposal.summary || guarded.row.content || '';
+      const context = scheduleSourceContext(tagScheduleContext({}, segments));
+      const msg = context
+        ? await this.messages.createSlackMessage(
+            convId,
+            'assistant',
+            content,
+            refreshedMetadata,
+            {
+              ...context,
+              selectors: messageOutputSelectors({ content, metadata: refreshedMetadata }),
+            },
+            client,
+          )
+        : await this.messages.createMessage(
+            convId,
+            'assistant',
+            content,
+            refreshedMetadata,
+            client,
+          );
+
+      return {
+        convId,
+        proposalMessageId: msg.id,
+        expiresAt,
+        metadata: refreshedMetadata,
+      };
+    }, 'STALE_PROPOSAL');
   }
 
   private async lockSchedule(client: pg.PoolClient, id: string, owner: string, scope?: ScheduleScope): Promise<ScheduleRow | null> {

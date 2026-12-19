@@ -349,4 +349,101 @@ describe('schedule routes over HTTP and PostgreSQL', () => {
       expect(r.body.error?.code).toBe('BAD_REQUEST');
     });
   });
+
+  describe('generic digest refresh-preview request validation', () => {
+    const validHash = 'a'.repeat(64);
+
+    it.each([
+      ['missing', { includeAiSummary: true }],
+      ['uppercase hex', { expectedConfigHash: 'A'.repeat(64), includeAiSummary: true }],
+      ['too short', { expectedConfigHash: 'a'.repeat(63), includeAiSummary: true }],
+      ['too long', { expectedConfigHash: 'a'.repeat(65), includeAiSummary: true }],
+      ['non-hex', { expectedConfigHash: 'z'.repeat(64), includeAiSummary: true }],
+      ['empty string', { expectedConfigHash: '', includeAiSummary: true }],
+      ['number', { expectedConfigHash: 12345, includeAiSummary: true }],
+      ['null', { expectedConfigHash: null, includeAiSummary: true }],
+    ])('returns 400 INVALID_CONFIG_HASH when expectedConfigHash is %s', async (_label, body) => {
+      const convId = await conversation(alice);
+      const messageId = await propose(convId, create());
+      const r = await api(alice).post(
+        `/api/conversations/${convId}/schedule-proposals/${messageId}/refresh-preview`,
+        body,
+      );
+      expect(r.status).toBe(400);
+      expect(r.body.error?.code).toBe('INVALID_CONFIG_HASH');
+    });
+
+    it.each([
+      ['missing', { expectedConfigHash: validHash }],
+      ['string', { expectedConfigHash: validHash, includeAiSummary: 'true' }],
+      ['number', { expectedConfigHash: validHash, includeAiSummary: 1 }],
+      ['null', { expectedConfigHash: validHash, includeAiSummary: null }],
+      ['object', { expectedConfigHash: validHash, includeAiSummary: {} }],
+    ])('returns 400 BAD_REQUEST when includeAiSummary is %s', async (_label, body) => {
+      const convId = await conversation(alice);
+      const messageId = await propose(convId, create());
+      const r = await api(alice).post(
+        `/api/conversations/${convId}/schedule-proposals/${messageId}/refresh-preview`,
+        body,
+      );
+      expect(r.status).toBe(400);
+      expect(r.body.error?.code).toBe('BAD_REQUEST');
+    });
+
+    it.each([
+      ['number', 42],
+      ['null', null],
+      ['boolean', true],
+      ['object', { text: 'focus' }],
+      ['array', ['focus']],
+    ])('returns 400 BAD_REQUEST when focus is %s', async (_label, focus) => {
+      const convId = await conversation(alice);
+      const messageId = await propose(convId, create());
+      const r = await api(alice).post(
+        `/api/conversations/${convId}/schedule-proposals/${messageId}/refresh-preview`,
+        { expectedConfigHash: validHash, includeAiSummary: true, focus },
+      );
+      expect(r.status).toBe(400);
+      expect(r.body.error?.code).toBe('BAD_REQUEST');
+    });
+
+    it.each([
+      ['config', { config: { version: 1 } }],
+      ['digestConfig', { digestConfig: { version: 1 } }],
+      ['digest_config', { digest_config: { version: 1 } }],
+      ['recurrence', { recurrence: { type: 'daily', time: '09:00' } }],
+      ['sources', { sources: [] }],
+      ['destination', { destination: { pluginId: 'slack' } }],
+      ['scheduleId', { scheduleId: '00000000-0000-4000-8000-000000000001' }],
+      ['baseVersion', { baseVersion: 1 }],
+      ['reauthorize', { reauthorize: true }],
+      ['timeZone', { timeZone: 'UTC' }],
+      ['approvalMode', { approvalMode: 'auto_digest' }],
+      ['configHash', { configHash: validHash }],
+      ['unknown extra key', { extraField: 'nope' }],
+    ])('returns 400 BAD_REQUEST when client sends disallowed key %s', async (_label, extra) => {
+      const convId = await conversation(alice);
+      const messageId = await propose(convId, create());
+      const r = await api(alice).post(
+        `/api/conversations/${convId}/schedule-proposals/${messageId}/refresh-preview`,
+        { expectedConfigHash: validHash, includeAiSummary: true, ...extra },
+      );
+      expect(r.status).toBe(400);
+      expect(r.body.error?.code).toBe('BAD_REQUEST');
+    });
+
+    it('returns 404 for non-owner and malformed ids on refresh-preview', async () => {
+      const convId = await conversation(alice);
+      const messageId = await propose(convId, create());
+      const body = { expectedConfigHash: validHash, includeAiSummary: true };
+      const [otherUser, badConv, badMsg] = await Promise.all([
+        api(bob).post(`/api/conversations/${convId}/schedule-proposals/${messageId}/refresh-preview`, body),
+        api(alice).post(`/api/conversations/not-a-uuid/schedule-proposals/${messageId}/refresh-preview`, body),
+        api(alice).post(`/api/conversations/${convId}/schedule-proposals/not-a-uuid/refresh-preview`, body),
+      ]);
+      expect(otherUser.status).toBe(404);
+      expect(badConv.status).toBe(404);
+      expect(badMsg.status).toBe(404);
+    });
+  });
 });

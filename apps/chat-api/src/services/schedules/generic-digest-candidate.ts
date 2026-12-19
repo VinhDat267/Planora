@@ -529,7 +529,7 @@ export async function verifyGenericDigestLiveAuthority(
   return { ok: true, config: cfg, configHash: computedHash };
 }
 
-function stripRootConfigHash(config: unknown): Record<string, unknown> {
+export function stripRootConfigHash(config: unknown): Record<string, unknown> {
   if (!isPlainObject(config)) {
     throw new Error('Invalid generic digest config: must be a plain object');
   }

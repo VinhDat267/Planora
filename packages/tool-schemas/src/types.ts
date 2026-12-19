@@ -963,6 +963,21 @@ export interface ScheduleProposalMetadata {
   expiresAt?: string;
 }
 
+/** Whitelisted user preference edits permitted when refreshing a reviewed V1 digest preview. */
+export interface DigestPreviewChanges {
+  expectedConfigHash: string;
+  includeAiSummary: boolean;
+  focus?: string;
+}
+
+/** Newly persisted assistant proposal returned after refreshing a V1 digest preview. */
+export interface RefreshedDigestPreview {
+  convId: string;
+  proposalMessageId: string;
+  expiresAt: string;
+  metadata: ScheduleProposalMetadata;
+}
+
 /** Metadata of the assistant message recording the schedule after each change. */
 export interface ScheduleStateMetadata {
   type: 'schedule_state';
