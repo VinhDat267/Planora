@@ -38,7 +38,7 @@ function triggerScheduleTemplate(prompt: string, navigate: (path: string) => voi
   navigate('/');
 }
 
-function RunLink({ run, navigate }: { run: ScheduleRunView; navigate: (path: string) => void }) {
+function RunLink({ run, timeZone, navigate }: { run: ScheduleRunView; timeZone?: string; navigate: (path: string) => void }) {
   const sheetsDelivery = run.delivery && 'spreadsheetTitle' in run.delivery ? run.delivery : null;
   const githubDest = run.delivery && 'counts' in run.delivery
     ? (run.delivery.telegramChatTitle || run.delivery.telegramChatId
@@ -88,7 +88,7 @@ function RunLink({ run, navigate }: { run: ScheduleRunView; navigate: (path: str
             run.delivery.manualResolution?.status === 'confirmed_sent'
           ? 'Xác nhận thủ công: đã gửi'
           : null;
-  return <><span>{formatRunTime(run.dueAt)} · </span>{run.convId ? <a className="underline text-[#B43E00]" href={`/c/${run.convId}`} onClick={event => { if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return; event.preventDefault(); navigate(`/c/${run.convId}`); }}>{runLabel(run)}</a> : <span>{runLabel(run)}</span>}{sheetsDelivery && <span className="text-xs text-[#6A5F56]"> ({sheetsDelivery.spreadsheetTitle} → {sheetsDelivery.targetLabel ?? sheetsDelivery.targetId})</span>}{githubDest && <span className="text-xs text-[#6A5F56]"> ({githubDest})</span>}{telegramDest && <span className="text-xs text-[#6A5F56]"> ({telegramDest})</span>}{slackMultiDest && <span className="text-xs text-[#6A5F56]"> ({slackMultiDest})</span>}{deliveryReceipt && <span data-testid="delivery-receipt" className="text-xs text-[#51463E]"> · Biên nhận: <span className="font-mono tabular-nums [overflow-wrap:anywhere]">{deliveryReceipt.externalId}</span>{safeReceiptPermalink && <> · <a className="underline text-[#B43E00]" href={safeReceiptPermalink} target="_blank" rel="noopener noreferrer">Xem bản tin</a></>}</span>}{manualResolutionLabel && <span data-testid="delivery-manual-resolution" className="text-xs text-[#6A5F56]"> · {manualResolutionLabel}{run.deliveryResolvedAt ? ` (${formatRunTime(run.deliveryResolvedAt)})` : ''}</span>}{run.error && <span className="block text-xs text-[#6A5F56]">{run.error}</span>}</>;
+  return <><span>{formatRunTime(run.dueAt, timeZone)} · </span>{run.convId ? <a className="underline text-[#B43E00]" href={`/c/${run.convId}`} onClick={event => { if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return; event.preventDefault(); navigate(`/c/${run.convId}`); }}>{runLabel(run)}</a> : <span>{runLabel(run)}</span>}{sheetsDelivery && <span className="text-xs text-[#6A5F56]"> ({sheetsDelivery.spreadsheetTitle} → {sheetsDelivery.targetLabel ?? sheetsDelivery.targetId})</span>}{githubDest && <span className="text-xs text-[#6A5F56]"> ({githubDest})</span>}{telegramDest && <span className="text-xs text-[#6A5F56]"> ({telegramDest})</span>}{slackMultiDest && <span className="text-xs text-[#6A5F56]"> ({slackMultiDest})</span>}{deliveryReceipt && <span data-testid="delivery-receipt" className="text-xs text-[#51463E]"> · Biên nhận: <span className="font-mono tabular-nums [overflow-wrap:anywhere]">{deliveryReceipt.externalId}</span>{safeReceiptPermalink && <> · <a className="underline text-[#B43E00]" href={safeReceiptPermalink} target="_blank" rel="noopener noreferrer">Xem bản tin</a></>}</span>}{manualResolutionLabel && <span data-testid="delivery-manual-resolution" className="text-xs text-[#6A5F56]"> · {manualResolutionLabel}{run.deliveryResolvedAt ? ` (${formatRunTime(run.deliveryResolvedAt, timeZone)})` : ''}</span>}{run.error && <span className="block text-xs text-[#6A5F56]">{run.error}</span>}</>;
 }
 function ScheduleRow({ schedule, navigate, reload, onChanged }: { schedule: ScheduleView; navigate: (path: string) => void; reload: () => Promise<void>; onChanged: (schedule: ScheduleView) => void }) {
   const [open, setOpen] = useState(false), [runs, setRuns] = useState<ScheduleRunView[]>([]), [error, setError] = useState('');
@@ -206,7 +206,7 @@ function ScheduleRow({ schedule, navigate, reload, onChanged }: { schedule: Sche
         Gửi định kỳ theo phạm vi đã xác nhận
       </p>
     )}
-    <p className="text-sm text-[#51463E]">{describeRecurrence(schedule.recurrence)}</p><p className="text-xs text-[#6A5F56]">{scheduleLabel(schedule)}</p>
+    <p className="text-sm text-[#51463E]">{describeRecurrence(schedule.recurrence, schedule.timeZone)}</p><p className="text-xs text-[#6A5F56]">{scheduleLabel(schedule)}</p>
     {schedule.lastRun?.state === 'needs_attention' && (
       <div role="alert" className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 v3-space-y-1">
         <p className="font-semibold">Lượt chạy cần bạn xem:</p>
@@ -240,10 +240,10 @@ function ScheduleRow({ schedule, navigate, reload, onChanged }: { schedule: Sche
         compact
       />
     )}
-    {schedule.lastRun && <p className="text-xs text-[#51463E]">Lần trước: <RunLink run={schedule.lastRun} navigate={navigate} /></p>}
+    {schedule.lastRun && <p className="text-xs text-[#51463E]">Lần trước: <RunLink run={schedule.lastRun} timeZone={schedule.timeZone} navigate={navigate} /></p>}
     <ScheduleActions schedule={schedule} navigate={navigate} onChanged={onChanged} onConflict={reload} />
     <button type="button" className="text-xs font-semibold underline text-[#51463E]" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? 'Ẩn các lượt gần nhất' : 'Xem 10 lượt gần nhất'}</button>
-    {open && <div className="text-sm text-[#51463E] v3-space-y-2">{error && <p role="alert">{error}</p>}{!error && !runs.length && <p>Chưa có lượt chạy.</p>}{runs.map(run => <div key={run.id} className="v3-space-y-1.5"><RunLink run={run} navigate={navigate} />{run.id !== primaryRecoveryRun?.id && <SheetsDeliveryRecoveryControl run={run} isSheetsSchedule={schedule.kind === 'sheets_digest'} scheduleStatus={schedule.status} onResolved={res => { setLatestResolvedRun(res.run); setRuns(prev => prev.map(row => (row.id === res.run.id ? res.run : row))); onChanged(res.schedule); schedulesChanged(); }} />}</div>)}</div>}
+    {open && <div className="text-sm text-[#51463E] v3-space-y-2">{error && <p role="alert">{error}</p>}{!error && !runs.length && <p>Chưa có lượt chạy.</p>}{runs.map(run => <div key={run.id} className="v3-space-y-1.5"><RunLink run={run} timeZone={schedule.timeZone} navigate={navigate} />{run.id !== primaryRecoveryRun?.id && <SheetsDeliveryRecoveryControl run={run} isSheetsSchedule={schedule.kind === 'sheets_digest'} scheduleStatus={schedule.status} onResolved={res => { setLatestResolvedRun(res.run); setRuns(prev => prev.map(row => (row.id === res.run.id ? res.run : row))); onChanged(res.schedule); schedulesChanged(); }} />}</div>)}</div>}
   </article>;
 }
 // PBI-05: chỉ mô tả đúng luồng có thật — lịch được lưu khi người dùng bấm "Xác nhận" trên đề xuất

@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import type { ScheduleApprovalMode, ScheduleView, SheetsDigestPreviewInfo, TelegramDigestSource } from '@wap/tool-schemas';
 import type { ChatMessage } from '../../types';
 import { apiClient } from '../../services/api-client';
-import { describeRecurrence, formatRunTime, scheduleLabel } from '../../services/schedule-text';
+import { DEFAULT_SCHEDULE_TIME_ZONE, describeRecurrence, formatRunTime, resolveScheduleTimeZone, scheduleLabel } from '../../services/schedule-text';
 import {
   DIGEST_CONFIG_HASH_RE,
   extractGenericDigestDestinationDisplay,
@@ -128,6 +128,8 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
   const schedule = confirmed ?? metadata.schedule;
   const proposal = metadata.proposal;
   const previous = metadata.previous;
+  const proposalTimeZone = metadata.timeZone;
+  const resolvedProposalTimeZone = resolveScheduleTimeZone(proposalTimeZone);
   const digestCandidate = (props.digestCandidate ?? metadata.digestCandidate) as any;
   const genericCandidate = isGenericDigestCandidateV1(digestCandidate) ? digestCandidate : null;
   const isGenericDigestCandidate = Boolean(genericCandidate);
@@ -461,7 +463,7 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
             Gửi định kỳ theo phạm vi đã xác nhận
           </p>
         )}
-        <p className="text-sm text-[#51463E]">{describeRecurrence(schedule.recurrence)}</p>
+        <p className="text-sm text-[#51463E]">{describeRecurrence(schedule.recurrence, schedule.timeZone)}</p>
         <p className="text-sm text-[#51463E] [overflow-wrap:anywhere]">{schedule.request}</p>
         <ScheduleActions schedule={schedule} navigate={navigate} onChanged={setConfirmed} onConflict={() => reloadScheduleConversation(convId)} /></>
         : proposal && <>{manage ? <p className="text-sm text-[#51463E]">{proposal.action === 'cancel' ? 'Lịch đã hủy không bật lại được.' : proposal.summary}</p> : <>
@@ -493,10 +495,10 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
             </div>
           )}
           {proposal.action === 'update' && previous?.name !== proposal.name && change('Tên lịch', previous?.name, proposal.name)}
-          {change('Thời gian', previous ? describeRecurrence(previous.recurrence) : undefined, proposal.recurrence ? describeRecurrence(proposal.recurrence) : undefined)}
+          {change('Thời gian', previous ? describeRecurrence(previous.recurrence, proposalTimeZone) : undefined, proposal.recurrence ? describeRecurrence(proposal.recurrence, proposalTimeZone) : undefined)}
           {change('Việc sẽ làm', previous?.request, proposal.request)}
           <div className="flex flex-wrap gap-2">{metadata.services?.map(id => <span key={id} className="inline-flex items-center gap-2 text-xs text-[#51463E]"><span aria-hidden="true" className="w-6 h-6 rounded-lg border border-[#E6DED3] bg-[#F8F4EE] flex items-center justify-center"><ServiceLogo service={id} className="w-3.5 h-3.5" /></span>{serviceName(id, [])}</span>)}</div>
-          {!!metadata.nextRuns?.length && <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#51463E]"><span className="font-semibold text-[#1a0e08]">Lần chạy tới:</span>{metadata.nextRuns.map(time => <span key={time} className="px-2 py-0.5 rounded-md bg-[#F8F4EE] border border-[#EAEAE4] tabular-nums">{formatRunTime(time)}</span>)}</div>}
+          {!!metadata.nextRuns?.length && <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#51463E]"><span className="font-semibold text-[#1a0e08]">Lần chạy tới:</span>{metadata.nextRuns.map(time => <span key={time} className="px-2 py-0.5 rounded-md bg-[#F8F4EE] border border-[#EAEAE4] tabular-nums">{formatRunTime(time, proposalTimeZone)}</span>)}</div>}
           {isGenericDigestCandidate && genericCandidate ? (
             <>
               <fieldset className="border border-[#E6DED3] rounded-xl p-3.5 bg-[#F8F4EE] v3-space-y-2">
@@ -634,7 +636,11 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
                     <div className="flex flex-col sm:flex-row sm:items-baseline gap-1 sm:gap-2 min-w-0">
                       <span className="font-semibold text-[#6A5F56] flex-shrink-0">Lịch &amp; múi giờ:</span>
                       <span className="text-[#1a0e08] [overflow-wrap:anywhere]">
-                        {proposal.recurrence ? describeRecurrence(proposal.recurrence) : '—'} (Asia/Ho_Chi_Minh)
+                        {proposal.recurrence
+                          ? resolvedProposalTimeZone === DEFAULT_SCHEDULE_TIME_ZONE
+                            ? `${describeRecurrence(proposal.recurrence, proposalTimeZone)} (${resolvedProposalTimeZone})`
+                            : describeRecurrence(proposal.recurrence, proposalTimeZone)
+                          : '—'}
                       </span>
                     </div>
                     {!!metadata.nextRuns?.length && (
@@ -645,7 +651,7 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
                             key={time}
                             className="px-2 py-0.5 rounded-md bg-[#F8F4EE] border border-[#EAEAE4] text-[#51463E] tabular-nums"
                           >
-                            {formatRunTime(time)}
+                            {formatRunTime(time, proposalTimeZone)}
                           </span>
                         ))}
                       </div>

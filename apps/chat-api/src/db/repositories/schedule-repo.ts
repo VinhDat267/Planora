@@ -72,6 +72,7 @@ export class ScheduleRepo {
       name: row.name,
       request: row.request,
       recurrence: row.recurrence,
+      timeZone: this.timeZone,
       services: row.services,
       status: row.status,
       pauseReason: row.pause_reason,

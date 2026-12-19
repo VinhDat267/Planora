@@ -52,7 +52,7 @@ export interface ChatMessage {
   metadata?: { type?: string; planId?: string; planHash?: string; plan?: ActivePlan; resourceLabels?: Record<string, string>; requestId?: string; replyToMessageId?: string;
     reason?: string; suggestion?: string; unavailableServices?: Array<{ id: string; name: string }>;
     options?: string[]; context?: string; lookups?: AnswerLookup[]; usedDirectory?: string[];
-    proposal?: ScheduleResponse; schedule?: ScheduleView; previous?: ScheduleProposalMetadata['previous']; services?: string[]; nextRuns?: string[];
+    proposal?: ScheduleResponse; schedule?: ScheduleView; previous?: ScheduleProposalMetadata['previous']; services?: string[]; nextRuns?: string[]; timeZone?: string;
     digestCandidate?: ScheduleProposalMetadata['digestCandidate']; delivery?: CalendarDigestDelivery;
     scheduleId?: string | null; baseVersion?: number | null; runId?: string; name?: string; dueAt?: string; trigger?: string };
 }

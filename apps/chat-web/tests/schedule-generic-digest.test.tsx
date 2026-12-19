@@ -1214,4 +1214,155 @@ describe('Task 5A.3: Generic digest v1 preview & history UI', () => {
       expect(within(card).getByText('Gửi định kỳ theo phạm vi đã xác nhận')).toBeInTheDocument();
     }
   });
+
+  it('usesSchedulerTimeZoneAcrossPreviewAndHistory', async () => {
+    const config = makeGenericConfig();
+
+    // 1. UTC preview: daily 08:00 + 2026-12-25T08:00:00Z renders 08:00 UTC in BOTH general recap and V1 detail block without Vietnam or double labels
+    const utcMessage = makeProposalMessage(config, { id: 'msg-tz-utc' });
+    utcMessage.metadata!.timeZone = 'UTC';
+    utcMessage.metadata!.nextRuns = ['2026-12-25T08:00:00Z'];
+    const { unmount: unmountUtc } = render(
+      <ScheduleMoment message={utcMessage} convId="conv-utc" navigate={vi.fn()} onEdit={vi.fn()} />,
+    );
+    fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+
+    const utcPreview = screen.getByTestId('generic-digest-v1-preview');
+    expect(screen.getAllByText('Hằng ngày, 08:00, UTC')).toHaveLength(2);
+    expect(screen.getAllByText('08:00 thứ Sáu 25/12, UTC')).toHaveLength(2);
+    expect(utcPreview).toHaveTextContent('Hằng ngày, 08:00, UTC');
+    expect(utcPreview).toHaveTextContent('08:00 thứ Sáu 25/12, UTC');
+    expect(document.body.textContent).not.toContain('giờ Việt Nam');
+    expect(document.body.textContent).not.toContain('Asia/Ho_Chi_Minh');
+    expect(document.body.textContent).not.toContain('15:00');
+    expect(document.body.textContent).not.toContain('UTC (UTC)');
+    unmountUtc();
+
+    // 2. Default Vietnam (legacy omitted timeZone): 2026-12-25T01:00:00Z -> 08:00 thứ Sáu 25/12 + giờ Việt Nam
+    const legacyVnMessage = makeProposalMessage(config, { id: 'msg-tz-legacy-vn' });
+    legacyVnMessage.metadata!.nextRuns = ['2026-12-25T01:00:00Z'];
+    const { unmount: unmountVn } = render(
+      <ScheduleMoment message={legacyVnMessage} convId="conv-vn" navigate={vi.fn()} onEdit={vi.fn()} />,
+    );
+    fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+    expect(screen.getByText('Hằng ngày, 08:00, giờ Việt Nam')).toBeInTheDocument();
+    expect(screen.getByText('Hằng ngày, 08:00, giờ Việt Nam (Asia/Ho_Chi_Minh)')).toBeInTheDocument();
+    expect(screen.getAllByText('08:00 thứ Sáu 25/12')).toHaveLength(2);
+    unmountVn();
+
+    // 3. once + weekly + DST transition in America/New_York (spring-forward: 13:00Z EST & 12:00Z EDT both -> 08:00)
+    const nyOnceMessage = makeProposalMessage(config, { id: 'msg-tz-ny-once' });
+    nyOnceMessage.metadata!.timeZone = 'America/New_York';
+    nyOnceMessage.metadata!.proposal!.recurrence = { type: 'once', date: '2026-03-08', time: '08:00' };
+    nyOnceMessage.metadata!.nextRuns = ['2026-03-08T12:00:00Z'];
+    const { unmount: unmountNyOnce } = render(
+      <ScheduleMoment message={nyOnceMessage} convId="conv-ny-1" navigate={vi.fn()} onEdit={vi.fn()} />,
+    );
+    fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+    expect(screen.getAllByText('Một lần, Chủ nhật 08/03/2026, 08:00, America/New_York')).toHaveLength(2);
+    expect(screen.getAllByText('08:00 Chủ nhật 08/03, America/New_York')).toHaveLength(2);
+    expect(document.body.textContent).not.toContain('giờ Việt Nam');
+    expect(document.body.textContent).not.toContain('America/New_York (America/New_York)');
+    unmountNyOnce();
+
+    const nyDstWeeklyMessage = makeProposalMessage(config, { id: 'msg-tz-ny-dst' });
+    nyDstWeeklyMessage.metadata!.timeZone = 'America/New_York';
+    nyDstWeeklyMessage.metadata!.proposal!.recurrence = { type: 'weekly', days: [6, 7], time: '08:00' };
+    nyDstWeeklyMessage.metadata!.nextRuns = ['2026-03-07T13:00:00Z', '2026-03-08T12:00:00Z'];
+    const { unmount: unmountNyDst } = render(
+      <ScheduleMoment message={nyDstWeeklyMessage} convId="conv-ny-2" navigate={vi.fn()} onEdit={vi.fn()} />,
+    );
+    fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+    expect(screen.getAllByText('Thứ Bảy, Chủ nhật, 08:00, America/New_York')).toHaveLength(2);
+    expect(screen.getAllByText('08:00 thứ Bảy 07/03, America/New_York')).toHaveLength(2);
+    expect(screen.getAllByText('08:00 Chủ nhật 08/03, America/New_York')).toHaveLength(2);
+    expect(document.body.textContent).not.toContain('07:00');
+    expect(document.body.textContent).not.toContain('09:00');
+    unmountNyDst();
+
+    // 4. Confirmed ScheduleMoment and History ScheduleSection + RunLink render UTC schedule consistently
+    const utcSchedule: ScheduleView = {
+      id: 'sched-utc-1',
+      convId: 'conv-utc-1',
+      version: 1,
+      name: 'Bản tin UTC',
+      request: 'Tổng hợp GitHub và Trello lúc 08:00 UTC',
+      recurrence: { type: 'daily', time: '08:00' },
+      timeZone: 'UTC',
+      services: ['github', 'trello', 'slack'],
+      status: 'active',
+      pauseReason: null,
+      nextRuns: ['2026-12-25T08:00:00Z'],
+      kind: 'digest',
+      approvalMode: 'auto_digest',
+      digestConfig: config,
+      digest: { config, approvedAt: '2026-12-24T08:00:00Z' },
+      lastRun: {
+        id: 'run-utc-last',
+        scheduleId: 'sched-utc-1',
+        trigger: 'scheduled',
+        dueAt: '2026-12-24T08:00:00Z',
+        createdAt: '2026-12-24T08:00:05Z',
+        state: 'digest_sent',
+        missedCount: 1,
+        convId: null,
+        planId: null,
+        planStatus: null,
+        error: null,
+        delivery: { externalId: 'ts-utc-1' },
+      },
+    };
+
+    const confirmedStateMessage: ChatMessage = {
+      id: 'msg-confirmed-utc',
+      role: 'assistant',
+      content: '',
+      metadata: { type: 'schedule_state', schedule: utcSchedule },
+    };
+    const { unmount: unmountConfirmed } = render(
+      <ScheduleMoment message={confirmedStateMessage} convId="conv-utc-1" navigate={vi.fn()} onEdit={vi.fn()} />,
+    );
+    expect(screen.getByRole('status')).toHaveTextContent('Đang bật · lần chạy tới 08:00 thứ Sáu 25/12, UTC');
+    expect(screen.getByText('Hằng ngày, 08:00, UTC')).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain('giờ Việt Nam');
+    unmountConfirmed();
+
+    vi.spyOn(useSchedulesHook, 'useSchedulesEnabled').mockReturnValue(true);
+    vi.spyOn(apiClient, 'getSchedules').mockResolvedValue({ schedules: [utcSchedule] });
+    vi.spyOn(apiClient, 'getScheduleRuns').mockResolvedValue({
+      runs: [
+        {
+          id: 'run-utc-resolved',
+          scheduleId: 'sched-utc-1',
+          trigger: 'scheduled',
+          dueAt: '2026-12-23T08:00:00Z',
+          createdAt: '2026-12-23T08:00:05Z',
+          state: 'needs_attention',
+          missedCount: 1,
+          convId: null,
+          planId: null,
+          planStatus: null,
+          error: 'Chưa xác định biên nhận.',
+          deliveryResolution: 'confirmed_sent',
+          deliveryResolvedAt: '2026-12-23T09:15:00Z',
+        },
+      ],
+    });
+
+    render(<ScheduleSection user={user} navigate={vi.fn()} />);
+    const card = (await screen.findByText('Bản tin UTC')).closest('article')!;
+    expect(within(card).getByText('Hằng ngày, 08:00, UTC')).toBeInTheDocument();
+    expect(within(card).getByText('Đang bật · lần chạy tới 08:00 thứ Sáu 25/12, UTC')).toBeInTheDocument();
+    expect(within(card).getByText(/08:00 thứ Năm 24\/12, UTC/)).toBeInTheDocument();
+
+    fireEvent.click(within(card).getByRole('button', { name: 'Xem 10 lượt gần nhất' }));
+    await waitFor(() => {
+      expect(within(card).getByText(/08:00 thứ Tư 23\/12, UTC/)).toBeInTheDocument();
+    });
+    const manualResolution = within(card).getByTestId('delivery-manual-resolution');
+    expect(manualResolution).toHaveTextContent('Xác nhận thủ công: đã gửi (09:15 thứ Tư 23/12, UTC)');
+    expect(manualResolution.textContent).not.toContain('16:15');
+    expect(card.textContent).not.toContain('giờ Việt Nam');
+    expect(card.textContent).not.toContain('15:00');
+  });
 });

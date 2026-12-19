@@ -1,7 +1,18 @@
 import type { ScheduleRecurrence, ScheduleRunView, ScheduleView } from '@wap/tool-schemas';
+export const DEFAULT_SCHEDULE_TIME_ZONE = 'Asia/Ho_Chi_Minh';
 const days = ['Chủ nhật', 'thứ Hai', 'thứ Ba', 'thứ Tư', 'thứ Năm', 'thứ Sáu', 'thứ Bảy'];
 const capital = (text: string) => (text ? text[0].toUpperCase() + text.slice(1) : '');
-export function describeRecurrence(r: ScheduleRecurrence): string {
+export function resolveScheduleTimeZone(timeZone?: string): string {
+  const trimmed = typeof timeZone === 'string' ? timeZone.trim() : '';
+  if (!trimmed) return DEFAULT_SCHEDULE_TIME_ZONE;
+  try {
+    new Intl.DateTimeFormat('en-GB', { timeZone: trimmed });
+    return trimmed;
+  } catch {
+    return DEFAULT_SCHEDULE_TIME_ZONE;
+  }
+}
+export function describeRecurrence(r: ScheduleRecurrence, timeZone?: string): string {
   let text: string;
   if (r.type === 'daily') text = 'Hằng ngày';
   else if (r.type === 'once') {
@@ -23,21 +34,25 @@ export function describeRecurrence(r: ScheduleRecurrence): string {
           ? `${names[0]} đến ${names.at(-1)}`
           : names.join(', ');
   }
-  return `${capital(text)}, ${r.time}, giờ Việt Nam`;
+  const tz = resolveScheduleTimeZone(timeZone);
+  const tzLabel = tz === DEFAULT_SCHEDULE_TIME_ZONE ? 'giờ Việt Nam' : tz;
+  return `${capital(text)}, ${r.time}, ${tzLabel}`;
 }
-export function formatRunTime(iso: string): string {
+export function formatRunTime(iso: string, timeZone?: string): string {
   const date = new Date(iso);
   if (!Number.isFinite(date.getTime())) return 'Chưa có giờ hẹn';
-  const values = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Ho_Chi_Minh', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(date).map(part => [part.type, part.value]));
+  const tz = resolveScheduleTimeZone(timeZone);
+  const values = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(date).map(part => [part.type, part.value]));
   const weekday = new Date(`${values.year}-${values.month}-${values.day}T12:00:00Z`).getUTCDay();
-  return `${values.hour}:${values.minute} ${days[weekday]} ${values.day}/${values.month}`;
+  const formatted = `${values.hour}:${values.minute} ${days[weekday]} ${values.day}/${values.month}`;
+  return tz === DEFAULT_SCHEDULE_TIME_ZONE ? formatted : `${formatted}, ${tz}`;
 }
-export function runOrigin(name: string, iso: string): string {
-  const text = formatRunTime(iso).replace(/ (?:thứ [^ ]+|Chủ nhật) /, ' ');
+export function runOrigin(name: string, iso: string, timeZone?: string): string {
+  const text = formatRunTime(iso, timeZone).replace(/ (?:thứ [^ ]+|Chủ nhật) /, ' ');
   return `Lịch "${name}" tự gửi lúc ${text}`;
 }
 export function scheduleLabel(s: ScheduleView): string {
-  return s.status === 'active' ? `Đang bật${s.nextRuns[0] ? ` · lần chạy tới ${formatRunTime(s.nextRuns[0])}` : ''}`
+  return s.status === 'active' ? `Đang bật${s.nextRuns[0] ? ` · lần chạy tới ${formatRunTime(s.nextRuns[0], s.timeZone)}` : ''}`
     : s.status === 'paused' ? `Đã tạm dừng${s.pauseReason ? `: ${s.pauseReason}` : ''}` : s.status === 'cancelled' ? 'Đã hủy' : 'Đã chạy xong';
 }
 export function runLabel(run: ScheduleRunView): string {

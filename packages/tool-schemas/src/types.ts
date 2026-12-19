@@ -871,6 +871,8 @@ export interface MyJiraDigestCandidate {
 export interface ScheduleView {
   id: string; convId: string; version: number;
   name: string; request: string; recurrence: ScheduleRecurrence;
+  /** Scheduler IANA time zone used to interpret recurrence and format runs; optional for legacy saved messages. */
+  timeZone?: string;
   /** Service ids chosen by the planner's router, never by the model. */
   services: string[];
   status: ScheduleStatus;
@@ -943,6 +945,8 @@ export interface ScheduleProposalMetadata {
   baseVersion: number | null;     // the schedule version this proposal changes; null when creating
   services: string[];
   nextRuns: string[];             // computed by the backend when the proposal is saved
+  /** Scheduler IANA time zone used to compute nextRuns; optional for legacy saved proposals. */
+  timeZone?: string;
   previous: Pick<ScheduleView, 'name' | 'request' | 'recurrence' | 'status'> | null;
   digestCandidate?:
     | GenericDigestCandidate

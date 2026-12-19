@@ -1,6 +1,6 @@
 import type pg from 'pg';
 import type { AdapterContext } from '../adapter-factory.js';
-import { decryptCredentials } from '@wap/tool-adapters';
+import { decryptCredentials, isValidIanaTimeZone } from '@wap/tool-adapters';
 import {
   isSheetsDigestConfigV2,
   normalizeTelegramChatId,
@@ -232,6 +232,14 @@ export interface ScheduleServiceOptions {
 const REPLANNABLE = new Set(['expired', 'planning_failed', 'interrupted', 'missed', 'digest_failed']);
 /** Schedules that count toward the limit. */
 const OPEN = new Set(['active', 'paused']);
+
+function matchesSchedulerTimeZone(proposalTimeZone: unknown, schedulerTimeZone: string): boolean {
+  if (typeof proposalTimeZone !== 'string') return false;
+  const trimmed = proposalTimeZone.trim();
+  if (!trimmed || trimmed !== proposalTimeZone) return false;
+  if (!isValidIanaTimeZone(trimmed)) return false;
+  return trimmed === schedulerTimeZone;
+}
 
 export class ScheduleService {
   readonly repo: ScheduleRepo;
@@ -512,6 +520,7 @@ export class ScheduleService {
         if (
           !alreadyApplied &&
           !isExpiredPreview &&
+          matchesSchedulerTimeZone(preview.timeZone, this.options.timeZone) &&
           genericPreviewCandidate.canAutoDigest === true &&
           preview.proposal.recurrence &&
           expectedConfigHash === genericPreviewCandidate.configHash &&
@@ -736,6 +745,16 @@ export class ScheduleService {
       if (latest.rows[0]?.id !== messageId) throw new ScheduleConflict('STALE_PROPOSAL');
 
       const proposal = metadata.proposal;
+      if (
+        isGenericDigestProposal &&
+        (proposal.action === 'create' || proposal.action === 'update') &&
+        !matchesSchedulerTimeZone(metadata.timeZone, this.options.timeZone)
+      ) {
+        throw new ScheduleConflict(
+          'DIGEST_PREVIEW_CHANGED',
+          'Múi giờ của bản xem trước không hợp lệ hoặc khác cấu hình hiện hành. Hãy tạo đề xuất mới và xác nhận lại.',
+        );
+      }
       const trustedScope = resolveTrustedScheduleScope(owner.rows[0]);
       const wsId = trustedScope.workspaceId;
       const wsMode = trustedScope.workspaceMode;
@@ -2784,11 +2803,12 @@ export class ScheduleService {
         );
       }
 
+      const timeZone = this.options.timeZone;
       const expiresAt = new Date(now.getTime() + 15 * 60_000).toISOString();
       const firstRun = this.next(current, now);
       const upcoming = [
         firstRun,
-        ...nextRuns(current.recurrence, firstRun, this.options.timeZone, 2),
+        ...nextRuns(current.recurrence, firstRun, timeZone, 2),
       ].map((d) => d.toISOString());
 
       let sealedCandidate:
@@ -2921,6 +2941,7 @@ export class ScheduleService {
         digestCandidate: sealedCandidate,
         services: metadataServices,
         nextRuns: upcoming,
+        timeZone,
         previous: {
           name: current.name,
           request: current.request,

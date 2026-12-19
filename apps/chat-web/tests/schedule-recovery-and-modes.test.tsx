@@ -1,10 +1,11 @@
 /** @vitest-environment jsdom */
 import '@testing-library/jest-dom/vitest';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, cleanup, fireEvent } from '@testing-library/react';
+import { render, screen, cleanup, fireEvent, within } from '@testing-library/react';
 import { ScheduleSection } from '../src/pages/History/ScheduleSection';
 import { ScheduleRunRecovery } from '../src/pages/Cockpit/ScheduleRunRecovery';
 import { apiClient } from '../src/services/api-client';
+import { describeRecurrence, formatRunTime, scheduleLabel } from '../src/services/schedule-text';
 import * as useSchedulesHook from '../src/hooks/use-schedules';
 import type { ScheduleRunView, ScheduleView } from '@wap/tool-schemas';
 import type { ChatMessage, User } from '../src/types';
@@ -285,5 +286,75 @@ describe('FLOW-06 Web: Schedule approval modes, timezone, next run, and recovery
     expect(screen.getByTestId('sheets-delivery-recovery-panel')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Xác nhận đã nhận báo cáo' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Tạo lượt gửi bù mới' })).toBeInTheDocument();
+  });
+
+  it('usesSchedulerTimeZoneAcrossPreviewAndHistory', async () => {
+    // UTC daily 08:00 and 2026-12-25T08:00:00Z
+    expect(describeRecurrence({ type: 'daily', time: '08:00' }, 'UTC')).toBe('Hằng ngày, 08:00, UTC');
+    expect(formatRunTime('2026-12-25T08:00:00Z', 'UTC')).toBe('08:00 thứ Sáu 25/12, UTC');
+
+    // Default Vietnam with 01:00Z -> 08:00
+    expect(describeRecurrence({ type: 'daily', time: '08:00' })).toBe('Hằng ngày, 08:00, giờ Việt Nam');
+    expect(formatRunTime('2026-12-25T01:00:00Z')).toBe('08:00 thứ Sáu 25/12');
+    expect(formatRunTime('2026-12-25T01:00:00Z', 'Asia/Ho_Chi_Minh')).toBe('08:00 thứ Sáu 25/12');
+
+    // once, weekly, and two runs across DST transitions in America/New_York (spring-forward & fall-back)
+    expect(describeRecurrence({ type: 'once', date: '2026-03-08', time: '08:00' }, 'America/New_York')).toBe(
+      'Một lần, Chủ nhật 08/03/2026, 08:00, America/New_York',
+    );
+    expect(describeRecurrence({ type: 'weekly', days: [1, 3, 5], time: '08:00' }, 'America/New_York')).toBe(
+      'Thứ Hai, thứ Tư, thứ Sáu, 08:00, America/New_York',
+    );
+    expect(formatRunTime('2026-03-07T13:00:00Z', 'America/New_York')).toBe('08:00 thứ Bảy 07/03, America/New_York');
+    expect(formatRunTime('2026-03-08T12:00:00Z', 'America/New_York')).toBe('08:00 Chủ nhật 08/03, America/New_York');
+    expect(formatRunTime('2026-10-31T12:00:00Z', 'America/New_York')).toBe('08:00 thứ Bảy 31/10, America/New_York');
+    expect(formatRunTime('2026-11-01T13:00:00Z', 'America/New_York')).toBe('08:00 Chủ nhật 01/11, America/New_York');
+
+    // Invalid timezone degrades gracefully without throwing
+    expect(() => describeRecurrence({ type: 'daily', time: '08:00' }, 'Not/A_Zone')).not.toThrow();
+    expect(() => formatRunTime('2026-12-25T01:00:00Z', 'Not/A_Zone')).not.toThrow();
+    expect(describeRecurrence({ type: 'daily', time: '08:00' }, 'Not/A_Zone')).toBe('Hằng ngày, 08:00, giờ Việt Nam');
+    expect(formatRunTime('2026-12-25T01:00:00Z', 'Not/A_Zone')).toBe('08:00 thứ Sáu 25/12');
+
+    const utcSchedule: ScheduleView = {
+      id: 'sched-utc-mode-1',
+      convId: 'conv-utc-mode-1',
+      name: 'Lịch chạy UTC',
+      request: 'Gửi lịch họp 08:00 UTC',
+      recurrence: { type: 'daily', time: '08:00' },
+      timeZone: 'UTC',
+      services: ['calendar', 'slack'],
+      status: 'active',
+      pauseReason: null,
+      version: 1,
+      nextRuns: ['2026-12-25T08:00:00Z'],
+      kind: 'plan',
+      lastRun: {
+        id: 'run-utc-mode-1',
+        scheduleId: 'sched-utc-mode-1',
+        dueAt: '2026-12-24T08:00:00Z',
+        createdAt: '2026-12-24T08:00:05Z',
+        trigger: 'scheduled',
+        state: 'awaiting_approval',
+        convId: 'conv-run-utc',
+        planId: 'plan-utc',
+        planStatus: 'awaiting_approval',
+        missedCount: 0,
+        error: null,
+      },
+    };
+
+    expect(scheduleLabel(utcSchedule)).toBe('Đang bật · lần chạy tới 08:00 thứ Sáu 25/12, UTC');
+
+    vi.spyOn(useSchedulesHook, 'useSchedulesEnabled').mockReturnValue(true);
+    vi.spyOn(apiClient, 'getSchedules').mockResolvedValue({ schedules: [utcSchedule] });
+    render(<ScheduleSection user={user} navigate={vi.fn()} />);
+
+    const card = (await screen.findByText('Lịch chạy UTC')).closest('article')!;
+    expect(within(card).getByText('Hằng ngày, 08:00, UTC')).toBeInTheDocument();
+    expect(within(card).getByText('Đang bật · lần chạy tới 08:00 thứ Sáu 25/12, UTC')).toBeInTheDocument();
+    expect(within(card).getByText(/08:00 thứ Năm 24\/12, UTC/)).toBeInTheDocument();
+    expect(card.textContent).not.toContain('giờ Việt Nam');
+    expect(card.textContent).not.toContain('15:00');
   });
 });

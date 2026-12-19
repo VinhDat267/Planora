@@ -1852,11 +1852,12 @@ export class ChatService {
             : 'Dịch vụ Jira dùng chung (jira) đã ngừng hoạt động; lịch tự động không thể sử dụng Jira.',
       };
     }
+    const timeZone = this.schedules.timeZone;
+    const now = this.schedules.now?.() ?? new Date();
     const recurrence = proposal.action === 'resume' ? schedule!.recurrence : proposal.recurrence;
     const runs = recurrence && proposal.action !== 'pause' && proposal.action !== 'cancel'
-      ? nextRuns(recurrence, this.schedules.now?.() ?? new Date(), this.schedules.timeZone).map((date) => date.toISOString()) : [];
+      ? nextRuns(recurrence, now, timeZone).map((date) => date.toISOString()) : [];
     const current = proposal.action === 'create' ? null : schedule;
-    const now = this.schedules.now?.() ?? new Date();
     const evaluateLegacyCandidate = async (): Promise<{
       services: string[];
       digestCandidate?: ScheduleProposalMetadata['digestCandidate'];
@@ -2240,7 +2241,7 @@ export class ChatService {
       actor,
       trustedScope,
       current,
-      timeZone: this.schedules.timeZone,
+      timeZone,
       now,
       legacyFallback: evaluateLegacyCandidate,
     });
@@ -2252,6 +2253,7 @@ export class ChatService {
         proposal,
         services,
         nextRuns: runs,
+        timeZone,
         scheduleId: current?.id ?? null,
         baseVersion: current?.version ?? null,
         previous: current ? { name: current.name, request: current.request, recurrence: current.recurrence, status: current.status } : null,
@@ -2278,6 +2280,7 @@ export class ChatService {
       proposal,
       services,
       nextRuns: runs,
+      timeZone,
       scheduleId: current?.id ?? null,
       baseVersion: current?.version ?? null,
       previous: current ? { name: current.name, request: current.request, recurrence: current.recurrence, status: current.status } : null,

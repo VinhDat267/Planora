@@ -697,12 +697,15 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
       focus?: string;
       expiresAt?: string;
       reauthorize?: boolean;
+      timeZone?: string | null;
     } = {},
   ) => {
     const action = options.action ?? 'create';
     const services = options.services ?? ['trello', 'github', 'slack'];
     const recurrence = options.recurrence ?? baseRecurrence;
     const requestText = options.requestText ?? 'Tổng hợp Trello và GitHub gửi lên Slack #eng';
+    const proposalTimeZone = options.timeZone === undefined ? APP_TIME_ZONE : options.timeZone;
+    const candidateTimeZone = proposalTimeZone ?? APP_TIME_ZONE;
     const proposal: ScheduleResponse = {
       kind: 'schedule',
       action,
@@ -731,7 +734,7 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
         workspaceId: options.workspaceId ?? null,
       },
       current: null,
-      timeZone: APP_TIME_ZONE,
+      timeZone: candidateTimeZone,
       now,
       legacyFallback: async () => ({ services }),
     });
@@ -746,6 +749,7 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
       previous: null,
       digestCandidate: selection.digestCandidate,
       expiresAt,
+      ...(proposalTimeZone !== null ? { timeZone: proposalTimeZone } : {}),
       ...(options.reauthorize ? { reauthorize: true } : {}),
     };
     const msg = await new MessageRepo(db.pool).createMessage(convId, 'assistant', proposal.summary, metadata);
@@ -1706,5 +1710,244 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
     const manualReplay = await aliceApi.post(confirmPath, { approvalMode: 'manual' });
     expect(manualReplay.status).toBe(200);
     expect(manualReplay.body.schedule).toMatchObject({ id: schedId, kind: 'plan', approvalMode: 'manual', version: 1 });
+  });
+
+  it('usesSchedulerTimeZoneAcrossPreviewAndHistory', async () => {
+    const daily0800: ScheduleRecurrence = { type: 'daily', time: '08:00' };
+    const makeChat = (svc: ScheduleService, timeZone: string, clock: () => Date) =>
+      new ChatService({
+        msgRepo: new MessageRepo(db.pool),
+        convRepo: {} as any,
+        planRepo: {} as any,
+        planner: {
+          routeSchedule: async () => ({ services: ['trello', 'github', 'slack'], unavailable: [] }),
+        } as any,
+        eventEmitter: { emit: () => undefined },
+        pluginRegistry: registry,
+        schedules: {
+          repo: svc.repo,
+          pool: db.pool,
+          timeZone,
+          now: clock,
+          genericDigestCreateEnabled: true,
+          genericDigestBindingResolver: bindingResolver,
+        },
+      });
+
+    // 1. UTC scheduler: daily 08:00 produces 2026-12-25T08:00:00.000Z and carries timeZone: 'UTC' across preview, confirm, history, and reauthorize-preview
+    now = new Date('2026-12-25T07:00:00.000Z');
+    const utcSvc = makeService({ timeZone: 'UTC' });
+    const utcChat = makeChat(utcSvc, 'UTC', () => now);
+    const utcPreview = await (utcChat as any).prepareProposal(
+      {
+        kind: 'schedule',
+        action: 'create',
+        name: 'UTC Morning Digest',
+        request: 'Tổng hợp Trello và GitHub gửi Slack',
+        recurrence: daily0800,
+        summary: 'Mỗi sáng 08:00 UTC.',
+      },
+      { userId: alice.id, workspaceMode: 'personal', workspaceId: null },
+      null,
+      ['Tổng hợp Trello và GitHub gửi Slack'],
+      { workspace_mode: 'personal', workspace_id: null },
+    );
+    expect(utcPreview.type).toBe('schedule_proposal');
+    expect(utcPreview.timeZone).toBe('UTC');
+    expect(utcPreview.nextRuns[0]).toBe('2026-12-25T08:00:00.000Z');
+
+    const utcConvId = await makeConversation(alice);
+    const utcMsg = await new MessageRepo(db.pool).createMessage(
+      utcConvId,
+      'assistant',
+      utcPreview.proposal.summary,
+      utcPreview,
+    );
+    const utcApp = buildApp(utcSvc);
+    const utcApi = apiFor(utcApp, alice);
+    const confirmRes = await utcApi.post(
+      `/api/conversations/${utcConvId}/schedule-proposals/${utcMsg.id}/confirm`,
+      { approvalMode: 'auto_digest', expectedConfigHash: utcPreview.digestCandidate.configHash },
+    );
+    expect(confirmRes.status).toBe(200);
+    expect(confirmRes.body.schedule.timeZone).toBe('UTC');
+    expect(confirmRes.body.schedule.nextRuns[0]).toBe('2026-12-25T08:00:00.000Z');
+
+    const historyRes = await utcApi.get('/api/schedules');
+    expect(historyRes.status).toBe(200);
+    const listedUtc = historyRes.body.schedules.find((s: any) => s.id === confirmRes.body.schedule.id);
+    expect(listedUtc?.timeZone).toBe('UTC');
+    expect(listedUtc?.nextRuns[0]).toBe('2026-12-25T08:00:00.000Z');
+
+    const byConv = await utcSvc.repo.getByConversation(utcConvId, now);
+    expect(byConv?.timeZone).toBe('UTC');
+    expect(byConv?.nextRuns[0]).toBe('2026-12-25T08:00:00.000Z');
+
+    const reauthRes = await utcApi.post(`/api/schedules/${confirmRes.body.schedule.id}/reauthorize-preview`, {});
+    expect(reauthRes.status).toBe(200);
+    expect(reauthRes.body.metadata.timeZone).toBe('UTC');
+    expect(reauthRes.body.metadata.nextRuns[0]).toBe('2026-12-25T08:00:00.000Z');
+
+    // 2. Default Vietnam scheduler: daily 08:00 produces 2026-12-25T01:00:00.000Z (01:00Z -> 08:00 ICT)
+    const vnNow = new Date('2026-12-25T00:00:00.000Z');
+    const vnSvc = makeService({ timeZone: APP_TIME_ZONE });
+    const vnChat = makeChat(vnSvc, APP_TIME_ZONE, () => vnNow);
+    const vnPreview = await (vnChat as any).prepareProposal(
+      {
+        kind: 'schedule',
+        action: 'create',
+        name: 'VN Morning Digest',
+        request: 'Tổng hợp Trello và GitHub gửi Slack',
+        recurrence: daily0800,
+        summary: 'Mỗi sáng 08:00 giờ Việt Nam.',
+      },
+      { userId: alice.id, workspaceMode: 'personal', workspaceId: null },
+      null,
+      ['Tổng hợp Trello và GitHub gửi Slack'],
+      { workspace_mode: 'personal', workspace_id: null },
+    );
+    expect(vnPreview.timeZone).toBe(APP_TIME_ZONE);
+    expect(vnPreview.nextRuns[0]).toBe('2026-12-25T01:00:00.000Z');
+
+    // Hash formula must remain unchanged (no timeZone in digestHash)
+    expect(vnPreview.digestCandidate.configHash).toBe(utcPreview.digestCandidate.configHash);
+
+    // 3. America/New_York across DST spring-forward (2026-03-07 EST UTC-5 -> 2026-03-08 EDT UTC-4) + once & weekly
+    const dstNow = new Date('2026-03-07T00:00:00.000Z');
+    const nySvc = makeService({ timeZone: 'America/New_York' });
+    const nyChat = makeChat(nySvc, 'America/New_York', () => dstNow);
+    const nyDaily = await (nyChat as any).prepareProposal(
+      {
+        kind: 'schedule',
+        action: 'create',
+        name: 'NY DST Digest',
+        request: 'Tổng hợp Trello và GitHub gửi Slack',
+        recurrence: daily0800,
+        summary: 'Daily 08:00 New York.',
+      },
+      { userId: alice.id, workspaceMode: 'personal', workspaceId: null },
+      null,
+      ['Tổng hợp Trello và GitHub gửi Slack'],
+      { workspace_mode: 'personal', workspace_id: null },
+    );
+    expect(nyDaily.timeZone).toBe('America/New_York');
+    expect(nyDaily.nextRuns).toEqual([
+      '2026-03-07T13:00:00.000Z',
+      '2026-03-08T12:00:00.000Z',
+      '2026-03-09T12:00:00.000Z',
+    ]);
+
+    const nyOnce = await (nyChat as any).prepareProposal(
+      {
+        kind: 'schedule',
+        action: 'create',
+        name: 'NY Once Digest',
+        request: 'Tổng hợp Trello và GitHub gửi Slack',
+        recurrence: { type: 'once', date: '2026-03-08', time: '08:00' },
+        summary: 'Once 08:00 New York.',
+      },
+      { userId: alice.id, workspaceMode: 'personal', workspaceId: null },
+      null,
+      ['Tổng hợp Trello và GitHub gửi Slack'],
+      { workspace_mode: 'personal', workspace_id: null },
+    );
+    expect(nyOnce.timeZone).toBe('America/New_York');
+    expect(nyOnce.nextRuns).toEqual(['2026-03-08T12:00:00.000Z']);
+
+    const nyWeekly = await (nyChat as any).prepareProposal(
+      {
+        kind: 'schedule',
+        action: 'create',
+        name: 'NY Weekly Digest',
+        request: 'Tổng hợp Trello và GitHub gửi Slack',
+        recurrence: { type: 'weekly', days: [6, 7], time: '08:00' },
+        summary: 'Weekly Sat/Sun 08:00 New York.',
+      },
+      { userId: alice.id, workspaceMode: 'personal', workspaceId: null },
+      null,
+      ['Tổng hợp Trello và GitHub gửi Slack'],
+      { workspace_mode: 'personal', workspace_id: null },
+    );
+    expect(nyWeekly.timeZone).toBe('America/New_York');
+    expect(nyWeekly.nextRuns.slice(0, 2)).toEqual([
+      '2026-03-07T13:00:00.000Z',
+      '2026-03-08T12:00:00.000Z',
+    ]);
+  });
+
+  it('rejects V1 proposal confirmation without writing a schedule when timeZone is missing, invalid, or changed since preview', async () => {
+    const vnApp = buildApp(makeService({ timeZone: APP_TIME_ZONE }));
+    const aliceApi = apiFor(vnApp, alice);
+
+    // Case 1: Previewed in UTC, then scheduler timeZone changed to Asia/Ho_Chi_Minh before confirm
+    const convChanged = await makeConversation(alice);
+    const utcProp = await proposeV1(convChanged, { timeZone: 'UTC' });
+    let r = await aliceApi.post(
+      `/api/conversations/${convChanged}/schedule-proposals/${utcProp.messageId}/confirm`,
+      { approvalMode: 'auto_digest', expectedConfigHash: utcProp.candidate.configHash },
+    );
+    expect(r.status).toBe(409);
+    expect(r.body.error?.code).toBe('DIGEST_PREVIEW_CHANGED');
+    expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convChanged])).rows[0].n).toBe(0);
+
+    // Also reject manual confirm when timeZone changed after V1 preview
+    r = await aliceApi.post(
+      `/api/conversations/${convChanged}/schedule-proposals/${utcProp.messageId}/confirm`,
+      { approvalMode: 'manual' },
+    );
+    expect(r.status).toBe(409);
+    expect(r.body.error?.code).toBe('DIGEST_PREVIEW_CHANGED');
+    expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convChanged])).rows[0].n).toBe(0);
+
+    // Case 2: Missing timeZone on V1 preview
+    const convMissing = await makeConversation(alice);
+    const missingProp = await proposeV1(convMissing, { timeZone: null });
+    r = await aliceApi.post(
+      `/api/conversations/${convMissing}/schedule-proposals/${missingProp.messageId}/confirm`,
+      { approvalMode: 'auto_digest', expectedConfigHash: missingProp.candidate.configHash },
+    );
+    expect(r.status).toBe(409);
+    expect(r.body.error?.code).toBe('DIGEST_PREVIEW_CHANGED');
+    expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convMissing])).rows[0].n).toBe(0);
+
+    // Case 3: Invalid IANA timeZone on V1 preview
+    const convInvalid = await makeConversation(alice);
+    const { candidate: validCand, metadata: validMeta } = await proposeV1(convInvalid);
+    const invalidMsg = await new MessageRepo(db.pool).createMessage(
+      convInvalid,
+      'assistant',
+      validMeta.proposal.summary,
+      { ...validMeta, timeZone: 'Not/A_Real_Zone' } as ScheduleProposalMetadata,
+    );
+    r = await aliceApi.post(
+      `/api/conversations/${convInvalid}/schedule-proposals/${invalidMsg.id}/confirm`,
+      { approvalMode: 'auto_digest', expectedConfigHash: validCand.configHash },
+    );
+    expect(r.status).toBe(409);
+    expect(r.body.error?.code).toBe('DIGEST_PREVIEW_CHANGED');
+    expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convInvalid])).rows[0].n).toBe(0);
+
+    // Case 4: Reauthorize preview generated in UTC cannot be confirmed after scheduler switches to Asia/Ho_Chi_Minh
+    const convReauth = await makeConversation(alice);
+    const utcSvc = makeService({ timeZone: 'UTC' });
+    const utcApp = buildApp(utcSvc);
+    const utcApi = apiFor(utcApp, alice);
+    const initialProp = await proposeV1(convReauth, { timeZone: 'UTC' });
+    const created = await utcApi.post(
+      `/api/conversations/${convReauth}/schedule-proposals/${initialProp.messageId}/confirm`,
+      { approvalMode: 'auto_digest', expectedConfigHash: initialProp.candidate.configHash },
+    );
+    expect(created.status).toBe(200);
+    const schedId = created.body.schedule.id as string;
+
+    const reauthPreview = await utcApi.post(`/api/schedules/${schedId}/reauthorize-preview`, {});
+    expect(reauthPreview.status).toBe(200);
+    const reauthRes = await aliceApi.post(
+      `/api/conversations/${convReauth}/schedule-proposals/${reauthPreview.body.proposalMessageId}/confirm`,
+      { approvalMode: 'auto_digest', expectedConfigHash: reauthPreview.body.candidate.configHash },
+    );
+    expect(reauthRes.status).toBe(409);
+    expect(reauthRes.body.error?.code).toBe('DIGEST_PREVIEW_CHANGED');
+    expect((await db.pool.query('SELECT version FROM schedules WHERE id=$1', [schedId])).rows[0].version).toBe(1);
   });
 });
