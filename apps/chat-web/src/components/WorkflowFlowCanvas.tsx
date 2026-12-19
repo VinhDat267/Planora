@@ -1,10 +1,12 @@
 import { useState } from 'react';
 import type { GenericConnectionBinding, PinnedStepPolicy } from '@wap/tool-schemas';
 import assets from '../assets/cockpit-services.json';
+import type { DigestScheduleFlow } from '../hooks/use-schedules';
 import type { PlanStep, StepState } from '../types';
 import { ServiceLogo } from './ServiceLogo';
 import { friendlyFieldLabel, operation, planStepDataFlows, serviceId, serviceName } from '../pages/Cockpit/presentation';
 
+export type { DigestScheduleFlow };
 export type WorkflowFlowMode = 'preview' | 'executing' | 'receipt' | 'schedule' | 'blueprint';
 
 export interface WorkflowFlowStep {
@@ -20,6 +22,7 @@ export interface WorkflowFlowStep {
 export interface WorkflowFlowCanvasProps {
   steps?: WorkflowFlowStep[];
   services?: string[];
+  scheduleFlow?: DigestScheduleFlow;
   stepStatuses?: Record<string, StepState>;
   stepPolicies?: Record<string, PinnedStepPolicy>;
   bindings?: Record<string, GenericConnectionBinding>;
@@ -55,7 +58,9 @@ function getOrbitalMeta(service: string, bindings?: Record<string, GenericConnec
 }
 
 interface GroupedServiceNode {
+  nodeKey: string;
   service: string;
+  role?: 'source' | 'destination';
   label: string;
   meta: OrbitalServiceMeta;
   steps: WorkflowFlowStep[];
@@ -269,7 +274,9 @@ function DottedConnector({
 function OrbitalNodeButton({
   node,
   index,
+  isFirst,
   isLast,
+  showScheduleBadge,
   mode,
   compact = false,
   fullWidth = false,
@@ -278,13 +285,18 @@ function OrbitalNodeButton({
 }: {
   node: GroupedServiceNode;
   index: number;
+  isFirst?: boolean;
   isLast?: boolean;
+  showScheduleBadge?: boolean;
   mode: WorkflowFlowMode;
   compact?: boolean;
   fullWidth?: boolean;
   isSelected: boolean;
   onSelect: () => void;
 }) {
+  const effectiveIsFirst = isFirst ?? index === 0;
+  const effectiveShowScheduleBadge = showScheduleBadge ?? (mode === 'schedule' && index === 0);
+  const nodeAriaLabel = `Nút dịch vụ ${node.label} — ${node.actionSummary} (${node.stepCount} bước)`;
   const showStatusBubble =
     (mode === 'executing' || mode === 'receipt') &&
     (node.status === 'succeeded' || node.status === 'running' || node.status === 'failed' || node.status === 'skipped');
@@ -293,14 +305,16 @@ function OrbitalNodeButton({
     return (
       <div className={`inline-flex items-center ${fullWidth ? 'w-full' : 'flex-shrink-0'}`}>
         <div className={`relative inline-flex items-center ${fullWidth ? 'w-full' : ''}`}>
-          {index > 0 && <span data-connector-ear="true" aria-hidden="true" className="sr-only" />}
+          {!effectiveIsFirst && <span data-connector-ear="true" aria-hidden="true" className="sr-only" />}
           {!isLast && <span data-connector-ear="true" aria-hidden="true" className="sr-only" />}
           <button
             type="button"
             data-testid={`workflow-node-${node.service}`}
+            data-node-key={node.nodeKey}
+            data-node-role={node.role}
             data-service={node.service}
             data-step-count={node.stepCount}
-            aria-label={`Nút dịch vụ ${node.label} (${node.stepCount} bước)`}
+            aria-label={nodeAriaLabel}
             aria-expanded={isSelected ? 'true' : 'false'}
             onClick={onSelect}
             className={`inline-flex items-center gap-1.5 sm:gap-2 pl-1.5 sm:pl-2 pr-2 sm:pr-2.5 py-1.5 rounded-lg bg-white dark:bg-[#131B2F] border transition-colors cursor-pointer focus:v3-outline-none ${
@@ -354,7 +368,7 @@ function OrbitalNodeButton({
               </span>
             </span>
           </button>
-          {mode === 'schedule' && index === 0 && (
+          {effectiveShowScheduleBadge && (
             <span
               data-trigger-badge="schedule"
               title="Kích hoạt tự động theo lịch định kỳ"
@@ -375,7 +389,7 @@ function OrbitalNodeButton({
     <div className="flex flex-col items-center text-center min-w-[76px] max-w-[116px]">
       <div className="relative flex items-center justify-center">
         {/* Left Connector Ear */}
-        {index > 0 && (
+        {!effectiveIsFirst && (
           <span
             data-connector-ear="true"
             aria-hidden="true"
@@ -394,9 +408,11 @@ function OrbitalNodeButton({
         <button
           type="button"
           data-testid={`workflow-node-${node.service}`}
+          data-node-key={node.nodeKey}
+          data-node-role={node.role}
           data-service={node.service}
           data-step-count={node.stepCount}
-          aria-label={`Nút dịch vụ ${node.label} (${node.stepCount} bước)`}
+          aria-label={nodeAriaLabel}
           aria-expanded={isSelected ? 'true' : 'false'}
           onClick={onSelect}
           className={`w-16 h-16 rounded-full bg-white ring-4 dark:bg-[#131B2F] ring-[#111827]/[0.03] dark:ring-[#F1F5F9]/10 border transition-colors flex items-center justify-center relative z-10 group cursor-pointer focus:v3-outline-none ${
@@ -407,7 +423,7 @@ function OrbitalNodeButton({
         </button>
 
         {/* Schedule Clock Trigger Badge on First Node */}
-        {mode === 'schedule' && index === 0 && (
+        {effectiveShowScheduleBadge && (
           <span
             data-trigger-badge="schedule"
             title="Kích hoạt tự động theo lịch định kỳ"
@@ -496,9 +512,44 @@ function DataFlowStrip({ badges }: { badges: ReturnType<typeof planStepDataFlows
   );
 }
 
+function AutoDigestPill({ compact }: { compact: boolean }) {
+  return (
+    <div
+      data-testid="workflow-auto-digest-node"
+      className={
+        compact
+          ? 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white dark:bg-[#131B2F] border border-[#DFDFDC] dark:border-[#2C3B5E] flex-shrink-0'
+          : 'flex flex-col items-center text-center px-1'
+      }
+    >
+      <div
+        className={
+          compact
+            ? 'w-5 h-5 rounded bg-[#1D1F20] dark:bg-[#1E293B] dark:border dark:border-[#475569] text-white flex items-center justify-center flex-shrink-0'
+            : 'w-11 h-11 rounded-full bg-[#1D1F20] dark:bg-[#1E293B] text-white border border-[#1D1F20] dark:border-[#475569] flex items-center justify-center'
+        }
+      >
+        <svg className={compact ? 'w-3 h-3' : 'w-4 h-4'} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            strokeWidth="2"
+            d="M13 10V3L4 14h7v7l9-11h-7z"
+          />
+        </svg>
+      </div>
+      <span className={`${compact ? 'text-xs font-medium text-[#111827] dark:text-[#F1F5F9]' : 'mt-1.5 text-[11px] font-semibold text-[#111827] dark:text-[#F1F5F9]'} whitespace-nowrap`}>
+        Bản tin tự động
+      </span>
+      {!compact && <span className="text-[11px] text-[#5F6368] dark:text-[#94A3B8]">Tổng hợp &amp; gửi tự động</span>}
+    </div>
+  );
+}
+
 export function WorkflowFlowCanvas({
   steps = [],
   services = [],
+  scheduleFlow,
   stepStatuses = {},
   stepPolicies,
   bindings,
@@ -526,6 +577,7 @@ export function WorkflowFlowCanvas({
 
   // Build grouped service nodes in topological/first-seen execution order
   const serviceNodes: GroupedServiceNode[] = [];
+  const isScheduleFlowLayout = steps.length === 0 && mode === 'schedule' && scheduleFlow !== undefined;
 
   if (steps.length > 0) {
     const byService = new Map<string, WorkflowFlowStep[]>();
@@ -548,6 +600,7 @@ export function WorkflowFlowCanvas({
           : `${svcSteps.length} thao tác`;
 
       serviceNodes.push({
+        nodeKey: svc,
         service: svc,
         label: meta.label,
         meta,
@@ -557,6 +610,58 @@ export function WorkflowFlowCanvas({
         actionSummary,
       });
     }
+  } else if (isScheduleFlowLayout) {
+    const flowSources = Array.isArray(scheduleFlow.sources)
+      ? scheduleFlow.sources
+          .filter((pluginId): pluginId is string => typeof pluginId === 'string')
+          .map((pluginId) => pluginId.trim())
+          .filter(Boolean)
+      : [];
+    const flowDestination =
+      typeof scheduleFlow.destination === 'string' ? scheduleFlow.destination.trim() : '';
+    if (flowSources.length === 0 || !flowDestination) return null;
+
+    flowSources.forEach((pluginId, idx) => {
+      const meta = getOrbitalMeta(pluginId, bindings);
+      serviceNodes.push({
+        nodeKey: `source-${idx}:${pluginId}`,
+        service: pluginId,
+        role: 'source',
+        label: meta.label,
+        meta,
+        steps: [
+          {
+            id: `schedule-source-${idx + 1}-${pluginId}`,
+            tool: `${pluginId}.action`,
+            description: `Đọc dữ liệu định kỳ từ ${meta.label}`,
+            args: {},
+          },
+        ],
+        stepCount: 1,
+        status: 'pending',
+        actionSummary: 'Đọc nguồn định kỳ',
+      });
+    });
+
+    const destMeta = getOrbitalMeta(flowDestination, bindings);
+    serviceNodes.push({
+      nodeKey: `destination:${flowDestination}`,
+      service: flowDestination,
+      role: 'destination',
+      label: destMeta.label,
+      meta: destMeta,
+      steps: [
+        {
+          id: `schedule-destination-${flowDestination}`,
+          tool: `${flowDestination}.action`,
+          description: `Gửi bản tin định kỳ qua ${destMeta.label}`,
+          args: {},
+        },
+      ],
+      stepCount: 1,
+      status: 'pending',
+      actionSummary: 'Gửi báo cáo',
+    });
   } else if (services.length > 0) {
     const uniqueServices = [...new Set(services.filter(Boolean))];
     uniqueServices.forEach((svc, idx) => {
@@ -568,6 +673,7 @@ export function WorkflowFlowCanvas({
             : 'Gửi báo cáo'
           : 'Tự động hoá';
       serviceNodes.push({
+        nodeKey: svc,
         service: svc,
         label: meta.label,
         meta,
@@ -593,9 +699,19 @@ export function WorkflowFlowCanvas({
 
   if (serviceNodes.length === 0) return null;
 
+  const scheduleSourceNodes = isScheduleFlowLayout
+    ? serviceNodes.filter((n) => n.role === 'source')
+    : [];
+  const scheduleDestinationNode = isScheduleFlowLayout
+    ? serviceNodes.find((n) => n.role === 'destination') ?? null
+    : null;
+  const isDigestFanIn = Boolean(
+    isScheduleFlowLayout && scheduleSourceNodes.length >= 2 && scheduleDestinationNode,
+  );
+
   // Compute Make.com Router topology:
   // Keep sequential upstream services in a linear chain BEFORE Router, and place Router right before parallel destination branches.
-  const hasRouterNode = serviceNodes.length >= 3;
+  const hasRouterNode = !isScheduleFlowLayout && serviceNodes.length >= 3;
   let routerSplitIndex = 1;
   if (hasRouterNode) {
     const stepToNodeIndex = new Map<string, number>();
@@ -631,7 +747,7 @@ export function WorkflowFlowCanvas({
 
   const upstreamNodes = hasRouterNode ? serviceNodes.slice(0, routerSplitIndex) : serviceNodes;
   const destinationNodes = hasRouterNode ? serviceNodes.slice(routerSplitIndex) : [];
-  const inspectedNode = serviceNodes.find((n) => n.service === selectedService) ?? null;
+  const inspectedNode = serviceNodes.find((n) => n.nodeKey === selectedService) ?? null;
 
   // Data-flow mappings ($ref / $template) between steps
   const dataFlowBadges =
@@ -702,7 +818,119 @@ export function WorkflowFlowCanvas({
       )}
 
       {/* Pipeline Canvas Area */}
-      {!hasRouterNode ? (
+      {isDigestFanIn && scheduleDestinationNode ? (
+        /* Digest Fan-In Layout: Multiple Read Sources -> Converging Connectors -> Auto-Digest -> Single Destination */
+        <div
+          className={
+            compact
+              ? 'flex flex-col sm:flex-row sm:flex-nowrap items-stretch sm:items-center justify-between gap-2 sm:gap-1 w-full py-0.5 overflow-x-auto'
+              : 'flex flex-col md:flex-row items-center justify-center gap-3 md:gap-2 py-1.5'
+          }
+        >
+          <div
+            data-testid="workflow-source-chain"
+            className={
+              compact
+                ? 'flex flex-col gap-1.5 items-stretch sm:min-w-[152px] flex-shrink-0'
+                : 'flex flex-col gap-2.5 w-full md:w-auto items-center md:items-end'
+            }
+          >
+            {scheduleSourceNodes.map((srcNode, srcIdx) => (
+              <div
+                key={srcNode.nodeKey}
+                className={compact ? 'flex items-center justify-between gap-1' : 'flex items-center justify-center'}
+              >
+                <OrbitalNodeButton
+                  node={srcNode}
+                  index={srcIdx}
+                  isFirst={true}
+                  isLast={false}
+                  showScheduleBadge={srcIdx === 0}
+                  mode={mode}
+                  compact={compact}
+                  fullWidth={compact}
+                  isSelected={selectedService === srcNode.nodeKey}
+                  onSelect={() => handleToggleService(srcNode.nodeKey)}
+                />
+                <div
+                  data-flow-connector="true"
+                  className={`hidden sm:flex items-center ${compact ? 'px-0.5 sm:px-1' : 'px-1 sm:px-2'} flex-shrink-0 ${resolveConnectorToneClass(mode, srcNode.meta.strokeHex)}`}
+                  aria-hidden="true"
+                >
+                  <svg
+                    width={compact ? '36' : '52'}
+                    height={compact ? '18' : '24'}
+                    viewBox="0 0 52 24"
+                    fill="none"
+                    className={compact ? 'w-7 sm:w-8 h-4' : 'w-10 sm:w-13 h-6'}
+                  >
+                    <path
+                      d={
+                        srcIdx === 0
+                          ? 'M 4 6 C 24 6, 32 18, 48 18'
+                          : srcIdx === scheduleSourceNodes.length - 1
+                            ? 'M 4 18 C 24 18, 32 6, 48 6'
+                            : 'M 4 12 L 48 12'
+                      }
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeDasharray="4 4"
+                    />
+                    <path
+                      data-connector-arrow="true"
+                      d={
+                        srcIdx === 0
+                          ? 'M 45 15 L 49 18 L 45 21'
+                          : srcIdx === scheduleSourceNodes.length - 1
+                            ? 'M 45 3 L 49 6 L 45 9'
+                            : 'M 45 9 L 49 12 L 45 15'
+                      }
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {isAutoDigest && (
+            <>
+              <div className={compact ? 'flex items-center justify-center flex-shrink-0' : 'flex items-center justify-center'}>
+                <AutoDigestPill compact={compact} />
+              </div>
+              <DottedConnector
+                mode={mode}
+                compact={compact}
+                stretch={compact}
+                fromColor="#6B7280"
+                toColor={scheduleDestinationNode.meta.strokeHex}
+              />
+            </>
+          )}
+
+          <div
+            data-testid="workflow-destination-node"
+            className={compact ? 'flex items-center flex-shrink-0' : 'flex items-center justify-center'}
+          >
+            <OrbitalNodeButton
+              node={scheduleDestinationNode}
+              index={scheduleSourceNodes.length}
+              isFirst={false}
+              isLast={true}
+              showScheduleBadge={false}
+              mode={mode}
+              compact={compact}
+              fullWidth={compact}
+              isSelected={selectedService === scheduleDestinationNode.nodeKey}
+              onSelect={() => handleToggleService(scheduleDestinationNode.nodeKey)}
+            />
+          </div>
+        </div>
+      ) : !hasRouterNode ? (
         <div className={compact && dataFlowBadges.length > 0 ? 'space-y-2' : ''}>
           <div
             data-testid="workflow-upstream-chain"
@@ -714,7 +942,7 @@ export function WorkflowFlowCanvas({
           >
             {serviceNodes.map((node, index) => (
               <div
-                key={node.service}
+                key={node.nodeKey}
                 className={
                   compact
                     ? index < serviceNodes.length - 1
@@ -729,8 +957,8 @@ export function WorkflowFlowCanvas({
                   isLast={index === serviceNodes.length - 1}
                   mode={mode}
                   compact={compact}
-                  isSelected={selectedService === node.service}
-                  onSelect={() => handleToggleService(node.service)}
+                  isSelected={selectedService === node.nodeKey}
+                  onSelect={() => handleToggleService(node.nodeKey)}
                 />
 
                 {/* Schedule Auto-Digest Central Pill */}
@@ -743,35 +971,7 @@ export function WorkflowFlowCanvas({
                       fromColor={node.meta.strokeHex}
                       toColor="#6B7280"
                     />
-                    <div
-                      data-testid="workflow-auto-digest-node"
-                      className={
-                        compact
-                          ? 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white dark:bg-[#131B2F] border border-[#DFDFDC] dark:border-[#2C3B5E] flex-shrink-0'
-                          : 'flex flex-col items-center text-center px-1'
-                      }
-                    >
-                      <div
-                        className={
-                          compact
-                            ? 'w-5 h-5 rounded bg-[#1D1F20] dark:bg-[#1E293B] dark:border dark:border-[#475569] text-white flex items-center justify-center flex-shrink-0'
-                            : 'w-11 h-11 rounded-full bg-[#1D1F20] dark:bg-[#1E293B] text-white border border-[#1D1F20] dark:border-[#475569] flex items-center justify-center'
-                        }
-                      >
-                        <svg className={compact ? 'w-3 h-3' : 'w-4 h-4'} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                          <path
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            strokeWidth="2"
-                            d="M13 10V3L4 14h7v7l9-11h-7z"
-                          />
-                        </svg>
-                      </div>
-                      <span className={`${compact ? 'text-xs font-medium text-[#111827] dark:text-[#F1F5F9]' : 'mt-1.5 text-[11px] font-semibold text-[#111827] dark:text-[#F1F5F9]'} whitespace-nowrap`}>
-                        Bản tin tự động
-                      </span>
-                      {!compact && <span className="text-[11px] text-[#5F6368] dark:text-[#94A3B8]">Tổng hợp &amp; gửi tự động</span>}
-                    </div>
+                    <AutoDigestPill compact={compact} />
                   </>
                 )}
 
@@ -811,15 +1011,15 @@ export function WorkflowFlowCanvas({
             }
           >
             {upstreamNodes.map((uNode, uIdx) => (
-              <div key={uNode.service} className={compact ? 'flex items-center flex-1 min-w-max' : 'flex items-center'}>
+              <div key={uNode.nodeKey} className={compact ? 'flex items-center flex-1 min-w-max' : 'flex items-center'}>
                 <OrbitalNodeButton
                   node={uNode}
                   index={uIdx}
                   isLast={false}
                   mode={mode}
                   compact={compact}
-                  isSelected={selectedService === uNode.service}
-                  onSelect={() => handleToggleService(uNode.service)}
+                  isSelected={selectedService === uNode.nodeKey}
+                  onSelect={() => handleToggleService(uNode.nodeKey)}
                 />
                 <DottedConnector
                   mode={mode}
@@ -897,7 +1097,7 @@ export function WorkflowFlowCanvas({
           >
             {destinationNodes.map((destNode, branchIdx) => (
               <div
-                key={destNode.service}
+                key={destNode.nodeKey}
                 className={compact ? 'flex items-center justify-between gap-1' : 'flex items-center justify-center'}
               >
                 {/* Curved Dotted Branch SVG */}
@@ -962,8 +1162,8 @@ export function WorkflowFlowCanvas({
                   mode={mode}
                   compact={compact}
                   fullWidth={compact}
-                  isSelected={selectedService === destNode.service}
-                  onSelect={() => handleToggleService(destNode.service)}
+                  isSelected={selectedService === destNode.nodeKey}
+                  onSelect={() => handleToggleService(destNode.nodeKey)}
                 />
               </div>
             ))}
@@ -1022,7 +1222,7 @@ export function WorkflowFlowCanvas({
                         Bước {sIdx + 1}
                       </span>
                       <span className="font-medium text-[#111827] dark:text-[#F1F5F9] px-2 py-0.5 rounded bg-white dark:bg-[#131B2F] border border-[#E5E5E3] dark:border-[#2C3B5E]">
-                        {op.action}
+                        {inspectedNode.role ? inspectedNode.actionSummary : op.action}
                       </span>
                       {scopes.map((scope) => (
                         <span

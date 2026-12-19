@@ -833,4 +833,140 @@ describe('WorkflowFlowCanvas — Make.com Orbital Workflow Visualizer', () => {
     expect(okBubble).toHaveAttribute('data-status-icon', 'succeeded');
     expect(okBubble.className).toContain('bg-[#DCFAE5]');
   });
+
+  it('rendersTwoReadsAndOneDelivery: derives schedule roles from scheduleFlow instead of services[] index, supports Telegram and same-plugin roles, and preserves legacy/step behavior', () => {
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      // 1. GitHub + Trello -> Slack with reversed services=['slack', 'trello', 'github']
+      const { unmount: unmountSlack } = render(
+        <WorkflowFlowCanvas
+          services={['slack', 'trello', 'github']}
+          scheduleFlow={{ sources: ['github', 'trello'], destination: 'slack' }}
+          isAutoDigest={true}
+          mode="schedule"
+          compact
+        />
+      );
+
+      const slackCanvas = screen.getByTestId('workflow-flow-canvas');
+      expect(slackCanvas).not.toHaveAttribute('data-router-node', 'true');
+      expect(within(slackCanvas).queryByTestId('workflow-router-node')).toBeNull();
+      expect(within(slackCanvas).getByTestId('workflow-auto-digest-node')).toBeInTheDocument();
+
+      const ghBtn = within(slackCanvas).getByRole('button', { name: /GitHub/i });
+      const trelloBtn = within(slackCanvas).getByRole('button', { name: /Trello/i });
+      const slackBtn = within(slackCanvas).getByRole('button', { name: /Slack/i });
+
+      expect(ghBtn).toHaveTextContent('Đọc nguồn định kỳ');
+      expect(ghBtn).not.toHaveTextContent('Gửi báo cáo');
+      expect(ghBtn).toHaveAccessibleName(/GitHub.*Đọc nguồn định kỳ/i);
+
+      expect(trelloBtn).toHaveTextContent('Đọc nguồn định kỳ');
+      expect(trelloBtn).not.toHaveTextContent('Gửi báo cáo');
+      expect(trelloBtn).toHaveAccessibleName(/Trello.*Đọc nguồn định kỳ/i);
+
+      expect(slackBtn).toHaveTextContent('Gửi báo cáo');
+      expect(slackBtn).not.toHaveTextContent('Đọc nguồn định kỳ');
+      expect(slackBtn).toHaveAccessibleName(/Slack.*Gửi báo cáo/i);
+
+      const allButtons = within(slackCanvas).getAllByRole('button');
+      expect(allButtons.filter((b) => b.textContent?.includes('Đọc nguồn định kỳ'))).toHaveLength(2);
+      expect(allButtons.filter((b) => b.textContent?.includes('Gửi báo cáo'))).toHaveLength(1);
+
+      // Source order preserved: GitHub appears before Trello before Slack in DOM order
+      expect(ghBtn.compareDocumentPosition(trelloBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(trelloBtn.compareDocumentPosition(slackBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      unmountSlack();
+
+      // 2. GitHub + Trello -> Telegram with reversed services=['telegram', 'trello', 'github']
+      const { unmount: unmountTelegram } = render(
+        <WorkflowFlowCanvas
+          services={['telegram', 'trello', 'github']}
+          scheduleFlow={{ sources: ['github', 'trello'], destination: 'telegram' }}
+          isAutoDigest={true}
+          mode="schedule"
+          compact
+        />
+      );
+
+      const tgCanvas = screen.getByTestId('workflow-flow-canvas');
+      expect(within(tgCanvas).getByRole('button', { name: /GitHub.*Đọc nguồn định kỳ/i })).toHaveTextContent('Đọc nguồn định kỳ');
+      expect(within(tgCanvas).getByRole('button', { name: /Trello.*Đọc nguồn định kỳ/i })).toHaveTextContent('Đọc nguồn định kỳ');
+      expect(within(tgCanvas).getByRole('button', { name: /Telegram.*Gửi báo cáo/i })).toHaveTextContent('Gửi báo cáo');
+      const tgButtons = within(tgCanvas).getAllByRole('button');
+      expect(tgButtons.filter((b) => b.textContent?.includes('Đọc nguồn định kỳ'))).toHaveLength(2);
+      expect(tgButtons.filter((b) => b.textContent?.includes('Gửi báo cáo'))).toHaveLength(1);
+      unmountTelegram();
+
+      // 3. Same plugin appearing as both source and destination keeps distinct role keys and independent selection
+      const { unmount: unmountSame } = render(
+        <WorkflowFlowCanvas
+          services={['slack']}
+          scheduleFlow={{ sources: ['slack'], destination: 'slack' }}
+          isAutoDigest={true}
+          mode="schedule"
+          compact
+        />
+      );
+
+      const sameCanvas = screen.getByTestId('workflow-flow-canvas');
+      const slackReadBtn = within(sameCanvas).getByRole('button', { name: /Slack.*Đọc nguồn định kỳ/i });
+      const slackSendBtn = within(sameCanvas).getByRole('button', { name: /Slack.*Gửi báo cáo/i });
+      expect(slackReadBtn).toHaveAttribute('data-node-key', 'source-0:slack');
+      expect(slackSendBtn).toHaveAttribute('data-node-key', 'destination:slack');
+      expect(slackReadBtn).not.toBe(slackSendBtn);
+
+      fireEvent.click(slackReadBtn);
+      expect(slackReadBtn).toHaveAttribute('aria-expanded', 'true');
+      expect(slackSendBtn).toHaveAttribute('aria-expanded', 'false');
+      expect(screen.getByTestId('workflow-node-inspector')).toHaveTextContent('Đọc dữ liệu định kỳ từ Slack');
+      expect(screen.getByTestId('workflow-node-inspector')).toHaveTextContent('Đọc nguồn định kỳ');
+
+      fireEvent.click(slackSendBtn);
+      expect(slackReadBtn).toHaveAttribute('aria-expanded', 'false');
+      expect(slackSendBtn).toHaveAttribute('aria-expanded', 'true');
+      expect(screen.getByTestId('workflow-node-inspector')).toHaveTextContent('Gửi bản tin định kỳ qua Slack');
+      expect(screen.getByTestId('workflow-node-inspector')).toHaveTextContent('Gửi báo cáo');
+      unmountSame();
+
+      // 4. Same plugin repeated in sources AND destination in fan-in layout keeps unique role keys
+      const { unmount: unmountTriple } = render(
+        <WorkflowFlowCanvas
+          services={['slack']}
+          scheduleFlow={{ sources: ['slack', 'slack'], destination: 'slack' }}
+          isAutoDigest={false}
+          mode="schedule"
+        />
+      );
+      const tripleCanvas = screen.getByTestId('workflow-flow-canvas');
+      const tripleReads = within(tripleCanvas).getAllByRole('button', { name: /Slack.*Đọc nguồn định kỳ/i });
+      const tripleSend = within(tripleCanvas).getByRole('button', { name: /Slack.*Gửi báo cáo/i });
+      expect(tripleReads).toHaveLength(2);
+      expect(tripleReads[0]).toHaveAttribute('data-node-key', 'source-0:slack');
+      expect(tripleReads[1]).toHaveAttribute('data-node-key', 'source-1:slack');
+      expect(tripleSend).toHaveAttribute('data-node-key', 'destination:slack');
+      unmountTriple();
+
+      // 5. Invalid explicit scheduleFlow fails closed instead of falling back to services[] index
+      const { unmount: unmountInvalid } = render(
+        <WorkflowFlowCanvas
+          services={['slack', 'github']}
+          scheduleFlow={{ sources: [], destination: '' }}
+          isAutoDigest={true}
+          mode="schedule"
+          compact
+        />
+      );
+      expect(screen.queryByTestId('workflow-flow-canvas')).toBeNull();
+      unmountInvalid();
+
+      // No React duplicate-key warnings emitted
+      const keyWarnings = consoleErrorSpy.mock.calls.filter((args) =>
+        args.some((arg) => typeof arg === 'string' && /same key|unique "key"/i.test(arg))
+      );
+      expect(keyWarnings).toHaveLength(0);
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+  });
 });

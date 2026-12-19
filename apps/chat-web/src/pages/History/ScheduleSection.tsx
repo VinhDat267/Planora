@@ -3,12 +3,13 @@ import type { ScheduleRunView, ScheduleView } from '@wap/tool-schemas';
 import type { User } from '../../types';
 import { apiClient } from '../../services/api-client';
 import {
-  DIGEST_CONFIG_HASH_RE,
+  GENERIC_DIGEST_UNTRUSTED_RELOAD_MESSAGE,
   extractGenericDigestDestinationDisplay,
   extractGenericDigestSourceDisplay,
   formatGenericDigestWorkspace,
+  getDigestScheduleFlow,
   getGenericDigestEgressWarnings,
-  isGenericDigestConfigV1,
+  resolveTrustedGenericDigestConfig,
   sanitizeDigestPermalink,
   schedulesChanged,
   useSchedulesEnabled,
@@ -109,6 +110,15 @@ function ScheduleRow({ schedule, navigate, reload, onChanged }: { schedule: Sche
       isUncertainSheetsDeliveryRun(effectiveLastRun))
       ? effectiveLastRun
       : latestResolvedRun;
+  const resolvedGenericV1 = resolveTrustedGenericDigestConfig(schedule);
+  const trustedGenericConfig =
+    resolvedGenericV1.status === 'valid' ? resolvedGenericV1.config : null;
+  const genericScheduleFlow = trustedGenericConfig
+    ? getDigestScheduleFlow(trustedGenericConfig)
+    : null;
+  const isUntrustedV1 =
+    resolvedGenericV1.status === 'untrusted' ||
+    (schedule.kind === 'digest' && trustedGenericConfig !== null && genericScheduleFlow === null);
   return <article className="ps-panel p-4 sm:p-5 v3-space-y-3 min-w-0">
     <h3 className="font-sans text-base font-semibold text-[#1a0e08] [overflow-wrap:anywhere] flex flex-wrap items-center gap-2">
       <span>{schedule.name}</span>
@@ -133,22 +143,10 @@ function ScheduleRow({ schedule, navigate, reload, onChanged }: { schedule: Sche
       </p>
     )}
     {schedule.kind === 'digest' && (() => {
-      const digestCfg =
-        schedule.digest && 'config' in schedule.digest ? schedule.digest.config : undefined;
-      const topCfg = schedule.digestConfig;
-      const validDigestCfg = isGenericDigestConfigV1(digestCfg) ? digestCfg : null;
-      const validTopCfg = isGenericDigestConfigV1(topCfg) ? topCfg : null;
-      const cfg =
-        validDigestCfg && validTopCfg
-          ? validDigestCfg.configHash === validTopCfg.configHash
-            ? validDigestCfg
-            : null
-          : digestCfg !== undefined
-            ? validDigestCfg
-            : validTopCfg;
-      if (!cfg || !DIGEST_CONFIG_HASH_RE.test(cfg.configHash)) {
+      if (!trustedGenericConfig) {
         return <p className="text-xs font-semibold text-emerald-700">Gửi định kỳ theo phạm vi đã xác nhận</p>;
       }
+      const cfg = trustedGenericConfig;
       const ws = formatGenericDigestWorkspace(cfg);
       const dest = extractGenericDigestDestinationDisplay(cfg.destination);
       const sources = cfg.sources.map(extractGenericDigestSourceDisplay);
@@ -232,13 +230,34 @@ function ScheduleRow({ schedule, navigate, reload, onChanged }: { schedule: Sche
         <p>Kế hoạch đã sẵn sàng, cần bạn xem và xác nhận trước khi gửi.</p>
       </div>
     )}
-    {schedule.services && schedule.services.length >= 2 && (
-      <WorkflowFlowCanvas
-        services={schedule.services}
-        isAutoDigest={schedule.kind !== 'plan'}
-        mode="schedule"
-        compact
-      />
+    {schedule.kind === 'digest' ? (
+      genericScheduleFlow ? (
+        <WorkflowFlowCanvas
+          services={schedule.services}
+          scheduleFlow={genericScheduleFlow}
+          isAutoDigest={true}
+          mode="schedule"
+          compact
+        />
+      ) : isUntrustedV1 ? (
+        <div
+          role="alert"
+          data-testid="generic-digest-untrusted-notice"
+          className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900"
+        >
+          {GENERIC_DIGEST_UNTRUSTED_RELOAD_MESSAGE}
+        </div>
+      ) : null
+    ) : (
+      schedule.services &&
+      schedule.services.length >= 2 && (
+        <WorkflowFlowCanvas
+          services={schedule.services}
+          isAutoDigest={schedule.kind !== 'plan'}
+          mode="schedule"
+          compact
+        />
+      )
     )}
     {schedule.lastRun && <p className="text-xs text-[#51463E]">Lần trước: <RunLink run={schedule.lastRun} timeZone={schedule.timeZone} navigate={navigate} /></p>}
     <ScheduleActions schedule={schedule} navigate={navigate} onChanged={onChanged} onConflict={reload} />

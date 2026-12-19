@@ -1365,4 +1365,267 @@ describe('Task 5A.3: Generic digest v1 preview & history UI', () => {
     expect(card.textContent).not.toContain('giờ Việt Nam');
     expect(card.textContent).not.toContain('15:00');
   });
+
+  it('rendersTwoReadsAndOneDelivery', async () => {
+    const assertTwoReadsAndOneDelivery = (
+      container: HTMLElement,
+      expectedDestinationLabel: 'Slack' | 'Telegram',
+    ) => {
+      const canvas = within(container).getByTestId('workflow-flow-canvas');
+
+      const githubBtn = within(canvas).getByRole('button', { name: /GitHub/i });
+      const trelloBtn = within(canvas).getByRole('button', { name: /Trello/i });
+      const destBtn = within(canvas).getByRole('button', {
+        name: new RegExp(expectedDestinationLabel, 'i'),
+      });
+
+      expect(githubBtn).toHaveTextContent('Đọc nguồn định kỳ');
+      expect(githubBtn).not.toHaveTextContent('Gửi báo cáo');
+
+      expect(trelloBtn).toHaveTextContent('Đọc nguồn định kỳ');
+      expect(trelloBtn).not.toHaveTextContent('Gửi báo cáo');
+
+      expect(destBtn).toHaveTextContent('Gửi báo cáo');
+      expect(destBtn).not.toHaveTextContent('Đọc nguồn định kỳ');
+
+      expect(githubBtn).toHaveAccessibleName(/GitHub.*Đọc nguồn định kỳ/i);
+      expect(trelloBtn).toHaveAccessibleName(/Trello.*Đọc nguồn định kỳ/i);
+      expect(destBtn).toHaveAccessibleName(new RegExp(`${expectedDestinationLabel}.*Gửi báo cáo`, 'i'));
+
+      expect(canvas).not.toHaveAttribute('data-router-node', 'true');
+      expect(within(canvas).queryByTestId('workflow-router-node')).toBeNull();
+
+      const buttons = within(canvas).getAllByRole('button');
+      expect(buttons.filter((b) => b.textContent?.includes('Đọc nguồn định kỳ'))).toHaveLength(2);
+      expect(buttons.filter((b) => b.textContent?.includes('Gửi báo cáo'))).toHaveLength(1);
+    };
+
+    const slackConfig = makeGenericConfig({ configHash: HASH_A });
+    const telegramConfig = makeGenericConfig({
+      configHash: HASH_B,
+      destination: {
+        pluginId: 'telegram',
+        binding: {
+          pluginId: 'telegram',
+          bindingKey: 'native:telegram',
+          credentialId: 'cred-tg-11112222',
+          identityVersion: 1,
+          metadata: { workspaceMode: 'organization', workspaceId: ORG_WS_ID },
+        },
+        target: { chatId: -1001234567890, chatTitle: 'Ops Team' },
+      },
+    });
+
+    const scenarios: Array<{
+      label: string;
+      config: GenericDigestConfigV1;
+      services: string[];
+      destinationLabel: 'Slack' | 'Telegram';
+    }> = [
+      {
+        label: 'GitHub + Trello -> Slack (default services order)',
+        config: slackConfig,
+        services: ['github', 'trello', 'slack'],
+        destinationLabel: 'Slack',
+      },
+      {
+        label: 'GitHub + Trello -> Slack (reversed services order)',
+        config: slackConfig,
+        services: ['slack', 'trello', 'github'],
+        destinationLabel: 'Slack',
+      },
+      {
+        label: 'GitHub + Trello -> Telegram (reversed services order)',
+        config: telegramConfig,
+        services: ['telegram', 'trello', 'github'],
+        destinationLabel: 'Telegram',
+      },
+    ];
+
+    for (let idx = 0; idx < scenarios.length; idx++) {
+      vi.restoreAllMocks();
+      const scenario = scenarios[idx];
+      const savedSchedule: ScheduleView = {
+        id: `sched-roles-${idx}`,
+        convId: `conv-roles-${idx}`,
+        version: 1,
+        name: `Bản tin vai trò ${idx}`,
+        request: 'Tổng hợp GitHub và Trello',
+        recurrence: { type: 'daily', time: '08:00' },
+        timeZone: 'Asia/Ho_Chi_Minh',
+        services: scenario.services,
+        status: 'active',
+        pauseReason: null,
+        nextRuns: [NEXT_RUN_1],
+        lastRun: null,
+        kind: 'digest',
+        approvalMode: 'auto_digest',
+        digestConfig: scenario.config,
+        digest: { config: scenario.config, approvedAt: NEXT_RUN_1 },
+      };
+
+      const confirmSpy = vi.spyOn(apiClient, 'confirmSchedule').mockResolvedValue({
+        schedule: savedSchedule,
+      });
+
+      // 1. Preview in ScheduleMoment
+      const proposalMsg = makeProposalMessage(scenario.config, {
+        id: `msg-roles-${idx}`,
+        services: scenario.services,
+      });
+      const { container: previewContainer, unmount: unmountPreview } = render(
+        <ScheduleMoment message={proposalMsg} convId={`conv-roles-${idx}`} navigate={vi.fn()} onEdit={vi.fn()} />,
+      );
+      assertTwoReadsAndOneDelivery(previewContainer, scenario.destinationLabel);
+
+      // Switch to auto_digest and confirm
+      fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+      assertTwoReadsAndOneDelivery(previewContainer, scenario.destinationLabel);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Xác nhận và bật tự gửi' }));
+      await waitFor(() => {
+        expect(confirmSpy).toHaveBeenCalledTimes(1);
+        expect(screen.getByRole('status')).toHaveTextContent(/Đang bật/);
+      });
+
+      // 2. Confirmed view in ScheduleMoment
+      assertTwoReadsAndOneDelivery(previewContainer, scenario.destinationLabel);
+      unmountPreview();
+
+      // 3. History view in ScheduleSection
+      vi.spyOn(useSchedulesHook, 'useSchedulesEnabled').mockReturnValue(true);
+      vi.spyOn(apiClient, 'getSchedules').mockResolvedValue({ schedules: [savedSchedule] });
+      const { unmount: unmountHistory } = render(<ScheduleSection user={user} navigate={vi.fn()} />);
+      const historyCard = (await screen.findByText(savedSchedule.name)).closest('article') as HTMLElement;
+      assertTwoReadsAndOneDelivery(historyCard, scenario.destinationLabel);
+      unmountHistory();
+    }
+
+    // Direct helper check
+    expect(useSchedulesHook.getDigestScheduleFlow(slackConfig)).toEqual({
+      sources: ['github', 'trello'],
+      destination: 'slack',
+    });
+    expect(useSchedulesHook.getDigestScheduleFlow(telegramConfig)).toEqual({
+      sources: ['github', 'trello'],
+      destination: 'telegram',
+    });
+    expect(useSchedulesHook.getDigestScheduleFlow({ invalid: true } as any)).toBeNull();
+  });
+
+  it('hides untrusted V1 WorkflowFlowCanvas and asks user to reload when config hashes mismatch in preview, confirmed Cockpit, and History', async () => {
+    const configA = makeGenericConfig({ configHash: HASH_A });
+    const configB = makeGenericConfig({ configHash: HASH_B });
+    const tamperedSameHash = makeGenericConfig({
+      configHash: HASH_A,
+      focus: 'Khác nội dung dù cùng hash',
+    });
+
+    // Helper coverage: consistent, single-copy, mismatched hash, tampered same-hash, invalid, missing, non-v1
+    expect(
+      useSchedulesHook.resolveTrustedGenericDigestConfig({
+        kind: 'digest',
+        digestConfig: configA,
+        digest: { config: configA, approvedAt: NEXT_RUN_1 },
+      }),
+    ).toMatchObject({ status: 'valid', config: { configHash: HASH_A } });
+    expect(
+      useSchedulesHook.resolveTrustedGenericDigestConfig({
+        kind: 'digest',
+        digestConfig: configA,
+        digest: null,
+      }),
+    ).toMatchObject({ status: 'valid', config: { configHash: HASH_A } });
+    expect(
+      useSchedulesHook.resolveTrustedGenericDigestConfig({
+        kind: 'digest',
+        digestConfig: configB,
+        digest: { config: configA, approvedAt: NEXT_RUN_1 },
+      }),
+    ).toEqual({ status: 'untrusted', reason: 'hash_mismatch' });
+    expect(
+      useSchedulesHook.resolveTrustedGenericDigestConfig({
+        kind: 'digest',
+        digestConfig: tamperedSameHash,
+        digest: { config: configA, approvedAt: NEXT_RUN_1 },
+      }),
+    ).toEqual({ status: 'untrusted', reason: 'hash_mismatch' });
+    expect(
+      useSchedulesHook.resolveTrustedGenericDigestConfig({
+        kind: 'digest',
+        digestConfig: configA,
+        digest: { config: { ...configA, configHash: 'A'.repeat(64) } as any, approvedAt: NEXT_RUN_1 },
+      }),
+    ).toEqual({ status: 'untrusted', reason: 'invalid' });
+    expect(
+      useSchedulesHook.resolveTrustedGenericDigestConfig({
+        kind: 'plan',
+        digestConfig: null,
+        digest: null,
+      }),
+    ).toEqual({ status: 'not_v1' });
+
+    // 1. Preview: candidate.configHash !== candidate.config.configHash
+    const mismatchedPreviewMsg = makeProposalMessage(configA, {
+      id: 'msg-preview-mismatch',
+      services: ['slack', 'trello', 'github'],
+    });
+    (mismatchedPreviewMsg.metadata!.digestCandidate as any).configHash = HASH_B;
+
+    const { unmount: unmountPreview } = render(
+      <ScheduleMoment message={mismatchedPreviewMsg} convId="conv-mm-preview" navigate={vi.fn()} onEdit={vi.fn()} />,
+    );
+    expect(screen.queryByTestId('workflow-flow-canvas')).toBeNull();
+    expect(screen.getByRole('alert')).toHaveTextContent(/tải lại/i);
+
+    fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+    expect(screen.queryByTestId('workflow-flow-canvas')).toBeNull();
+    expect(screen.queryByTestId('generic-digest-v1-preview')).toBeNull();
+    expect(screen.getByRole('alert')).toHaveTextContent(/tải lại/i);
+    expect(screen.getByRole('button', { name: 'Xác nhận và bật tự gửi' })).toBeDisabled();
+    unmountPreview();
+
+    // 2. Confirmed Cockpit (schedule_state): schedule.digest.config hash !== schedule.digestConfig hash
+    const mismatchedSavedSchedule: ScheduleView = {
+      id: 'sched-mm-cockpit',
+      convId: 'conv-mm-cockpit',
+      version: 1,
+      name: 'Lịch V1 lệch hash Cockpit',
+      request: 'Tổng hợp',
+      recurrence: { type: 'daily', time: '08:00' },
+      services: ['slack', 'trello', 'github'],
+      status: 'active',
+      pauseReason: null,
+      nextRuns: [NEXT_RUN_1],
+      lastRun: null,
+      kind: 'digest',
+      approvalMode: 'auto_digest',
+      digestConfig: configB,
+      digest: { config: configA, approvedAt: NEXT_RUN_1 },
+    };
+    const confirmedMismatchMsg: ChatMessage = {
+      id: 'msg-confirmed-mm',
+      role: 'assistant',
+      content: '',
+      metadata: { type: 'schedule_state', schedule: mismatchedSavedSchedule },
+    };
+    const { unmount: unmountConfirmed } = render(
+      <ScheduleMoment message={confirmedMismatchMsg} convId="conv-mm-cockpit" navigate={vi.fn()} onEdit={vi.fn()} />,
+    );
+    expect(screen.queryByTestId('workflow-flow-canvas')).toBeNull();
+    expect(screen.queryByTestId('generic-digest-confirmed-summary')).toBeNull();
+    expect(screen.getByRole('alert')).toHaveTextContent(/tải lại/i);
+    unmountConfirmed();
+
+    // 3. History (ScheduleSection): schedule.digest.config hash !== schedule.digestConfig hash
+    vi.spyOn(useSchedulesHook, 'useSchedulesEnabled').mockReturnValue(true);
+    vi.spyOn(apiClient, 'getSchedules').mockResolvedValue({
+      schedules: [{ ...mismatchedSavedSchedule, id: 'sched-mm-history', name: 'Lịch V1 lệch hash History' }],
+    });
+    render(<ScheduleSection user={user} navigate={vi.fn()} />);
+    const historyCard = (await screen.findByText('Lịch V1 lệch hash History')).closest('article') as HTMLElement;
+    expect(within(historyCard).queryByTestId('workflow-flow-canvas')).toBeNull();
+    expect(within(historyCard).queryByTestId('generic-digest-history-summary')).toBeNull();
+    expect(within(historyCard).getByRole('alert')).toHaveTextContent(/tải lại/i);
+  });
 });

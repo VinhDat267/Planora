@@ -5,12 +5,15 @@ import { apiClient } from '../../services/api-client';
 import { DEFAULT_SCHEDULE_TIME_ZONE, describeRecurrence, formatRunTime, resolveScheduleTimeZone, scheduleLabel } from '../../services/schedule-text';
 import {
   DIGEST_CONFIG_HASH_RE,
+  GENERIC_DIGEST_UNTRUSTED_RELOAD_MESSAGE,
   extractGenericDigestDestinationDisplay,
   extractGenericDigestSourceDisplay,
   formatGenericDigestWorkspace,
+  getDigestScheduleFlow,
   getGenericDigestEgressWarnings,
   isGenericDigestCandidateV1,
   isGenericDigestConfigV1,
+  resolveTrustedGenericDigestConfig,
   schedulesChanged,
   shortConfigHash,
 } from '../../hooks/use-schedules';
@@ -159,14 +162,23 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
   const genericWorkspace = genericConfig ? formatGenericDigestWorkspace(genericConfig) : null;
   const genericDestination = genericConfig ? extractGenericDigestDestinationDisplay(genericConfig.destination) : null;
   const genericSources = genericConfig ? genericConfig.sources.map(extractGenericDigestSourceDisplay) : [];
-  const confirmedGenericConfig = (() => {
-    if (schedule?.kind !== 'digest') return null;
-    if (schedule.digest && 'config' in schedule.digest && isGenericDigestConfigV1(schedule.digest.config)) {
-      return schedule.digest.config;
-    }
-    if (isGenericDigestConfigV1(schedule.digestConfig)) return schedule.digestConfig;
-    return null;
-  })();
+  const confirmedGenericState = resolveTrustedGenericDigestConfig(schedule);
+  const confirmedGenericConfig =
+    confirmedGenericState.status === 'valid' ? confirmedGenericState.config : null;
+  const isUntrustedConfirmedV1 = confirmedGenericState.status === 'untrusted';
+  const previewScheduleFlow =
+    !schedule && genericHashConsistent && genericConfig ? getDigestScheduleFlow(genericConfig) : null;
+  const confirmedScheduleFlow = confirmedGenericConfig
+    ? getDigestScheduleFlow(confirmedGenericConfig)
+    : null;
+  const activeScheduleFlow = schedule ? confirmedScheduleFlow : previewScheduleFlow;
+  const isV1ScheduleContext = Boolean(schedule ? schedule.kind === 'digest' : isGenericDigestCandidate);
+  const isUntrustedPreviewV1 = Boolean(
+    !schedule &&
+      isGenericDigestCandidate &&
+      genericCandidate?.canAutoDigest &&
+      (!genericHashConsistent || !previewScheduleFlow),
+  );
   const sheetsPreview = !isGenericDigestCandidate ? (digestCandidate?.preview as SheetsDigestPreviewInfo | undefined) : undefined;
   const isSheetsCandidate = Boolean(
     !isGenericDigestCandidate &&
@@ -304,19 +316,24 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
       (genericAutoInvalidHash || genericPreviewDrifted || genericAiDiverged)
   );
   const genericConfirmLocked = Boolean((isGenericDigestCandidate && conflictLocked) || genericAutoBlocked);
-  const genericBlockNotice = conflictLocked
-    ? ''
-    : isGenericDigestCandidate && approvalMode === 'auto_digest'
-      ? genericPreviewDrifted
-        ? 'Bản xem trước đã thay đổi so với mã băm bạn đang xem. Hãy xem lại thông tin mới trước khi xác nhận.'
-        : genericAiDiverged
-          ? 'Tùy chọn tóm tắt AI đã thay đổi so với bản xem trước đã khóa mã băm. Hãy tạo đề xuất mới để xem lại trước khi xác nhận.'
-          : genericAutoInvalidHash
-            ? 'Mã băm cấu hình bản xem trước không hợp lệ hoặc không khớp. Không thể duyệt tự gửi.'
-            : ''
-      : '';
-  const alertMessage = error || genericBlockNotice;
   const manage = proposal && ['pause', 'resume', 'cancel'].includes(proposal.action);
+  const genericBlockNotice =
+    schedule || conflictLocked
+      ? ''
+      : isUntrustedPreviewV1 && !manage
+        ? approvalMode === 'auto_digest'
+          ? 'Mã băm cấu hình bản xem trước không hợp lệ hoặc không khớp. Sơ đồ luồng đã được ẩn và không thể duyệt tự gửi — vui lòng tải lại để đồng bộ bản xem trước.'
+          : 'Mã băm cấu hình bản xem trước (v1) không hợp lệ hoặc không khớp. Sơ đồ luồng đã được ẩn — vui lòng tải lại để đồng bộ bản xem trước.'
+        : isGenericDigestCandidate && approvalMode === 'auto_digest'
+          ? genericPreviewDrifted
+            ? 'Bản xem trước đã thay đổi so với mã băm bạn đang xem. Hãy xem lại thông tin mới trước khi xác nhận.'
+            : genericAiDiverged
+              ? 'Tùy chọn tóm tắt AI đã thay đổi so với bản xem trước đã khóa mã băm. Hãy tạo đề xuất mới để xem lại trước khi xác nhận.'
+              : genericAutoInvalidHash
+                ? 'Mã băm cấu hình bản xem trước không hợp lệ hoặc không khớp. Không thể duyệt tự gửi.'
+                : ''
+          : '';
+  const alertMessage = error || genericBlockNotice;
   const previewEmail = digestCandidate?.configPreview?.email ?? digestCandidate?.config?.email ?? '';
   const previewCalendars: Array<{ id: string; summary: string }> =
     digestCandidate?.configPreview?.calendars ?? digestCandidate?.config?.calendars ?? [];
@@ -416,8 +433,28 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
       </div>
       <div className="p-3.5 sm:p-5 v3-space-y-2.5 sm:v3-space-y-4 min-w-0">
         <h1 tabIndex={-1} className="font-sans text-base sm:text-2xl font-semibold tracking-tight text-[#1a0e08] [overflow-wrap:anywhere]">{title}</h1>
-      {!manage && scheduleServices.length >= 2 && (
-        <WorkflowFlowCanvas services={scheduleServices} isAutoDigest={isAutoDigestActive} mode="schedule" compact />
+      {!manage && (
+        isV1ScheduleContext ? (
+          activeScheduleFlow ? (
+            <WorkflowFlowCanvas
+              services={scheduleServices}
+              scheduleFlow={activeScheduleFlow}
+              isAutoDigest={isAutoDigestActive}
+              mode="schedule"
+              compact
+            />
+          ) : schedule && isUntrustedConfirmedV1 ? (
+            <div
+              role="alert"
+              data-testid="generic-digest-untrusted-notice"
+              className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900"
+            >
+              {GENERIC_DIGEST_UNTRUSTED_RELOAD_MESSAGE}
+            </div>
+          ) : null
+        ) : scheduleServices.length >= 2 ? (
+          <WorkflowFlowCanvas services={scheduleServices} isAutoDigest={isAutoDigestActive} mode="schedule" compact />
+        ) : null
       )}
       {schedule ? <>
         <div className="flex flex-wrap items-center gap-2">
@@ -545,7 +582,7 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
                   </span>
                 </label>
               </fieldset>
-              {approvalMode === 'auto_digest' && genericConfig && genericDestination && genericWorkspace && (
+              {approvalMode === 'auto_digest' && genericHashConsistent && genericConfig && genericDestination && genericWorkspace && (
                 <div
                   data-testid="generic-digest-v1-preview"
                   data-config-hash={genericConfigHash ?? ''}

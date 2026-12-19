@@ -5,6 +5,7 @@ import {
   type GenericDigestCandidate,
   type GenericDigestConfigV1,
   type GenericDigestSourceEntry,
+  type ScheduleView,
 } from '@wap/tool-schemas';
 import { apiClient } from '../services/api-client';
 import { subscribeAuthTokens } from '../services/auth-storage';
@@ -105,6 +106,19 @@ function cleanDestinationId(value: unknown): string | null {
   return cleanText(value);
 }
 
+export interface DigestScheduleFlow {
+  sources: string[];
+  destination: string;
+}
+
+export type TrustedGenericDigestConfigResult =
+  | { status: 'not_v1' }
+  | { status: 'valid'; config: GenericDigestConfigV1 }
+  | { status: 'untrusted'; reason: 'missing' | 'invalid' | 'hash_mismatch' };
+
+export const GENERIC_DIGEST_UNTRUSTED_RELOAD_MESSAGE =
+  'Cấu hình bản tin (v1) không khớp mã băm hoặc không hợp lệ, nên sơ đồ luồng đã được ẩn. Vui lòng tải lại để đồng bộ cấu hình mới nhất.';
+
 export function isGenericDigestCandidateV1(candidate: unknown): candidate is GenericDigestCandidate {
   return Boolean(
     isRecord(candidate) && candidate.kind === 'digest' && typeof candidate.canAutoDigest === 'boolean',
@@ -114,6 +128,77 @@ export function isGenericDigestCandidateV1(candidate: unknown): candidate is Gen
 export function isGenericDigestConfigV1(config: unknown): config is GenericDigestConfigV1 {
   const result = validateGenericDigestConfigV1(config);
   return result.ok && DIGEST_CONFIG_HASH_RE.test(result.value.configHash);
+}
+
+export function getDigestScheduleFlow(config: GenericDigestConfigV1): DigestScheduleFlow | null {
+  const result = validateGenericDigestConfigV1(config);
+  if (!result.ok || !DIGEST_CONFIG_HASH_RE.test(result.value.configHash)) return null;
+  const sources = result.value.sources
+    .map((source) => source.pluginId.trim())
+    .filter((pluginId) => pluginId.length > 0);
+  const destination = result.value.destination.pluginId.trim();
+  if (sources.length === 0 || !destination) return null;
+  return { sources, destination };
+}
+
+export function resolveTrustedGenericDigestConfig(
+  schedule: Pick<ScheduleView, 'kind' | 'digest' | 'digestConfig'> | null | undefined,
+): TrustedGenericDigestConfigResult {
+  if (schedule?.kind !== 'digest') {
+    return { status: 'not_v1' };
+  }
+
+  const hasDigestConfig = Boolean(
+    schedule.digest &&
+      isRecord(schedule.digest) &&
+      'config' in schedule.digest &&
+      Object.hasOwn(schedule.digest, 'config') &&
+      schedule.digest.config !== undefined,
+  );
+  const rawDigestConfig =
+    hasDigestConfig && schedule.digest && 'config' in schedule.digest
+      ? schedule.digest.config
+      : undefined;
+  const hasTopConfig = schedule.digestConfig !== undefined && schedule.digestConfig !== null;
+  const rawTopConfig = hasTopConfig ? schedule.digestConfig : undefined;
+
+  if (!hasDigestConfig && !hasTopConfig) {
+    return { status: 'untrusted', reason: 'missing' };
+  }
+
+  const digestValidation = hasDigestConfig ? validateGenericDigestConfigV1(rawDigestConfig) : null;
+  const topValidation = hasTopConfig ? validateGenericDigestConfigV1(rawTopConfig) : null;
+
+  const validDigest =
+    digestValidation?.ok && DIGEST_CONFIG_HASH_RE.test(digestValidation.value.configHash)
+      ? digestValidation.value
+      : null;
+  const validTop =
+    topValidation?.ok && DIGEST_CONFIG_HASH_RE.test(topValidation.value.configHash)
+      ? topValidation.value
+      : null;
+
+  if (hasDigestConfig && !validDigest) {
+    return { status: 'untrusted', reason: 'invalid' };
+  }
+  if (hasTopConfig && !validTop) {
+    return { status: 'untrusted', reason: 'invalid' };
+  }
+
+  if (validDigest && validTop) {
+    if (
+      validDigest.configHash !== validTop.configHash ||
+      JSON.stringify(validDigest) !== JSON.stringify(validTop)
+    ) {
+      return { status: 'untrusted', reason: 'hash_mismatch' };
+    }
+    return { status: 'valid', config: validDigest };
+  }
+
+  const resolved = validDigest ?? validTop;
+  return resolved
+    ? { status: 'valid', config: resolved }
+    : { status: 'untrusted', reason: 'invalid' };
 }
 
 export function shortConfigHash(hash: string): string {
