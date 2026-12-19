@@ -17,7 +17,7 @@
     "api:v3:dev": "npm run api:dev",
     "test:v3": "node --env-file-if-exists=.env scripts/test-v3.mjs",
     "typecheck": "npm run typecheck:v3",
-    "check": "npm run typecheck:v3 && npm run test:v3 && npm run test:eval:v3 && npm run build:v3 && node scripts/test-v3-web-build-security.mjs && npm run test:launcher:v3 && node --test scripts/v3-local-env.test.mjs scripts/fake-oidc.test.mjs scripts/google-oidc-fixture.test.mjs scripts/slack/inventory.test.mjs scripts/fake-slack-personal.test.mjs scripts/slack/contract-probe.test.mjs",
+    "check": "npm run typecheck:v3 && npm run test:v3 && npm run test:eval:v3 && npm run build:v3 && node scripts/test-v3-web-build-security.mjs && npm run test:launcher:v3 && node --test scripts/v3-local-env.test.mjs scripts/fake-oidc.test.mjs scripts/google-oidc-fixture.test.mjs scripts/fake-plugin-oauth.test.mjs scripts/slack/inventory.test.mjs scripts/fake-slack-personal.test.mjs scripts/slack/contract-probe.test.mjs",
     "test:slack:foundation": "node --test scripts/slack/inventory.test.mjs scripts/fake-slack-personal.test.mjs scripts/slack/contract-probe.test.mjs && npm test -w @wap/tool-schemas -- tests/myslack-context.test.ts tests/myslack-policy.test.ts",
     "check:local:v3": "node --env-file-if-exists=.env scripts/run-v3-local.mjs check",
     "test:browser:v3": "node --env-file-if-exists=.env scripts/test-v3-browser.mjs",

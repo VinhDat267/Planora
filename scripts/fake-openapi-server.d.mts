@@ -11,6 +11,8 @@ export interface FakeOpenApiStats {
   locationRequests: number;
   externalRefRequests: number;
   callsByRoute: Record<string, number>;
+  lastAuthorizationHeader: string | null;
+  acceptedBearerTokens: string[];
 }
 
 export interface FakeOpenApiRequestContext {
@@ -28,6 +30,7 @@ export interface FakeOpenApiServerOptions extends FakeOpenApiSpecOptions {
   timeoutDelayMs?: number;
   spec?: Record<string, unknown>;
   requiredBearerToken?: string;
+  validateBearerToken?: (token: string, req: IncomingMessage) => boolean;
   requiredApiKeyHeader?: { name: string; value: string };
   requiredApiKeyQuery?: { name: string; value: string };
   requiredBasicAuth?: { username: string; password: string };
