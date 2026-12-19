@@ -2221,7 +2221,14 @@ export class ChatService {
         telegramLookup: null,
       });
     }
-    if ((proposal.action === 'create' || proposal.action === 'update') && digestCandidate?.canAutoDigest && digestCandidate.config && 'sources' in digestCandidate.config) {
+    if (
+      (proposal.action === 'create' || proposal.action === 'update') &&
+      digestCandidate?.canAutoDigest &&
+      digestCandidate.config &&
+      'sources' in digestCandidate.config &&
+      !('configHash' in digestCandidate.config) &&
+      !('kind' in digestCandidate && digestCandidate.kind === 'digest')
+    ) {
       const disabledReason = await verifyMySheetsDigestPreview(
         digestCandidate.config,
         { userId: actor.userId, workspaceMode: trustedScope.workspaceMode, workspaceId: trustedScope.workspaceId },
