@@ -789,4 +789,229 @@ describe('Task 5A.3: Generic digest v1 preview & history UI', () => {
     expect(screen.getByText(/Tự gửi Telegram · Ops TG/)).toBeInTheDocument();
     expect(screen.getByText(/Tự gửi Slack · #ops-slack/)).toBeInTheDocument();
   });
+
+  it('fails closed on malformed V1 bindings without throwing in ScheduleMoment or ScheduleSection', async () => {
+    const malformedSourceConfig = {
+      ...makeGenericConfig(),
+      sources: [{ pluginId: 'github', params: { repos: ['acme/ati'] } }],
+    };
+    const malformedDestConfig = {
+      ...makeGenericConfig(),
+      destination: { pluginId: 'slack', target: { channelId: 'C_111', channelName: 'bao-cao' } },
+    };
+
+    expect(useSchedulesHook.isGenericDigestConfigV1(malformedSourceConfig)).toBe(false);
+    expect(useSchedulesHook.isGenericDigestConfigV1(malformedDestConfig)).toBe(false);
+    expect(
+      useSchedulesHook.extractGenericDigestSourceDisplay({ pluginId: 'github' } as any).account.identity,
+    ).toBe('—');
+    expect(
+      useSchedulesHook.extractGenericDigestDestinationDisplay({ pluginId: 'slack' } as any).id,
+    ).toBe('—');
+    expect(
+      useSchedulesHook.getGenericDigestEgressWarnings(malformedDestConfig as any),
+    ).toEqual([]);
+
+    const malformedMessage = makeProposalMessage(malformedDestConfig as any, { id: 'msg-malformed' });
+    const { unmount } = render(<ScheduleMoment message={malformedMessage} convId="conv-1" />);
+    fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+    expect(screen.getByRole('button', { name: 'Xác nhận và bật tự gửi' })).toBeDisabled();
+    expect(screen.getByRole('alert')).toHaveTextContent(/Mã băm cấu hình bản xem trước không hợp lệ/i);
+    unmount();
+
+    vi.spyOn(useSchedulesHook, 'useSchedulesEnabled').mockReturnValue(true);
+    vi.spyOn(apiClient, 'getSchedules').mockResolvedValue({
+      schedules: [
+        {
+          id: 'sched-malformed',
+          convId: 'conv-m',
+          version: 1,
+          name: 'Lịch V1 lỗi cấu trúc',
+          request: 'Tổng hợp',
+          recurrence: { type: 'daily', time: '08:00' },
+          services: ['github', 'slack'],
+          status: 'active',
+          pauseReason: null,
+          nextRuns: [],
+          lastRun: null,
+          kind: 'digest',
+          approvalMode: 'auto_digest',
+          digestConfig: malformedSourceConfig as any,
+          digest: { config: malformedSourceConfig as any, approvedAt: NEXT_RUN_1 },
+        },
+      ],
+    });
+    render(<ScheduleSection user={user} navigate={vi.fn()} />);
+    expect(await screen.findByText('Lịch V1 lỗi cấu trúc')).toBeInTheDocument();
+  });
+
+  it('renders finite numeric destination IDs and rejects NaN/Infinity', () => {
+    const configNum1 = makeGenericConfig({
+      configHash: HASH_A,
+      destination: {
+        pluginId: 'telegram',
+        binding: {
+          pluginId: 'telegram',
+          bindingKey: 'native:telegram',
+          credentialId: 'cred-tg-1',
+          identityVersion: 1,
+          metadata: { workspaceMode: 'organization', workspaceId: ORG_WS_ID },
+        },
+        target: { chatTitle: 'Ops Team', chatId: -1001234567890 },
+      },
+    });
+    const configNum2 = makeGenericConfig({
+      configHash: HASH_B,
+      destination: {
+        pluginId: 'telegram',
+        binding: {
+          pluginId: 'telegram',
+          bindingKey: 'native:telegram',
+          credentialId: 'cred-tg-2',
+          identityVersion: 1,
+          metadata: { workspaceMode: 'organization', workspaceId: ORG_WS_ID },
+        },
+        target: { chatTitle: 'Ops Team', chatId: -1009876543210 },
+      },
+    });
+
+    const { rerender } = render(
+      <ScheduleMoment message={makeProposalMessage(configNum1, { id: 'msg-tg-1' })} convId="conv-1" />,
+    );
+    fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+    expect(screen.getByTestId('generic-digest-destination')).toHaveTextContent('ID: -1001234567890');
+
+    rerender(
+      <ScheduleMoment message={makeProposalMessage(configNum2, { id: 'msg-tg-2' })} convId="conv-1" />,
+    );
+    fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+    expect(screen.getByTestId('generic-digest-destination')).toHaveTextContent('ID: -1009876543210');
+
+    const badNum = useSchedulesHook.extractGenericDigestDestinationDisplay({
+      pluginId: 'telegram',
+      binding: {
+        pluginId: 'telegram',
+        bindingKey: 'native:telegram',
+        credentialId: 'cred-tg-3',
+        identityVersion: 1,
+      },
+      target: { chatTitle: 'Bad', chatId: Number.NaN, targetId: Number.POSITIVE_INFINITY },
+    });
+    expect(badNum.id).toBe('—');
+  });
+
+  it('preserves benign sk-prefixed words while redacting embedded ghp_, sk-, and Bearer secret substrings', () => {
+    const config = makeGenericConfig({
+      sources: [
+        {
+          pluginId: 'trello',
+          binding: {
+            pluginId: 'trello',
+            bindingKey: 'native:trello',
+            credentialId: 'cred-trello-1',
+            identityVersion: 1,
+            metadata: { username: 'dev', workspaceMode: 'organization', workspaceId: ORG_WS_ID },
+          },
+          params: {
+            boards: ['skeleton-backlog', 'skill-tracker', 'sketch-board'],
+            noteWithGh: 'https://api.github.com?auth=ghp_1234567890abcdef',
+            noteWithSk: 'prefix sk-proj_1234567890abcdef suffix',
+            noteWithBearer: 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9',
+          },
+        },
+      ],
+    });
+
+    render(<ScheduleMoment message={makeProposalMessage(config, { id: 'msg-redact' })} convId="conv-1" />);
+    fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+
+    const preview = screen.getByTestId('generic-digest-v1-preview');
+    expect(preview).toHaveTextContent('skeleton-backlog');
+    expect(preview).toHaveTextContent('skill-tracker');
+    expect(preview).toHaveTextContent('sketch-board');
+    expect(preview.textContent).not.toContain('ghp_1234567890abcdef');
+    expect(preview.textContent).not.toContain('sk-proj_1234567890abcdef');
+    expect(preview.textContent).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+    expect(preview.textContent).toContain('[đã ẩn]');
+  });
+
+  it('renders V1 generic digest reauthorize banner copy (never Google Sheets v2) and fails closed when disabled', () => {
+    const reauthEnabled = makeProposalMessage(makeGenericConfig(), { id: 'msg-reauth-1' });
+    (reauthEnabled.metadata as any).reauthorize = true;
+
+    const { rerender } = render(<ScheduleMoment message={reauthEnabled} convId="conv-1" />);
+    const banner = screen.getByTestId('reauthorize-proposal-banner');
+    expect(banner).toHaveTextContent(/lịch bản tin tổng hợp \(v1\)/i);
+    expect(banner).not.toHaveTextContent(/Google Sheets \(v2\)/i);
+    expect(banner).toHaveTextContent(/nguồn đọc.*ID đích ghim/i);
+
+    const reauthDisabled = makeProposalMessage(makeGenericConfig(), {
+      id: 'msg-reauth-2',
+      canAutoDigest: false,
+      disabledReason: 'Kết nối nguồn đã hết hạn.',
+    });
+    (reauthDisabled.metadata as any).reauthorize = true;
+
+    rerender(<ScheduleMoment message={reauthDisabled} convId="conv-1" />);
+    const disabledBanner = screen.getByTestId('reauthorize-proposal-banner');
+    expect(disabledBanner).toHaveTextContent(/lịch bản tin tổng hợp \(v1\)/i);
+    expect(disabledBanner).not.toHaveTextContent(/Google Sheets \(v2\)/i);
+    expect(disabledBanner).toHaveTextContent(/Chưa thể cấp quyền lại tự gửi/i);
+    expect(screen.getByRole('button', { name: 'Xác nhận và bật tự gửi' })).toBeDisabled();
+  });
+
+  it('recovers from reviewedHash === null on the same message.id only after explicit user review', async () => {
+    const confirmSpy = vi.spyOn(apiClient, 'confirmSchedule').mockResolvedValue({
+      schedule: {
+        id: 'sched-v1-recovered',
+        convId: 'conv-1',
+        version: 1,
+        name: 'Bản tin',
+        request: 'Tổng hợp',
+        recurrence: { type: 'daily', time: '08:00' },
+        services: ['github', 'trello', 'slack'],
+        status: 'active',
+        pauseReason: null,
+        nextRuns: [NEXT_RUN_1],
+        lastRun: null,
+        kind: 'digest',
+        approvalMode: 'auto_digest',
+      },
+    });
+
+    const initialDisabled = makeProposalMessage(makeGenericConfig(), {
+      id: 'msg-same-id',
+      canAutoDigest: false,
+      disabledReason: 'Đang chờ làm mới phạm vi.',
+    });
+    const { rerender } = render(<ScheduleMoment message={initialDisabled} convId="conv-1" />);
+    expect(document.getElementById('schedule-mode-auto-digest')).toBeDisabled();
+
+    // Same message.id later receives a valid HASH_A candidate
+    const updatedValid = makeProposalMessage(makeGenericConfig({ configHash: HASH_A }), {
+      id: 'msg-same-id',
+      canAutoDigest: true,
+    });
+    rerender(<ScheduleMoment message={updatedValid} convId="conv-1" />);
+    fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
+
+    const approveBtn = screen.getByRole('button', { name: 'Xác nhận và bật tự gửi' });
+    expect(approveBtn).toBeDisabled();
+    const reviewBtn = screen.getByRole('button', { name: /Tôi đã xem bản xem trước mới/i });
+    expect(reviewBtn).toBeInTheDocument();
+
+    fireEvent.click(approveBtn);
+    expect(confirmSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(reviewBtn);
+    expect(approveBtn).not.toBeDisabled();
+
+    fireEvent.click(approveBtn);
+    await waitFor(() => {
+      expect(confirmSpy).toHaveBeenCalledWith('conv-1', 'msg-same-id', {
+        approvalMode: 'auto_digest',
+        expectedConfigHash: HASH_A,
+      });
+    });
+  });
 });

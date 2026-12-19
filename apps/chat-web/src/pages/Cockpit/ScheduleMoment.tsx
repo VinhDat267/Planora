@@ -148,7 +148,6 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
   const genericPreviewDrifted = Boolean(
     genericCandidate?.canAutoDigest &&
       genericHashConsistent &&
-      reviewedHash !== null &&
       genericConfigHash !== reviewedHash
   );
   const genericAiDiverged = Boolean(
@@ -472,18 +471,24 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
               className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 v3-space-y-1"
             >
               <p className="font-semibold">
-                {isSlackMultiCandidate
-                  ? 'Đề xuất cấp quyền lại lịch bản tin Slack'
-                  : isTelegramCandidate
-                    ? 'Đề xuất cấp quyền lại lịch bản tin Telegram'
-                    : 'Đề xuất cấp quyền lại lịch Google Sheets (v2)'}
+                {isGenericDigestCandidate
+                  ? 'Đề xuất cấp quyền lại lịch bản tin tổng hợp (v1)'
+                  : isSlackMultiCandidate
+                    ? 'Đề xuất cấp quyền lại lịch bản tin Slack'
+                    : isTelegramCandidate
+                      ? 'Đề xuất cấp quyền lại lịch bản tin Telegram'
+                      : 'Đề xuất cấp quyền lại lịch Google Sheets (v2)'}
               </p>
               <p>
-                {isSlackMultiCandidate
-                  ? 'Xác nhận lại tài khoản nguồn (như hộp thư Gmail) và kênh Slack nhận bản tin trước khi bật lại lịch.'
-                  : isTelegramCandidate
-                    ? 'Xác nhận lại tài khoản nguồn (như hộp thư Gmail) và cuộc trò chuyện Telegram nhận bản tin trước khi bật lại lịch.'
-                    : 'Xác nhận lại nguồn bảng tính, kênh nhận và phạm vi tài khoản gửi tự động trước khi bật lại lịch.'}
+                {isGenericDigestCandidate
+                  ? genericCandidate?.canAutoDigest
+                    ? 'Xác nhận lại các nguồn đọc, không gian làm việc và đúng ID đích ghim theo mã băm mới trước khi bật lại lịch.'
+                    : 'Chưa thể cấp quyền lại tự gửi cho lịch bản tin tổng hợp (v1). Hãy kiểm tra lý do bị khóa hoặc cập nhật kết nối rồi tạo đề xuất mới.'
+                  : isSlackMultiCandidate
+                    ? 'Xác nhận lại tài khoản nguồn (như hộp thư Gmail) và kênh Slack nhận bản tin trước khi bật lại lịch.'
+                    : isTelegramCandidate
+                      ? 'Xác nhận lại tài khoản nguồn (như hộp thư Gmail) và cuộc trò chuyện Telegram nhận bản tin trước khi bật lại lịch.'
+                      : 'Xác nhận lại nguồn bảng tính, kênh nhận và phạm vi tài khoản gửi tự động trước khi bật lại lịch.'}
               </p>
             </div>
           )}

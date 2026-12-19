@@ -15,7 +15,7 @@ export const DIGEST_CONFIG_HASH_RE = /^[0-9a-f]{64}$/;
 const DIGEST_SECRET_KEY_RE =
   /(?:secret|token|password|passwd|pwd|api[_-]?key|private[_-]?key|authorization|auth[_-]?header|credential|cookie|bearer|webhook[_-]?url|signing[_-]?key)/i;
 const DIGEST_SECRET_VALUE_RE =
-  /^(?:Bearer\s+\S+|(?:sk|ghp|gho|ghu|ghs|xox[bpasr]|AIza)[-_A-Za-z0-9]{10,}|[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,})$/i;
+  /(?:\b[Bb][Ee][Aa][Rr][Ee][Rr]\s+[A-Za-z0-9._~+/-]{8,}=*|\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|xox[bpasr]-[A-Za-z0-9-]{10,}|xapp-\d+-[A-Za-z0-9-]+|AIza[0-9A-Za-z_-]{16,})|[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,})/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const ACCOUNT_IDENTITY_KEYS = [
@@ -97,6 +97,33 @@ function cleanText(value: unknown): string | null {
   return DIGEST_SECRET_VALUE_RE.test(trimmed) ? '[đã ẩn]' : trimmed;
 }
 
+function cleanDestinationId(value: unknown): string | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? String(value) : null;
+  }
+  return cleanText(value);
+}
+
+function isValidGenericBinding(binding: unknown): binding is GenericConnectionBinding {
+  return Boolean(
+    isRecord(binding) &&
+      typeof binding.pluginId === 'string' &&
+      typeof binding.bindingKey === 'string' &&
+      typeof binding.credentialId === 'string' &&
+      typeof binding.identityVersion === 'number' &&
+      Number.isFinite(binding.identityVersion),
+  );
+}
+
+function isValidGenericSourceEntry(entry: unknown): entry is GenericDigestSourceEntry {
+  return Boolean(
+    isRecord(entry) &&
+      typeof entry.pluginId === 'string' &&
+      isValidGenericBinding(entry.binding) &&
+      isRecord(entry.params),
+  );
+}
+
 export function isGenericDigestCandidateV1(candidate: unknown): candidate is GenericDigestCandidate {
   return Boolean(
     isRecord(candidate) && candidate.kind === 'digest' && typeof candidate.canAutoDigest === 'boolean',
@@ -109,7 +136,11 @@ export function isGenericDigestConfigV1(config: unknown): config is GenericDiges
       config.version === 1 &&
       (config.workspaceMode === 'personal' || config.workspaceMode === 'organization') &&
       Array.isArray(config.sources) &&
+      config.sources.every(isValidGenericSourceEntry) &&
       isRecord(config.destination) &&
+      typeof config.destination.pluginId === 'string' &&
+      isValidGenericBinding(config.destination.binding) &&
+      isRecord(config.destination.target) &&
       typeof config.includeAiSummary === 'boolean' &&
       typeof config.configHash === 'string',
   );
@@ -222,6 +253,9 @@ export function extractGenericDigestAccount(binding: GenericConnectionBinding): 
   credentialLabel: string;
   identityVersion: number;
 } {
+  if (!isRecord(binding)) {
+    return { identity: '—', credentialLabel: '—', identityVersion: 0 };
+  }
   const meta = isRecord(binding.metadata) ? binding.metadata : undefined;
   let identity: string | null = null;
   if (meta) {
@@ -233,11 +267,19 @@ export function extractGenericDigestAccount(binding: GenericConnectionBinding): 
       }
     }
   }
-  const credentialLabel = maskCredentialId(binding.credentialId);
+  const credentialLabel =
+    typeof binding.credentialId === 'string' ? maskCredentialId(binding.credentialId) : '—';
+  const bindingKey = typeof binding.bindingKey === 'string' && binding.bindingKey.trim()
+    ? binding.bindingKey
+    : '—';
+  const identityVersion =
+    typeof binding.identityVersion === 'number' && Number.isFinite(binding.identityVersion)
+      ? binding.identityVersion
+      : 0;
   return {
-    identity: identity ?? binding.bindingKey,
+    identity: identity ?? bindingKey,
     credentialLabel,
-    identityVersion: binding.identityVersion,
+    identityVersion,
   };
 }
 
@@ -247,6 +289,14 @@ export function extractGenericDigestSourceDisplay(source: GenericDigestSourceEnt
   scopes: Array<{ label: string; value: string }>;
   filters: Array<{ key: string; value: string }>;
 } {
+  if (!isRecord(source) || !isRecord(source.binding)) {
+    return {
+      pluginId: isRecord(source) && typeof source.pluginId === 'string' ? source.pluginId : '—',
+      account: { identity: '—', credentialLabel: '—', identityVersion: 0 },
+      scopes: [],
+      filters: [],
+    };
+  }
   const params = isRecord(source.params) ? source.params : {};
   const meta = isRecord(source.binding.metadata) ? source.binding.metadata : {};
   const usedParamKeys = new Set<string>();
@@ -292,6 +342,15 @@ export function extractGenericDigestDestinationDisplay(destination: GenericDiges
   id: string;
   extra: Array<{ key: string; value: string }>;
 } {
+  if (!isRecord(destination) || !isRecord(destination.binding)) {
+    return {
+      pluginId: isRecord(destination) && typeof destination.pluginId === 'string' ? destination.pluginId : '—',
+      account: { identity: '—', credentialLabel: '—', identityVersion: 0 },
+      label: '—',
+      id: '—',
+      extra: [],
+    };
+  }
   const target = isRecord(destination.target) ? destination.target : {};
   let rawLabel: string | null = null;
   let usedLabelKey: string | null = null;
@@ -307,7 +366,7 @@ export function extractGenericDigestDestinationDisplay(destination: GenericDiges
   let rawId: string | null = null;
   let usedIdKey: string | null = null;
   for (const key of DEST_ID_KEYS) {
-    const candidate = cleanText(target[key]);
+    const candidate = cleanDestinationId(target[key]);
     if (candidate) {
       rawId = candidate;
       usedIdKey = key;
@@ -338,7 +397,7 @@ function readBindingBoundary(binding: GenericConnectionBinding): {
   workspaceId: string | null;
   external: boolean;
 } {
-  const meta = isRecord(binding.metadata) ? binding.metadata : {};
+  const meta = isRecord(binding) && isRecord(binding.metadata) ? binding.metadata : {};
   const rawMode = meta.workspaceMode ?? meta.ownerType ?? meta.scope;
   const mode =
     rawMode === 'personal' || meta.isPersonal === true
@@ -354,15 +413,26 @@ function readBindingBoundary(binding: GenericConnectionBinding): {
 }
 
 export function getGenericDigestEgressWarnings(config: GenericDigestConfigV1): string[] {
+  if (!isRecord(config)) return [];
   const warnings: string[] = [];
   const add = (text: string) => {
     const trimmed = text.trim();
     if (trimmed && !warnings.includes(trimmed)) warnings.push(trimmed);
   };
 
+  const validSourceBindings = Array.isArray(config.sources)
+    ? config.sources
+        .filter((s) => isRecord(s) && isRecord(s.binding))
+        .map((s) => s.binding)
+    : [];
+  const validDestBinding =
+    isRecord(config.destination) && isRecord(config.destination.binding)
+      ? config.destination.binding
+      : null;
+
   const allBindings: Array<{ role: 'source' | 'destination'; binding: GenericConnectionBinding }> = [
-    ...config.sources.map((s) => ({ role: 'source' as const, binding: s.binding })),
-    { role: 'destination' as const, binding: config.destination.binding },
+    ...validSourceBindings.map((binding) => ({ role: 'source' as const, binding })),
+    ...(validDestBinding ? [{ role: 'destination' as const, binding: validDestBinding }] : []),
   ];
 
   for (const { binding } of allBindings) {
@@ -377,12 +447,12 @@ export function getGenericDigestEgressWarnings(config: GenericDigestConfigV1): s
     }
   }
 
-  const configWsId = config.workspaceId ? config.workspaceId.toLowerCase() : null;
-  const sourceBoundaries = config.sources.map((s) => readBindingBoundary(s.binding));
-  const destBoundary = readBindingBoundary(config.destination.binding);
+  const configWsId = typeof config.workspaceId === 'string' ? config.workspaceId.toLowerCase() : null;
+  const sourceBoundaries = validSourceBindings.map((binding) => readBindingBoundary(binding));
+  const destBoundary = validDestBinding ? readBindingBoundary(validDestBinding) : null;
   let hasStructuralMismatch = false;
 
-  for (const boundary of [...sourceBoundaries, destBoundary]) {
+  for (const boundary of [...sourceBoundaries, ...(destBoundary ? [destBoundary] : [])]) {
     if (config.workspaceMode === 'organization') {
       if (boundary.mode === 'personal') {
         add('Cảnh báo rời workspace: Dữ liệu thuộc không gian Tổ chức đi qua hoặc gửi tới kết nối Cá nhân.');
@@ -403,7 +473,7 @@ export function getGenericDigestEgressWarnings(config: GenericDigestConfigV1): s
     }
   }
 
-  if (!hasStructuralMismatch) {
+  if (!hasStructuralMismatch && destBoundary) {
     for (const sb of sourceBoundaries) {
       if (
         (sb.mode && destBoundary.mode && sb.mode !== destBoundary.mode) ||
