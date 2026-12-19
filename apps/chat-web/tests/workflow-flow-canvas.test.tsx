@@ -929,7 +929,7 @@ describe('WorkflowFlowCanvas — Make.com Orbital Workflow Visualizer', () => {
       expect(screen.getByTestId('workflow-node-inspector')).toHaveTextContent('Gửi báo cáo');
       unmountSame();
 
-      // 4. Same plugin repeated in sources AND destination in fan-in layout keeps unique role keys
+      // 4. Same plugin repeated in sources AND destination in non-compact fan-in layout keeps unique role keys and matches md breakpoint
       const { unmount: unmountTriple } = render(
         <WorkflowFlowCanvas
           services={['slack']}
@@ -945,7 +945,39 @@ describe('WorkflowFlowCanvas — Make.com Orbital Workflow Visualizer', () => {
       expect(tripleReads[0]).toHaveAttribute('data-node-key', 'source-0:slack');
       expect(tripleReads[1]).toHaveAttribute('data-node-key', 'source-1:slack');
       expect(tripleSend).toHaveAttribute('data-node-key', 'destination:slack');
+      const nonCompactFanInRow = within(tripleCanvas).getByTestId('workflow-source-chain').parentElement as HTMLElement;
+      expect(nonCompactFanInRow.className).toContain('md:flex-row');
+      const nonCompactConnectors = tripleCanvas.querySelectorAll('[data-flow-connector="true"]');
+      expect(nonCompactConnectors).toHaveLength(2);
+      nonCompactConnectors.forEach((connector) => {
+        expect(connector.className).toContain('hidden');
+        expect(connector.className).toContain('md:flex');
+        expect(connector.className).not.toContain('sm:flex');
+      });
       unmountTriple();
+
+      // 4b. Compact fan-in with isAutoDigest=false centers source chain & destination without empty justify-between gap
+      const { unmount: unmountCompactManual } = render(
+        <WorkflowFlowCanvas
+          services={['slack', 'trello', 'github']}
+          scheduleFlow={{ sources: ['github', 'trello'], destination: 'slack' }}
+          isAutoDigest={false}
+          mode="schedule"
+          compact
+        />
+      );
+      const compactManualCanvas = screen.getByTestId('workflow-flow-canvas');
+      const compactManualRow = within(compactManualCanvas).getByTestId('workflow-source-chain').parentElement as HTMLElement;
+      expect(compactManualRow.className).toContain('sm:flex-row');
+      expect(compactManualRow.className).toContain('sm:justify-center');
+      expect(compactManualRow.className).not.toContain('justify-between');
+      const compactManualConnectors = compactManualCanvas.querySelectorAll('[data-flow-connector="true"]');
+      expect(compactManualConnectors).toHaveLength(2);
+      compactManualConnectors.forEach((connector) => {
+        expect(connector.className).toContain('hidden');
+        expect(connector.className).toContain('sm:flex');
+      });
+      unmountCompactManual();
 
       // 5. Invalid explicit scheduleFlow fails closed instead of falling back to services[] index
       const { unmount: unmountInvalid } = render(

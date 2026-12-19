@@ -823,7 +823,7 @@ export function WorkflowFlowCanvas({
         <div
           className={
             compact
-              ? 'flex flex-col sm:flex-row sm:flex-nowrap items-stretch sm:items-center justify-between gap-2 sm:gap-1 w-full py-0.5 overflow-x-auto'
+              ? `flex flex-col sm:flex-row sm:flex-nowrap items-stretch sm:items-center ${isAutoDigest ? 'justify-between gap-2 sm:gap-1' : 'sm:justify-center gap-2 sm:gap-2'} w-full py-0.5 overflow-x-auto`
               : 'flex flex-col md:flex-row items-center justify-center gap-3 md:gap-2 py-1.5'
           }
         >
@@ -854,7 +854,7 @@ export function WorkflowFlowCanvas({
                 />
                 <div
                   data-flow-connector="true"
-                  className={`hidden sm:flex items-center ${compact ? 'px-0.5 sm:px-1' : 'px-1 sm:px-2'} flex-shrink-0 ${resolveConnectorToneClass(mode, srcNode.meta.strokeHex)}`}
+                  className={`${compact ? 'hidden sm:flex px-0.5 sm:px-1' : 'hidden md:flex px-1 sm:px-2'} items-center flex-shrink-0 ${resolveConnectorToneClass(mode, srcNode.meta.strokeHex)}`}
                   aria-hidden="true"
                 >
                   <svg

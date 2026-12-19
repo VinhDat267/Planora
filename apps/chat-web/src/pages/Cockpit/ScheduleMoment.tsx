@@ -574,7 +574,7 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
                         {genericCandidate.disabledReason}
                       </span>
                     )}
-                    {genericCandidate.canAutoDigest && genericDestination && (
+                    {genericCandidate.canAutoDigest && genericHashConsistent && genericDestination && (
                       <span className="block text-xs text-[#51463E] [overflow-wrap:anywhere]">
                         {genericSources.length} nguồn → {serviceName(genericDestination.pluginId, [])} {genericDestination.label} ({genericDestination.id})
                       </span>

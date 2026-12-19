@@ -1577,6 +1577,12 @@ describe('Task 5A.3: Generic digest v1 preview & history UI', () => {
     );
     expect(screen.queryByTestId('workflow-flow-canvas')).toBeNull();
     expect(screen.getByRole('alert')).toHaveTextContent(/tải lại/i);
+    const autoDigestRadioLabel = document
+      .getElementById('schedule-mode-auto-digest')!
+      .closest('label') as HTMLElement;
+    expect(autoDigestRadioLabel).not.toHaveTextContent('#bao-cao');
+    expect(autoDigestRadioLabel).not.toHaveTextContent('C_111');
+    expect(autoDigestRadioLabel).not.toHaveTextContent(/2 nguồn\s*→/);
 
     fireEvent.click(document.getElementById('schedule-mode-auto-digest') as HTMLInputElement);
     expect(screen.queryByTestId('workflow-flow-canvas')).toBeNull();
