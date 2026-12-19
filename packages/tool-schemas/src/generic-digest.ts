@@ -275,12 +275,17 @@ export function normalizeDigestRecurrence(
       const keyErr = checkAllowedKeys(raw, WEEKLY_KEYS, 'recurrence');
       if (keyErr) return fail(keyErr);
       const rawDays = raw.days;
-      if (
-        !Array.isArray(rawDays) ||
-        rawDays.length === 0 ||
-        !rawDays.every((d) => typeof d === 'number' && Number.isInteger(d) && d >= 1 && d <= 7)
-      ) {
+      if (!Array.isArray(rawDays) || rawDays.length === 0) {
         return fail('recurrence.days must be a non-empty array of integers from 1 to 7');
+      }
+      for (let i = 0; i < rawDays.length; i++) {
+        if (!(i in rawDays)) {
+          return fail('recurrence.days cannot contain sparse array holes');
+        }
+        const d = rawDays[i];
+        if (typeof d !== 'number' || !Number.isInteger(d) || d < 1 || d > 7) {
+          return fail('recurrence.days must be a non-empty array of integers from 1 to 7');
+        }
       }
       const days = [...new Set(rawDays)].sort((a, b) => a - b) as Weekday[];
       return { ok: true, value: { days, time, type: 'weekly' } };

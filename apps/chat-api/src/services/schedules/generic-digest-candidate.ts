@@ -71,7 +71,7 @@ export interface BuildGenericDigestCandidateInput {
   recurrence: ScheduleRecurrence;
   plugins: DigestPluginLookup;
   now?: Date;
-  timeZone?: string;
+  timeZone: string;
 }
 
 /**
@@ -91,9 +91,35 @@ export function buildGenericDigestCandidate(
     return { kind: 'digest', canAutoDigest: false, disabledReason: recurrenceRes.error };
   }
 
-  if (recurrenceRes.value.type === 'once' && input.timeZone) {
+  if (typeof input.timeZone !== 'string' || !input.timeZone.trim()) {
+    return {
+      kind: 'digest',
+      canAutoDigest: false,
+      disabledReason: 'timeZone must be a valid IANA time zone.',
+    };
+  }
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: input.timeZone });
+  } catch {
+    return {
+      kind: 'digest',
+      canAutoDigest: false,
+      disabledReason: `Invalid IANA time zone: ${input.timeZone}`,
+    };
+  }
+
+  if (recurrenceRes.value.type === 'once') {
     const now = input.now ?? new Date();
-    const at = nextOccurrence(recurrenceRes.value, now, input.timeZone);
+    let at: Date | null;
+    try {
+      at = nextOccurrence(recurrenceRes.value, now, input.timeZone);
+    } catch (err) {
+      return {
+        kind: 'digest',
+        canAutoDigest: false,
+        disabledReason: `Invalid schedule time or timeZone: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
     const lead = at ? at.getTime() - now.getTime() : -1;
     if (lead < MIN_ONCE_LEAD_MS) {
       return {

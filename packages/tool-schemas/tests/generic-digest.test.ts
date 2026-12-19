@@ -658,6 +658,8 @@ describe('GenericDigestConfigV1 validation and normalization', () => {
     expect(normalizeDigestRecurrence({ type: 'weekly', time: '08:00', days: [0, 1] }).ok).toBe(false);
     expect(normalizeDigestRecurrence({ type: 'weekly', time: '08:00', days: [8] }).ok).toBe(false);
     expect(normalizeDigestRecurrence({ type: 'weekly', time: '08:00', days: [1.5] }).ok).toBe(false);
+    // eslint-disable-next-line no-sparse-arrays
+    expect(normalizeDigestRecurrence({ type: 'weekly', time: '08:00', days: [1, , 3] }).ok).toBe(false);
     expect(normalizeDigestRecurrence({ type: 'daily', time: '08:00', extra: true }).ok).toBe(false);
     expect(normalizeDigestRecurrence({ type: 'monthly', time: '08:00' }).ok).toBe(false);
   });

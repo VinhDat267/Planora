@@ -425,6 +425,49 @@ describe('generic digest canonical hashing and PG JSONB roundtrip', () => {
     expect(past.kind).toBe('digest');
     expect(past.canAutoDigest).toBe(false);
 
+    // once recurrence more than 365 days ahead fails closed
+    const tooFar = buildGenericDigestCandidate({
+      config: baseInput(),
+      recurrence: { type: 'once', date: '2028-01-01', time: '08:00' },
+      plugins,
+      now: new Date('2026-12-19T00:00:00.000Z'),
+      timeZone: APP_TIME_ZONE,
+    });
+    expect(tooFar.kind).toBe('digest');
+    expect(tooFar.canAutoDigest).toBe(false);
+
+    // Missing/blank timeZone fails closed instead of skipping once validation
+    const missingTz = buildGenericDigestCandidate({
+      config: baseInput(),
+      recurrence: { type: 'once', date: '2026-12-20', time: '08:00' },
+      plugins,
+      now: new Date('2026-12-19T00:00:00.000Z'),
+      timeZone: undefined as unknown as string,
+    });
+    expect(missingTz.kind).toBe('digest');
+    expect(missingTz.canAutoDigest).toBe(false);
+
+    const blankTz = buildGenericDigestCandidate({
+      config: baseInput(),
+      recurrence: { type: 'once', date: '2026-12-20', time: '08:00' },
+      plugins,
+      now: new Date('2026-12-19T00:00:00.000Z'),
+      timeZone: '   ',
+    });
+    expect(blankTz.kind).toBe('digest');
+    expect(blankTz.canAutoDigest).toBe(false);
+
+    // Invalid IANA timeZone fails closed instead of throwing RangeError
+    const invalidTz = buildGenericDigestCandidate({
+      config: baseInput(),
+      recurrence: { type: 'once', date: '2026-12-20', time: '08:00' },
+      plugins,
+      now: new Date('2026-12-19T00:00:00.000Z'),
+      timeZone: 'Not/A_Real_Zone',
+    });
+    expect(invalidTz.kind).toBe('digest');
+    expect(invalidTz.canAutoDigest).toBe(false);
+
     // Invalid params rejected
     const bad = buildGenericDigestCandidate({
       config: {
@@ -433,6 +476,7 @@ describe('generic digest canonical hashing and PG JSONB roundtrip', () => {
       },
       recurrence: baseRecurrence,
       plugins,
+      timeZone: APP_TIME_ZONE,
     });
     expect(bad.kind).toBe('digest');
     expect(bad.canAutoDigest).toBe(false);
