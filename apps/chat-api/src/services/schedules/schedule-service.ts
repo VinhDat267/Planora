@@ -5,9 +5,12 @@ import {
   isSheetsDigestConfigV2,
   normalizeTelegramChatId,
   TELEGRAM_CHAT_ID_PATTERN,
+  validateGenericDigestConfigV1,
   type CalendarDigestCandidate,
   type CalendarDigestConfig,
   type CalendarDigestDelivery,
+  type GenericDigestCandidate,
+  type GenericDigestConfigV1,
   type GithubDigestConfig,
   type GithubDigestDelivery,
   type ScheduleApprovalMode,
@@ -99,6 +102,16 @@ import { approvedSlackNotionBinding, canonicalizeNotionDigestConfig, computeNoti
 import { canonicalizeJiraDigestConfig, computeJiraDigestConfigHash, type JiraDigestCandidate, type JiraDigestConfig } from './jira-digest-candidate.js';
 import type { EvaluateJiraDigestInput } from './jira-digest-candidate.js';
 import { buildConfirmedJiraDigestDelivery, isValidJiraDigestConfig } from './jira-digest-runner.js';
+import {
+  digestHash,
+  GENERIC_DIGEST_DISABLED_ON_SERVER,
+  HEX_SHA256_RE,
+  isGenericDigestCandidate,
+  resolveGenericDigestCandidate,
+  verifyGenericDigestLiveAuthority,
+  type GenericDigestBindingResolver,
+} from './generic-digest-candidate.js';
+import type { PluginRegistry } from '../plugins/registry.js';
 
 export const SCHEDULE_CONFLICTS = {
   STALE_PROPOSAL: 'Đề xuất này đã cũ. Hãy xem đề xuất mới nhất.',
@@ -138,6 +151,8 @@ export type ScheduleConflictCode = keyof typeof SCHEDULE_CONFLICTS;
 const SCHEDULE_BAD_REQUESTS: Record<string, string> = {
   BAD_REQUEST: 'Yêu cầu xử lý lịch không hợp lệ.',
   INVALID_DELIVERY_RESOLUTION: 'Lựa chọn xử lý trạng thái gửi không hợp lệ.',
+  INVALID_CONFIG_HASH:
+    'Mã băm cấu hình (expectedConfigHash) phải là chuỗi SHA-256 hex 64 ký tự chữ thường.',
   DUPLICATE_RISK_CONFIRMATION_REQUIRED:
     'Vui lòng xác nhận rủi ro gửi trùng trước khi tạo lượt gửi bù.',
 };
@@ -197,6 +212,19 @@ export interface ScheduleServiceOptions {
   mysheetsOAuthClientId?: string;
   mysheetsEnabled?: boolean;
   emitV2?: boolean;
+  /** Feature gate for V1 generic digest creation/reauthorization (kept false until Phase 5C runner lands). */
+  genericDigestCreateEnabled?: boolean;
+  pluginRegistry?: Pick<PluginRegistry, 'get' | 'list'>;
+  genericDigestBindingResolver?: GenericDigestBindingResolver;
+  verifyGenericDigestLocalInTx?: (
+    client: pg.PoolClient,
+    ctx: {
+      userId: string;
+      workspaceMode: 'personal' | 'organization';
+      workspaceId: string | null;
+      config: GenericDigestConfigV1;
+    },
+  ) => Promise<{ ok: true } | { ok: false; code?: ScheduleConflictCode; reason: string }>;
   fetchOrgSheetsMetadata?: FetchOrgSheetsMetadataFn;
   getAdapter?: (serviceName: string, context?: any) => Promise<any> | any;
 }
@@ -273,6 +301,7 @@ export class ScheduleService {
     segments: DerivedSegmentInput[] = [],
     digestUpdate?:
       | { kind: 'plan' }
+      | { kind: 'digest'; config: GenericDigestConfigV1; configHash: string; approvedAt: Date }
       | { kind: 'github_digest'; config: GithubDigestConfig; configHash: string; approvedAt: Date }
       | { kind: 'trello_digest'; config: TrelloDigestConfig; configHash: string; approvedAt: Date }
       | { kind: 'notion_digest'; config: NotionDigestConfig; configHash: string; approvedAt: Date }
@@ -288,6 +317,7 @@ export class ScheduleService {
         [id, fields.name, fields.request, JSON.stringify(fields.recurrence), fields.services, fields.status, fields.pause_reason, fields.next_run_at, proposalId],
       );
     } else if (
+      digestUpdate?.kind === 'digest' ||
       digestUpdate?.kind === 'github_digest' ||
       digestUpdate?.kind === 'trello_digest' ||
       digestUpdate?.kind === 'notion_digest' ||
@@ -390,12 +420,151 @@ export class ScheduleService {
     scope?: ScheduleScope;
     approvalMode?: ScheduleApprovalMode;
     includeAiSummary?: boolean;
+    expectedConfigHash?: string;
   }): Promise<ScheduleChange> {
-    const { userId, convId, messageId, now, scope, approvalMode, includeAiSummary } = input;
+    const { userId, convId, messageId, now, scope, approvalMode, includeAiSummary, expectedConfigHash } = input;
     if (!isUuid(convId) || !isUuid(messageId)) throw new ScheduleNotFound();
     // Check provider metadata before acquiring scheduler transaction locks.
     const verifyNotionSource = this.options.verifyNotionSource;
     let verifiedNotionSource: string | undefined;
+    let genericLiveCheck:
+      | {
+          ok: true;
+          verifiedHash: string;
+          expectedCredentialIds: Set<string>;
+        }
+      | {
+          ok: false;
+          code: 'DIGEST_PREVIEW_CHANGED' | 'REAUTHORIZATION_REQUIRED' | 'DIGEST_NOT_ELIGIBLE';
+          reason: string;
+        }
+      | undefined;
+    let resumeGenericLiveCheck:
+      | { ok: true; verifiedHash: string; expectedCredentialIds: Set<string> }
+      | { ok: false; code: 'DIGEST_PREVIEW_CHANGED' | 'REAUTHORIZATION_REQUIRED'; reason: string }
+      | undefined;
+
+    const genericPreviewRow = (await this.options.pool.query<{
+      metadata: ScheduleProposalMetadata;
+      workspace_id: string | null;
+      workspace_mode: string | null;
+      existing_kind: ScheduleKind | null;
+      existing_status: string | null;
+      existing_last_proposal_id: string | null;
+      existing_digest_config: unknown;
+      existing_digest_config_hash: string | null;
+      existing_recurrence: ScheduleRow['recurrence'] | null;
+      existing_request: string | null;
+      existing_services: string[] | null;
+    }>(
+      `SELECT m.metadata,
+              c.workspace_id,
+              c.workspace_mode,
+              s.kind AS existing_kind,
+              s.status AS existing_status,
+              s.last_proposal_id AS existing_last_proposal_id,
+              s.digest_config AS existing_digest_config,
+              s.digest_config_hash AS existing_digest_config_hash,
+              s.recurrence AS existing_recurrence,
+              s.request AS existing_request,
+              s.services AS existing_services
+         FROM messages m
+         JOIN conversations c ON c.id = m.conv_id
+         LEFT JOIN schedules s ON s.conv_id = c.id
+        WHERE m.id = $1 AND c.id = $2 AND c.user_id = $3`,
+      [messageId, convId, userId],
+    )).rows[0];
+
+    const scopeMatchesPreview =
+      genericPreviewRow &&
+      !(scope?.workspaceMode === 'organization' && genericPreviewRow.workspace_id !== scope.workspaceId) &&
+      !(scope?.workspaceMode === 'personal' && genericPreviewRow.workspace_id);
+
+    if (scopeMatchesPreview && genericPreviewRow.metadata?.type === 'schedule_proposal') {
+      const preview = genericPreviewRow.metadata;
+      const effectiveModePreview: ScheduleApprovalMode | undefined =
+        approvalMode ?? (preview.reauthorize ? 'auto_digest' : undefined);
+      const genericPreviewCandidate = isGenericDigestCandidate(preview.digestCandidate)
+        ? preview.digestCandidate
+        : undefined;
+      const alreadyApplied = genericPreviewRow.existing_last_proposal_id === messageId;
+      const hasValidFutureExpiry =
+        Boolean(preview.expiresAt) &&
+        !Number.isNaN(Date.parse(preview.expiresAt!)) &&
+        Date.parse(preview.expiresAt!) >= now.getTime();
+      const isExpiredPreview = genericPreviewCandidate
+        ? !hasValidFutureExpiry
+        : Boolean(preview.expiresAt) &&
+          !Number.isNaN(Date.parse(preview.expiresAt!)) &&
+          Date.parse(preview.expiresAt!) < now.getTime();
+
+      if (
+        genericPreviewCandidate &&
+        effectiveModePreview === 'auto_digest' &&
+        (preview.proposal?.action === 'create' || preview.proposal?.action === 'update')
+      ) {
+        if (!this.options.genericDigestCreateEnabled) {
+          throw new ScheduleConflict('DIGEST_NOT_ELIGIBLE', GENERIC_DIGEST_DISABLED_ON_SERVER);
+        }
+        if (typeof expectedConfigHash !== 'string' || !HEX_SHA256_RE.test(expectedConfigHash)) {
+          throw new ScheduleBadRequest('INVALID_CONFIG_HASH');
+        }
+        if (
+          !alreadyApplied &&
+          !isExpiredPreview &&
+          genericPreviewCandidate.canAutoDigest === true &&
+          preview.proposal.recurrence &&
+          expectedConfigHash === genericPreviewCandidate.configHash &&
+          this.options.pluginRegistry
+        ) {
+          const trustedPreviewScope = resolveTrustedScheduleScope(genericPreviewRow);
+          // Snapshot active UUID credentials BEFORE live provider calls to close TOCTOU deletion gaps.
+          const expectedCredentialIds = await this.snapshotGenericDigestCredentialIds(
+            genericPreviewCandidate.config,
+          );
+          const live = await verifyGenericDigestLiveAuthority({
+            userId,
+            workspaceMode: trustedPreviewScope.workspaceMode,
+            workspaceId: trustedPreviewScope.workspaceId,
+            config: genericPreviewCandidate.config,
+            recurrence: preview.proposal.recurrence,
+            request: preview.proposal.request ?? '',
+            services: preview.services,
+            plugins: this.options.pluginRegistry.list(),
+            bindingResolver: this.options.genericDigestBindingResolver,
+            signal: AbortSignal.timeout(10_000),
+          });
+          if (live.ok) {
+            genericLiveCheck = {
+              ok: true,
+              verifiedHash: live.configHash,
+              expectedCredentialIds,
+            };
+          } else {
+            genericLiveCheck = live;
+          }
+        }
+      } else if (
+        !alreadyApplied &&
+        preview.proposal?.action === 'resume' &&
+        genericPreviewRow.existing_kind === 'digest' &&
+        genericPreviewRow.existing_status === 'paused' &&
+        genericPreviewRow.existing_digest_config &&
+        genericPreviewRow.existing_recurrence
+      ) {
+        resumeGenericLiveCheck = await this.checkGenericDigestLiveForRow({
+          userId,
+          workspaceMode: resolveTrustedScheduleScope(genericPreviewRow).workspaceMode,
+          workspaceId: resolveTrustedScheduleScope(genericPreviewRow).workspaceId,
+          digestConfig: genericPreviewRow.existing_digest_config,
+          digestConfigHash: genericPreviewRow.existing_digest_config_hash,
+          recurrence: genericPreviewRow.existing_recurrence,
+          request: genericPreviewRow.existing_request ?? '',
+          services: genericPreviewRow.existing_services ?? [],
+        });
+      }
+    }
+
     if (verifyNotionSource && approvalMode === 'auto_digest') {
       const preview = (await this.options.pool.query<{ metadata: ScheduleProposalMetadata }>(
         `SELECT m.metadata FROM messages m JOIN conversations c ON c.id=m.conv_id
@@ -440,12 +609,19 @@ export class ScheduleService {
       const metadata = guarded.row.metadata as ScheduleProposalMetadata;
       if (metadata?.type !== 'schedule_proposal') throw new ScheduleNotFound();
       const rawJiraCandidateConfig = (metadata.digestCandidate as any)?.config;
+      const genericProposalCandidate = isGenericDigestCandidate(metadata.digestCandidate)
+        ? metadata.digestCandidate
+        : undefined;
+      const isGenericDigestProposal = Boolean(genericProposalCandidate);
+      const isApprovedGenericDigestProposal =
+        genericProposalCandidate?.canAutoDigest === true;
       const usesMyJira =
-        metadata.services?.some((service) => service === 'myjira' || service.startsWith('myjira.')) ||
-        metadata.proposal?.request?.toLowerCase().includes('myjira') ||
-        Array.isArray(rawJiraCandidateConfig?.projects) ||
-        (Array.isArray(rawJiraCandidateConfig?.sources) &&
-          rawJiraCandidateConfig.sources.some((source: { service?: string } | null) => source?.service === 'myjira'));
+        !isApprovedGenericDigestProposal &&
+        (metadata.services?.some((service) => service === 'myjira' || service.startsWith('myjira.')) ||
+          metadata.proposal?.request?.toLowerCase().includes('myjira') ||
+          Array.isArray(rawJiraCandidateConfig?.projects) ||
+          (Array.isArray(rawJiraCandidateConfig?.sources) &&
+            rawJiraCandidateConfig.sources.some((source: { service?: string } | null) => source?.service === 'myjira')));
       const isReadOnlyJiraDigestConfirm =
         !metadata.reauthorize &&
         approvalMode === 'auto_digest' &&
@@ -493,10 +669,10 @@ export class ScheduleService {
         if (!existing || metadata.scheduleId !== existing.id) {
           throw new ScheduleConflict('STALE_PROPOSAL');
         }
-        if (existing.kind !== 'sheets_digest' && existing.kind !== 'telegram_digest' && existing.kind !== 'slack_digest') {
+        if (existing.kind !== 'digest' && existing.kind !== 'sheets_digest' && existing.kind !== 'telegram_digest' && existing.kind !== 'slack_digest') {
           throw new ScheduleConflict(
             'REAUTHORIZATION_NOT_READY',
-            'Chỉ lịch tổng hợp Google Sheets, Telegram hoặc Slack mới hỗ trợ cấp quyền lại.',
+            'Chỉ lịch tổng hợp v1, Google Sheets, Telegram hoặc Slack mới hỗ trợ cấp quyền lại.',
           );
         }
         if (metadata.proposal?.action !== 'update') {
@@ -515,6 +691,17 @@ export class ScheduleService {
             'Đề xuất cấp quyền lại đã hết hạn (quá 15 phút). Vui lòng tạo lại bản xem trước.',
           );
         }
+      } else if (isGenericDigestProposal) {
+        if (
+          !metadata.expiresAt ||
+          Number.isNaN(Date.parse(metadata.expiresAt)) ||
+          Date.parse(metadata.expiresAt) < now.getTime()
+        ) {
+          throw new ScheduleConflict(
+            'STALE_PROPOSAL',
+            'Đề xuất lịch tổng hợp v1 đã hết hạn hoặc thiếu thời hạn hợp lệ. Vui lòng tạo lại bản xem trước.',
+          );
+        }
       } else if (
         metadata.expiresAt &&
         !Number.isNaN(Date.parse(metadata.expiresAt)) &&
@@ -523,7 +710,27 @@ export class ScheduleService {
         throw new ScheduleConflict('STALE_PROPOSAL');
       }
       // Confirming an applied proposal again changes nothing.
-      if (existing?.last_proposal_id === messageId) return this.unchanged(client, existing, now);
+      if (existing?.last_proposal_id === messageId) {
+        const replayMode: ScheduleApprovalMode | undefined =
+          approvalMode ?? (metadata.reauthorize ? 'auto_digest' : undefined);
+        if (
+          isGenericDigestProposal &&
+          replayMode === 'auto_digest' &&
+          (metadata.proposal?.action === 'create' || metadata.proposal?.action === 'update')
+        ) {
+          if (typeof expectedConfigHash !== 'string' || !HEX_SHA256_RE.test(expectedConfigHash)) {
+            throw new ScheduleBadRequest('INVALID_CONFIG_HASH');
+          }
+          const appliedHash = existing.digest_config_hash;
+          if (existing.kind !== 'digest' || appliedHash === null || expectedConfigHash !== appliedHash) {
+            throw new ScheduleConflict(
+              'DIGEST_PREVIEW_CHANGED',
+              'Mã băm cấu hình không khớp với đề xuất đã được xác nhận.',
+            );
+          }
+        }
+        return this.unchanged(client, existing, now);
+      }
       const latest = await client.query(
         "SELECT id FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_proposal' ORDER BY created_at DESC, id DESC LIMIT 1", [convId]);
       if (latest.rows[0]?.id !== messageId) throw new ScheduleConflict('STALE_PROPOSAL');
@@ -559,29 +766,38 @@ export class ScheduleService {
       const wantAutoDigest = effectiveApprovalMode === 'auto_digest';
       let persistedServices = metadata.services;
       const candidateConfig = (metadata.digestCandidate as any)?.config;
+      const isGenericDigestSchedule =
+        isGenericDigestProposal || existing?.kind === 'digest';
       const hasGithubDigestCandidate =
+        !isGenericDigestSchedule &&
         Boolean(candidateConfig) &&
         Array.isArray(candidateConfig.repos) &&
         typeof candidateConfig.staleDays === 'number';
       const hasTrelloDigestCandidate =
+        !isGenericDigestSchedule &&
         Boolean(candidateConfig) && Array.isArray(candidateConfig.boards);
       const hasNotionDigestCandidate =
+        !isGenericDigestSchedule &&
         Boolean(candidateConfig) && Array.isArray(candidateConfig.databases);
       const hasMyJiraDigestCandidate =
+        !isGenericDigestSchedule &&
         Boolean(candidateConfig) && Array.isArray(candidateConfig.projects);
-      const candidateHasTelegramSources = Boolean(
-        candidateConfig && typeof candidateConfig === 'object' && 'sources' in candidateConfig,
-      );
-      const candidateIsSlackMultiSource = Boolean(
-        candidateConfig &&
-        typeof candidateConfig === 'object' &&
-        'sources' in candidateConfig &&
-        candidateConfig.destination === 'slack',
-      );
-      const candidateHasNotionDatabases = Boolean(
-        candidateConfig && typeof candidateConfig === 'object' && 'databases' in candidateConfig,
-      );
+      const candidateHasTelegramSources =
+        !isGenericDigestSchedule &&
+        Boolean(candidateConfig && typeof candidateConfig === 'object' && 'sources' in candidateConfig);
+      const candidateIsSlackMultiSource =
+        !isGenericDigestSchedule &&
+        Boolean(
+          candidateConfig &&
+            typeof candidateConfig === 'object' &&
+            'sources' in candidateConfig &&
+            candidateConfig.destination === 'slack',
+        );
+      const candidateHasNotionDatabases =
+        !isGenericDigestSchedule &&
+        Boolean(candidateConfig && typeof candidateConfig === 'object' && 'databases' in candidateConfig);
       const isCalendarSchedule =
+        !isGenericDigestSchedule &&
         !metadata.reauthorize &&
         (existing?.kind === 'calendar_digest' ||
           (!candidateHasTelegramSources &&
@@ -589,6 +805,7 @@ export class ScheduleService {
             !hasTrelloDigestCandidate &&
             !hasNotionDigestCandidate &&
             !hasMyJiraDigestCandidate &&
+            existing?.kind !== 'digest' &&
             existing?.kind !== 'telegram_digest' &&
             existing?.kind !== 'slack_digest' &&
             existing?.kind !== 'github_digest' &&
@@ -599,22 +816,25 @@ export class ScheduleService {
             (metadata.services.includes('mycalendar') ||
               (metadata.services.includes('calendar') && !metadata.services.includes('github')))));
       const isSheetsSchedule =
-        (Boolean(metadata.reauthorize) && existing?.kind === 'sheets_digest') ||
-        existing?.kind === 'sheets_digest' ||
-        (!candidateHasTelegramSources &&
-          !hasGithubDigestCandidate &&
-          !hasTrelloDigestCandidate &&
-          !hasNotionDigestCandidate &&
-          !hasMyJiraDigestCandidate &&
-          existing?.kind !== 'telegram_digest' &&
-          existing?.kind !== 'slack_digest' &&
-          existing?.kind !== 'github_digest' &&
-          existing?.kind !== 'trello_digest' &&
-          existing?.kind !== 'notion_digest' &&
-          existing?.kind !== 'myjira_digest' &&
-          existing?.kind !== 'calendar_digest' &&
-          (metadata.services.includes('mysheets') || metadata.services.includes('sheets')));
+        !isGenericDigestSchedule &&
+        ((Boolean(metadata.reauthorize) && existing?.kind === 'sheets_digest') ||
+          existing?.kind === 'sheets_digest' ||
+          (!candidateHasTelegramSources &&
+            !hasGithubDigestCandidate &&
+            !hasTrelloDigestCandidate &&
+            !hasNotionDigestCandidate &&
+            !hasMyJiraDigestCandidate &&
+            existing?.kind !== 'digest' &&
+            existing?.kind !== 'telegram_digest' &&
+            existing?.kind !== 'slack_digest' &&
+            existing?.kind !== 'github_digest' &&
+            existing?.kind !== 'trello_digest' &&
+            existing?.kind !== 'notion_digest' &&
+            existing?.kind !== 'myjira_digest' &&
+            existing?.kind !== 'calendar_digest' &&
+            (metadata.services.includes('mysheets') || metadata.services.includes('sheets'))));
       const isGithubSchedule =
+        !isGenericDigestSchedule &&
         !metadata.reauthorize &&
         !isCalendarSchedule &&
         !isSheetsSchedule &&
@@ -626,6 +846,7 @@ export class ScheduleService {
             !metadata.services.includes('telegram') &&
             (metadata.services.includes('github') || existing?.kind === 'github_digest')));
       const isTrelloSchedule =
+        !isGenericDigestSchedule &&
         !metadata.reauthorize &&
         !isCalendarSchedule &&
         !isSheetsSchedule &&
@@ -638,6 +859,7 @@ export class ScheduleService {
             !metadata.services.includes('telegram') &&
             (metadata.services.includes('trello') || existing?.kind === 'trello_digest')));
       const isNotionSchedule =
+        !isGenericDigestSchedule &&
         !metadata.reauthorize &&
         !isCalendarSchedule &&
         !isSheetsSchedule &&
@@ -652,6 +874,7 @@ export class ScheduleService {
             !metadata.services.includes('telegram') &&
             (metadata.services.includes('notion') || existing?.kind === 'notion_digest')));
       const isMyJiraSchedule =
+        !isGenericDigestSchedule &&
         !metadata.reauthorize &&
         !isCalendarSchedule &&
         !isSheetsSchedule &&
@@ -666,6 +889,7 @@ export class ScheduleService {
             !metadata.services.includes('telegram') &&
             (metadata.services.includes('myjira') || existing?.kind === 'myjira_digest')));
       const isTelegramSchedule =
+        !isGenericDigestSchedule &&
         (!metadata.reauthorize || existing?.kind === 'telegram_digest') &&
         !isCalendarSchedule &&
         !isSheetsSchedule &&
@@ -679,6 +903,7 @@ export class ScheduleService {
           existing?.kind === 'telegram_digest' ||
           (candidateHasTelegramSources && !candidateIsSlackMultiSource));
       const isSlackSchedule =
+        !isGenericDigestSchedule &&
         (!metadata.reauthorize || existing?.kind === 'slack_digest') &&
         !isCalendarSchedule &&
         !isSheetsSchedule &&
@@ -689,7 +914,7 @@ export class ScheduleService {
         !isTelegramSchedule &&
         (candidateIsSlackMultiSource || existing?.kind === 'slack_digest');
       let digestFields: {
-        kind: 'plan' | 'sheets_digest' | 'calendar_digest' | 'github_digest' | 'telegram_digest' | 'slack_digest' | 'trello_digest' | 'notion_digest' | 'myjira_digest';
+        kind: 'plan' | 'digest' | 'sheets_digest' | 'calendar_digest' | 'github_digest' | 'telegram_digest' | 'slack_digest' | 'trello_digest' | 'notion_digest' | 'myjira_digest';
         digestConfig: unknown | null;
         digestConfigHash: string | null;
         digestApprovedAt: Date | null;
@@ -699,6 +924,8 @@ export class ScheduleService {
         digestConfigHash: null,
         digestApprovedAt: null,
       };
+      let genericDigestConfig: GenericDigestConfigV1 | null = null;
+      let genericDigestHash: string | null = null;
       let telegramDigestConfig: TelegramDigestConfig | null = null;
       let telegramDigestHash: string | null = null;
       let slackDigestConfig: SlackDigestConfig | null = null;
@@ -711,7 +938,96 @@ export class ScheduleService {
         : null;
 
       if (wantAutoDigest && (proposal.action === 'create' || proposal.action === 'update') && !isGithubSchedule && !isTrelloSchedule && !isNotionSchedule && !isReadOnlyJiraDigestConfirm) {
-        if (isTelegramSchedule) {
+        if (isGenericDigestSchedule) {
+          if (!this.options.genericDigestCreateEnabled) {
+            throw new ScheduleConflict('DIGEST_NOT_ELIGIBLE', GENERIC_DIGEST_DISABLED_ON_SERVER);
+          }
+          if (typeof expectedConfigHash !== 'string' || !HEX_SHA256_RE.test(expectedConfigHash)) {
+            throw new ScheduleBadRequest('INVALID_CONFIG_HASH');
+          }
+          const candidate = isGenericDigestProposal
+            ? metadata.digestCandidate as GenericDigestCandidate
+            : undefined;
+          if (!candidate || candidate.canAutoDigest !== true || !candidate.config || !candidate.configHash) {
+            throw new ScheduleConflict(
+              'AUTO_DIGEST_NOT_ALLOWED',
+              candidate && !candidate.canAutoDigest ? candidate.disabledReason : undefined,
+            );
+          }
+          if (!this.options.pluginRegistry) {
+            throw new ScheduleConflict('DIGEST_NOT_ELIGIBLE', GENERIC_DIGEST_DISABLED_ON_SERVER);
+          }
+          const validated = validateGenericDigestConfigV1(candidate.config, {
+            plugins: this.options.pluginRegistry.list(),
+          });
+          if (!validated.ok) {
+            throw new ScheduleConflict('AUTO_DIGEST_NOT_ALLOWED', validated.error);
+          }
+          const effectiveWsMode: 'personal' | 'organization' =
+            wsMode === 'organization' ? 'organization' : 'personal';
+          const effectiveWsId = effectiveWsMode === 'organization' ? wsId : null;
+          if (
+            validated.value.workspaceMode !== effectiveWsMode ||
+            validated.value.workspaceId !== effectiveWsId
+          ) {
+            throw new ScheduleConflict(
+              'DIGEST_PREVIEW_CHANGED',
+              'Không gian làm việc không khớp với bản xem trước.',
+            );
+          }
+          let computedHash: string;
+          try {
+            computedHash = digestHash(validated.value, proposal.recurrence!);
+          } catch (err) {
+            throw new ScheduleConflict(
+              'DIGEST_PREVIEW_CHANGED',
+              err instanceof Error ? err.message : String(err),
+            );
+          }
+          if (
+            candidate.configHash !== computedHash ||
+            validated.value.configHash !== computedHash ||
+            expectedConfigHash !== computedHash
+          ) {
+            throw new ScheduleConflict(
+              'DIGEST_PREVIEW_CHANGED',
+              'Mã băm cấu hình không khớp với bản xem trước đã duyệt. Hãy tạo đề xuất mới và xác nhận lại.',
+            );
+          }
+          if (
+            includeAiSummary !== undefined &&
+            includeAiSummary !== validated.value.includeAiSummary
+          ) {
+            throw new ScheduleConflict(
+              'DIGEST_PREVIEW_CHANGED',
+              'Tùy chọn tóm tắt AI khác bản xem trước. Hãy tạo đề xuất mới với mã băm mới để xác nhận.',
+            );
+          }
+          if (!genericLiveCheck) {
+            throw new ScheduleConflict('REAUTHORIZATION_REQUIRED');
+          }
+          if (!genericLiveCheck.ok) {
+            throw new ScheduleConflict(genericLiveCheck.code, genericLiveCheck.reason);
+          }
+          if (genericLiveCheck.verifiedHash !== computedHash) {
+            throw new ScheduleConflict('DIGEST_PREVIEW_CHANGED');
+          }
+          await this.assertGenericDigestLocalInTx(client, {
+            userId,
+            workspaceMode: effectiveWsMode,
+            workspaceId: effectiveWsId,
+            config: validated.value,
+            expectedCredentialIds: genericLiveCheck.expectedCredentialIds,
+          });
+          genericDigestConfig = validated.value;
+          genericDigestHash = computedHash;
+          digestFields = {
+            kind: 'digest',
+            digestConfig: JSON.stringify(genericDigestConfig),
+            digestConfigHash: genericDigestHash,
+            digestApprovedAt: now,
+          };
+        } else if (isTelegramSchedule) {
           const candidate = metadata.digestCandidate as TelegramDigestCandidate | undefined;
           if (!candidate || candidate.canAutoDigest !== true || !candidate.config || !candidate.configHash) {
             throw new ScheduleConflict('AUTO_DIGEST_NOT_ALLOWED', candidate?.disabledReason);
@@ -1086,6 +1402,12 @@ export class ScheduleService {
         return this.recordState(client, tagScheduleContext(created.rows[0],segments), now);
       }
       if (!existing || metadata.baseVersion !== existing.version) throw new ScheduleConflict('STALE_PROPOSAL');
+      if (proposal.action === 'resume' && existing.kind === 'digest') {
+        if (existing.status === 'cancelled' || existing.status === 'completed') {
+          throw new ScheduleConflict('SCHEDULE_CLOSED');
+        }
+        await this.assertGenericDigestCanResumeInTx(client, existing, resumeGenericLiveCheck);
+      }
       if (proposal.action === 'resume') await this.assertNotionSourceInTx(client, existing);
       if (proposal.action === 'resume' && existing.kind === 'sheets_digest') {
         if (existing.status === 'cancelled' || existing.status === 'completed') {
@@ -1487,6 +1809,34 @@ export class ScheduleService {
         }
         return this.recordState(client, await this.saveFields(client, existing.id, fields, messageId, segments, digestUpdate), now);
       }
+      if (proposal.action === 'update' && isGenericDigestSchedule) {
+        if (wantAutoDigest && genericDigestConfig && genericDigestHash) {
+          fields.kind = 'digest';
+          fields.digest_config = genericDigestConfig;
+          fields.digest_config_hash = genericDigestHash;
+          fields.digest_approved_at = now;
+        } else if (approvalMode === 'manual') {
+          fields.kind = 'plan';
+          fields.digest_config = null;
+          fields.digest_config_hash = null;
+          fields.digest_approved_at = null;
+        } else {
+          const prevCfg = existing.kind === 'digest' ? existing.digest_config : null;
+          if (!prevCfg || !existing.digest_config_hash || isGenericDigestProposal || Boolean(candidateConfig) || proposal.request !== existing.request) {
+            throw new ScheduleConflict('REAUTHORIZATION_REQUIRED');
+          }
+          let recomputed: string;
+          try {
+            recomputed = digestHash(prevCfg as GenericDigestConfigV1, fields.recurrence);
+          } catch {
+            throw new ScheduleConflict('REAUTHORIZATION_REQUIRED');
+          }
+          if (recomputed !== existing.digest_config_hash) {
+            throw new ScheduleConflict('REAUTHORIZATION_REQUIRED');
+          }
+        }
+        return this.recordState(client, await this.saveFields(client, existing.id, fields, messageId, segments), now);
+      }
       let savedRow = await this.saveFields(client, existing.id, fields, messageId, segments);
       if (proposal.action === 'update') {
         if (metadata.reauthorize && digestFields.kind !== 'sheets_digest') {
@@ -1656,22 +2006,239 @@ export class ScheduleService {
     }
   }
 
+  private extractGenericDigestCredentialIds(config: unknown): string[] {
+    if (!config || typeof config !== 'object') return [];
+    const cfg = config as {
+      sources?: Array<{ binding?: { credentialId?: unknown } }>;
+      destination?: { binding?: { credentialId?: unknown } };
+    };
+    const rawIds: unknown[] = [];
+    if (Array.isArray(cfg.sources)) {
+      for (const s of cfg.sources) {
+        rawIds.push(s?.binding?.credentialId);
+      }
+    }
+    rawIds.push(cfg.destination?.binding?.credentialId);
+    return [...new Set(rawIds.filter((id): id is string => typeof id === 'string' && isUuid(id)))].sort();
+  }
+
+  private async snapshotGenericDigestCredentialIds(config: unknown): Promise<Set<string>> {
+    const uuidIds = this.extractGenericDigestCredentialIds(config);
+    if (uuidIds.length === 0) return new Set();
+    const res = await this.options.pool.query<{ id: string }>(
+      `SELECT id FROM service_credentials WHERE id = ANY($1::uuid[]) AND status = 'active' ORDER BY id ASC`,
+      [uuidIds],
+    );
+    return new Set(res.rows.map((r) => r.id));
+  }
+
+  private async checkGenericDigestLiveForRow(input: {
+    userId: string;
+    workspaceMode: 'legacy' | 'personal' | 'organization';
+    workspaceId: string | null;
+    digestConfig: unknown;
+    digestConfigHash: string | null;
+    recurrence: ScheduleRow['recurrence'];
+    request: string;
+    services: readonly string[];
+  }): Promise<
+    | { ok: true; verifiedHash: string; expectedCredentialIds: Set<string> }
+    | { ok: false; code: 'DIGEST_PREVIEW_CHANGED' | 'REAUTHORIZATION_REQUIRED'; reason: string }
+  > {
+    if (!input.digestConfig || !input.digestConfigHash || !HEX_SHA256_RE.test(input.digestConfigHash)) {
+      return { ok: false, code: 'REAUTHORIZATION_REQUIRED', reason: SCHEDULE_CONFLICTS.REAUTHORIZATION_REQUIRED };
+    }
+    if (!this.options.pluginRegistry) {
+      return { ok: false, code: 'REAUTHORIZATION_REQUIRED', reason: GENERIC_DIGEST_DISABLED_ON_SERVER };
+    }
+    // Snapshot active UUID credentials BEFORE live provider calls to close TOCTOU deletion gaps.
+    const expectedCredentialIds = await this.snapshotGenericDigestCredentialIds(input.digestConfig);
+    const live = await verifyGenericDigestLiveAuthority({
+      userId: input.userId,
+      workspaceMode: input.workspaceMode,
+      workspaceId: input.workspaceId,
+      config: input.digestConfig,
+      recurrence: input.recurrence,
+      request: input.request,
+      services: input.services,
+      plugins: this.options.pluginRegistry.list(),
+      bindingResolver: this.options.genericDigestBindingResolver,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!live.ok) {
+      return { ok: false, code: 'REAUTHORIZATION_REQUIRED', reason: live.reason };
+    }
+    if (live.configHash !== input.digestConfigHash) {
+      return { ok: false, code: 'REAUTHORIZATION_REQUIRED', reason: SCHEDULE_CONFLICTS.REAUTHORIZATION_REQUIRED };
+    }
+    return { ok: true, verifiedHash: live.configHash, expectedCredentialIds };
+  }
+
+  private async assertGenericDigestLocalInTx(
+    client: pg.PoolClient,
+    input: {
+      userId: string;
+      workspaceMode: 'personal' | 'organization';
+      workspaceId: string | null;
+      config: GenericDigestConfigV1;
+      expectedCredentialIds: ReadonlySet<string>;
+    },
+  ): Promise<void> {
+    const userRes = await client.query<{ status: string }>(
+      'SELECT status FROM users WHERE id = $1 FOR SHARE',
+      [input.userId],
+    );
+    if (userRes.rows[0]?.status !== 'active') {
+      throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', 'Tài khoản người dùng không còn hoạt động.');
+    }
+    if (input.workspaceMode === 'organization') {
+      if (!input.workspaceId || !isUuid(input.workspaceId)) {
+        throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', 'Lịch Tổ chức thiếu định danh không gian làm việc hợp lệ.');
+      }
+      const memberRes = await client.query<{ status: string }>(
+        'SELECT status FROM workspace_members WHERE workspace_id = $1 AND user_id = $2 FOR SHARE',
+        [input.workspaceId, input.userId],
+      );
+      if (memberRes.rows[0]?.status !== 'active') {
+        throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', 'Quyền thành viên trong Tổ chức không còn hiệu lực.');
+      }
+    }
+    const bindings = [
+      ...input.config.sources.map((s) => s.binding),
+      input.config.destination.binding,
+    ];
+    const credIds = this.extractGenericDigestCredentialIds(input.config);
+    const credById = new Map<
+      string,
+      { id: string; user_id: string | null; workspace_id: string | null; status: string }
+    >();
+    if (credIds.length > 0) {
+      const credRes = await client.query<{
+        id: string;
+        user_id: string | null;
+        workspace_id: string | null;
+        status: string;
+      }>(
+        'SELECT id, user_id, workspace_id, status FROM service_credentials WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR SHARE',
+        [credIds],
+      );
+      for (const row of credRes.rows) {
+        credById.set(row.id, row);
+      }
+    }
+    for (const binding of bindings) {
+      if (!isUuid(binding.credentialId)) continue;
+      const credRow = credById.get(binding.credentialId);
+      if (!credRow) {
+        if (input.expectedCredentialIds.has(binding.credentialId)) {
+          throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', `Kết nối '${binding.pluginId}' đã bị gỡ.`);
+        }
+        continue;
+      }
+      if (credRow.status !== 'active') {
+        throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', `Kết nối '${binding.pluginId}' đã bị thu hồi.`);
+      }
+      if (credRow.user_id !== null && credRow.user_id !== input.userId) {
+        throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', `Kết nối '${binding.pluginId}' không thuộc người dùng này.`);
+      }
+      if (
+        (input.workspaceMode === 'organization' && credRow.workspace_id !== null && credRow.workspace_id !== input.workspaceId) ||
+        (input.workspaceMode === 'personal' && credRow.workspace_id !== null)
+      ) {
+        throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', `Kết nối '${binding.pluginId}' không thuộc không gian làm việc này.`);
+      }
+    }
+    if (this.options.verifyGenericDigestLocalInTx) {
+      const localRes = await this.options.verifyGenericDigestLocalInTx(client, {
+        userId: input.userId,
+        workspaceMode: input.workspaceMode,
+        workspaceId: input.workspaceId,
+        config: input.config,
+      });
+      if (!localRes.ok) {
+        throw new ScheduleConflict(localRes.code ?? 'REAUTHORIZATION_REQUIRED', localRes.reason);
+      }
+    }
+  }
+
+  private async assertGenericDigestCanResumeInTx(
+    client: pg.PoolClient,
+    row: ScheduleRow,
+    liveCheck:
+      | { ok: true; verifiedHash: string; expectedCredentialIds: Set<string> }
+      | { ok: false; code: 'DIGEST_PREVIEW_CHANGED' | 'REAUTHORIZATION_REQUIRED'; reason: string }
+      | undefined,
+  ): Promise<void> {
+    if (this.isReauthPauseReason(row) || !row.digest_config || !row.digest_config_hash) {
+      throw new ScheduleConflict('REAUTHORIZATION_REQUIRED');
+    }
+    const validated = validateGenericDigestConfigV1(row.digest_config, {
+      ...(this.options.pluginRegistry ? { plugins: this.options.pluginRegistry.list() } : {}),
+    });
+    if (!validated.ok) {
+      throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', validated.error);
+    }
+    let expectedHash: string;
+    try {
+      expectedHash = digestHash(validated.value, row.recurrence);
+    } catch {
+      throw new ScheduleConflict('REAUTHORIZATION_REQUIRED');
+    }
+    if (
+      expectedHash !== row.digest_config_hash ||
+      validated.value.configHash !== row.digest_config_hash
+    ) {
+      throw new ScheduleConflict('REAUTHORIZATION_REQUIRED');
+    }
+    if (!liveCheck) {
+      throw new ScheduleConflict('REAUTHORIZATION_REQUIRED');
+    }
+    if (!liveCheck.ok) {
+      throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', liveCheck.reason);
+    }
+    if (liveCheck.verifiedHash !== expectedHash) {
+      throw new ScheduleConflict('REAUTHORIZATION_REQUIRED');
+    }
+    const trustedScope = resolveTrustedScheduleScope(row);
+    const effectiveWsMode: 'personal' | 'organization' =
+      trustedScope.workspaceMode === 'organization' ? 'organization' : 'personal';
+    const effectiveWsId = effectiveWsMode === 'organization' ? trustedScope.workspaceId : null;
+    if (
+      validated.value.workspaceMode !== effectiveWsMode ||
+      validated.value.workspaceId !== effectiveWsId
+    ) {
+      throw new ScheduleConflict('REAUTHORIZATION_REQUIRED');
+    }
+    await this.assertGenericDigestLocalInTx(client, {
+      userId: row.user_id,
+      workspaceMode: effectiveWsMode,
+      workspaceId: effectiveWsId,
+      config: validated.value,
+      expectedCredentialIds: liveCheck.expectedCredentialIds,
+    });
+  }
+
   async createReauthorizePreview(input: {
     userId: string;
     scheduleId: string;
     now?: Date;
     scope?: ScheduleScope;
     includeAiSummary?: boolean;
+    focus?: string;
   }): Promise<{
     proposalMessageId: string;
     convId: string;
     scheduleId: string;
     baseVersion: number;
     expiresAt: string;
-    candidate: SheetsDigestCandidate | TelegramDigestCandidate | SlackDigestCandidate;
+    candidate:
+      | Extract<GenericDigestCandidate, { canAutoDigest: true }>
+      | SheetsDigestCandidate
+      | TelegramDigestCandidate
+      | SlackDigestCandidate;
     metadata: ScheduleProposalMetadata;
   }> {
-    // Allow SheetsDigestCandidate | TelegramDigestCandidate | SlackDigestCandidate in runtime return
+    // Allow approved GenericDigestCandidate | SheetsDigestCandidate | TelegramDigestCandidate | SlackDigestCandidate in runtime return
     const { userId, scheduleId, scope } = input;
     const now = input.now ?? new Date();
     if (!isUuid(userId) || !isUuid(scheduleId)) throw new ScheduleNotFound();
@@ -1679,11 +2246,14 @@ export class ScheduleService {
     // Phase A (Outside DB Transaction): Snapshot read & Candidate/Metadata resolution
     const snap = await this.repo.ownedSchedule(scheduleId, userId, this.options.pool, false, scope);
     if (!snap) throw new ScheduleNotFound();
-    if (snap.kind !== 'sheets_digest' && snap.kind !== 'telegram_digest' && snap.kind !== 'slack_digest') {
+    if (snap.kind !== 'digest' && snap.kind !== 'sheets_digest' && snap.kind !== 'telegram_digest' && snap.kind !== 'slack_digest') {
       throw new ScheduleConflict(
         'REAUTHORIZATION_NOT_READY',
-        'Chỉ lịch tổng hợp Google Sheets, Telegram hoặc Slack mới hỗ trợ cấp quyền lại.',
+        'Chỉ lịch tổng hợp v1, Google Sheets, Telegram hoặc Slack mới hỗ trợ cấp quyền lại.',
       );
+    }
+    if (snap.kind === 'digest' && !this.options.genericDigestCreateEnabled) {
+      throw new ScheduleConflict('DIGEST_NOT_ELIGIBLE', GENERIC_DIGEST_DISABLED_ON_SERVER);
     }
     if (snap.status === 'cancelled' || snap.status === 'completed') {
       throw new ScheduleConflict('SCHEDULE_CLOSED');
@@ -1767,11 +2337,70 @@ export class ScheduleService {
           })
         : Promise.resolve(undefined),
     ]);
+    let genericCandidate: GenericDigestCandidate | null = null;
+    let genericExpectedCredIds = new Set<string>();
     let tgCandidate: TelegramDigestCandidate | null = null;
     let slackCandidate: SlackDigestCandidate | null = null;
     let sheetsCandidate: SheetsDigestCandidate | null = null;
 
-    if (snap.kind === 'slack_digest') {
+    if (snap.kind === 'digest') {
+      if (!this.options.pluginRegistry) {
+        throw new ScheduleConflict('REAUTHORIZATION_NOT_READY', GENERIC_DIGEST_DISABLED_ON_SERVER);
+      }
+      const prevValidated = validateGenericDigestConfigV1(snap.digest_config, {
+        plugins: this.options.pluginRegistry.list(),
+      });
+      if (!prevValidated.ok) {
+        throw new ScheduleConflict('REAUTHORIZATION_NOT_READY', prevValidated.error);
+      }
+      const prevGeneric = prevValidated.value;
+      // Snapshot active UUID credentials BEFORE live resolver calls to close TOCTOU deletion gaps.
+      genericExpectedCredIds = await this.snapshotGenericDigestCredentialIds(prevGeneric);
+      const effectiveIncludeAi =
+        typeof input.includeAiSummary === 'boolean'
+          ? input.includeAiSummary
+          : prevGeneric.includeAiSummary;
+      const effectiveFocus =
+        input.focus !== undefined
+          ? (input.focus.trim().length > 0 ? input.focus.trim() : undefined)
+          : prevGeneric.focus;
+      genericCandidate = await resolveGenericDigestCandidate({
+        userId,
+        workspaceMode: trustedScope.workspaceMode,
+        workspaceId: trustedScope.workspaceId,
+        sourcePluginIds: prevGeneric.sources.map((s) => s.pluginId),
+        destinationPluginId: prevGeneric.destination.pluginId,
+        request: snap.request,
+        services: snap.services,
+        recurrence: snap.recurrence,
+        plugins: this.options.pluginRegistry.list(),
+        bindingResolver: this.options.genericDigestBindingResolver,
+        includeAiSummary: effectiveIncludeAi,
+        ...(effectiveFocus !== undefined ? { focus: effectiveFocus } : {}),
+        existingConfig: prevGeneric,
+        preserveParamsAndTarget: true,
+        now,
+        timeZone: this.options.timeZone,
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!genericCandidate.canAutoDigest) {
+        throw new ScheduleConflict(
+          'REAUTHORIZATION_NOT_READY',
+          genericCandidate.disabledReason ?? SCHEDULE_CONFLICTS.REAUTHORIZATION_NOT_READY,
+        );
+      }
+      const prevIds = new Set(this.extractGenericDigestCredentialIds(prevGeneric));
+      const newOnlyIds = this.extractGenericDigestCredentialIds(genericCandidate.config).filter(
+        (id) => !prevIds.has(id),
+      );
+      if (newOnlyIds.length > 0) {
+        const extraRes = await this.options.pool.query<{ id: string }>(
+          `SELECT id FROM service_credentials WHERE id = ANY($1::uuid[]) AND status = 'active' ORDER BY id ASC`,
+          [newOnlyIds],
+        );
+        for (const r of extraRes.rows) genericExpectedCredIds.add(r.id);
+      }
+    } else if (snap.kind === 'slack_digest') {
       const needsGmail =
         snap.services.includes('gmail') ||
         Boolean(prevSlackConfig?.sources?.some((s) => s.service === 'gmail'));
@@ -2135,7 +2764,7 @@ export class ScheduleService {
       );
       const current = schedRes.rows[0];
       if (!current) throw new ScheduleNotFound();
-      if (current.kind !== snap.kind || (current.kind !== 'sheets_digest' && current.kind !== 'telegram_digest' && current.kind !== 'slack_digest')) {
+      if (current.kind !== snap.kind || (current.kind !== 'digest' && current.kind !== 'sheets_digest' && current.kind !== 'telegram_digest' && current.kind !== 'slack_digest')) {
         throw new ScheduleConflict(
           'REAUTHORIZATION_NOT_READY',
           'Loại lịch đã thay đổi hoặc không hỗ trợ cấp quyền lại.',
@@ -2162,11 +2791,39 @@ export class ScheduleService {
         ...nextRuns(current.recurrence, firstRun, this.options.timeZone, 2),
       ].map((d) => d.toISOString());
 
-      let sealedCandidate: SheetsDigestCandidate | TelegramDigestCandidate | SlackDigestCandidate;
+      let sealedCandidate:
+        | Extract<GenericDigestCandidate, { canAutoDigest: true }>
+        | SheetsDigestCandidate
+        | TelegramDigestCandidate
+        | SlackDigestCandidate;
       let proposalSummary: string;
       let metadataServices: string[];
 
-      if (current.kind === 'slack_digest') {
+      if (current.kind === 'digest') {
+        if (!genericCandidate || !genericCandidate.canAutoDigest) {
+          throw new ScheduleConflict('REAUTHORIZATION_NOT_READY', SCHEDULE_CONFLICTS.REAUTHORIZATION_NOT_READY);
+        }
+        const txTrustedScope = resolveTrustedScheduleScope(owner.rows[0]);
+        const effectiveWsMode: 'personal' | 'organization' =
+          txTrustedScope.workspaceMode === 'organization' ? 'organization' : 'personal';
+        const effectiveWsId = effectiveWsMode === 'organization' ? txTrustedScope.workspaceId : null;
+        if (
+          genericCandidate.config.workspaceMode !== effectiveWsMode ||
+          genericCandidate.config.workspaceId !== effectiveWsId
+        ) {
+          throw new ScheduleConflict('REAUTHORIZATION_NOT_READY', 'Không gian làm việc của lịch đã thay đổi.');
+        }
+        await this.assertGenericDigestLocalInTx(client, {
+          userId,
+          workspaceMode: effectiveWsMode,
+          workspaceId: effectiveWsId,
+          config: genericCandidate.config,
+          expectedCredentialIds: genericExpectedCredIds,
+        });
+        sealedCandidate = genericCandidate;
+        proposalSummary = `Cấp quyền lại lịch "${current.name}" (bản tin tổng hợp v1).`;
+        metadataServices = current.services;
+      } else if (current.kind === 'slack_digest') {
         if (!slackCandidate?.config || !slackCandidate.configHash) {
           throw new ScheduleConflict('REAUTHORIZATION_NOT_READY', SCHEDULE_CONFLICTS.REAUTHORIZATION_NOT_READY);
         }
@@ -2825,10 +3482,36 @@ export class ScheduleService {
   }
 
   async setStatus(input: { userId: string; scheduleId: string; action: 'pause' | 'resume' | 'cancel'; version: number; now: Date; scope?: ScheduleScope }): Promise<ScheduleChange> {
+    let resumeGenericLiveCheck:
+      | { ok: true; verifiedHash: string; expectedCredentialIds: Set<string> }
+      | { ok: false; code: 'DIGEST_PREVIEW_CHANGED' | 'REAUTHORIZATION_REQUIRED'; reason: string }
+      | undefined;
+    if (input.action === 'resume') {
+      const snap = await this.repo.ownedSchedule(input.scheduleId, input.userId, this.options.pool, false, input.scope);
+      if (snap && snap.kind === 'digest' && snap.status === 'paused') {
+        const trustedScope = resolveTrustedScheduleScope(snap);
+        resumeGenericLiveCheck = await this.checkGenericDigestLiveForRow({
+          userId: input.userId,
+          workspaceMode: trustedScope.workspaceMode,
+          workspaceId: trustedScope.workspaceId,
+          digestConfig: snap.digest_config,
+          digestConfigHash: snap.digest_config_hash ?? null,
+          recurrence: snap.recurrence,
+          request: snap.request,
+          services: snap.services,
+        });
+      }
+    }
     return this.transaction(async (client) => {
       const row = await this.lockSchedule(client, input.scheduleId, input.userId, input.scope);
       if (!row) throw new ScheduleNotFound();
       if (row.version !== input.version) throw new ScheduleConflict('STALE_VERSION');
+      if (input.action === 'resume' && row.kind === 'digest') {
+        if (row.status === 'cancelled' || row.status === 'completed') {
+          throw new ScheduleConflict('SCHEDULE_CLOSED');
+        }
+        await this.assertGenericDigestCanResumeInTx(client, row, resumeGenericLiveCheck);
+      }
       if (input.action === 'resume') await this.assertNotionSourceInTx(client, row);
       if (input.action === 'resume' && row.kind === 'sheets_digest') {
         if (row.status === 'cancelled' || row.status === 'completed') {

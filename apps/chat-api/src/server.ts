@@ -389,6 +389,7 @@ async function bootstrap() {
     credentialRepo: credRepo,
     mysheetsEnabled: mysheetsAvailable,
     emitV2: sheetsDigestEmitV2,
+    genericDigestCreateEnabled: false,
     fetchOrgSheetsMetadata,
     verifyNotionSource: async (ownerId, binding, signal, check) => {
       if (!notionDigestSources) throw new NotionDigestSourceDenied();
@@ -1151,6 +1152,7 @@ async function bootstrap() {
           mysheetsOAuthClientId,
           mysheetsEnabled: mysheetsAvailable,
           emitV2: sheetsDigestEmitV2,
+          genericDigestCreateEnabled: false,
           fetchOrgSheetsMetadata,
           evaluateDigestCandidate: pool
             ? async (input) =>

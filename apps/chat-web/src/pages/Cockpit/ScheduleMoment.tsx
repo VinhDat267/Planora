@@ -3,7 +3,17 @@ import type { ScheduleApprovalMode, ScheduleView, SheetsDigestPreviewInfo, Teleg
 import type { ChatMessage } from '../../types';
 import { apiClient } from '../../services/api-client';
 import { describeRecurrence, formatRunTime, scheduleLabel } from '../../services/schedule-text';
-import { schedulesChanged } from '../../hooks/use-schedules';
+import {
+  DIGEST_CONFIG_HASH_RE,
+  extractGenericDigestDestinationDisplay,
+  extractGenericDigestSourceDisplay,
+  formatGenericDigestWorkspace,
+  getGenericDigestEgressWarnings,
+  isGenericDigestCandidateV1,
+  isGenericDigestConfigV1,
+  schedulesChanged,
+  shortConfigHash,
+} from '../../hooks/use-schedules';
 import { useChatStore } from '../../store/chat-store';
 import { serviceName } from './presentation';
 import { ScheduleActions, scheduleButton, primaryScheduleButton } from './ScheduleActions';
@@ -60,7 +70,20 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
   const calendarAiId = useId();
   const calendarAiDescId = useId();
   const rawCandidate = (props.digestCandidate ?? message.metadata?.digestCandidate) as any;
+  const rawGenericCandidate = isGenericDigestCandidateV1(rawCandidate) ? rawCandidate : null;
+  const rawGenericConfig =
+    rawGenericCandidate && rawGenericCandidate.canAutoDigest && isGenericDigestConfigV1(rawGenericCandidate.config)
+      ? rawGenericCandidate.config
+      : null;
+  const rawGenericHash =
+    rawGenericCandidate &&
+    rawGenericCandidate.canAutoDigest &&
+    typeof rawGenericCandidate.configHash === 'string' &&
+    DIGEST_CONFIG_HASH_RE.test(rawGenericCandidate.configHash)
+      ? rawGenericCandidate.configHash
+      : null;
   const initialIncludeAiSummary = Boolean(
+    rawGenericConfig?.includeAiSummary ??
     rawCandidate?.preview?.includeAiSummary ??
     rawCandidate?.config?.includeAiSummary ??
     rawCandidate?.config?.includeSummary ??
@@ -70,15 +93,30 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
   const [confirmed, setConfirmed] = useState<ScheduleView | null>(null);
   const [selectedApprovalMode, setApprovalMode] = useState<ScheduleApprovalMode>(() => (isReauthorize ? 'auto_digest' : 'manual'));
   const [includeAiSummary, setIncludeAiSummary] = useState<boolean>(initialIncludeAiSummary);
+  const [reviewedHash, setReviewedHash] = useState<string | null>(() => rawGenericHash);
+  const [conflictLocked, setConflictLocked] = useState(false);
   const locked = useRef(false);
   const currentMessage = useRef(message.id); currentMessage.current = message.id;
   useEffect(() => {
     setIgnored(false);
     setConfirmed(null);
+    setError('');
+    setConflictLocked(false);
     setApprovalMode((message.metadata as any)?.reauthorize ? 'auto_digest' : 'manual');
     const cand = (props.digestCandidate ?? message.metadata?.digestCandidate) as any;
+    const genCand = isGenericDigestCandidateV1(cand) ? cand : null;
+    const genCfg = genCand && genCand.canAutoDigest && isGenericDigestConfigV1(genCand.config) ? genCand.config : null;
+    const genHash =
+      genCand &&
+      genCand.canAutoDigest &&
+      typeof genCand.configHash === 'string' &&
+      DIGEST_CONFIG_HASH_RE.test(genCand.configHash)
+        ? genCand.configHash
+        : null;
+    setReviewedHash(genHash);
     setIncludeAiSummary(
       Boolean(
+        genCfg?.includeAiSummary ??
         cand?.preview?.includeAiSummary ??
         cand?.config?.includeAiSummary ??
         cand?.config?.includeSummary ??
@@ -91,14 +129,52 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
   const proposal = metadata.proposal;
   const previous = metadata.previous;
   const digestCandidate = (props.digestCandidate ?? metadata.digestCandidate) as any;
-  const sheetsPreview = digestCandidate?.preview as SheetsDigestPreviewInfo | undefined;
+  const genericCandidate = isGenericDigestCandidateV1(digestCandidate) ? digestCandidate : null;
+  const isGenericDigestCandidate = Boolean(genericCandidate);
+  const genericConfig =
+    genericCandidate && genericCandidate.canAutoDigest && isGenericDigestConfigV1(genericCandidate.config)
+      ? genericCandidate.config
+      : null;
+  const genericConfigHash =
+    genericCandidate &&
+    genericCandidate.canAutoDigest &&
+    typeof genericCandidate.configHash === 'string' &&
+    DIGEST_CONFIG_HASH_RE.test(genericCandidate.configHash)
+      ? genericCandidate.configHash
+      : null;
+  const genericHashConsistent = Boolean(
+    genericConfig && genericConfigHash && genericConfig.configHash === genericConfigHash
+  );
+  const genericPreviewDrifted = Boolean(
+    genericCandidate?.canAutoDigest &&
+      genericHashConsistent &&
+      genericConfigHash !== reviewedHash
+  );
+  const genericAiDiverged = Boolean(
+    genericConfig && includeAiSummary !== genericConfig.includeAiSummary
+  );
+  const genericEgressWarnings = genericConfig ? getGenericDigestEgressWarnings(genericConfig) : [];
+  const genericWorkspace = genericConfig ? formatGenericDigestWorkspace(genericConfig) : null;
+  const genericDestination = genericConfig ? extractGenericDigestDestinationDisplay(genericConfig.destination) : null;
+  const genericSources = genericConfig ? genericConfig.sources.map(extractGenericDigestSourceDisplay) : [];
+  const confirmedGenericConfig = (() => {
+    if (schedule?.kind !== 'digest') return null;
+    if (schedule.digest && 'config' in schedule.digest && isGenericDigestConfigV1(schedule.digest.config)) {
+      return schedule.digest.config;
+    }
+    if (isGenericDigestConfigV1(schedule.digestConfig)) return schedule.digestConfig;
+    return null;
+  })();
+  const sheetsPreview = !isGenericDigestCandidate ? (digestCandidate?.preview as SheetsDigestPreviewInfo | undefined) : undefined;
   const isSheetsCandidate = Boolean(
-    sheetsPreview ||
-      digestCandidate?.config?.source?.service === 'mysheets' ||
-      digestCandidate?.config?.source?.service === 'sheets'
+    !isGenericDigestCandidate &&
+      (sheetsPreview ||
+        digestCandidate?.config?.source?.service === 'mysheets' ||
+        digestCandidate?.config?.source?.service === 'sheets')
   );
   const isSlackMultiCandidate = Boolean(
-    digestCandidate &&
+    !isGenericDigestCandidate &&
+      digestCandidate &&
       (digestCandidate?.config?.destination === 'slack' ||
         (metadata.services?.includes('slack') &&
           !metadata.services?.includes('telegram') &&
@@ -116,7 +192,8 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
       digestCandidate?.kind !== 'myjira_digest'
   );
   const isTelegramCandidate = Boolean(
-    !isSlackMultiCandidate &&
+    !isGenericDigestCandidate &&
+      !isSlackMultiCandidate &&
       digestCandidate &&
       !Array.isArray(digestCandidate?.config?.repos) &&
       !Array.isArray(digestCandidate?.config?.boards) &&
@@ -147,18 +224,21 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
   );
   const isMultiSourceCandidate = isTelegramCandidate || isSlackMultiCandidate;
   const isGithubCandidate = Boolean(
-    !isMultiSourceCandidate &&
+    !isGenericDigestCandidate &&
+      !isMultiSourceCandidate &&
       digestCandidate &&
       (Array.isArray(digestCandidate?.config?.repos) || metadata.services?.includes('github'))
   );
   const isTrelloCandidate = Boolean(
-    !isMultiSourceCandidate &&
+    !isGenericDigestCandidate &&
+      !isMultiSourceCandidate &&
       !isGithubCandidate &&
       digestCandidate &&
       (Array.isArray(digestCandidate?.config?.boards) || metadata.services?.includes('trello'))
   );
   const isNotionCandidate = Boolean(
-    !isMultiSourceCandidate &&
+    !isGenericDigestCandidate &&
+      !isMultiSourceCandidate &&
       !isGithubCandidate &&
       !isTrelloCandidate &&
       digestCandidate &&
@@ -167,7 +247,8 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
         metadata.services?.includes('notion'))
   );
   const isJiraCandidate = Boolean(
-    !isMultiSourceCandidate &&
+    !isGenericDigestCandidate &&
+      !isMultiSourceCandidate &&
       !isGithubCandidate &&
       !isTrelloCandidate &&
       !isNotionCandidate &&
@@ -178,7 +259,8 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
         metadata.services?.includes('jira'))
   );
   const isCalendarCandidate = Boolean(
-    !isMultiSourceCandidate &&
+    !isGenericDigestCandidate &&
+      !isMultiSourceCandidate &&
       !isGithubCandidate &&
       !isTrelloCandidate &&
       !isNotionCandidate &&
@@ -195,6 +277,7 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
   const preserveJiraAiSummary = isJiraCandidate && proposal?.action === 'update' &&
     typeof digestCandidate?.config?.includeAiSummary !== 'boolean';
   const jiraDigestOnly =
+    !isGenericDigestCandidate &&
     (proposal?.action === 'create' || proposal?.action === 'update') &&
     Boolean(
       metadata.services?.some((service) => service === 'myjira' || service.startsWith('myjira.')) ||
@@ -208,6 +291,30 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
   const approvalMode = jiraDigestOnly && canConfirm ? 'auto_digest' : selectedApprovalMode;
   const isEligible = Boolean(digestCandidate?.canAutoDigest ?? digestCandidate?.eligible);
   const ineligibleReason = digestCandidate?.disabledReason ?? digestCandidate?.reason;
+  const genericAutoInvalidHash = Boolean(
+    isGenericDigestCandidate &&
+      approvalMode === 'auto_digest' &&
+      (!genericCandidate?.canAutoDigest || !genericHashConsistent || !reviewedHash)
+  );
+  const genericAutoBlocked = Boolean(
+    isGenericDigestCandidate &&
+      approvalMode === 'auto_digest' &&
+      (genericAutoInvalidHash || genericPreviewDrifted || genericAiDiverged)
+  );
+  const genericConfirmLocked = Boolean((isGenericDigestCandidate && conflictLocked) || genericAutoBlocked);
+  const genericBlockNotice = conflictLocked
+    ? ''
+    : isGenericDigestCandidate && approvalMode === 'auto_digest'
+      ? genericPreviewDrifted
+        ? 'Bản xem trước đã thay đổi so với mã băm bạn đang xem. Hãy xem lại thông tin mới trước khi xác nhận.'
+        : genericAiDiverged
+          ? 'Tùy chọn tóm tắt AI đã thay đổi so với bản xem trước đã khóa mã băm. Hãy tạo đề xuất mới để xem lại trước khi xác nhận.'
+          : genericAutoInvalidHash
+            ? 'Mã băm cấu hình bản xem trước không hợp lệ hoặc không khớp. Không thể duyệt tự gửi.'
+            : ''
+      : '';
+  const alertMessage = error || genericBlockNotice;
+  const manage = proposal && ['pause', 'resume', 'cancel'].includes(proposal.action);
   const previewEmail = digestCandidate?.configPreview?.email ?? digestCandidate?.config?.email ?? '';
   const previewCalendars: Array<{ id: string; summary: string }> =
     digestCandidate?.configPreview?.calendars ?? digestCandidate?.config?.calendars ?? [];
@@ -220,10 +327,24 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
       : '';
   const previewWindowHours = digestCandidate?.config?.windowHours ?? 24;
   const confirm = async () => {
-    if (locked.current || !canConfirm) return;
+    if (locked.current || !canConfirm || genericConfirmLocked) return;
+    if (isGenericDigestCandidate && !manage && approvalMode === 'auto_digest') {
+      if (!genericHashConsistent || !reviewedHash || reviewedHash !== genericConfigHash || genericAiDiverged) {
+        return;
+      }
+    }
     locked.current = true; setBusy(true); setError('');
     try {
-      const result = isGithubCandidate || isTrelloCandidate || isNotionCandidate
+      const result = isGenericDigestCandidate
+        ? manage
+          ? await apiClient.confirmSchedule(convId, message.id)
+          : approvalMode === 'auto_digest'
+            ? await apiClient.confirmSchedule(convId, message.id, {
+                approvalMode: 'auto_digest',
+                expectedConfigHash: reviewedHash!,
+              })
+            : await apiClient.confirmSchedule(convId, message.id, { approvalMode: 'manual' })
+        : isGithubCandidate || isTrelloCandidate || isNotionCandidate
         ? await apiClient.confirmSchedule(
             convId,
             message.id,
@@ -259,16 +380,29 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
               : await apiClient.confirmSchedule(convId, message.id);
       if (currentMessage.current === message.id) setConfirmed(result.schedule); schedulesChanged();
     } catch (reason: any) {
-      setError(reason.message || 'Không thể xác nhận lịch.');
-      if (reason.status === 409) await reloadScheduleConversation(convId).catch(() => {});
+      if (reason?.status === 409) {
+        if (isGenericDigestCandidate) {
+          setConflictLocked(true);
+          const rawMsg = reason?.message || 'Bản xem trước đã thay đổi.';
+          setError(
+            /xem lại|đề xuất mới/i.test(rawMsg)
+              ? rawMsg
+              : `${rawMsg} Vui lòng xem lại bản xem trước hoặc tạo đề xuất mới trước khi xác nhận lại.`
+          );
+        } else {
+          setError(reason?.message || 'Không thể xác nhận lịch.');
+        }
+        await reloadScheduleConversation(convId).catch(() => {});
+      } else {
+        setError(reason?.message || 'Không thể xác nhận lịch.');
+      }
     } finally { locked.current = false; setBusy(false); }
   };
   if (ignored) return <p role="status" className="text-sm text-[#6A5F56]">Đã bỏ qua đề xuất trong phiên này.</p>;
   const change = (label: string, old: string | undefined, value: string | undefined) => value && <div className="v3-space-y-1"><p className="text-xs font-semibold text-[#6A5F56]">{label}</p>{proposal?.action === 'update' && old !== undefined && old !== value && <del className="block text-sm text-[#6A5F56] [overflow-wrap:anywhere]">{old}</del>}<p className="text-sm font-medium text-[#1a0e08] whitespace-pre-wrap [overflow-wrap:anywhere]">{value}</p></div>;
-  const manage = proposal && ['pause', 'resume', 'cancel'].includes(proposal.action);
   const title = schedule?.name ?? (manage ? `${proposal.action === 'pause' ? 'Tạm dừng' : proposal.action === 'resume' ? 'Chạy tiếp' : 'Hủy'} lịch "${previous?.name ?? ''}"?` : proposal?.name);
   const scheduleServices = schedule?.services ?? metadata.services ?? [];
-  const isAutoDigestActive = approvalMode === 'auto_digest' || schedule?.kind === 'calendar_digest' || schedule?.kind === 'sheets_digest' || schedule?.kind === 'github_digest' || schedule?.kind === 'trello_digest' || schedule?.kind === 'notion_digest' || (schedule?.kind as string) === 'myjira_digest' || schedule?.kind === 'telegram_digest' || schedule?.kind === 'slack_digest';
+  const isAutoDigestActive = approvalMode === 'auto_digest' || schedule?.kind === 'digest' || schedule?.kind === 'calendar_digest' || schedule?.kind === 'sheets_digest' || schedule?.kind === 'github_digest' || schedule?.kind === 'trello_digest' || schedule?.kind === 'notion_digest' || (schedule?.kind as string) === 'myjira_digest' || schedule?.kind === 'telegram_digest' || schedule?.kind === 'slack_digest';
   return <section data-moment="schedule" className="w-full min-w-0 max-w-3xl mx-auto">
     <div className="bg-white border border-[#E6DED3] rounded-2xl shadow-sm overflow-hidden min-w-0">
       <div className="px-3.5 sm:px-6 py-2 sm:py-2.5 bg-[#F8F4EE] border-b border-[#EAEAE4] flex items-center justify-between gap-2 text-xs">
@@ -306,7 +440,23 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
             Tự gửi Slack{schedule.digest && 'channelName' in schedule.digest && schedule.digest.channelName ? ` · #${schedule.digest.channelName.replace(/^#/, '')}` : ''}
           </p>
         )}
-        {schedule.kind !== 'plan' && schedule.kind !== 'telegram_digest' && schedule.kind !== 'slack_digest' && (
+        {schedule.kind === 'digest' && confirmedGenericConfig && (() => {
+          const ws = formatGenericDigestWorkspace(confirmedGenericConfig);
+          const dest = extractGenericDigestDestinationDisplay(confirmedGenericConfig.destination);
+          return (
+            <div data-testid="generic-digest-confirmed-summary" className="rounded-xl border border-[#E6DED3] bg-[#F8F4EE] p-3 text-xs text-[#1a0e08] v3-space-y-1.5">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span><span className="font-semibold text-[#6A5F56]">Không gian:</span> {ws.label}{ws.id ? <span className="ml-1 font-mono text-[11px] text-[#51463E] [overflow-wrap:anywhere]">({ws.id})</span> : null}</span>
+                <span><span className="font-semibold text-[#6A5F56]">Đích ghim:</span> {serviceName(dest.pluginId, [])} · {dest.label} <span className="font-mono text-[11px] text-[#51463E]">ID: {dest.id}</span></span>
+              </div>
+              <p className="text-[#51463E] [overflow-wrap:anywhere]">
+                <span className="font-semibold text-[#6A5F56]">Nguồn ({confirmedGenericConfig.sources.length}):</span>{' '}
+                {confirmedGenericConfig.sources.map((s) => serviceName(s.pluginId, [])).join(' → ')}
+              </p>
+            </div>
+          );
+        })()}
+        {schedule.kind !== 'plan' && schedule.kind !== 'digest' && schedule.kind !== 'telegram_digest' && schedule.kind !== 'slack_digest' && (
           <p className="text-xs font-semibold text-emerald-700">
             Gửi định kỳ theo phạm vi đã xác nhận
           </p>
@@ -321,18 +471,24 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
               className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 v3-space-y-1"
             >
               <p className="font-semibold">
-                {isSlackMultiCandidate
-                  ? 'Đề xuất cấp quyền lại lịch bản tin Slack'
-                  : isTelegramCandidate
-                    ? 'Đề xuất cấp quyền lại lịch bản tin Telegram'
-                    : 'Đề xuất cấp quyền lại lịch Google Sheets (v2)'}
+                {isGenericDigestCandidate
+                  ? 'Đề xuất cấp quyền lại lịch bản tin tổng hợp (v1)'
+                  : isSlackMultiCandidate
+                    ? 'Đề xuất cấp quyền lại lịch bản tin Slack'
+                    : isTelegramCandidate
+                      ? 'Đề xuất cấp quyền lại lịch bản tin Telegram'
+                      : 'Đề xuất cấp quyền lại lịch Google Sheets (v2)'}
               </p>
               <p>
-                {isSlackMultiCandidate
-                  ? 'Xác nhận lại tài khoản nguồn (như hộp thư Gmail) và kênh Slack nhận bản tin trước khi bật lại lịch.'
-                  : isTelegramCandidate
-                    ? 'Xác nhận lại tài khoản nguồn (như hộp thư Gmail) và cuộc trò chuyện Telegram nhận bản tin trước khi bật lại lịch.'
-                    : 'Xác nhận lại nguồn bảng tính, kênh nhận và phạm vi tài khoản gửi tự động trước khi bật lại lịch.'}
+                {isGenericDigestCandidate
+                  ? genericCandidate?.canAutoDigest
+                    ? 'Xác nhận lại các nguồn đọc, không gian làm việc và đúng ID đích ghim theo mã băm mới trước khi bật lại lịch.'
+                    : 'Chưa thể cấp quyền lại tự gửi cho lịch bản tin tổng hợp (v1). Hãy kiểm tra lý do bị khóa hoặc cập nhật kết nối rồi tạo đề xuất mới.'
+                  : isSlackMultiCandidate
+                    ? 'Xác nhận lại tài khoản nguồn (như hộp thư Gmail) và kênh Slack nhận bản tin trước khi bật lại lịch.'
+                    : isTelegramCandidate
+                      ? 'Xác nhận lại tài khoản nguồn (như hộp thư Gmail) và cuộc trò chuyện Telegram nhận bản tin trước khi bật lại lịch.'
+                      : 'Xác nhận lại nguồn bảng tính, kênh nhận và phạm vi tài khoản gửi tự động trước khi bật lại lịch.'}
               </p>
             </div>
           )}
@@ -341,7 +497,209 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
           {change('Việc sẽ làm', previous?.request, proposal.request)}
           <div className="flex flex-wrap gap-2">{metadata.services?.map(id => <span key={id} className="inline-flex items-center gap-2 text-xs text-[#51463E]"><span aria-hidden="true" className="w-6 h-6 rounded-lg border border-[#E6DED3] bg-[#F8F4EE] flex items-center justify-center"><ServiceLogo service={id} className="w-3.5 h-3.5" /></span>{serviceName(id, [])}</span>)}</div>
           {!!metadata.nextRuns?.length && <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#51463E]"><span className="font-semibold text-[#1a0e08]">Lần chạy tới:</span>{metadata.nextRuns.map(time => <span key={time} className="px-2 py-0.5 rounded-md bg-[#F8F4EE] border border-[#EAEAE4] tabular-nums">{formatRunTime(time)}</span>)}</div>}
-          {isMultiSourceCandidate ? (
+          {isGenericDigestCandidate && genericCandidate ? (
+            <>
+              <fieldset className="border border-[#E6DED3] rounded-xl p-3.5 bg-[#F8F4EE] v3-space-y-2">
+                <legend className="text-xs font-semibold text-[#6A5F56] px-1">Chế độ khi tới giờ</legend>
+                <label className={`flex items-start gap-2.5 p-3 rounded-xl border text-xs sm:text-sm transition-colors ${isReauthorize ? 'text-[#9CA3AF] cursor-not-allowed border-[#E6DED3] bg-neutral-50' : approvalMode === 'manual' ? 'text-[#1a0e08] cursor-pointer border-[#C84300] bg-white' : 'text-[#1a0e08] cursor-pointer border-[#E6DED3] bg-white'}`}>
+                  <input
+                    id="schedule-mode-manual"
+                    type="radio"
+                    name={`schedule-mode-${message.id}`}
+                    value="manual"
+                    disabled={isReauthorize}
+                    checked={approvalMode === 'manual'}
+                    onChange={() => { if (!isReauthorize) setApprovalMode('manual'); }}
+                    className="mt-0.5 text-[#C84300] focus:ring-[#C84300]"
+                  />
+                  <span className="v3-space-y-0.5 min-w-0">
+                    <span className="block font-semibold">Chờ tôi duyệt mỗi lượt</span>
+                    <span className="block text-xs text-[#51463E]">Tới giờ, Planora lập kế hoạch mới và chờ bạn duyệt.</span>
+                  </span>
+                </label>
+                <label className={`flex items-start gap-2.5 p-3 rounded-xl border text-xs sm:text-sm transition-colors ${!genericCandidate.canAutoDigest ? 'text-[#6A5F56] opacity-75 cursor-not-allowed border-[#E6DED3] bg-neutral-50' : approvalMode === 'auto_digest' ? 'text-[#1a0e08] cursor-pointer border-[#C84300] bg-white' : 'text-[#1a0e08] cursor-pointer border-[#E6DED3] bg-white'}`}>
+                  <input
+                    id="schedule-mode-auto-digest"
+                    type="radio"
+                    name={`schedule-mode-${message.id}`}
+                    value="auto_digest"
+                    disabled={!genericCandidate.canAutoDigest}
+                    checked={approvalMode === 'auto_digest'}
+                    onChange={() => { if (genericCandidate.canAutoDigest) setApprovalMode('auto_digest'); }}
+                    className="mt-0.5 text-[#C84300] focus:ring-[#C84300]"
+                  />
+                  <span className="v3-space-y-1 min-w-0">
+                    <span className="block font-semibold">Tự gửi bản tin theo phạm vi đã khóa</span>
+                    {!genericCandidate.canAutoDigest && (
+                      <span className="block text-xs text-[#6A5F56] [overflow-wrap:anywhere]">
+                        {genericCandidate.disabledReason}
+                      </span>
+                    )}
+                    {genericCandidate.canAutoDigest && genericDestination && (
+                      <span className="block text-xs text-[#51463E] [overflow-wrap:anywhere]">
+                        {genericSources.length} nguồn → {serviceName(genericDestination.pluginId, [])} {genericDestination.label} ({genericDestination.id})
+                      </span>
+                    )}
+                  </span>
+                </label>
+              </fieldset>
+              {approvalMode === 'auto_digest' && genericConfig && genericDestination && genericWorkspace && (
+                <div
+                  data-testid="generic-digest-v1-preview"
+                  data-config-hash={genericConfigHash ?? ''}
+                  className="rounded-xl border border-[#E3DACE] bg-white divide-y divide-[#EAEAE4] text-xs text-[#1a0e08] overflow-hidden min-w-0"
+                >
+                  <div className="px-3.5 py-2.5 bg-[#F8F4EE] flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-[#1a0e08]">Bản xem trước tự gửi (v1)</span>
+                    <span
+                      className="font-mono text-[11px] text-[#6A5F56] tabular-nums"
+                      title={genericConfigHash ?? undefined}
+                    >
+                      SHA-256: {genericConfigHash ? shortConfigHash(genericConfigHash) : 'Không hợp lệ'}
+                    </span>
+                  </div>
+                  <div className="p-3.5 v3-space-y-2 min-w-0">
+                    <p className="font-semibold text-[#6A5F56]">Nguồn đọc (theo thứ tự)</p>
+                    <ol className="divide-y divide-[#EAEAE4] rounded-lg border border-[#EAEAE4] bg-[#F8F4EE]/50 overflow-hidden">
+                      {genericSources.map((src, idx) => (
+                        <li
+                          key={`${src.pluginId}-${idx}`}
+                          data-testid="generic-digest-source-row"
+                          className="p-2.5 sm:px-3 v3-space-y-1 min-w-0"
+                        >
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+                            <span className="inline-flex items-center justify-center w-5 h-5 rounded-full border border-[#E3DACE] bg-white text-[11px] font-semibold text-[#51463E] tabular-nums flex-shrink-0">
+                              {idx + 1}
+                            </span>
+                            <span className="font-semibold text-[#1a0e08]">{serviceName(src.pluginId, [])}</span>
+                            <span className="text-[#51463E] [overflow-wrap:anywhere]">
+                              Tài khoản: <strong className="font-medium text-[#1a0e08]">{src.account.identity}</strong>
+                            </span>
+                            <span className="font-mono text-[11px] text-[#6A5F56] tabular-nums [overflow-wrap:anywhere]">
+                              ({src.account.credentialLabel} · v{src.account.identityVersion})
+                            </span>
+                          </div>
+                          {src.scopes.length > 0 && (
+                            <p className="pl-7 text-[#51463E] [overflow-wrap:anywhere]">
+                              {src.scopes.map((s) => `${s.label}: ${s.value}`).join(' · ')}
+                            </p>
+                          )}
+                          {src.filters.length > 0 && (
+                            <div className="pl-7 flex flex-wrap gap-1.5">
+                              {src.filters.map((f) => (
+                                <span
+                                  key={f.key}
+                                  className="px-1.5 py-0.5 rounded bg-white border border-[#E3DACE] font-mono text-[11px] text-[#51463E] [overflow-wrap:anywhere]"
+                                >
+                                  {f.key}: {f.value}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                  <div className="p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-3 min-w-0">
+                    <div data-testid="generic-digest-workspace" className="v3-space-y-1 min-w-0">
+                      <p className="font-semibold text-[#6A5F56]">Không gian làm việc</p>
+                      <p className="text-[#1a0e08] font-medium [overflow-wrap:anywhere]">
+                        {genericWorkspace.label}
+                        {genericWorkspace.id ? (
+                          <span className="block font-mono text-[11px] font-normal text-[#51463E] tabular-nums [overflow-wrap:anywhere]">
+                            {genericWorkspace.id}
+                          </span>
+                        ) : null}
+                      </p>
+                    </div>
+                    <div data-testid="generic-digest-destination" className="v3-space-y-1 min-w-0">
+                      <p className="font-semibold text-[#6A5F56]">Đích ghim</p>
+                      <p className="text-[#1a0e08] font-medium [overflow-wrap:anywhere]">
+                        {serviceName(genericDestination.pluginId, [])} · {genericDestination.label}
+                      </p>
+                      <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#51463E]">
+                        <span
+                          data-destination-id={genericDestination.id}
+                          className="px-1.5 py-0.5 rounded bg-[#F8F4EE] border border-[#E3DACE] font-mono text-[#1a0e08] tabular-nums [overflow-wrap:anywhere]"
+                        >
+                          ID: {genericDestination.id}
+                        </span>
+                        <span className="[overflow-wrap:anywhere]">
+                          {genericDestination.account.identity} ({genericDestination.account.credentialLabel})
+                        </span>
+                      </p>
+                    </div>
+                  </div>
+                  <div className="p-3.5 v3-space-y-2 min-w-0">
+                    <div className="flex flex-col sm:flex-row sm:items-baseline gap-1 sm:gap-2 min-w-0">
+                      <span className="font-semibold text-[#6A5F56] flex-shrink-0">Lịch &amp; múi giờ:</span>
+                      <span className="text-[#1a0e08] [overflow-wrap:anywhere]">
+                        {proposal.recurrence ? describeRecurrence(proposal.recurrence) : '—'} (Asia/Ho_Chi_Minh)
+                      </span>
+                    </div>
+                    {!!metadata.nextRuns?.length && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold text-[#6A5F56]">Các kỳ tới:</span>
+                        {metadata.nextRuns.map((time) => (
+                          <span
+                            key={time}
+                            className="px-2 py-0.5 rounded-md bg-[#F8F4EE] border border-[#EAEAE4] text-[#51463E] tabular-nums"
+                          >
+                            {formatRunTime(time)}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {genericConfig.focus && (
+                      <p className="[overflow-wrap:anywhere]">
+                        <span className="font-semibold text-[#6A5F56]">Trọng tâm:</span>{' '}
+                        <span className="text-[#1a0e08]">{genericConfig.focus}</span>
+                      </p>
+                    )}
+                  </div>
+                  {genericEgressWarnings.length > 0 && (
+                    <div
+                      data-testid="generic-digest-egress-warning"
+                      role="note"
+                      className="p-3.5 bg-amber-50 text-amber-950 v3-space-y-1 min-w-0"
+                    >
+                      <p className="font-semibold text-amber-900">Cảnh báo dữ liệu rời workspace</p>
+                      {genericEgressWarnings.map((warning) => (
+                        <p key={warning} className="[overflow-wrap:anywhere]">{warning}</p>
+                      ))}
+                    </div>
+                  )}
+                  <div
+                    data-testid="generic-digest-ai-warning"
+                    className={`p-3.5 min-w-0 ${includeAiSummary ? 'bg-[#F8F4EE]/70' : 'bg-white'}`}
+                  >
+                    <label className="flex items-start gap-2.5 cursor-pointer text-xs text-[#1a0e08]">
+                      <input
+                        data-testid="checkbox-generic-include-ai-summary"
+                        type="checkbox"
+                        checked={includeAiSummary}
+                        onChange={(e) => setIncludeAiSummary(e.target.checked)}
+                        className="mt-0.5 rounded border-[#D4C8BA] text-[#C84300] focus:ring-[#C84300]"
+                      />
+                      <span className="v3-space-y-0.5 min-w-0">
+                        <span className="block font-semibold">Tóm tắt bằng AI bên thứ ba</span>
+                        <span className="block text-[#51463E] [overflow-wrap:anywhere]">
+                          {includeAiSummary
+                            ? 'Tiêu đề, trạng thái và đoạn trích ngắn từ các nguồn đã chọn sẽ được chuyển tới nhà cung cấp AI bên thứ ba đã cấu hình để tạo phần tóm tắt.'
+                            : 'Tắt AI: không gửi dữ liệu nguồn tới mô hình AI bên thứ ba; máy chủ Planora chỉ tổng hợp dữ liệu trực tiếp.'}
+                        </span>
+                      </span>
+                    </label>
+                  </div>
+                </div>
+              )}
+              <p className="text-sm text-[#51463E] leading-relaxed">
+                {approvalMode === 'auto_digest'
+                  ? 'Tới giờ, Planora chỉ đọc đúng các nguồn đã khóa và gửi bản tin vào đúng ID đích đã ghim.'
+                  : 'Tới giờ, Planora lập kế hoạch mới và chờ bạn duyệt. Chưa có gì được ghi lên công cụ nào.'}
+              </p>
+            </>
+          ) : isMultiSourceCandidate ? (
             <>
               <fieldset className="border border-[#E8E0D6] rounded-xl p-3.5 bg-[#F8F4EE] v3-space-y-2.5">
                 <legend className="text-xs font-semibold text-[#6A5F56] px-1">Chế độ khi tới giờ</legend>
@@ -833,9 +1191,9 @@ export function ScheduleMoment(props: { message?: ChatMessage; convId?: string; 
           )}
         </>}
         {!canConfirm && !ineligibleReason && <p role="status" className="text-sm text-[#51463E]">Lịch Jira cần một bản tin tự gửi tới Slack hoặc Telegram.</p>}
-        <div className="flex flex-wrap gap-2"><button type="button" disabled={busy || !canConfirm} className={primaryScheduleButton} onClick={() => void confirm()}>{(isGithubCandidate || isTrelloCandidate || jiraDigestOnly) && !manage && approvalMode === 'auto_digest' ? 'Xác nhận và bật tự gửi' : 'Xác nhận'}</button><button type="button" disabled={busy} className={scheduleButton} onClick={() => { try { if (proposal?.request) sessionStorage.setItem('ati_prefill_prompt', proposal.request); } catch { /* ignore */ } onEdit(); }}>Sửa</button><button type="button" disabled={busy} className={scheduleButton} onClick={() => setIgnored(true)}>Bỏ qua</button></div>
+        <div className="flex flex-wrap gap-2"><button type="button" disabled={busy || !canConfirm || genericConfirmLocked} className={primaryScheduleButton} onClick={() => void confirm()}>{(isGenericDigestCandidate || isGithubCandidate || isTrelloCandidate || jiraDigestOnly) && !manage && approvalMode === 'auto_digest' ? 'Xác nhận và bật tự gửi' : 'Xác nhận'}</button>{isGenericDigestCandidate && genericPreviewDrifted && !conflictLocked && genericHashConsistent && genericConfig && (<button type="button" className={scheduleButton} onClick={() => { setReviewedHash(genericConfigHash); setIncludeAiSummary(genericConfig.includeAiSummary); setError(''); }}>Tôi đã xem bản xem trước mới</button>)}<button type="button" disabled={busy} className={scheduleButton} onClick={() => { try { if (proposal?.request) sessionStorage.setItem('ati_prefill_prompt', proposal.request); } catch { /* ignore */ } onEdit(); }}>Sửa</button><button type="button" disabled={busy} className={scheduleButton} onClick={() => setIgnored(true)}>Bỏ qua</button></div>
       </>}
-      {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
+      {alertMessage && <p role="alert" className="text-sm text-red-700 [overflow-wrap:anywhere]">{alertMessage}</p>}
       </div>
     </div>
   </section>;

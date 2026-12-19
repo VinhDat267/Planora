@@ -307,4 +307,46 @@ describe('schedule routes over HTTP and PostgreSQL', () => {
       expect(checks).toBe(1);
     });
   });
+
+  describe('generic digest confirm request validation', () => {
+    it.each([
+      ['uppercase hex', 'A'.repeat(64)],
+      ['too short', 'a'.repeat(63)],
+      ['too long', 'a'.repeat(65)],
+      ['non-hex', 'z'.repeat(64)],
+      ['empty string', ''],
+      ['number', 12345],
+    ])('returns 400 INVALID_CONFIG_HASH when expectedConfigHash is %s', async (_label, expectedConfigHash) => {
+      const convId = await conversation(alice);
+      const messageId = await propose(convId, create());
+      const r = await api(alice).post(`/api/conversations/${convId}/schedule-proposals/${messageId}/confirm`, {
+        approvalMode: 'auto_digest',
+        expectedConfigHash,
+      });
+      expect(r.status).toBe(400);
+      expect(r.body.error?.code).toBe('INVALID_CONFIG_HASH');
+    });
+
+    it.each([
+      ['config', { config: { version: 1 } }],
+      ['digestConfig', { digestConfig: { version: 1 } }],
+      ['digest_config', { digest_config: { version: 1 } }],
+      ['sources', { sources: [] }],
+      ['destination', { destination: { pluginId: 'slack' } }],
+      ['configHash', { configHash: 'a'.repeat(64) }],
+    ])('returns 400 BAD_REQUEST when client injects %s into confirm body', async (_label, body) => {
+      const convId = await conversation(alice);
+      const messageId = await propose(convId, create());
+      const r = await api(alice).post(`/api/conversations/${convId}/schedule-proposals/${messageId}/confirm`, body);
+      expect(r.status).toBe(400);
+      expect(r.body.error?.code).toBe('BAD_REQUEST');
+    });
+
+    it('returns 400 BAD_REQUEST when reauthorize-preview focus is not a string', async () => {
+      const { schedule } = await scheduled(alice);
+      const r = await api(alice).post(`/api/schedules/${schedule.id}/reauthorize-preview`, { focus: 42 });
+      expect(r.status).toBe(400);
+      expect(r.body.error?.code).toBe('BAD_REQUEST');
+    });
+  });
 });

@@ -50,6 +50,8 @@ export interface ScheduleRuntimeOptions {
   credentialRepo?: CredentialRepo;
   mysheetsEnabled?: boolean;
   emitV2?: boolean;
+  /** Feature gate for V1 generic digest creation/reauthorization (kept false until Phase 5C runner lands). */
+  genericDigestCreateEnabled?: boolean;
   fetchOrgSheetsMetadata?: FetchOrgSheetsMetadataFn;
   sheetsDigestV2Mode?: SheetsDigestV2Mode;
   sheetsDigestV1CompatPolicy?: SheetsDigestV1CompatPolicy;
@@ -78,6 +80,7 @@ export function createScheduleRuntime(options: ScheduleRuntimeOptions) {
     mysheetsOAuthClientId: options.mysheetsOAuthClientId,
     mysheetsEnabled: options.mysheetsEnabled,
     emitV2: options.emitV2,
+    genericDigestCreateEnabled: options.genericDigestCreateEnabled ?? false,
     fetchOrgSheetsMetadata: options.fetchOrgSheetsMetadata,
     getAdapter: options.getAdapter,
   });

@@ -1,3 +1,4 @@
+import type { DeliveryReceipt, GenericDigestCandidate, GenericDigestConfigV1 } from './generic-digest.js';
 import type { JiraPlanConnection } from './myjira-context.js';
 import type { GenericConnectionBinding, PinnedStepPolicy } from './plugin.js';
 import type { ReportEvidence } from './report-evidence.js';
@@ -183,7 +184,7 @@ export interface ScheduleResponse {
 export type PlannerResponse = PlanResponse | ClarificationResponse | RefusalResponse | AnswerResponse | ScheduleResponse;
 
 export type ScheduleStatus = 'active' | 'paused' | 'cancelled' | 'completed';
-export type ScheduleKind = 'plan' | 'plan_approval' | 'sheets_digest' | 'calendar_digest' | 'github_digest' | 'telegram_digest' | 'slack_digest' | 'trello_digest' | 'notion_digest' | 'myjira_digest';
+export type ScheduleKind = 'plan' | 'plan_approval' | 'digest' | 'sheets_digest' | 'calendar_digest' | 'github_digest' | 'telegram_digest' | 'slack_digest' | 'trello_digest' | 'notion_digest' | 'myjira_digest';
 export type ScheduleApprovalMode = 'manual' | 'auto_digest';
 
 export type SheetsDigestWorkspaceMode = 'personal' | 'organization' | 'legacy';
@@ -879,8 +880,9 @@ export interface ScheduleView {
   lastRun: ScheduleRunView | null;
   kind?: ScheduleKind;
   approvalMode?: ScheduleApprovalMode;
-  digestConfig?: SheetsDigestConfig | CalendarDigestConfig | GithubDigestConfig | TelegramDigestConfig | SlackDigestConfig | TrelloDigestConfig | NotionDigestConfig | MyJiraDigestConfig | null;
+  digestConfig?: GenericDigestConfigV1 | SheetsDigestConfig | CalendarDigestConfig | GithubDigestConfig | TelegramDigestConfig | SlackDigestConfig | TrelloDigestConfig | NotionDigestConfig | MyJiraDigestConfig | null;
   digest?:
+    | { config: GenericDigestConfigV1; approvedAt: string }
     | { config: GithubDigestConfig; approvedAt: string }
     | { config: TrelloDigestConfig; approvedAt: string }
     | { config: NotionDigestConfig; approvedAt: string }
@@ -924,7 +926,7 @@ export interface ScheduleRunView {
   planStatus: string | null;
   /** A Vietnamese sentence for the user. */
   error: string | null;
-  delivery?: SheetsDigestDelivery | CalendarDigestDelivery | GithubDigestDelivery | TelegramDigestDelivery | SlackDigestDelivery | TrelloDigestDelivery | NotionDigestDelivery | MyJiraDigestDelivery | null;
+  delivery?: DeliveryReceipt | SheetsDigestDelivery | CalendarDigestDelivery | GithubDigestDelivery | TelegramDigestDelivery | SlackDigestDelivery | TrelloDigestDelivery | NotionDigestDelivery | MyJiraDigestDelivery | null;
   deliveryStartedAt?: string | null;
   deliveryResolution?: ScheduleRunDeliveryResolution | null;
   /** The current schedule and dispatched configuration permit a confirmed resend for this run. */
@@ -943,6 +945,7 @@ export interface ScheduleProposalMetadata {
   nextRuns: string[];             // computed by the backend when the proposal is saved
   previous: Pick<ScheduleView, 'name' | 'request' | 'recurrence' | 'status'> | null;
   digestCandidate?:
+    | GenericDigestCandidate
     | SheetsDigestCandidate
     | CalendarDigestCandidate
     | ScheduleDigestCandidate
