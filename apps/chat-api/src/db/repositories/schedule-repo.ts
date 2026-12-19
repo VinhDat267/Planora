@@ -1,6 +1,6 @@
 import {PlanRepo} from './plan-repo.js';
 import type pg from 'pg';
-import type { CalendarDigestConfig, GithubDigestConfig, NotionDigestConfig, ScheduleKind, ScheduleRecurrence, ScheduleStatus, ScheduleView, SheetsDigestConfig, SlackDigestConfig, TelegramDigestConfig, TrelloDigestConfig } from '@wap/tool-schemas';
+import type { CalendarDigestConfig, GenericDigestConfigV1, GithubDigestConfig, NotionDigestConfig, ScheduleKind, ScheduleRecurrence, ScheduleStatus, ScheduleView, SheetsDigestConfig, SlackDigestConfig, TelegramDigestConfig, TrelloDigestConfig } from '@wap/tool-schemas';
 import { RUN_SELECT, runView, type RunRow } from '../../services/schedules/run-state.js';
 import { localLabel, nextRuns } from '../../services/schedules/next-occurrence.js';
 import { readScheduleArtifact,scheduleSourceContext,tagScheduleContext,maskScheduleArtifact } from '../../services/slack/slack-schedule-lineage.js';
@@ -29,7 +29,7 @@ export interface ScheduleRow {
   workspace_id?: string | null;
   workspace_mode?: 'legacy' | 'personal' | 'organization';
   kind?: ScheduleKind;
-  digest_config?: SheetsDigestConfig | CalendarDigestConfig | GithubDigestConfig | TelegramDigestConfig | SlackDigestConfig | TrelloDigestConfig | NotionDigestConfig | null;
+  digest_config?: GenericDigestConfigV1 | SheetsDigestConfig | CalendarDigestConfig | GithubDigestConfig | TelegramDigestConfig | SlackDigestConfig | TrelloDigestConfig | NotionDigestConfig | null;
   digest_config_hash?: string | null;
   digest_approved_at?: Date | string | null;
   created_at: Date;
@@ -46,23 +46,25 @@ export class ScheduleRepo {
     const first = row.status === 'active' && row.next_run_at ? new Date(row.next_run_at) : null;
     const upcoming = first ? [first, ...nextRuns(row.recurrence, first, this.timeZone, 2)] : [];
     const kind: ScheduleKind =
-      row.kind === 'sheets_digest'
-        ? 'sheets_digest'
-        : row.kind === 'calendar_digest'
-          ? 'calendar_digest'
-          : row.kind === 'github_digest'
-            ? 'github_digest'
-            : row.kind === 'telegram_digest'
-              ? 'telegram_digest'
-              : row.kind === 'slack_digest'
-                ? 'slack_digest'
-                : row.kind === 'trello_digest'
-                ? 'trello_digest'
-                : row.kind === 'notion_digest'
-                  ? 'notion_digest'
-                  : row.kind === 'myjira_digest'
-                    ? 'myjira_digest'
-                    : 'plan';
+      row.kind === 'digest'
+        ? 'digest'
+        : row.kind === 'sheets_digest'
+          ? 'sheets_digest'
+          : row.kind === 'calendar_digest'
+            ? 'calendar_digest'
+            : row.kind === 'github_digest'
+              ? 'github_digest'
+              : row.kind === 'telegram_digest'
+                ? 'telegram_digest'
+                : row.kind === 'slack_digest'
+                  ? 'slack_digest'
+                  : row.kind === 'trello_digest'
+                    ? 'trello_digest'
+                    : row.kind === 'notion_digest'
+                      ? 'notion_digest'
+                      : row.kind === 'myjira_digest'
+                        ? 'myjira_digest'
+                        : 'plan';
     const base: ScheduleView = {
       id: row.id,
       convId: row.conv_id,
@@ -79,7 +81,12 @@ export class ScheduleRepo {
       approvalMode: kind === 'plan' ? 'manual' : 'auto_digest',
       digestConfig: row.digest_config ?? null,
     };
-    if (row.kind === 'github_digest' && row.digest_config && row.digest_approved_at) {
+    if (row.kind === 'digest' && row.digest_config && row.digest_approved_at) {
+      base.digest = {
+        config: row.digest_config as GenericDigestConfigV1,
+        approvedAt: new Date(row.digest_approved_at).toISOString(),
+      };
+    } else if (row.kind === 'github_digest' && row.digest_config && row.digest_approved_at) {
       base.digest = {
         config: row.digest_config as GithubDigestConfig,
         approvedAt: new Date(row.digest_approved_at).toISOString(),
