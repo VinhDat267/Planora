@@ -47,7 +47,7 @@ const SCOPE_FIELD_LABELS: ReadonlyArray<[string, string]> = [
   ['project', 'Dự án'],
   ['calendars', 'Lịch'],
   ['calendarIds', 'Lịch'],
-  ['calendar', 'Lịch'],
+  ['calendarId', 'Lịch'],
   ['spreadsheets', 'Bảng tính'],
   ['spreadsheetIds', 'Bảng tính'],
   ['spreadsheet', 'Bảng tính'],
