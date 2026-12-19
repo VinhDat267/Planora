@@ -1,4 +1,21 @@
-import type { AnswerLookup, CalendarDigestDelivery, GenericConnectionBinding, JiraPlanConnection, PinnedStepPolicy, PluginUiManifest, ReportEvidence, ScheduleResponse, ScheduleView, ScheduleProposalMetadata, SlackPlanBindings } from '@wap/tool-schemas';
+import type {
+  AnswerLookup,
+  CalendarDigestDelivery,
+  DeliveryReceipt,
+  GenericConnectionBinding,
+  GenericDigestCandidate,
+  GenericDigestConfigV1,
+  GenericDigestSourceEntry,
+  JiraPlanConnection,
+  PinnedStepPolicy,
+  PluginUiManifest,
+  ReportEvidence,
+  ScheduleResponse,
+  ScheduleView,
+  ScheduleProposalMetadata,
+  SlackPlanBindings,
+} from '@wap/tool-schemas';
+export type { DeliveryReceipt, GenericDigestCandidate, GenericDigestConfigV1, GenericDigestSourceEntry };
 export type MessageRole = 'user' | 'assistant' | 'system';
 export interface AuthMessageResponse {
   message: string;

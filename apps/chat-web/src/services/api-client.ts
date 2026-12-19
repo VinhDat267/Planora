@@ -875,7 +875,7 @@ export class ApiClient {
     messageId: string,
     approvalModeOrOptions?:
       | ScheduleApprovalMode
-      | { approvalMode?: ScheduleApprovalMode; includeAiSummary?: boolean }
+      | { approvalMode?: ScheduleApprovalMode; includeAiSummary?: boolean; expectedConfigHash?: string }
   ) {
     const approvalMode =
       typeof approvalModeOrOptions === 'string'
@@ -885,9 +885,24 @@ export class ApiClient {
       typeof approvalModeOrOptions === 'object' && approvalModeOrOptions !== null
         ? approvalModeOrOptions.includeAiSummary
         : undefined;
+    const expectedConfigHash =
+      typeof approvalModeOrOptions === 'object' && approvalModeOrOptions !== null
+        ? approvalModeOrOptions.expectedConfigHash
+        : undefined;
     const payload: Record<string, unknown> = {};
     if (approvalMode) payload.approvalMode = approvalMode;
     if (typeof includeAiSummary === 'boolean') payload.includeAiSummary = includeAiSummary;
+    if (expectedConfigHash !== undefined) {
+      if (typeof expectedConfigHash !== 'string' || !/^[0-9a-f]{64}$/.test(expectedConfigHash)) {
+        return Promise.reject(
+          Object.assign(new Error('Mã băm cấu hình (expectedConfigHash) không hợp lệ.'), {
+            status: 400,
+            code: 'INVALID_CONFIG_HASH',
+          }),
+        );
+      }
+      payload.expectedConfigHash = expectedConfigHash;
+    }
     return this.request<{ schedule: ScheduleView }>(
       `/api/conversations/${encodeURIComponent(convId)}/schedule-proposals/${encodeURIComponent(messageId)}/confirm`,
       {
