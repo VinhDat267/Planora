@@ -84,7 +84,16 @@ export const scenarios = [
     name: 'external_connectors',
     sandboxScenario: 'external_connectors',
     externalConnectorsEnabled: true,
+    externalOAuthEnabled: false,
     grep: 'EXT-03:',
+    executionMode: 'real_backend_sandbox',
+  },
+  {
+    name: 'external_connectors_oauth',
+    sandboxScenario: 'external_connectors',
+    externalConnectorsEnabled: true,
+    externalOAuthEnabled: true,
+    grep: 'EXT-04:',
     executionMode: 'real_backend_sandbox',
   },
 ];
@@ -96,13 +105,27 @@ export function resolveActiveScenarios(passArgs = process.argv.slice(2), envVars
         arg
       )
     );
-    const needsExternal = passArgs.some((arg) => /external-connectors|EXT-03:/.test(arg));
+    const needsExternalOAuth = passArgs.some((arg) => /external-connectors-oauth|EXT-04:/.test(arg));
+    const needsExternal =
+      needsExternalOAuth || passArgs.some((arg) => /external-connectors|EXT-03:/.test(arg));
     const schedulesEnabled = needsSchedule
       ? (envVars.SCHEDULES_ENABLED || 'on') === 'on'
       : envVars.SCHEDULES_ENABLED === 'on';
     const sandboxScenario =
       envVars.SANDBOX_SCENARIO ||
       (needsExternal ? 'external_connectors' : needsSchedule ? 'schedule' : undefined);
+    if (needsExternalOAuth) {
+      return [
+        {
+          name: 'external_connectors_oauth',
+          sandboxScenario,
+          schedulesEnabled,
+          externalConnectorsEnabled: true,
+          externalOAuthEnabled: true,
+          passArgs,
+        },
+      ];
+    }
     if (needsExternal) {
       return [
         {
@@ -110,6 +133,7 @@ export function resolveActiveScenarios(passArgs = process.argv.slice(2), envVars
           sandboxScenario,
           schedulesEnabled,
           externalConnectorsEnabled: true,
+          externalOAuthEnabled: false,
           passArgs,
         },
       ];
@@ -164,9 +188,17 @@ if (isMainModule) {
     env.EXTERNAL_CONNECTORS_ENABLED = activeTarget?.externalConnectorsEnabled
       ? 'on'
       : (browserEnv.EXTERNAL_CONNECTORS_ENABLED || 'off');
+    env.EXTERNAL_OAUTH_ENABLED = activeTarget?.externalOAuthEnabled
+      ? 'on'
+      : activeTarget?.externalOAuthEnabled === false
+        ? 'off'
+        : (browserEnv.EXTERNAL_OAUTH_ENABLED || 'off');
     env.EXTERNAL_CONNECTOR_SANDBOX_ALLOW_LOOPBACK = activeTarget?.externalConnectorsEnabled
       ? 'true'
       : (browserEnv.EXTERNAL_CONNECTOR_SANDBOX_ALLOW_LOOPBACK || 'false');
+    if (activeTarget?.externalOAuthEnabled) {
+      env.APP_BASE_URL = `http://127.0.0.1:${env.V3_WEB_PORT || 5174}`;
+    }
     let stopPassFixture;
     try {
       if (passArgs.some(arg => /github-oauth-and-digest/.test(arg))) {
@@ -211,8 +243,12 @@ if (isMainModule) {
     env.MYSLACK_ENABLED = ['slack_oauth','slack_read','slack_write','slack_assistant'].includes(scenario.name) ? 'on' : 'off';
     env.MYSLACK_AUTOMATION_ENABLED='off';
     env.MYSLACK_WRITES_ENABLED=scenario.name==='slack_write'?'on':'off';
-    env.EXTERNAL_CONNECTORS_ENABLED = scenario.name === 'external_connectors' ? 'on' : 'off';
-    env.EXTERNAL_CONNECTOR_SANDBOX_ALLOW_LOOPBACK = scenario.name === 'external_connectors' ? 'true' : 'false';
+    env.EXTERNAL_CONNECTORS_ENABLED = scenario.externalConnectorsEnabled ? 'on' : 'off';
+    env.EXTERNAL_OAUTH_ENABLED = scenario.externalOAuthEnabled ? 'on' : 'off';
+    env.EXTERNAL_CONNECTOR_SANDBOX_ALLOW_LOOPBACK = scenario.externalConnectorsEnabled ? 'true' : 'false';
+    if (scenario.externalOAuthEnabled) {
+      env.APP_BASE_URL = `http://127.0.0.1:${env.V3_WEB_PORT || 5174}`;
+    }
     if (scenario.name === 'answer') env.PLANNER_SEARCH_MODE = 'llm';
     if (scenario.name === 'auth02') env.AUTH_SIGNUP_ENABLED = 'true';
     let stopFixture;

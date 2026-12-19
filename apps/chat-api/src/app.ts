@@ -20,6 +20,12 @@ import {
 import { createWorkspacesRouter } from './routes/workspaces-routes.js';
 import { createWorkspaceRoutes } from './routes/workspace-routes.js';
 import { createExternalConnectorsRouter } from './routes/external-connectors.js';
+import {
+  createPluginOAuthRouter,
+  type NativePluginOAuthHandler,
+} from './routes/connections/plugin-oauth.js';
+import type { PluginOAuthEngine } from './services/plugins/oauth-engine.js';
+import type { LeaseTokenManager } from './services/plugins/token-manager.js';
 import type { WorkspaceRateLimitConfig } from './routes/workspace-rate-limiter.js';
 import type { WorkspaceRepo } from './db/repositories/workspace-repo.js';
 import type { JiraWorkspaceRepo } from './db/repositories/index.js';
@@ -178,8 +184,12 @@ export interface JiraAppOptions {
 
 export interface ExternalConnectorsAppOptions {
   enabled: boolean;
+  oauthEnabled?: boolean;
   repo?: ExternalConnectorRepo;
   vault?: ExternalCredentialVault;
+  oauthEngine?: PluginOAuthEngine;
+  tokenManager?: LeaseTokenManager;
+  nativeOAuthHandlers?: ReadonlyMap<string, NativePluginOAuthHandler>;
   httpClient?: SafeHttpClient;
   sessionManager?: McpSessionManager;
   addressPolicy?: AddressPolicyConfig;
@@ -397,6 +407,9 @@ export function createApp(options: AppOptions): Express {
       req.path.startsWith('/api/connections/notion') ||
       req.path.startsWith('/api/connections/mynotion') ||
       req.path.startsWith('/api/connections/myjira') ||
+      req.path.startsWith('/api/connections/oauth') ||
+      req.path.startsWith('/api/connections/external') ||
+      req.path.startsWith('/api/connections/native') ||
       req.path.startsWith('/api/plugins/')
     ) {
       const origins = [
@@ -448,6 +461,10 @@ export function createApp(options: AppOptions): Express {
       ...(options.schedules ? { schedulesEnabled: true } : {}),
       ...(options.externalConnectors !== undefined
         ? { externalConnectorsEnabled: options.externalConnectors.enabled === true }
+        : {}),
+      ...(options.externalConnectors?.enabled === true &&
+      options.externalConnectors?.oauthEnabled === true
+        ? { externalOAuthEnabled: true }
         : {}),
       ...(nonLegacyPlugins.length > 0
         ? {
@@ -545,14 +562,21 @@ export function createApp(options: AppOptions): Express {
   );
 
   // External connectors workspace API (fail-closed kill-switch when disabled or DB missing)
+  const isExternalOAuthEnabled = () =>
+    options.externalConnectors?.enabled === true &&
+    options.externalConnectors?.oauthEnabled === true;
+
   app.use(
     '/api/external-connectors',
     withAuthAndWorkspace,
     requireExternalConnectorWorkspace(options.workspaceRepo),
     createExternalConnectorsRouter({
       isEnabled: () => options.externalConnectors?.enabled === true,
+      isOAuthEnabled: isExternalOAuthEnabled,
+      appBaseUrl: options.appBaseUrl,
       connectorRepo: options.externalConnectors?.repo,
       vault: options.externalConnectors?.vault,
+      tokenManager: options.externalConnectors?.tokenManager,
       httpClient: options.externalConnectors?.httpClient,
       sessionManager: options.externalConnectors?.sessionManager,
       addressPolicy: options.externalConnectors?.addressPolicy,
@@ -583,6 +607,29 @@ export function createApp(options: AppOptions): Express {
       res.status(503).json({ error: 'Kết nối Jira chưa sẵn sàng.', code: 'JIRA_UNCONFIGURED' });
     });
   }
+
+  // Generic plugin & external connector OAuth2+PKCE routes (mounted after specific native routes)
+  app.use(
+    '/api/connections',
+    createPluginOAuthRouter({
+      jwtSecret: options.jwtSecret,
+      sessionRepo,
+      workspaceRepo: options.workspaceRepo,
+      clock: options.authClock,
+      appBaseUrl: options.appBaseUrl,
+      isExternalOAuthEnabled,
+      oauthEngine: options.externalConnectors?.oauthEngine,
+      connectorRepo: options.externalConnectors?.repo,
+      vault: options.externalConnectors?.vault,
+      sessionManager: options.externalConnectors?.sessionManager,
+      addressPolicy: options.externalConnectors?.addressPolicy,
+      rateLimit: options.externalConnectors?.rateLimit,
+      conversationOwner: options.convRepo
+        ? async (id: string) => (await options.convRepo!.getConversation(id))?.user_id ?? null
+        : undefined,
+      nativeHandlers: options.externalConnectors?.nativeOAuthHandlers,
+    }),
+  );
 
   // Safely mount plugin-provided Express routers under /api/plugins/<pluginId>.
   // Validates plugin.id strictly so path traversal or core-route shadowing is impossible.

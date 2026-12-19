@@ -144,6 +144,107 @@ dialog.ext-confirm-dialog[open] {
   color: var(--ps-ink, #1A0E08);
 }
 
+dialog.ext-oauth-confirm-dialog[open] {
+  width: min(94vw, 560px);
+  max-width: 560px;
+  max-height: min(88dvh, 720px);
+}
+
+/* Flat 1px hairline 3-hostname confirmation table & OAuth metadata */
+.ext-host-table {
+  width: 100%;
+  border-collapse: collapse;
+  border: 1px solid var(--ps-edge, #E3DACE);
+  font-size: 13px;
+  table-layout: fixed;
+  background: var(--ps-panel, #FFFFFF);
+}
+
+.ext-host-table th,
+.ext-host-table td {
+  padding: 10px 12px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--ps-edge, #E3DACE);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.ext-host-table thead th {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ps-muted, #51463E);
+  background: var(--ps-sheet, #F8F4EE);
+}
+
+.ext-host-table tbody th {
+  width: 44%;
+  font-weight: 500;
+  color: var(--ps-muted, #51463E);
+}
+
+.ext-host-table tbody td {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  color: var(--ps-ink, #1A0E08);
+}
+
+.ext-host-table tbody tr:last-child th,
+.ext-host-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.ext-redirect-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--ps-edge, #E3DACE);
+  background: var(--ps-panel, #FFFFFF);
+}
+
+.ext-redirect-code {
+  flex: 1 1 220px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--ps-ink, #1A0E08);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.ext-oauth-meta-list {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--ps-edge, #E3DACE);
+  border-radius: 8px;
+  background: var(--ps-sheet, #F8F4EE);
+  font-size: 12px;
+}
+
+.ext-oauth-meta-list dt {
+  color: var(--ps-muted, #51463E);
+  font-weight: 500;
+}
+
+.ext-oauth-meta-list dd {
+  margin: 0;
+  min-width: 0;
+  color: var(--ps-ink, #1A0E08);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@media (max-width: 440px) {
+  .ext-oauth-meta-list {
+    grid-template-columns: 1fr;
+  }
+}
+
 .ext-dialog-header {
   display: flex;
   align-items: center;

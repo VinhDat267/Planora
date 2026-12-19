@@ -149,6 +149,13 @@ export async function startFakeMcpServer(options = {}) {
     if (!expectedAuth || expectedAuth.type === 'none') return true;
     if (expectedAuth.type === 'bearer') {
       const auth = normalizeHeaderLookup(req.headers, 'authorization');
+      if (typeof expectedAuth.validateToken === 'function') {
+        if (typeof auth !== 'string' || !auth.startsWith('Bearer ')) {
+          return false;
+        }
+        const token = auth.slice('Bearer '.length);
+        return Boolean(token && expectedAuth.validateToken(token));
+      }
       return auth === `Bearer ${expectedAuth.token}`;
     }
     if (expectedAuth.type === 'basic') {

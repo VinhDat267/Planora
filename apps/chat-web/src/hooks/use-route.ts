@@ -12,6 +12,7 @@ const CONNECTION_CALLBACK_KINDS = new Set<AppRoute['kind']>([
   'notion-callback',
   'jira-callback',
   'telegram-callback',
+  'plugin-oauth-callback',
 ]);
 const LOOPBACK_HOP_KEY = 'wap_loopback_callback_hop';
 
@@ -39,6 +40,24 @@ export function tryLoopbackCallbackHop(pathname: string, search: string, hash = 
  * existing bounded loopback recovery can reach the host that started OAuth.
  */
 export function tryRecoverLoopbackConnectionCallback(route: AppRoute): boolean {
+  if (route.kind === 'plugin-oauth-callback') {
+    const input = route.pluginOAuthCallback;
+    if (
+      !input ||
+      input.error ||
+      input.codeValues.length !== 1 ||
+      !input.codeValues[0]?.trim() ||
+      input.stateValues.length !== 1 ||
+      !input.stateValues[0]?.trim()
+    ) {
+      return false;
+    }
+    const params = new URLSearchParams();
+    for (const v of input.codeValues) params.append('code', v);
+    for (const v of input.stateValues) params.append('state', v);
+    for (const v of input.issValues) params.append('iss', v);
+    return tryLoopbackCallbackHop(input.callbackPath, `?${params.toString()}`);
+  }
   const input = route.kind === 'gmail-callback' ? route.googleCallback
     : route.kind === 'jira-callback' ? route.jiraCallback
     : route.kind === 'trello-callback' ? route.trelloCallback

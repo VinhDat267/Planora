@@ -1141,6 +1141,7 @@ function createInMemoryStateStore(): {
         redirect_uri: input.redirectUri,
         auth_config_hash: input.authConfigHash,
         auth_config_version: input.authConfigVersion,
+        expected_grant_identity_version: input.expectedGrantIdentityVersion ?? null,
         return_to: input.returnTo,
         expires_at: input.expiresAt,
         created_at: new Date(nowMs),
@@ -1832,6 +1833,9 @@ describe('Task 4A: PluginOAuthEngine & RFC 9700 §4.4.2 Mix-Up Protection (R2-05
       { redirectUri: '' },
       { authConfigHash: 'bad' },
       { authConfigVersion: 0 },
+      { expectedGrantIdentityVersion: -1 },
+      { expectedGrantIdentityVersion: 1.5 },
+      { expectedGrantIdentityVersion: Number.NaN },
       { expiresAt: new Date('invalid') },
     ];
 
@@ -1890,6 +1894,7 @@ describe('Task 4A: PluginOAuthEngine & RFC 9700 §4.4.2 Mix-Up Protection (R2-05
           redirect_uri: input.redirectUri,
           auth_config_hash: input.authConfigHash,
           auth_config_version: input.authConfigVersion,
+          expected_grant_identity_version: input.expectedGrantIdentityVersion ?? null,
           return_to: input.returnTo,
           expires_at: input.expiresAt,
           created_at: new Date(nowMs),
@@ -2252,5 +2257,152 @@ describe('Task 4A: PluginOAuthEngine & RFC 9700 §4.4.2 Mix-Up Protection (R2-05
       code: 'OAUTH_CALLBACK_ROUTE_MISMATCH',
       requestSent: false,
     });
+  });
+
+  it('P1-02: propagates expectedGrantIdentityVersion through startAuthorization -> createState -> consumeCallback and validates repo helpers', async () => {
+    const { engine, rows } = makeEngine();
+
+    // 1. External connector passes grant identity version 0 and 2 faithfully
+    for (const version of [0, 2]) {
+      const started = await engine.startAuthorization({
+        pluginId: 'external',
+        connectorId,
+        workspaceMode: 'organization',
+        workspaceId,
+        userId,
+        sessionId,
+        authorizationUrl: 'https://idp.example.com/authorize',
+        tokenUrl: 'https://idp.example.com/token',
+        clientId: 'client-ext',
+        issuerVerificationMode: 'dedicated_redirect_uri',
+        expectedIssuer: 'https://idp.example.com',
+        authConfigHash,
+        authConfigVersion: 1,
+        expectedGrantIdentityVersion: version,
+      });
+      const rawState = new URL(started.authorizationUrl).searchParams.get('state')!;
+      const stored = rows.get(computeSha256Hex(rawState))!;
+      expect(stored.expected_grant_identity_version).toBe(version);
+
+      const consumed = await engine.consumeCallback({
+        userId,
+        sessionId,
+        code: `code-v${version}`,
+        state: rawState,
+        browserCookieToken: extractCookieToken(started.setCookieHeader),
+        issValues: [],
+        callbackRoute: {
+          kind: 'external_dedicated',
+          connectorId,
+          issuerKey: started.issuerKey,
+        },
+      });
+      expect(consumed.state.expected_grant_identity_version).toBe(version);
+    }
+
+    // 2. Native plugin defaults expected_grant_identity_version to null
+    const nativeStarted = await engine.startAuthorization({
+      pluginId: 'demo_plugin',
+      connectorId: null,
+      workspaceMode: 'personal',
+      workspaceId: null,
+      userId,
+      sessionId,
+      authorizationUrl: 'https://idp.example.com/authorize',
+      tokenUrl: 'https://idp.example.com/token',
+      clientId: 'client-native',
+      issuerVerificationMode: 'rfc9207_iss',
+      expectedIssuer: 'https://idp.example.com',
+      authConfigHash,
+      authConfigVersion: 1,
+    });
+    const nativeState = new URL(nativeStarted.authorizationUrl).searchParams.get('state')!;
+    expect(rows.get(computeSha256Hex(nativeState))!.expected_grant_identity_version).toBeNull();
+
+    // 3. Invalid expectedGrantIdentityVersion fails BEFORE createState without adding rows
+    const sizeBefore = rows.size;
+    for (const badVersion of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '1' as unknown as number]) {
+      await expect(
+        engine.startAuthorization({
+          pluginId: 'external',
+          connectorId,
+          workspaceMode: 'organization',
+          workspaceId,
+          userId,
+          sessionId,
+          authorizationUrl: 'https://idp.example.com/authorize',
+          tokenUrl: 'https://idp.example.com/token',
+          clientId: 'client-ext',
+          issuerVerificationMode: 'rfc9207_iss',
+          expectedIssuer: 'https://idp.example.com',
+          authConfigHash,
+          authConfigVersion: 1,
+          expectedGrantIdentityVersion: badVersion,
+        }),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: 'INVALID_EXPECTED_GRANT_VERSION',
+        requestSent: false,
+      });
+    }
+    expect(rows.size).toBe(sizeBefore);
+
+    // 4. PluginOAuthStateRepo.deleteStatesForExternalGrant validates UUIDs and scopes DELETE
+    const queries: Array<{ sql: string; params: unknown[] }> = [];
+    const repo = new PluginOAuthStateRepo({
+      query: async (sql: string, params: unknown[]) => {
+        queries.push({ sql, params });
+        return { rowCount: 2, rows: [] };
+      },
+    } as unknown as pg.Pool);
+
+    await expect(repo.deleteStatesForExternalGrant('not-a-uuid')).rejects.toBeInstanceOf(
+      PluginOAuthError,
+    );
+    await expect(
+      repo.deleteStatesForExternalGrant(connectorId, 'not-a-uuid'),
+    ).rejects.toBeInstanceOf(PluginOAuthError);
+    for (const badBound of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(
+        repo.deleteStatesForExternalGrant(connectorId, { belowGrantIdentityVersion: badBound }),
+      ).rejects.toBeInstanceOf(PluginOAuthError);
+    }
+    expect(queries).toHaveLength(0);
+
+    expect(await repo.deleteStatesForExternalGrant(connectorId.toUpperCase())).toBe(2);
+    expect(queries[0]!.sql).toContain("plugin_id = 'external'");
+    expect(queries[0]!.sql).toContain('connector_id = $1');
+    expect(queries[0]!.sql).not.toContain('user_id = $2');
+    expect(queries[0]!.sql).not.toContain('expected_grant_identity_version');
+    expect(queries[0]!.params).toEqual([connectorId]);
+
+    expect(
+      await repo.deleteStatesForExternalGrant(connectorId.toUpperCase(), userId.toUpperCase()),
+    ).toBe(2);
+    expect(queries[1]!.sql).toContain('user_id = $2');
+    expect(queries[1]!.sql).not.toContain('expected_grant_identity_version');
+    expect(queries[1]!.params).toEqual([connectorId, userId]);
+
+    expect(
+      await repo.deleteStatesForExternalGrant(connectorId.toUpperCase(), {
+        belowGrantIdentityVersion: 2,
+      }),
+    ).toBe(2);
+    expect(queries[2]!.sql).toContain(
+      '(expected_grant_identity_version IS NULL OR expected_grant_identity_version < $2)',
+    );
+    expect(queries[2]!.params).toEqual([connectorId, 2]);
+
+    expect(
+      await repo.deleteStatesForExternalGrant(connectorId.toUpperCase(), {
+        userId: userId.toUpperCase(),
+        belowGrantIdentityVersion: 3,
+      }),
+    ).toBe(2);
+    expect(queries[3]!.sql).toContain('user_id = $2');
+    expect(queries[3]!.sql).toContain(
+      '(expected_grant_identity_version IS NULL OR expected_grant_identity_version < $3)',
+    );
+    expect(queries[3]!.params).toEqual([connectorId, userId, 3]);
   });
 });

@@ -81,8 +81,11 @@ import {
   parseAddressPolicyFromEnv,
 } from '@wap/tool-adapters';
 import { ExternalConnectorRepo } from './db/repositories/external-connector-repo.js';
+import { PluginOAuthStateRepo } from './db/repositories/plugin-oauth-state-repo.js';
 import { ExternalCredentialVault } from './services/external/credentials.js';
 import { ExternalConnectorHost } from './services/external/host.js';
+import { PluginOAuthEngine } from './services/plugins/oauth-engine.js';
+import { LeaseTokenManager } from './services/plugins/token-manager.js';
 import { createTrelloConnectionLookup } from './services/trello/connection-reference.js';
 import { GitHubTokenManager } from './services/github/token-manager.js';
 import { GitHubOAuthClient } from './services/github/oauth-client.js';
@@ -845,8 +848,29 @@ async function bootstrap() {
   const externalCredentialVault = pool
     ? new ExternalCredentialVault(pool, env.ENCRYPTION_KEY)
     : undefined;
+  const pluginOAuthStateRepo = pool ? new PluginOAuthStateRepo(pool) : undefined;
+  const pluginOAuthEngine = pluginOAuthStateRepo
+    ? new PluginOAuthEngine({
+        stateRepo: pluginOAuthStateRepo,
+        httpClient: externalHttpClient,
+        appBaseUrl: env.APP_BASE_URL,
+        addressPolicy: externalAddressPolicy,
+      })
+    : undefined;
+  const leaseTokenManager =
+    pool && externalCredentialVault
+      ? new LeaseTokenManager({
+          externalVault: externalCredentialVault,
+          credentialRepo: credRepo,
+          httpClient: externalHttpClient,
+          addressPolicy: externalAddressPolicy,
+        })
+      : undefined;
   const externalConnectorsAvailable = Boolean(
     env.EXTERNAL_CONNECTORS_ENABLED && pool && workspaceRepo && externalConnectorRepo && externalCredentialVault,
+  );
+  const externalOAuthAvailable = Boolean(
+    externalConnectorsAvailable && env.EXTERNAL_OAUTH_ENABLED && pluginOAuthEngine && leaseTokenManager,
   );
   const externalConnectorHost =
     externalConnectorRepo && externalCredentialVault
@@ -854,6 +878,8 @@ async function bootstrap() {
           connectorRepo: externalConnectorRepo,
           vault: externalCredentialVault,
           isEnabled: () => externalConnectorsAvailable,
+          isOAuthEnabled: () => externalOAuthAvailable,
+          tokenManager: leaseTokenManager,
           httpClient: externalHttpClient,
           sessionManager: mcpSessionManager,
           addressPolicy: externalAddressPolicy,
@@ -1625,8 +1651,11 @@ async function bootstrap() {
     slackIngress,
     externalConnectors: {
       enabled: externalConnectorsAvailable,
+      oauthEnabled: externalOAuthAvailable,
       repo: externalConnectorRepo,
       vault: externalCredentialVault,
+      oauthEngine: pluginOAuthEngine,
+      tokenManager: leaseTokenManager,
       httpClient: externalHttpClient,
       sessionManager: mcpSessionManager,
       addressPolicy: externalAddressPolicy,

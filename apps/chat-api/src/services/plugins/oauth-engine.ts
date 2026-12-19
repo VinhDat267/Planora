@@ -835,6 +835,7 @@ export interface StartPluginOAuthInput {
   expectedIssuer: string;
   authConfigHash: string;
   authConfigVersion: number;
+  expectedGrantIdentityVersion?: number | null;
   existingBrowserCookie?: string | null;
   returnTo?: string | null;
   extraAuthorizeParams?: Record<string, string>;
@@ -1152,6 +1153,19 @@ export class PluginOAuthEngine {
         requestSent: false,
       });
     }
+    if (
+      input.expectedGrantIdentityVersion !== undefined &&
+      input.expectedGrantIdentityVersion !== null &&
+      (!Number.isSafeInteger(input.expectedGrantIdentityVersion) ||
+        input.expectedGrantIdentityVersion < 0)
+    ) {
+      throw new PluginOAuthError(
+        400,
+        'INVALID_EXPECTED_GRANT_VERSION',
+        'expectedGrantIdentityVersion must be null or a non-negative safe integer.',
+        { requestSent: false },
+      );
+    }
 
     const scopes = normalizeStartScopes(input.scopes);
     const returnTo = validateOptionalReturnTo(input.returnTo);
@@ -1241,6 +1255,7 @@ export class PluginOAuthEngine {
         redirectUri,
         authConfigHash: input.authConfigHash,
         authConfigVersion: input.authConfigVersion,
+        expectedGrantIdentityVersion: input.expectedGrantIdentityVersion ?? null,
         returnTo,
         expiresAt,
       },

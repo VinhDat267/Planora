@@ -17,6 +17,18 @@ export interface GitHubCallbackInput { code?: string; state?: string; error?: st
 export interface NotionCallbackInput { code?: string; state?: string; error?: string }
 export interface JiraCallbackInput { code?: string; state?: string; error?: string }
 export interface TelegramCallbackInput { state?: string; botUsername?: string; deepLinkUrl?: string; groupDeepLinkUrl?: string; error?: string }
+export interface PluginOAuthCallbackInput {
+  callbackKind: 'shared' | 'native_dedicated' | 'external_dedicated';
+  callbackPath: string;
+  pluginId?: string;
+  connectorId?: string;
+  issuerKey?: string;
+  codeValues: string[];
+  stateValues: string[];
+  issValues: string[];
+  error?: string;
+  errorDescription?: string;
+}
 type PublicViewProps = ComponentProps<typeof LoginPage> & { navigate: (path: string, replace?: boolean) => void; token?: string; googleCallback?: GoogleCallbackInput };
 
 // Path routes preserve direct conversation links and native browser history without a router dependency.
@@ -38,6 +50,9 @@ export const routes = [
   { kind: 'notion-callback', pattern: /^\/connections\/(?:my)?notion\/callback\/?$/ },
   { kind: 'jira-callback', pattern: /^\/connections\/(?:my)?jira\/callback\/?$/ },
   { kind: 'telegram-callback', pattern: /^\/connections\/telegram\/callback\/?$/ },
+  { kind: 'plugin-oauth-callback', callbackKind: 'shared', pattern: /^\/connections\/callback\/?$/ },
+  { kind: 'plugin-oauth-callback', callbackKind: 'native_dedicated', pattern: /^\/connections\/native\/([a-z][a-z0-9_-]{0,63})\/([0-9a-f]{16})\/callback\/?$/i },
+  { kind: 'plugin-oauth-callback', callbackKind: 'external_dedicated', pattern: /^\/connections\/external\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([0-9a-f]{16})\/callback\/?$/i },
   { kind: 'conversation', pattern: /^\/c\/([^/]+)\/?$/ },
   { kind: 'admin-users', pattern: /^\/admin\/users\/?$/ },
   { kind: 'account', pattern: /^\/account\/?$/ },
@@ -47,7 +62,7 @@ export const routes = [
   { kind: 'guide', pattern: /^\/guide\/?$/, publicView: (props: PublicViewProps) => createElement(GuidePage, { navigate: props.navigate }) },
   { kind: 'privacy', pattern: /^\/privacy\/?$/, publicView: (props: PublicViewProps) => createElement(PrivacyPage, { navigate: props.navigate }) },
 ] as const;
-export type AppRoute = { kind: Exclude<typeof routes[number]['kind'], 'conversation'> | 'not-found'; token?: string; googleCallback?: GoogleCallbackInput; mycalendarCallback?: MyCalendarCallbackInput; mysheetsCallback?: MySheetsCallbackInput; trelloCallback?: TrelloCallbackInput; githubCallback?: GitHubCallbackInput; notionCallback?: NotionCallbackInput; jiraCallback?: JiraCallbackInput; telegramCallback?: TelegramCallbackInput } | { kind: 'conversation'; conversationId: string };
+export type AppRoute = { kind: Exclude<typeof routes[number]['kind'], 'conversation'> | 'not-found'; token?: string; googleCallback?: GoogleCallbackInput; mycalendarCallback?: MyCalendarCallbackInput; mysheetsCallback?: MySheetsCallbackInput; trelloCallback?: TrelloCallbackInput; githubCallback?: GitHubCallbackInput; notionCallback?: NotionCallbackInput; jiraCallback?: JiraCallbackInput; telegramCallback?: TelegramCallbackInput; pluginOAuthCallback?: PluginOAuthCallbackInput } | { kind: 'conversation'; conversationId: string };
 
 export function readRoute(): AppRoute {
   const query = new URLSearchParams(window.location.search);
@@ -133,6 +148,31 @@ export function readRoute(): AppRoute {
           deepLinkUrl: single('deepLinkUrl'),
           groupDeepLinkUrl: single('groupDeepLinkUrl'),
           error: query.has('error') ? 'denied' : undefined,
+        },
+      };
+    }
+    if (route.kind === 'plugin-oauth-callback') {
+      const rawError = query.get('error');
+      const rawErrorDesc = query.get('error_description');
+      const error = rawError && rawError.trim() ? rawError.trim().slice(0, 64) : undefined;
+      const errorDescription =
+        rawErrorDesc && rawErrorDesc.trim() ? rawErrorDesc.trim().slice(0, 200) : undefined;
+      return {
+        kind: route.kind,
+        pluginOAuthCallback: {
+          callbackKind: route.callbackKind,
+          callbackPath: window.location.pathname,
+          ...(route.callbackKind === 'native_dedicated'
+            ? { pluginId: match[1]!.toLowerCase(), issuerKey: match[2]!.toLowerCase() }
+            : {}),
+          ...(route.callbackKind === 'external_dedicated'
+            ? { connectorId: match[1]!.toLowerCase(), issuerKey: match[2]!.toLowerCase() }
+            : {}),
+          codeValues: query.getAll('code'),
+          stateValues: query.getAll('state'),
+          issValues: query.getAll('iss'),
+          ...(error ? { error } : {}),
+          ...(errorDescription ? { errorDescription } : {}),
         },
       };
     }

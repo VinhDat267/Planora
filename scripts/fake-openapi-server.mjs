@@ -214,12 +214,24 @@ export function buildFakeOpenApiSpec(options = {}) {
   };
 }
 
-function checkAuth(req, url, options) {
+function checkAuth(req, url, options, stats) {
+  if (typeof options.validateBearerToken === 'function') {
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
+      return false;
+    }
+    const token = authHeader.slice('Bearer '.length);
+    if (!token || !options.validateBearerToken(token, req)) {
+      return false;
+    }
+    stats.acceptedBearerTokens.push(token);
+  }
   if (options.requiredBearerToken) {
     const authHeader = req.headers.authorization;
     if (authHeader !== `Bearer ${options.requiredBearerToken}`) {
       return false;
     }
+    stats.acceptedBearerTokens.push(options.requiredBearerToken);
   }
   if (options.requiredApiKeyHeader) {
     const { name, value } = options.requiredApiKeyHeader;
@@ -262,6 +274,8 @@ export async function startFakeOpenApiServer(options = {}) {
     locationRequests: 0,
     externalRefRequests: 0,
     callsByRoute: Object.create(null),
+    lastAuthorizationHeader: null,
+    acceptedBearerTokens: [],
   };
 
   function resetStats() {
@@ -269,6 +283,8 @@ export async function startFakeOpenApiServer(options = {}) {
     stats.writeCalls = 0;
     stats.locationRequests = 0;
     stats.externalRefRequests = 0;
+    stats.lastAuthorizationHeader = null;
+    stats.acceptedBearerTokens.length = 0;
     for (const key of Object.keys(stats.callsByRoute)) {
       delete stats.callsByRoute[key];
     }
@@ -301,9 +317,11 @@ export async function startFakeOpenApiServer(options = {}) {
         return sendJson(res, 200, { type: 'string' });
       }
 
-      if (!checkAuth(req, fullUrl, options)) {
+      if (!checkAuth(req, fullUrl, options, stats)) {
         return sendJson(res, 401, { error: 'unauthorized' });
       }
+      stats.lastAuthorizationHeader =
+        typeof req.headers.authorization === 'string' ? req.headers.authorization : null;
 
       const routeKey = `${method} ${routePath}`;
       stats.callsByRoute[routeKey] = (stats.callsByRoute[routeKey] ?? 0) + 1;

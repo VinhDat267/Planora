@@ -1,6 +1,7 @@
 export type FakeMcpExpectedAuth =
   | { type: 'none' }
-  | { type: 'bearer'; token: string }
+  | { type: 'bearer'; token: string; validateToken?: (token: string) => boolean }
+  | { type: 'bearer'; validateToken: (token: string) => boolean; token?: string }
   | { type: 'basic'; username: string; password: string }
   | { type: 'api_key'; value: string; headerName?: string; queryParam?: string };
 

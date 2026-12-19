@@ -12,6 +12,7 @@ interface ScenarioEntry {
   sandboxScenario?: string;
   schedulesEnabled?: boolean;
   externalConnectorsEnabled?: boolean;
+  externalOAuthEnabled?: boolean;
   executionMode?: 'mocked_browser_routes' | 'real_backend_sandbox';
 }
 
@@ -26,6 +27,7 @@ async function loadBrowserScenarioModule(): Promise<{
     sandboxScenario?: string;
     schedulesEnabled?: boolean;
     externalConnectorsEnabled?: boolean;
+    externalOAuthEnabled?: boolean;
     executionMode?: 'mocked_browser_routes' | 'real_backend_sandbox';
     passArgs?: string[];
   }>;
@@ -173,9 +175,9 @@ describe('CI Browser Scenario Selector (TRELLO-AUDIT-13 / AUTO-09)', () => {
     }
   });
 
-  it('XSVC-B (TRELLO-AUDIT-13 ∩ GAS-12 ∩ EXT-03): preserves all 26 scenario groups including external_connectors and sheets_digest_v2_recovery alongside Trello/Telegram groups', async () => {
+  it('XSVC-B (TRELLO-AUDIT-13 ∩ GAS-12 ∩ EXT-03 ∩ EXT-04): preserves all 27 scenario groups including external_connectors, external_connectors_oauth, and sheets_digest_v2_recovery alongside Trello/Telegram groups', async () => {
     const mod = await loadBrowserScenarioModule();
-    expect(mod.scenarios).toHaveLength(26);
+    expect(mod.scenarios).toHaveLength(27);
 
     const sheetsRecovery = mod.scenarios.find((s) => s.name === 'sheets_digest_v2_recovery');
     expect(sheetsRecovery).toBeDefined();
@@ -207,6 +209,7 @@ describe('CI Browser Scenario Selector (TRELLO-AUDIT-13 / AUTO-09)', () => {
       name: 'external_connectors',
       sandboxScenario: 'external_connectors',
       externalConnectorsEnabled: true,
+      externalOAuthEnabled: false,
       executionMode: 'real_backend_sandbox',
     });
     expect(
@@ -215,9 +218,36 @@ describe('CI Browser Scenario Selector (TRELLO-AUDIT-13 / AUTO-09)', () => {
       )
     ).toBe(true);
 
+    const externalConnectorsOAuth = mod.scenarios.find(
+      (s) => s.name === 'external_connectors_oauth'
+    );
+    expect(externalConnectorsOAuth).toBeDefined();
+    expect(externalConnectorsOAuth).toMatchObject({
+      name: 'external_connectors_oauth',
+      sandboxScenario: 'external_connectors',
+      externalConnectorsEnabled: true,
+      externalOAuthEnabled: true,
+      grep: 'EXT-04:',
+      executionMode: 'real_backend_sandbox',
+    });
+    expect(
+      new RegExp(externalConnectorsOAuth!.grep).test(
+        'EXT-04: 1. rfc9207_iss confidential OAuth2+PKCE, 3-hostname <dialog> modal, secret-free UI, and approved Cockpit execution'
+      )
+    ).toBe(true);
+
     const filteredExternalByEnv = mod.resolveActiveScenarios!([], { SCENARIO: 'external_connectors' });
     expect(filteredExternalByEnv).toHaveLength(1);
     expect(filteredExternalByEnv[0]?.name).toBe('external_connectors');
+    expect(filteredExternalByEnv[0]?.externalOAuthEnabled).toBe(false);
+
+    const filteredExternalOAuthByEnv = mod.resolveActiveScenarios!([], {
+      SCENARIO: 'external_connectors_oauth',
+    });
+    expect(filteredExternalOAuthByEnv).toHaveLength(1);
+    expect(filteredExternalOAuthByEnv[0]?.name).toBe('external_connectors_oauth');
+    expect(filteredExternalOAuthByEnv[0]?.externalConnectorsEnabled).toBe(true);
+    expect(filteredExternalOAuthByEnv[0]?.externalOAuthEnabled).toBe(true);
 
     const cliExternalByFile = mod.resolveActiveScenarios!(
       ['apps/chat-web/tests/browser/external-connectors.spec.ts'],
@@ -228,6 +258,7 @@ describe('CI Browser Scenario Selector (TRELLO-AUDIT-13 / AUTO-09)', () => {
       name: 'external_connectors',
       sandboxScenario: 'external_connectors',
       externalConnectorsEnabled: true,
+      externalOAuthEnabled: false,
     });
 
     const cliExternalByGrep = mod.resolveActiveScenarios!(['-g', 'EXT-03:'], {});
@@ -237,6 +268,30 @@ describe('CI Browser Scenario Selector (TRELLO-AUDIT-13 / AUTO-09)', () => {
       sandboxScenario: 'external_connectors',
       schedulesEnabled: false,
       externalConnectorsEnabled: true,
+      externalOAuthEnabled: false,
+    });
+
+    const cliExternalOAuthByFile = mod.resolveActiveScenarios!(
+      ['apps/chat-web/tests/browser/external-connectors-oauth.spec.ts'],
+      {}
+    );
+    expect(cliExternalOAuthByFile).toHaveLength(1);
+    expect(cliExternalOAuthByFile[0]).toMatchObject({
+      name: 'external_connectors_oauth',
+      sandboxScenario: 'external_connectors',
+      schedulesEnabled: false,
+      externalConnectorsEnabled: true,
+      externalOAuthEnabled: true,
+    });
+
+    const cliExternalOAuthByGrep = mod.resolveActiveScenarios!(['-g', 'EXT-04:'], {});
+    expect(cliExternalOAuthByGrep).toHaveLength(1);
+    expect(cliExternalOAuthByGrep[0]).toMatchObject({
+      name: 'external_connectors_oauth',
+      sandboxScenario: 'external_connectors',
+      schedulesEnabled: false,
+      externalConnectorsEnabled: true,
+      externalOAuthEnabled: true,
     });
 
     const cliMixedExternalAndSchedule = mod.resolveActiveScenarios!(
@@ -308,16 +363,21 @@ describe('CI Browser Scenario Selector (TRELLO-AUDIT-13 / AUTO-09)', () => {
     expect(mainPassBlock).toMatch(/activeTarget\?\.sandboxScenario/);
     expect(mainPassBlock).toMatch(/activeTarget\?\.schedulesEnabled/);
     expect(mainPassBlock).toMatch(/activeTarget\?\.externalConnectorsEnabled/);
+    expect(mainPassBlock).toMatch(/activeTarget\?\.externalOAuthEnabled/);
+    expect(mainPassBlock).toMatch(/env\.EXTERNAL_OAUTH_ENABLED\s*=\s*activeTarget\?\.externalOAuthEnabled/);
     expect(scriptSource).toMatch(/GMAIL_ENABLED\s*=\s*\['gmail',\s*'sheets_digest_v2_recovery'\]\.includes\(scenario\.name\)/);
     expect(scriptSource).toMatch(/MYSHEETS_ENABLED\s*=\s*\['mysheets',\s*'sheets_digest_v2_recovery'\]\.includes\(scenario\.name\)/);
     expect(scriptSource).toMatch(
       /SCHEDULES_ENABLED\s*=\s*\(\['schedule',\s*'sheets_digest_v2_recovery'\]\.includes\(scenario\.name\)\s*\|\|\s*scenario\.schedulesEnabled\)/
     );
     expect(scriptSource).toMatch(
-      /env\.EXTERNAL_CONNECTORS_ENABLED\s*=\s*scenario\.name\s*===\s*'external_connectors'\s*\?\s*'on'\s*:\s*'off'/
+      /env\.EXTERNAL_CONNECTORS_ENABLED\s*=\s*scenario\.externalConnectorsEnabled\s*\?\s*'on'\s*:\s*'off'/
     );
     expect(scriptSource).toMatch(
-      /env\.EXTERNAL_CONNECTOR_SANDBOX_ALLOW_LOOPBACK\s*=\s*scenario\.name\s*===\s*'external_connectors'\s*\?\s*'true'\s*:\s*'false'/
+      /env\.EXTERNAL_OAUTH_ENABLED\s*=\s*scenario\.externalOAuthEnabled\s*\?\s*'on'\s*:\s*'off'/
+    );
+    expect(scriptSource).toMatch(
+      /env\.EXTERNAL_CONNECTOR_SANDBOX_ALLOW_LOOPBACK\s*=\s*scenario\.externalConnectorsEnabled\s*\?\s*'true'\s*:\s*'false'/
     );
   });
 });

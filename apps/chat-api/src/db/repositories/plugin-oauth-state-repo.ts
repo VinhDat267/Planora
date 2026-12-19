@@ -23,6 +23,7 @@ export interface PluginOAuthStateRow {
   redirect_uri: string;
   auth_config_hash: string;
   auth_config_version: number;
+  expected_grant_identity_version: number | null;
   return_to: string | null;
   expires_at: Date;
   created_at: Date;
@@ -43,6 +44,7 @@ export interface CreatePluginOAuthStateInput {
   redirectUri: string;
   authConfigHash: string;
   authConfigVersion: number;
+  expectedGrantIdentityVersion?: number | null;
   returnTo: string | null;
   expiresAt: Date;
 }
@@ -52,6 +54,11 @@ export interface ConsumePluginOAuthStateInput {
   userId: string;
   sessionId: string;
   browserBindingHash: string;
+}
+
+export interface DeleteExternalGrantStatesOptions {
+  userId?: string;
+  belowGrantIdentityVersion?: number;
 }
 
 function assertValidation(condition: boolean, message: string, code = 'INVALID_OAUTH_STATE_INPUT'): void {
@@ -65,6 +72,7 @@ function validateCreateInput(input: CreatePluginOAuthStateInput, nowMs: number):
   workspaceId: string | null;
   userId: string;
   sessionId: string;
+  expectedGrantIdentityVersion: number | null;
   nowDate: Date;
 } {
   assertValidation(Number.isFinite(nowMs), 'nowMs must be a finite number.');
@@ -147,6 +155,13 @@ function validateCreateInput(input: CreatePluginOAuthStateInput, nowMs: number):
     'authConfigVersion must be a positive safe integer.',
   );
   assertValidation(
+    input.expectedGrantIdentityVersion === undefined ||
+      input.expectedGrantIdentityVersion === null ||
+      (Number.isSafeInteger(input.expectedGrantIdentityVersion) &&
+        input.expectedGrantIdentityVersion >= 0),
+    'expectedGrantIdentityVersion must be null or a non-negative safe integer.',
+  );
+  assertValidation(
     input.returnTo === null ||
       (typeof input.returnTo === 'string' &&
         input.returnTo.length > 0 &&
@@ -163,6 +178,7 @@ function validateCreateInput(input: CreatePluginOAuthStateInput, nowMs: number):
     workspaceId: input.workspaceId ? input.workspaceId.toLowerCase() : null,
     userId: input.userId.toLowerCase(),
     sessionId: input.sessionId.toLowerCase(),
+    expectedGrantIdentityVersion: input.expectedGrantIdentityVersion ?? null,
     nowDate: new Date(nowMs),
   };
 }
@@ -258,12 +274,13 @@ export class PluginOAuthStateRepo {
            redirect_uri,
            auth_config_hash,
            auth_config_version,
+           expected_grant_identity_version,
            return_to,
            expires_at,
            created_at
          )
          VALUES (
-           $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+           $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
            GREATEST(
              clock_timestamp(),
              COALESCE(
@@ -292,6 +309,7 @@ export class PluginOAuthStateRepo {
           input.redirectUri,
           input.authConfigHash,
           input.authConfigVersion,
+          validated.expectedGrantIdentityVersion,
           input.returnTo,
           input.expiresAt,
         ],
@@ -376,6 +394,47 @@ export class PluginOAuthStateRepo {
     } finally {
       client.release();
     }
+  }
+
+  async deleteStatesForExternalGrant(
+    connectorId: string,
+    optionsOrUserId?: string | DeleteExternalGrantStatesOptions,
+  ): Promise<number> {
+    assertValidation(
+      typeof connectorId === 'string' && UUID_REGEX.test(connectorId),
+      'connectorId must be a valid UUID.',
+    );
+    const options: DeleteExternalGrantStatesOptions =
+      typeof optionsOrUserId === 'string' ? { userId: optionsOrUserId } : (optionsOrUserId ?? {});
+    const params: Array<string | number> = [connectorId.toLowerCase()];
+    const clauses: string[] = [`plugin_id = 'external'`, `connector_id = $1`];
+
+    if (options.userId !== undefined) {
+      assertValidation(
+        typeof options.userId === 'string' && UUID_REGEX.test(options.userId),
+        'userId must be a valid UUID.',
+      );
+      params.push(options.userId.toLowerCase());
+      clauses.push(`user_id = $${params.length}`);
+    }
+    if (options.belowGrantIdentityVersion !== undefined) {
+      assertValidation(
+        Number.isSafeInteger(options.belowGrantIdentityVersion) &&
+          options.belowGrantIdentityVersion >= 1,
+        'belowGrantIdentityVersion must be a positive safe integer.',
+      );
+      params.push(options.belowGrantIdentityVersion);
+      clauses.push(
+        `(expected_grant_identity_version IS NULL OR expected_grant_identity_version < $${params.length})`,
+      );
+    }
+
+    const res = await this.pool.query(
+      `DELETE FROM plugin_oauth_states
+       WHERE ${clauses.join('\n         AND ')}`,
+      params,
+    );
+    return res.rowCount ?? 0;
   }
 
   async pruneExpired(nowMs: number = Date.now()): Promise<number> {

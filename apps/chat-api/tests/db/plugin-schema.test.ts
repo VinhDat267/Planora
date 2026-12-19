@@ -1300,4 +1300,57 @@ describe.skipIf(!process.env.DATABASE_URL)('R2-01 / §7 Plugin & External Connec
       ]);
     });
   }, 45_000);
+
+  it('0044_plugin_oauth_state_grant_binding.sql is idempotent and enforces expected_grant_identity_version CHECK (NULL, 0, 1 allowed; -1 rejected)', async () => {
+    const migration0044Path = join(MIGRATE_DIR, '0044_plugin_oauth_state_grant_binding.sql');
+    const sql0044 = await readFile(migration0044Path, 'utf8');
+    expect(sql0044).not.toMatch(/\bschema_migrations\b/i);
+
+    await withEphemeralDb('plug_0044_check', async ({ dbUrl, db }) => {
+      const migrated = runMigrateSync(dbUrl);
+      expect(migrated.status, migrated.stderr).toBe(0);
+
+      // Running 0044 directly twice in a row must be idempotent
+      await db.query(sql0044);
+      await db.query(sql0044);
+
+      const userId = await createUser(db, 'm0044-user');
+      const sessionId = await createSession(db, userId);
+
+      const insertWithVersion = (version: number | null) =>
+        db.query<{ expected_grant_identity_version: number | null }>(
+          `INSERT INTO plugin_oauth_states (
+             state_hash, plugin_id, connector_id, workspace_mode, workspace_id,
+             user_id, session_id, code_verifier, browser_binding_hash,
+             issuer_verification_mode, expected_issuer, redirect_uri,
+             auth_config_hash, auth_config_version, expected_grant_identity_version, expires_at
+           )
+           VALUES (
+             $1, 'demo_plugin', NULL, 'personal', NULL,
+             $2, $3, 'verifier', $4,
+             'rfc9207_iss', 'https://issuer.example.test', 'https://app.example.test/connections/callback',
+             $5, 1, $6, now() + interval '10 minutes'
+           )
+           RETURNING expected_grant_identity_version`,
+          [
+            `${randomUUID()}${randomUUID()}`.replaceAll('-', ''),
+            userId,
+            sessionId,
+            HASH_B,
+            HASH_C,
+            version,
+          ],
+        );
+
+      expect((await insertWithVersion(null)).rows[0]!.expected_grant_identity_version).toBeNull();
+      expect((await insertWithVersion(0)).rows[0]!.expected_grant_identity_version).toBe(0);
+      expect((await insertWithVersion(1)).rows[0]!.expected_grant_identity_version).toBe(1);
+
+      await expectPgError(
+        insertWithVersion(-1),
+        '23514',
+        'plugin_oauth_states_expected_grant_identity_version_check',
+      );
+    });
+  }, 45_000);
 });

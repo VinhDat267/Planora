@@ -257,22 +257,46 @@ export interface ServiceInfo {
 
 export type ServiceStatus = ServiceInfo;
 
-// --- External Connectors (Phase 3 metadata DTOs — zero secrets) ---
+// --- External Connectors (Phase 3 & 4 metadata DTOs — zero secrets) ---
 
 export type ExternalConnectorDriverType = 'mcp_http' | 'openapi_rest';
-export type ExternalConnectorAuthType = 'none' | 'api_key' | 'bearer' | 'basic';
+export type ExternalConnectorAuthType = 'none' | 'api_key' | 'bearer' | 'basic' | 'oauth2_pkce';
 export type ExternalConnectorAuthOwnership = 'shared' | 'per_member';
 export type ExternalConnectorStatus = 'active' | 'paused' | 'error';
 export type ExternalToolPolicyStatus = 'pending_review' | 'enabled' | 'disabled' | 'needs_reapproval';
 export type ExternalToolDiscoveryStatus = 'present' | 'disappeared';
 export type ExternalToolSideEffect = 'read' | 'write';
 export type ExternalToolRiskLevel = 'low' | 'medium' | 'high';
+export type ExternalOAuthIssuerVerificationMode = 'rfc9207_iss' | 'dedicated_redirect_uri';
+export type ExternalOAuthTokenAuthMethod = 'client_secret_post' | 'client_secret_basic' | 'none';
+
+export interface ExternalOAuthConfirmedHosts {
+  authorizeHost: string;
+  tokenHost: string;
+  resourceHost: string;
+}
+
+export interface ExternalOAuthPublicMeta {
+  issuerKey: string;
+  issuerVerificationMode: ExternalOAuthIssuerVerificationMode;
+  callbackPath: string;
+  redirectUri: string;
+  authorizeHost: string;
+  tokenHost: string;
+  resourceHost: string;
+  expectedIssuer: string;
+  tokenEndpointAuthMethod: ExternalOAuthTokenAuthMethod;
+  rotatingRefreshTokens: boolean;
+  requiresClientSecret: boolean;
+  hasClientSecret?: boolean;
+}
 
 export interface PublicExternalAuthSummary {
   authType: ExternalConnectorAuthType | string;
   authConfig: Record<string, unknown>;
-  oauthEnabled: false;
+  oauthEnabled: boolean;
   targetUrl?: string;
+  oauthMeta?: ExternalOAuthPublicMeta;
 }
 
 export interface ExternalConnectorDto {
@@ -415,12 +439,46 @@ export interface UpdateExternalToolPolicyRequest {
 }
 
 export interface SaveExternalCredentialRequest {
-  credentialKind?: 'shared_secret' | 'member_grant';
+  credentialKind?: 'shared_secret' | 'member_grant' | 'client_secret';
   secretPayload: Record<string, unknown>;
   tokenExpiresAt?: string | null;
   expectedAuthConfigHash?: string;
   expectedAuthConfigVersion?: number;
   expectedEndpointOrigin?: string;
+}
+
+export interface StartExternalOAuthRequest {
+  confirmedHosts: ExternalOAuthConfirmedHosts;
+  returnTo?: string;
+}
+
+export interface StartExternalOAuthResponse {
+  authorizationUrl: string;
+  stateExpiresAt: string;
+  issuerVerificationMode: ExternalOAuthIssuerVerificationMode;
+  redirectUri: string;
+  confirmedHosts: ExternalOAuthConfirmedHosts;
+}
+
+export type PluginOAuthCallbackKind = 'shared' | 'native_dedicated' | 'external_dedicated';
+
+export interface CompletePluginOAuthCallbackRequest {
+  callbackKind: PluginOAuthCallbackKind;
+  connectorId?: string;
+  pluginId?: string;
+  issuerKey?: string;
+  codeValues: string[];
+  stateValues: string[];
+  issValues: string[];
+}
+
+export interface CompletePluginOAuthCallbackResponse {
+  ok: true;
+  status: 'active';
+  connectorId?: string;
+  credentialId?: string;
+  identityVersion?: number;
+  returnTo?: string;
 }
 
 export interface ExternalConnectorListResponse {

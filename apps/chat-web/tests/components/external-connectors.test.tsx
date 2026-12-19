@@ -1735,4 +1735,831 @@ describe('ExternalConnectors API client, 3-step wizard, accessibility & isolatio
       'legacy_qparam',
     );
   });
+
+  it('unlocks oauth2_pkce when oauthEnabled is true, creates connector with secret-free authConfig + client_secret save, shows readonly redirectUri + copy, and keeps client_secret separate from OAuth grant disconnect', async () => {
+    const oauthMeta = {
+      issuerKey: '0123456789abcdef',
+      issuerVerificationMode: 'rfc9207_iss' as const,
+      callbackPath: '/connections/callback',
+      redirectUri: 'https://app.planora.example/connections/callback',
+      authorizeHost: 'auth.northwind.example',
+      tokenHost: 'token.northwind.example',
+      resourceHost: 'mcp.northwind.example',
+      expectedIssuer: 'https://auth.northwind.example',
+      tokenEndpointAuthMethod: 'client_secret_post' as const,
+      rotatingRefreshTokens: true,
+      requiresClientSecret: true,
+      hasClientSecret: false,
+    };
+    const oauthConnector = makeConnector({
+      id: 'e1111111-1111-4111-8111-111111111111',
+      slug: 'northwind-oauth',
+      displayName: 'Northwind OAuth MCP',
+      authType: 'oauth2_pkce',
+      authOwnership: 'shared',
+      authConfig: {
+        authorizationUrl: 'https://auth.northwind.example/authorize',
+        tokenUrl: 'https://token.northwind.example/token',
+        clientId: 'nw-client-01',
+        scopes: ['read:crm', 'write:crm'],
+        issuerVerificationMode: 'rfc9207_iss',
+        expectedIssuer: 'https://auth.northwind.example',
+        tokenEndpointAuthMethod: 'client_secret_post',
+        rotatingRefreshTokens: true,
+      },
+      authSummary: {
+        authType: 'oauth2_pkce',
+        authConfig: {
+          authorizationUrl: 'https://auth.northwind.example/authorize',
+          tokenUrl: 'https://token.northwind.example/token',
+          clientId: 'nw-client-01',
+          scopes: ['read:crm', 'write:crm'],
+          issuerVerificationMode: 'rfc9207_iss',
+          expectedIssuer: 'https://auth.northwind.example',
+          tokenEndpointAuthMethod: 'client_secret_post',
+          rotatingRefreshTokens: true,
+        },
+        oauthEnabled: true,
+        targetUrl: 'https://mcp.northwind.example/stream',
+        oauthMeta,
+      },
+    });
+
+    let currentConnector = { ...oauthConnector };
+    let currentCreds: ExternalCredentialMetadataDto[] = [];
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    vi.spyOn(apiClient, 'listExternalConnectors').mockImplementation(async () => ({
+      connectors: [],
+      oauthEnabled: true,
+    }));
+    vi.spyOn(apiClient, 'getExternalConnector').mockImplementation(async () => ({
+      connector: currentConnector,
+      tools: [],
+      credentials: currentCreds,
+      oauthEnabled: true,
+    }));
+    vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs: [] });
+    const createSpy = vi.spyOn(apiClient, 'createExternalConnector').mockImplementation(async () => ({
+      connector: currentConnector,
+    }));
+    const saveCredSpy = vi
+      .spyOn(apiClient, 'saveExternalConnectorCredential')
+      .mockImplementation(async (_id, body) => {
+        if (body.credentialKind === 'client_secret') {
+          currentConnector = {
+            ...currentConnector,
+            authSummary: {
+              ...currentConnector.authSummary!,
+              oauthMeta: { ...oauthMeta, hasClientSecret: true },
+            },
+          };
+          const cs = makeCredential({
+            id: 'cred-cs-1',
+            connectorId: oauthConnector.id,
+            credentialKind: 'client_secret',
+          });
+          currentCreds = [
+            cs,
+            makeCredential({
+              id: 'cred-grant-1',
+              connectorId: oauthConnector.id,
+              credentialKind: 'shared_secret',
+            }),
+          ];
+          return { credential: cs };
+        }
+        return { credential: makeCredential() };
+      });
+    const deleteCredSpy = vi
+      .spyOn(apiClient, 'deleteExternalConnectorCredential')
+      .mockResolvedValue({ ok: true, revokedCount: 1 });
+
+    render(<ExternalConnectors workspaceId="personal" canManageShared={true} />);
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /Thêm kết nối mở rộng/i })).toBeInTheDocument(),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Thêm kết nối mở rộng/i }));
+    const dialog = screen.getByRole('dialog');
+
+    fireEvent.change(within(dialog).getByLabelText(/Mã định danh \(slug\)/i), {
+      target: { value: 'northwind-oauth' },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/Tên hiển thị/i), {
+      target: { value: 'Northwind OAuth MCP' },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/Endpoint URL/i), {
+      target: { value: 'https://mcp.northwind.example/stream' },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/Kiểu xác thực/i), {
+      target: { value: 'oauth2_pkce' },
+    });
+
+    fireEvent.change(within(dialog).getByLabelText(/Authorization URL/i), {
+      target: { value: 'https://auth.northwind.example/authorize' },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/Token URL/i), {
+      target: { value: 'https://token.northwind.example/token' },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/Client ID/i), {
+      target: { value: 'nw-client-01' },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/Scopes/i), {
+      target: { value: 'read:crm, write:crm read:crm' },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/Chế độ xác minh Issuer/i), {
+      target: { value: 'rfc9207_iss' },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/Expected Issuer/i), {
+      target: { value: 'https://auth.northwind.example' },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/Phương thức xác thực Token Endpoint/i), {
+      target: { value: 'client_secret_post' },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/Client Secret/i), {
+      target: { value: 'initial-oauth-cs-secret' },
+    });
+
+    fireEvent.click(within(dialog).getByRole('button', { name: /Lưu & Tiếp tục/i }));
+
+    await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1));
+    const createPayload = createSpy.mock.calls[0][0];
+    expect(createPayload.authType).toBe('oauth2_pkce');
+    expect(createPayload.authConfig).toEqual({
+      authorizationUrl: 'https://auth.northwind.example/authorize',
+      tokenUrl: 'https://token.northwind.example/token',
+      clientId: 'nw-client-01',
+      scopes: ['read:crm', 'write:crm'],
+      issuerVerificationMode: 'rfc9207_iss',
+      expectedIssuer: 'https://auth.northwind.example',
+      tokenEndpointAuthMethod: 'client_secret_post',
+      rotatingRefreshTokens: true,
+    });
+    expect('clientSecret' in (createPayload.authConfig ?? {})).toBe(false);
+
+    await waitFor(() =>
+      expect(saveCredSpy).toHaveBeenCalledWith(
+        oauthConnector.id,
+        expect.objectContaining({
+          credentialKind: 'client_secret',
+          secretPayload: { clientSecret: 'initial-oauth-cs-secret' },
+          expectedAuthConfigHash: oauthConnector.authConfigHash,
+          expectedAuthConfigVersion: oauthConnector.authConfigVersion,
+          expectedEndpointOrigin: oauthConnector.endpointOrigin,
+        }),
+        'personal',
+        expect.any(AbortSignal),
+      ),
+    );
+
+    // Close wizard to inspect Detail panel
+    fireEvent.click(within(dialog).getByRole('button', { name: /Đóng trình hướng dẫn/i }));
+    const detail = await screen.findByTestId('external-connector-detail');
+
+    // Readonly Redirect URI + Copy button
+    expect(within(detail).getByText('https://app.planora.example/connections/callback')).toBeInTheDocument();
+    fireEvent.click(within(detail).getByRole('button', { name: /Sao chép URL Callback/i }));
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith('https://app.planora.example/connections/callback'),
+    );
+
+    // Client Secret status badge is shown to Admin/Personal Owner
+    expect(within(detail).getByText(/Client Secret: Đã lưu/i)).toBeInTheDocument();
+
+    // Disconnect OAuth grant MUST omit credentialKind so client_secret stays intact
+    fireEvent.click(within(detail).getByRole('button', { name: /^Ngắt kết nối$/i }));
+    await waitFor(() =>
+      expect(deleteCredSpy).toHaveBeenCalledWith(
+        oauthConnector.id,
+        undefined,
+        'personal',
+        expect.any(AbortSignal),
+      ),
+    );
+
+    // Revoking client_secret explicitly passes credentialKind: 'client_secret'
+    fireEvent.click(within(detail).getByRole('button', { name: /Xoá Client Secret/i }));
+    await waitFor(() =>
+      expect(deleteCredSpy).toHaveBeenCalledWith(
+        oauthConnector.id,
+        { credentialKind: 'client_secret' },
+        'personal',
+        expect.any(AbortSignal),
+      ),
+    );
+  });
+
+  it('opens native 3-hostname <dialog> via showModal() without role/aria-modal, warns on differing hosts, cancels safely, and starts OAuth with confirmedHosts', async () => {
+    const showModalSpy = vi.fn(function (this: HTMLDialogElement) {
+      this.setAttribute('open', '');
+    });
+    const closeSpy = vi.fn(function (this: HTMLDialogElement, value?: string) {
+      if (value !== undefined) this.returnValue = value;
+      this.removeAttribute('open');
+      this.dispatchEvent(new Event('close'));
+    });
+    const origShowModal = HTMLDialogElement.prototype.showModal;
+    const origClose = HTMLDialogElement.prototype.close;
+    HTMLDialogElement.prototype.showModal = showModalSpy;
+    HTMLDialogElement.prototype.close = closeSpy;
+
+    const assignSpy = vi.fn();
+    const origLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...origLocation, assign: assignSpy },
+    });
+
+    try {
+      const crossDomainMeta = {
+        issuerKey: 'fedcba9876543210',
+        issuerVerificationMode: 'dedicated_redirect_uri' as const,
+        callbackPath: '/connections/external/e2222222-2222-4222-8222-222222222222/fedcba9876543210/callback',
+        redirectUri:
+          'https://app.planora.example/connections/external/e2222222-2222-4222-8222-222222222222/fedcba9876543210/callback',
+        authorizeHost: 'login.idp-alpha.example',
+        tokenHost: 'token.idp-beta.example',
+        resourceHost: 'api.northwind.example',
+        expectedIssuer: 'https://login.idp-alpha.example',
+        tokenEndpointAuthMethod: 'none' as const,
+        rotatingRefreshTokens: true,
+        requiresClientSecret: false,
+        hasClientSecret: false,
+      };
+      const connector = makeConnector({
+        id: 'e2222222-2222-4222-8222-222222222222',
+        slug: 'cross-host-oauth',
+        displayName: 'Cross-Host OAuth MCP',
+        authType: 'oauth2_pkce',
+        authOwnership: 'shared',
+        authConfig: {
+          authorizationUrl: 'https://login.idp-alpha.example/authorize',
+          tokenUrl: 'https://token.idp-beta.example/token',
+          clientId: 'pub-client',
+          scopes: ['read'],
+          issuerVerificationMode: 'dedicated_redirect_uri',
+          expectedIssuer: 'https://login.idp-alpha.example',
+          tokenEndpointAuthMethod: 'none',
+          rotatingRefreshTokens: true,
+        },
+        authSummary: {
+          authType: 'oauth2_pkce',
+          authConfig: {
+            authorizationUrl: 'https://login.idp-alpha.example/authorize',
+            tokenUrl: 'https://token.idp-beta.example/token',
+            clientId: 'pub-client',
+            scopes: ['read'],
+            issuerVerificationMode: 'dedicated_redirect_uri',
+            expectedIssuer: 'https://login.idp-alpha.example',
+            tokenEndpointAuthMethod: 'none',
+            rotatingRefreshTokens: true,
+          },
+          oauthEnabled: true,
+          targetUrl: 'https://api.northwind.example/mcp',
+          oauthMeta: crossDomainMeta,
+        },
+      });
+
+      vi.spyOn(apiClient, 'listExternalConnectors').mockResolvedValue({
+        connectors: [connector],
+        oauthEnabled: true,
+      });
+      vi.spyOn(apiClient, 'getExternalConnector').mockResolvedValue({
+        connector,
+        tools: [],
+        credentials: [],
+        oauthEnabled: true,
+      });
+      vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs: [] });
+      const startSpy = vi.spyOn(apiClient, 'startExternalConnectorOAuth').mockResolvedValue({
+        authorizationUrl: 'https://login.idp-alpha.example/authorize?state=st-1&code_challenge=cc-1',
+        stateExpiresAt: '2026-12-18T06:00:00.000Z',
+        issuerVerificationMode: 'dedicated_redirect_uri',
+        redirectUri: crossDomainMeta.redirectUri,
+        confirmedHosts: {
+          authorizeHost: 'login.idp-alpha.example',
+          tokenHost: 'token.idp-beta.example',
+          resourceHost: 'api.northwind.example',
+        },
+      });
+
+      render(<ExternalConnectors workspaceId="personal" canManageShared={true} />);
+      const detail = await screen.findByTestId('external-connector-detail');
+
+      fireEvent.click(within(detail).getByRole('button', { name: /Kết nối OAuth2/i }));
+
+      const confirmDialog = screen.getByRole('dialog', {
+        name: /Xác nhận 3 miền OAuth2 trước khi chuyển hướng/i,
+      }) as HTMLDialogElement;
+      expect(confirmDialog.tagName).toBe('DIALOG');
+      expect(showModalSpy).toHaveBeenCalledTimes(1);
+      expect(confirmDialog).not.toHaveAttribute('role');
+      expect(confirmDialog).not.toHaveAttribute('aria-modal');
+
+      // All 3 hostnames + expectedIssuer + verification mode rendered
+      expect(within(confirmDialog).getByText('login.idp-alpha.example')).toBeInTheDocument();
+      expect(within(confirmDialog).getByText('token.idp-beta.example')).toBeInTheDocument();
+      expect(within(confirmDialog).getByText('api.northwind.example')).toBeInTheDocument();
+      expect(within(confirmDialog).getByText('https://login.idp-alpha.example')).toBeInTheDocument();
+      expect(within(confirmDialog).getByText(/Callback URL riêng/i)).toBeInTheDocument();
+
+      // Cross-domain warning rendered as danger alert
+      const warnAlert = within(confirmDialog).getByRole('alert');
+      expect(warnAlert).toHaveClass('ext-banner-danger');
+
+      // Cancel button is safe default with HTML autofocus attribute and cancels without calling startExternalConnectorOAuth
+      const cancelBtn = within(confirmDialog).getByRole('button', { name: /^Huỷ$/i });
+      expect(cancelBtn).toHaveAttribute('autofocus');
+      fireEvent.click(cancelBtn);
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+      expect(confirmDialog.returnValue).toBe('');
+      expect(startSpy).not.toHaveBeenCalled();
+
+      // Open again and confirm -> calls startExternalConnectorOAuth with exact confirmedHosts and redirects
+      fireEvent.click(within(detail).getByRole('button', { name: /Kết nối OAuth2/i }));
+      const confirmDialog2 = screen.getByRole('dialog', {
+        name: /Xác nhận 3 miền OAuth2 trước khi chuyển hướng/i,
+      });
+      fireEvent.click(within(confirmDialog2).getByRole('button', { name: /Xác nhận & chuyển hướng/i }));
+
+      await waitFor(() =>
+        expect(startSpy).toHaveBeenCalledWith(
+          connector.id,
+          {
+            confirmedHosts: {
+              authorizeHost: 'login.idp-alpha.example',
+              tokenHost: 'token.idp-beta.example',
+              resourceHost: 'api.northwind.example',
+            },
+            returnTo: '/settings#external-connectors',
+          },
+          'personal',
+          expect.any(AbortSignal),
+        ),
+      );
+      await waitFor(() =>
+        expect(assignSpy).toHaveBeenCalledWith(
+          'https://login.idp-alpha.example/authorize?state=st-1&code_challenge=cc-1',
+        ),
+      );
+    } finally {
+      HTMLDialogElement.prototype.showModal = origShowModal;
+      HTMLDialogElement.prototype.close = origClose;
+      Object.defineProperty(window, 'location', { configurable: true, value: origLocation });
+    }
+  });
+
+  it('hides all Client Secret UI, badges, and text from non-admin Org Member on per_member oauth2_pkce connector while allowing personal 3-hostname OAuth connect (Spec r3 §5.7)', async () => {
+    const memberConnector = makeConnector({
+      id: 'e3333333-3333-4333-8333-333333333333',
+      ownerType: 'organization',
+      workspaceId: 'ws-org-oauth',
+      ownerUserId: null,
+      slug: 'org-member-oauth',
+      displayName: 'Org Per-Member OAuth',
+      authType: 'oauth2_pkce',
+      authOwnership: 'per_member',
+      authConfig: {
+        authorizationUrl: 'https://auth.orgapp.example/authorize',
+        tokenUrl: 'https://auth.orgapp.example/token',
+        clientId: 'org-oauth-client',
+        scopes: ['read'],
+        issuerVerificationMode: 'rfc9207_iss',
+        expectedIssuer: 'https://auth.orgapp.example',
+        tokenEndpointAuthMethod: 'client_secret_post',
+        rotatingRefreshTokens: true,
+      },
+      authSummary: {
+        authType: 'oauth2_pkce',
+        authConfig: {
+          authorizationUrl: 'https://auth.orgapp.example/authorize',
+          tokenUrl: 'https://auth.orgapp.example/token',
+          clientId: 'org-oauth-client',
+          scopes: ['read'],
+          issuerVerificationMode: 'rfc9207_iss',
+          expectedIssuer: 'https://auth.orgapp.example',
+          tokenEndpointAuthMethod: 'client_secret_post',
+          rotatingRefreshTokens: true,
+        },
+        oauthEnabled: true,
+        targetUrl: 'https://api.orgapp.example/mcp',
+        oauthMeta: {
+          issuerKey: '1122334455667788',
+          issuerVerificationMode: 'rfc9207_iss',
+          callbackPath: '/connections/callback',
+          redirectUri: 'https://app.planora.example/connections/callback',
+          authorizeHost: 'auth.orgapp.example',
+          tokenHost: 'auth.orgapp.example',
+          resourceHost: 'api.orgapp.example',
+          expectedIssuer: 'https://auth.orgapp.example',
+          tokenEndpointAuthMethod: 'client_secret_post',
+          rotatingRefreshTokens: true,
+          requiresClientSecret: true,
+          // Omitted by backend for non-admin Org Member
+        },
+      },
+    });
+
+    vi.spyOn(apiClient, 'listExternalConnectors').mockResolvedValue({
+      connectors: [memberConnector],
+      oauthEnabled: true,
+    });
+    vi.spyOn(apiClient, 'getExternalConnector').mockResolvedValue({
+      connector: memberConnector,
+      tools: [],
+      credentials: [],
+      oauthEnabled: true,
+    });
+    const auditSpy = vi.spyOn(apiClient, 'listExternalConnectorAudit');
+    const startSpy = vi.spyOn(apiClient, 'startExternalConnectorOAuth').mockResolvedValue({
+      authorizationUrl: 'https://auth.orgapp.example/authorize?state=member-st',
+      stateExpiresAt: '2026-12-18T06:00:00.000Z',
+      issuerVerificationMode: 'rfc9207_iss',
+      redirectUri: 'https://app.planora.example/connections/callback',
+      confirmedHosts: {
+        authorizeHost: 'auth.orgapp.example',
+        tokenHost: 'auth.orgapp.example',
+        resourceHost: 'api.orgapp.example',
+      },
+    });
+
+    const assignSpy = vi.fn();
+    const origLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...origLocation, assign: assignSpy },
+    });
+
+    try {
+      render(<ExternalConnectors workspaceId="ws-org-oauth" canManageShared={false} />);
+      const detail = await screen.findByTestId('external-connector-detail');
+      expect(auditSpy).not.toHaveBeenCalled();
+
+      // ZERO Client Secret label, input, badge, or text anywhere in DOM for Org Member
+      expect(document.body.textContent).not.toMatch(/client\s*secret/i);
+      expect(within(detail).queryByLabelText(/Client Secret/i)).not.toBeInTheDocument();
+
+      // Member can open 3-hostname <dialog> and start personal OAuth2 connect
+      const connectBtn = within(detail).getByRole('button', { name: /Kết nối OAuth2/i });
+      expect(connectBtn).toBeEnabled();
+      fireEvent.click(connectBtn);
+
+      const dialog = screen.getByRole('dialog', {
+        name: /Xác nhận 3 miền OAuth2 trước khi chuyển hướng/i,
+      });
+      expect(within(dialog).getAllByText('auth.orgapp.example')).toHaveLength(2);
+      expect(within(dialog).getByText('api.orgapp.example')).toBeInTheDocument();
+      // Same base domain (orgapp.example) renders .ext-banner-warning (not danger alert)
+      expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+      expect(within(dialog).getByText(/kiểm tra kỹ cả 3 tên miền/i)).toHaveClass('ext-banner-warning');
+
+      fireEvent.click(within(dialog).getByRole('button', { name: /Xác nhận & chuyển hướng/i }));
+      await waitFor(() =>
+        expect(startSpy).toHaveBeenCalledWith(
+          memberConnector.id,
+          {
+            confirmedHosts: {
+              authorizeHost: 'auth.orgapp.example',
+              tokenHost: 'auth.orgapp.example',
+              resourceHost: 'api.orgapp.example',
+            },
+            returnTo: '/settings#external-connectors',
+          },
+          'ws-org-oauth',
+          expect.any(AbortSignal),
+        ),
+      );
+      await waitFor(() =>
+        expect(assignSpy).toHaveBeenCalledWith('https://auth.orgapp.example/authorize?state=member-st'),
+      );
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: origLocation });
+    }
+  });
+
+  it('clears clientSecretInput and closes/resets OAuth confirmation modal when workspaceId switches mid-flight and localizes Phase 4 OAuth error codes', async () => {
+    const phase4Codes = [
+      'EXTERNAL_OAUTH_DISABLED',
+      'OAUTH_HOSTS_NOT_CONFIRMED',
+      'CLIENT_SECRET_REQUIRED',
+      'OAUTH_ISSUER_MISMATCH',
+      'OAUTH_DUPLICATE_ISSUER_PARAM',
+      'OAUTH_CALLBACK_ROUTE_MISMATCH',
+      'OAUTH_STATE_INVALID',
+      'OAUTH_CALLBACK_INVALID',
+      'OAUTH_MANUAL_GRANT_FORBIDDEN',
+      'OAUTH_RECONNECT_REQUIRED',
+      'CONNECTOR_AUTH_SECRET_FORBIDDEN',
+      'INVALID_OAUTH_CONFIG',
+    ];
+    for (const code of phase4Codes) {
+      const msg = mapExternalError({ code, data: { code } });
+      expect(msg).not.toBe('Có lỗi xảy ra. Vui lòng thử lại.');
+      expect(msg.length).toBeGreaterThan(10);
+    }
+
+    const oauthConnA = makeConnector({
+      id: 'e4444444-4444-4444-8444-444444444444',
+      ownerType: 'organization',
+      workspaceId: 'ws-oauth-a',
+      ownerUserId: null,
+      slug: 'oauth-ws-a',
+      displayName: 'OAuth WS A',
+      authType: 'oauth2_pkce',
+      authOwnership: 'shared',
+      authConfig: {
+        authorizationUrl: 'https://auth.wsa.example/authorize',
+        tokenUrl: 'https://auth.wsa.example/token',
+        clientId: 'client-a',
+        scopes: ['read'],
+        issuerVerificationMode: 'rfc9207_iss',
+        expectedIssuer: 'https://auth.wsa.example',
+        tokenEndpointAuthMethod: 'client_secret_post',
+        rotatingRefreshTokens: true,
+      },
+      authSummary: {
+        authType: 'oauth2_pkce',
+        authConfig: {},
+        oauthEnabled: true,
+        targetUrl: 'https://api.wsa.example/mcp',
+        oauthMeta: {
+          issuerKey: 'aaaa1111bbbb2222',
+          issuerVerificationMode: 'rfc9207_iss',
+          callbackPath: '/connections/callback',
+          redirectUri: 'https://app.planora.example/connections/callback',
+          authorizeHost: 'auth.wsa.example',
+          tokenHost: 'auth.wsa.example',
+          resourceHost: 'api.wsa.example',
+          expectedIssuer: 'https://auth.wsa.example',
+          tokenEndpointAuthMethod: 'client_secret_post',
+          rotatingRefreshTokens: true,
+          requiresClientSecret: true,
+          hasClientSecret: true,
+        },
+      },
+    });
+    const oauthConnB = makeConnector({
+      ...oauthConnA,
+      id: 'e5555555-5555-4555-8555-555555555555',
+      workspaceId: 'ws-oauth-b',
+      slug: 'oauth-ws-b',
+      displayName: 'OAuth WS B',
+    });
+
+    vi.spyOn(apiClient, 'listExternalConnectors').mockImplementation(async (wsId) => ({
+      connectors: [wsId === 'ws-oauth-a' ? oauthConnA : oauthConnB],
+      oauthEnabled: true,
+    }));
+    vi.spyOn(apiClient, 'getExternalConnector').mockImplementation(async (id) => ({
+      connector: id === oauthConnA.id ? oauthConnA : oauthConnB,
+      tools: [],
+      credentials: [],
+      oauthEnabled: true,
+    }));
+    vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs: [] });
+
+    const { rerender } = render(<ExternalConnectors workspaceId="ws-oauth-a" canManageShared={true} />);
+    const detailA = await screen.findByTestId('external-connector-detail');
+
+    const csInputA = within(detailA).getByLabelText(/^Client Secret$/i) as HTMLInputElement;
+    fireEvent.change(csInputA, { target: { value: 'unsaved-ws-a-secret' } });
+    expect(csInputA.value).toBe('unsaved-ws-a-secret');
+
+    // Open 3-hostname OAuth confirmation modal in ws-oauth-a
+    fireEvent.click(within(detailA).getByRole('button', { name: /Kết nối OAuth2/i }));
+    expect(
+      screen.getByRole('dialog', { name: /Xác nhận 3 miền OAuth2 trước khi chuyển hướng/i }),
+    ).toBeInTheDocument();
+
+    // Switch workspace -> modal closes & clientSecretInput clears cleanly
+    rerender(<ExternalConnectors workspaceId="ws-oauth-b" canManageShared={true} />);
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    const detailB = await screen.findByTestId('external-connector-detail');
+    expect(within(detailB).getByText('OAuth WS B')).toBeInTheDocument();
+    expect((within(detailB).getByLabelText(/^Client Secret$/i) as HTMLInputElement).value).toBe('');
+  });
+
+  it('disables OAuth2 connect for Admin until Client Secret is saved in Detail panel, then saves and clears input', async () => {
+    const baseMeta = {
+      issuerKey: '9988776655443322',
+      issuerVerificationMode: 'rfc9207_iss' as const,
+      callbackPath: '/connections/callback',
+      redirectUri: 'https://app.planora.example/connections/callback',
+      authorizeHost: 'auth.vault.example',
+      tokenHost: 'auth.vault.example',
+      resourceHost: 'api.vault.example',
+      expectedIssuer: 'https://auth.vault.example',
+      tokenEndpointAuthMethod: 'client_secret_basic' as const,
+      rotatingRefreshTokens: true,
+      requiresClientSecret: true,
+      hasClientSecret: false,
+    };
+    let currentConnector = makeConnector({
+      id: 'e6666666-6666-4666-8666-666666666666',
+      slug: 'vault-oauth',
+      displayName: 'Vault OAuth MCP',
+      authType: 'oauth2_pkce',
+      authOwnership: 'shared',
+      authConfig: {
+        authorizationUrl: 'https://auth.vault.example/authorize',
+        tokenUrl: 'https://auth.vault.example/token',
+        clientId: 'vault-client',
+        scopes: ['read'],
+        issuerVerificationMode: 'rfc9207_iss',
+        expectedIssuer: 'https://auth.vault.example',
+        tokenEndpointAuthMethod: 'client_secret_basic',
+        rotatingRefreshTokens: true,
+      },
+      authSummary: {
+        authType: 'oauth2_pkce',
+        authConfig: {},
+        oauthEnabled: true,
+        targetUrl: 'https://api.vault.example/mcp',
+        oauthMeta: baseMeta,
+      },
+    });
+
+    vi.spyOn(apiClient, 'listExternalConnectors').mockImplementation(async () => ({
+      connectors: [currentConnector],
+      oauthEnabled: true,
+    }));
+    vi.spyOn(apiClient, 'getExternalConnector').mockImplementation(async () => ({
+      connector: currentConnector,
+      tools: [],
+      credentials: [],
+      oauthEnabled: true,
+    }));
+    vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs: [] });
+    const saveCredSpy = vi
+      .spyOn(apiClient, 'saveExternalConnectorCredential')
+      .mockImplementation(async () => {
+        currentConnector = {
+          ...currentConnector,
+          authSummary: {
+            ...currentConnector.authSummary!,
+            oauthMeta: { ...baseMeta, hasClientSecret: true },
+          },
+        };
+        return {
+          credential: makeCredential({
+            connectorId: currentConnector.id,
+            credentialKind: 'client_secret',
+          }),
+        };
+      });
+
+    render(<ExternalConnectors workspaceId="personal" canManageShared={true} />);
+    const detail = await screen.findByTestId('external-connector-detail');
+
+    expect(within(detail).getByText(/Chưa lưu Client Secret/i)).toBeInTheDocument();
+    expect(within(detail).getByText(/Cần lưu Client Secret ở mục trên/i)).toBeInTheDocument();
+    expect(within(detail).getByRole('button', { name: /^Kết nối OAuth2$/i })).toBeDisabled();
+
+    const csInput = within(detail).getByLabelText(/^Client Secret$/i) as HTMLInputElement;
+    fireEvent.change(csInput, { target: { value: 'detail-saved-client-secret' } });
+    fireEvent.click(within(detail).getByRole('button', { name: /Lưu Client Secret/i }));
+
+    await waitFor(() =>
+      expect(saveCredSpy).toHaveBeenCalledWith(
+        currentConnector.id,
+        expect.objectContaining({
+          credentialKind: 'client_secret',
+          secretPayload: { clientSecret: 'detail-saved-client-secret' },
+        }),
+        'personal',
+        expect.any(AbortSignal),
+      ),
+    );
+    await waitFor(() =>
+      expect(within(detail).getByText(/Client Secret: Đã lưu/i)).toBeInTheDocument(),
+    );
+    expect(csInput.value).toBe('');
+    expect(within(detail).getByRole('button', { name: /^Kết nối OAuth2$/i })).toBeEnabled();
+  });
+
+  it('renders reconnect_required OAuth2 banner safely without TDZ crash and aborts in-flight oauth/start when dialog closes', async () => {
+    const oauthConnector = makeConnector({
+      id: 'e7777777-7777-4777-8777-777777777777',
+      slug: 'reconnect-oauth',
+      displayName: 'Reconnect OAuth MCP',
+      authType: 'oauth2_pkce',
+      authOwnership: 'shared',
+      authConfig: {
+        authorizationUrl: 'https://auth.partner.com.vn/authorize',
+        tokenUrl: 'https://token.other.com.vn/token',
+        clientId: 'reconn-client',
+        scopes: ['read'],
+        issuerVerificationMode: 'rfc9207_iss',
+        expectedIssuer: 'https://auth.partner.com.vn',
+        tokenEndpointAuthMethod: 'none',
+        rotatingRefreshTokens: true,
+      },
+      authSummary: {
+        authType: 'oauth2_pkce',
+        authConfig: {},
+        oauthEnabled: true,
+        targetUrl: 'https://api.partner.com.vn/mcp',
+        oauthMeta: {
+          issuerKey: '554433221100ffaa',
+          issuerVerificationMode: 'rfc9207_iss',
+          callbackPath: '/connections/callback',
+          redirectUri: 'https://app.planora.example/connections/callback',
+          authorizeHost: 'auth.partner.com.vn',
+          tokenHost: 'token.other.com.vn',
+          resourceHost: 'api.partner.com.vn',
+          expectedIssuer: 'https://auth.partner.com.vn',
+          tokenEndpointAuthMethod: 'none',
+          rotatingRefreshTokens: true,
+          requiresClientSecret: false,
+          hasClientSecret: false,
+        },
+      },
+    });
+
+    vi.spyOn(apiClient, 'listExternalConnectors').mockResolvedValue({
+      connectors: [oauthConnector],
+      oauthEnabled: true,
+    });
+    vi.spyOn(apiClient, 'getExternalConnector').mockResolvedValue({
+      connector: oauthConnector,
+      tools: [],
+      credentials: [
+        makeCredential({
+          id: 'cred-reconn-oauth',
+          connectorId: oauthConnector.id,
+          credentialKind: 'shared_secret',
+          status: 'reconnect_required',
+        }),
+      ],
+      oauthEnabled: true,
+    });
+    vi.spyOn(apiClient, 'listExternalConnectorAudit').mockResolvedValue({ auditLogs: [] });
+
+    let capturedSignal: AbortSignal | undefined;
+    let resolveStart!: (value: any) => void;
+    vi.spyOn(apiClient, 'startExternalConnectorOAuth').mockImplementation(
+      (_id, _body, _wsId, signal) => {
+        capturedSignal = signal;
+        return new Promise((resolve) => {
+          resolveStart = resolve;
+        });
+      },
+    );
+
+    const assignSpy = vi.fn();
+    const origLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...origLocation, assign: assignSpy },
+    });
+
+    try {
+      render(<ExternalConnectors workspaceId="personal" canManageShared={true} />);
+      const detail = await screen.findByTestId('external-connector-detail');
+
+      expect(within(detail).getByText(/Cần kết nối lại thông tin xác thực/i)).toBeInTheDocument();
+      const reconnectButtons = within(detail).getAllByRole('button', {
+        name: /^Kết nối lại OAuth2$/i,
+      });
+      expect(reconnectButtons.length).toBeGreaterThanOrEqual(1);
+
+      fireEvent.click(reconnectButtons[0]!);
+      const dialog = screen.getByRole('dialog', {
+        name: /Xác nhận 3 miền OAuth2 trước khi chuyển hướng/i,
+      }) as HTMLDialogElement;
+      // Multi-label ccTLD mismatch (partner.com.vn vs other.com.vn) must trigger danger alert
+      expect(within(dialog).getByRole('alert')).toHaveClass('ext-banner-danger');
+
+      fireEvent.click(within(dialog).getByRole('button', { name: /Xác nhận & chuyển hướng/i }));
+      await waitFor(() => expect(capturedSignal).toBeDefined());
+      expect(capturedSignal?.aborted).toBe(false);
+
+      // Simulate browser Esc dismissing the native <dialog> while /oauth/start is still in flight
+      fireEvent(dialog, new Event('close'));
+      expect(capturedSignal?.aborted).toBe(true);
+
+      // Late resolution must NOT redirect after dismissal
+      resolveStart({
+        authorizationUrl: 'https://auth.partner.com.vn/authorize?state=late',
+        stateExpiresAt: '2026-12-18T06:00:00.000Z',
+        issuerVerificationMode: 'rfc9207_iss',
+        redirectUri: 'https://app.planora.example/connections/callback',
+        confirmedHosts: {
+          authorizeHost: 'auth.partner.com.vn',
+          tokenHost: 'token.other.com.vn',
+          resourceHost: 'api.partner.com.vn',
+        },
+      });
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+      expect(assignSpy).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: origLocation });
+    }
+  });
 });

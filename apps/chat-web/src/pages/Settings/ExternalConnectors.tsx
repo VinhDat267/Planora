@@ -8,6 +8,11 @@ import {
   type FormEvent,
 } from 'react';
 import { apiClient } from '../../services/api-client';
+import { authStorage } from '../../services/auth-storage';
+import {
+  pluginOAuthConnectionNotice,
+  redirectToExternalOAuth,
+} from '../../services/plugin-oauth-connection';
 import { userErrorMessage } from '../../services/user-error';
 import type {
   ConnectorSummary,
@@ -18,6 +23,9 @@ import type {
   ExternalConnectorDriverType,
   ExternalConnectorToolDto,
   ExternalCredentialMetadataDto,
+  ExternalOAuthIssuerVerificationMode,
+  ExternalOAuthPublicMeta,
+  ExternalOAuthTokenAuthMethod,
   ExternalParamAllowlists,
   ExternalToolRiskLevel,
   ExternalToolSideEffect,
@@ -45,6 +53,14 @@ interface Step1FormState {
   paramName: string;
   prefix: string;
   basicUsername: string;
+  authorizationUrl: string;
+  tokenUrl: string;
+  clientId: string;
+  scopesText: string;
+  issuerVerificationMode: ExternalOAuthIssuerVerificationMode;
+  expectedIssuer: string;
+  tokenEndpointAuthMethod: ExternalOAuthTokenAuthMethod;
+  rotatingRefreshTokens: boolean;
   keywordsText: string;
   initialSecret: string;
 }
@@ -276,6 +292,36 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   ACCOUNT_INACTIVE: 'Tài khoản của bạn chưa được kích hoạt.',
   AUTH_REQUIRED:
     'Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Hãy đăng nhập lại.',
+  EXTERNAL_OAUTH_DISABLED:
+    'Tính năng OAuth 2.0 cho kết nối mở rộng hiện đang tắt trên máy chủ.',
+  OAUTH_HOSTS_NOT_CONFIRMED:
+    'Cần xác nhận chính xác cả 3 tên miền OAuth2 (Authorize, Token, API/MCP) trước khi chuyển hướng.',
+  CLIENT_SECRET_REQUIRED:
+    'Kết nối yêu cầu Client Secret trước khi bắt đầu hoặc hoàn tất luồng OAuth2.',
+  OAUTH_ISSUER_MISMATCH:
+    'Máy chủ uỷ quyền (issuer) trả về không khớp với cấu hình kết nối (bảo vệ chống mix-up RFC 9700).',
+  OAUTH_DUPLICATE_ISSUER_PARAM:
+    'Phản hồi OAuth chứa nhiều tham số iss trùng lặp không hợp lệ.',
+  OAUTH_CALLBACK_ROUTE_MISMATCH:
+    'Đường dẫn callback OAuth không khớp với chế độ xác minh của kết nối.',
+  OAUTH_STATE_INVALID:
+    'Yêu cầu OAuth2 đã hết hạn hoặc không còn hợp lệ. Hãy bấm "Kết nối OAuth2" lại.',
+  OAUTH_CALLBACK_INVALID:
+    'Tham số phản hồi OAuth2 thiếu, trùng lặp hoặc không hợp lệ.',
+  OAUTH_MANUAL_GRANT_FORBIDDEN:
+    'Kết nối OAuth2 không cho phép nhập token thủ công; hãy dùng nút "Kết nối OAuth2".',
+  OAUTH_RECONNECT_REQUIRED:
+    'Phiên OAuth2 đã hết hạn hoặc bị thu hồi. Hãy kết nối lại OAuth2.',
+  CONNECTOR_AUTH_SECRET_FORBIDDEN:
+    'Không được lưu bí mật trong cấu hình authConfig; hãy lưu Client Secret qua khoá riêng.',
+  INVALID_OAUTH_CONFIG:
+    'Cấu hình OAuth2 (Authorization URL, Token URL, Client ID hoặc Expected Issuer) không hợp lệ.',
+  OAUTH_NOT_CONFIGURED:
+    'Kết nối này chưa được cấu hình kiểu xác thực OAuth 2.0 + PKCE.',
+  OAUTH_TOKEN_EXCHANGE_FAILED:
+    'Không thể trao đổi mã xác thực với máy chủ Token OAuth2.',
+  RETURN_TO_INVALID:
+    'Đường dẫn quay lại sau OAuth không hợp lệ.',
 };
 
 function getErrorCode(err: unknown): string | undefined {
@@ -326,6 +372,14 @@ function defaultStep1State(workspaceId: string): Step1FormState {
     paramName: 'api_key',
     prefix: '',
     basicUsername: '',
+    authorizationUrl: '',
+    tokenUrl: '',
+    clientId: '',
+    scopesText: '',
+    issuerVerificationMode: 'rfc9207_iss',
+    expectedIssuer: '',
+    tokenEndpointAuthMethod: 'client_secret_post',
+    rotatingRefreshTokens: true,
     keywordsText: '',
     initialSecret: '',
   };
@@ -348,6 +402,15 @@ function step1FromConnector(connector: ConnectorSummary): Step1FormState {
   const defaultHeader =
     connector.authType === 'api_key' ? 'X-API-Key' : 'Authorization';
   const defaultPrefix = connector.authType === 'bearer' ? 'Bearer' : '';
+  const issuerVerificationMode: ExternalOAuthIssuerVerificationMode =
+    cfg.issuerVerificationMode === 'dedicated_redirect_uri'
+      ? 'dedicated_redirect_uri'
+      : 'rfc9207_iss';
+  const tokenEndpointAuthMethod: ExternalOAuthTokenAuthMethod =
+    cfg.tokenEndpointAuthMethod === 'client_secret_basic' ||
+    cfg.tokenEndpointAuthMethod === 'none'
+      ? cfg.tokenEndpointAuthMethod
+      : 'client_secret_post';
   return {
     driverType: connector.driverType,
     slug: connector.slug,
@@ -364,9 +427,73 @@ function step1FromConnector(connector: ConnectorSummary): Step1FormState {
     paramName: paramNameFromCfg || queryParamFromCfg || 'api_key',
     prefix: typeof cfg.prefix === 'string' ? cfg.prefix : defaultPrefix,
     basicUsername: typeof cfg.username === 'string' ? cfg.username : '',
+    authorizationUrl: typeof cfg.authorizationUrl === 'string' ? cfg.authorizationUrl : '',
+    tokenUrl: typeof cfg.tokenUrl === 'string' ? cfg.tokenUrl : '',
+    clientId: typeof cfg.clientId === 'string' ? cfg.clientId : '',
+    scopesText: Array.isArray(cfg.scopes)
+      ? cfg.scopes.filter((s): s is string => typeof s === 'string').join(' ')
+      : '',
+    issuerVerificationMode,
+    expectedIssuer: typeof cfg.expectedIssuer === 'string' ? cfg.expectedIssuer : '',
+    tokenEndpointAuthMethod,
+    rotatingRefreshTokens: cfg.rotatingRefreshTokens !== false,
     keywordsText: Array.isArray(connector.keywords) ? connector.keywords.join(', ') : '',
     initialSecret: '',
   };
+}
+
+function parseScopes(raw: string): string[] {
+  return Array.from(
+    new Set(
+      raw
+        .split(/[\s,]+/)
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0),
+    ),
+  );
+}
+
+function validateOAuthHttpUrlField(
+  rawValue: string,
+  label: string,
+  options?: { forbidQuery?: boolean },
+): string | undefined {
+  const trimmed = rawValue.trim();
+  if (!trimmed) {
+    return `Vui lòng nhập ${label}.`;
+  }
+  if (/[\u0000-\u001F\u007F]/.test(trimmed)) {
+    return `${label} chứa ký tự điều khiển không hợp lệ.`;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return `${label} phải dùng giao thức https:// hoặc http://.`;
+    }
+    if (parsed.username || parsed.password) {
+      return `${label} không được chứa tên đăng nhập hoặc mật khẩu.`;
+    }
+    if (parsed.hash || trimmed.includes('#')) {
+      return `${label} không được chứa #fragment.`;
+    }
+    if (options?.forbidQuery && (parsed.search || trimmed.includes('?'))) {
+      return `${label} không được chứa query string.`;
+    }
+    if (!options?.forbidQuery) {
+      for (const key of parsed.searchParams.keys()) {
+        const normalized = key.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+        if (
+          normalized &&
+          (SECRET_QUERY_KEY_NAMES.has(normalized) || SECRET_QUERY_SUFFIX_RE.test(normalized))
+        ) {
+          return `${label} không được chứa tham số bí mật trên URL.`;
+        }
+      }
+    }
+    return undefined;
+  } catch {
+    return `${label} không phải URL hợp lệ.`;
+  }
 }
 
 function validateStep1(
@@ -468,11 +595,54 @@ function validateStep1(
     }
   }
 
+  if (form.authType === 'oauth2_pkce') {
+    const authUrlErr = validateOAuthHttpUrlField(form.authorizationUrl, 'Authorization URL');
+    if (authUrlErr) errors.authorizationUrl = authUrlErr;
+
+    const tokenUrlErr = validateOAuthHttpUrlField(form.tokenUrl, 'Token URL', {
+      forbidQuery: true,
+    });
+    if (tokenUrlErr) errors.tokenUrl = tokenUrlErr;
+
+    const clientId = form.clientId.trim();
+    if (!clientId) {
+      errors.clientId = 'Vui lòng nhập Client ID.';
+    } else if (clientId.length > 256 || /[\u0000-\u001F\u007F]/.test(clientId)) {
+      errors.clientId = 'Client ID không hợp lệ (tối đa 256 ký tự, không chứa ký tự điều khiển).';
+    }
+
+    const expectedIssuerErr = validateOAuthHttpUrlField(form.expectedIssuer, 'Expected Issuer', {
+      forbidQuery: true,
+    });
+    if (expectedIssuerErr) {
+      errors.expectedIssuer = expectedIssuerErr;
+    } else if (/\s/.test(form.expectedIssuer.trim())) {
+      errors.expectedIssuer = 'Expected Issuer không được chứa khoảng trắng.';
+    }
+
+    const scopes = parseScopes(form.scopesText);
+    if (scopes.length > 50 || scopes.some((s) => s.length > 256)) {
+      errors.scopesText = 'Danh sách Scopes tối đa 50 mục, mỗi mục không quá 256 ký tự.';
+    }
+  }
+
   return errors;
 }
 
 function buildAuthConfig(form: Step1FormState): Record<string, unknown> {
   if (form.authType === 'none') return {};
+  if (form.authType === 'oauth2_pkce') {
+    return {
+      authorizationUrl: form.authorizationUrl.trim(),
+      tokenUrl: form.tokenUrl.trim(),
+      clientId: form.clientId.trim(),
+      scopes: parseScopes(form.scopesText),
+      issuerVerificationMode: form.issuerVerificationMode,
+      expectedIssuer: form.expectedIssuer.trim(),
+      tokenEndpointAuthMethod: form.tokenEndpointAuthMethod,
+      rotatingRefreshTokens: form.rotatingRefreshTokens,
+    };
+  }
   if (form.authType === 'api_key') {
     if (form.apiKeyPlacement === 'query') {
       return {
@@ -532,9 +702,25 @@ function haveSameStep1Auth(
     workspaceId === 'personal' ? 'shared' : form.authOwnership;
   const baseOwnership: ExternalConnectorAuthOwnership =
     workspaceId === 'personal' ? 'shared' : baseline.authOwnership;
+  if (form.authType !== baseline.authType || formOwnership !== baseOwnership) {
+    return false;
+  }
+  if (form.authType === 'oauth2_pkce') {
+    const formScopes = parseScopes(form.scopesText);
+    const baseScopes = parseScopes(baseline.scopesText);
+    return (
+      form.authorizationUrl.trim() === baseline.authorizationUrl.trim() &&
+      form.tokenUrl.trim() === baseline.tokenUrl.trim() &&
+      form.clientId.trim() === baseline.clientId.trim() &&
+      form.issuerVerificationMode === baseline.issuerVerificationMode &&
+      form.expectedIssuer.trim() === baseline.expectedIssuer.trim() &&
+      form.tokenEndpointAuthMethod === baseline.tokenEndpointAuthMethod &&
+      form.rotatingRefreshTokens === baseline.rotatingRefreshTokens &&
+      formScopes.length === baseScopes.length &&
+      formScopes.every((scope, idx) => scope === baseScopes[idx])
+    );
+  }
   return (
-    form.authType === baseline.authType &&
-    formOwnership === baseOwnership &&
     form.apiKeyPlacement === baseline.apiKeyPlacement &&
     form.headerName.trim() === baseline.headerName.trim() &&
     form.paramName.trim() === baseline.paramName.trim() &&
@@ -608,6 +794,8 @@ function authTypeLabel(authType: ExternalConnectorAuthType): string {
       return 'Bearer Token';
     case 'basic':
       return 'Basic Auth';
+    case 'oauth2_pkce':
+      return 'OAuth 2.0 + PKCE';
   }
 }
 
@@ -619,9 +807,105 @@ function secretFieldLabel(authType: ExternalConnectorAuthType): string {
       return 'Bearer Token';
     case 'basic':
       return 'Mật khẩu Basic Auth';
+    case 'oauth2_pkce':
+      return 'Client Secret';
     default:
       return 'Khoá bí mật';
   }
+}
+
+const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
+  'co.uk',
+  'org.uk',
+  'gov.uk',
+  'com.vn',
+  'net.vn',
+  'org.vn',
+  'gov.vn',
+  'edu.vn',
+  'com.au',
+  'co.jp',
+  'com.sg',
+  'com.br',
+  'co.nz',
+  'co.kr',
+  'com.tw',
+  'com.hk',
+]);
+
+function extractBaseDomain(host: string): string {
+  const trimmed = host.trim().toLowerCase();
+  const portMatch = trimmed.match(/:\d+$/);
+  const portSuffix = portMatch ? portMatch[0] : '';
+  const withoutPort = portSuffix ? trimmed.slice(0, -portSuffix.length) : trimmed;
+  if (
+    withoutPort === 'localhost' ||
+    /^\d{1,3}(?:\.\d{1,3}){3}$/.test(withoutPort) ||
+    withoutPort.startsWith('[')
+  ) {
+    return trimmed;
+  }
+  const labels = withoutPort.split('.').filter(Boolean);
+  if (labels.length <= 2) return `${withoutPort}${portSuffix}`;
+  const lastTwo = labels.slice(-2).join('.');
+  const base =
+    labels.length >= 3 && MULTI_LABEL_PUBLIC_SUFFIXES.has(lastTwo)
+      ? labels.slice(-3).join('.')
+      : lastTwo;
+  return `${base}${portSuffix}`;
+}
+
+function areOAuthHostsDifferentBaseDomain(hosts: {
+  authorizeHost: string;
+  tokenHost: string;
+  resourceHost: string;
+}): boolean {
+  const baseDomains = new Set([
+    extractBaseDomain(hosts.authorizeHost),
+    extractBaseDomain(hosts.tokenHost),
+    extractBaseDomain(hosts.resourceHost),
+  ]);
+  return baseDomains.size > 1;
+}
+
+function OAuthRedirectUriBlock({
+  oauthMeta,
+  copied,
+  onCopy,
+}: {
+  oauthMeta: ExternalOAuthPublicMeta;
+  copied: boolean;
+  onCopy: (uri: string) => void;
+}) {
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-semibold text-[#1a0e08] dark:text-[#F3EEE8]">
+          Redirect URI (Callback URL)
+        </span>
+        <span className="ext-pill ext-pill-neutral">
+          {oauthMeta.issuerVerificationMode === 'rfc9207_iss'
+            ? 'RFC 9207 iss'
+            : 'Callback URL riêng'}
+        </span>
+      </div>
+      <div className="ext-redirect-box">
+        <code
+          data-testid="oauth-redirect-uri"
+          className="ext-redirect-code font-mono"
+        >
+          {oauthMeta.redirectUri}
+        </code>
+        <button
+          type="button"
+          className="ps-btn-quiet text-xs"
+          onClick={() => onCopy(oauthMeta.redirectUri)}
+        >
+          {copied ? 'Đã sao chép' : 'Sao chép URL Callback'}
+        </button>
+      </div>
+    </div>
+  );
 }
 
 function getToolMethod(tool: ExternalConnectorToolDto): string {
@@ -1042,6 +1326,7 @@ export function ExternalConnectors({
   const [auditLogs, setAuditLogs] = useState<ExternalConnectorAuditLogDto[]>([]);
   const [loadingList, setLoadingList] = useState(true);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [oauthEnabled, setOAuthEnabled] = useState(false);
   const [featureDisabled, setFeatureDisabled] = useState(false);
   const [stubbedUnavailable, setStubbedUnavailable] = useState(false);
   const [bannerError, setBannerError] = useState('');
@@ -1067,12 +1352,18 @@ export function ExternalConnectors({
   const [busyToolKey, setBusyToolKey] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
-  // Credential reconnect / member_grant inline state
+  // Credential reconnect / member_grant / OAuth2 client_secret inline state
   const [reconnectOpen, setReconnectOpen] = useState(false);
   const [reconnectSecret, setReconnectSecret] = useState('');
   const [reconnectUsername, setReconnectUsername] = useState('');
   const [memberSecret, setMemberSecret] = useState('');
   const [memberUsername, setMemberUsername] = useState('');
+  const [clientSecretInput, setClientSecretInput] = useState('');
+  const [copiedRedirectUri, setCopiedRedirectUri] = useState(false);
+
+  // 3-Hostname OAuth2 confirmation modal state
+  const [oauthConfirmConnector, setOAuthConfirmConnector] = useState<ConnectorSummary | null>(null);
+  const [oauthStartError, setOAuthStartError] = useState('');
 
   // Delete confirm state
   const [deleteTarget, setDeleteTarget] = useState<ConnectorSummary | null>(null);
@@ -1088,9 +1379,12 @@ export function ExternalConnectors({
   const editBaselineRef = useRef<Step1FormState | null>(null);
   const wizardDialogRef = useRef<HTMLDialogElement>(null);
   const deleteDialogRef = useRef<HTMLDialogElement>(null);
+  const oauthConfirmDialogRef = useRef<HTMLDialogElement>(null);
+  const oauthStartControllerRef = useRef<AbortController | null>(null);
   const cancelDeleteBtnRef = useRef<HTMLButtonElement>(null);
   const wizardOpenerRef = useRef<HTMLElement | null>(null);
   const deleteOpenerRef = useRef<HTMLElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
   // Field refs for moving focus to first invalid field
   const slugRef = useRef<HTMLInputElement>(null);
@@ -1099,6 +1393,10 @@ export function ExternalConnectors({
   const headerNameRef = useRef<HTMLInputElement>(null);
   const paramNameRef = useRef<HTMLInputElement>(null);
   const basicUsernameRef = useRef<HTMLInputElement>(null);
+  const authorizationUrlRef = useRef<HTMLInputElement>(null);
+  const tokenUrlRef = useRef<HTMLInputElement>(null);
+  const clientIdRef = useRef<HTMLInputElement>(null);
+  const expectedIssuerRef = useRef<HTMLInputElement>(null);
 
   const registerController = useCallback(() => {
     const controller = new AbortController();
@@ -1123,6 +1421,8 @@ export function ExternalConnectors({
     setReconnectUsername('');
     setMemberSecret('');
     setMemberUsername('');
+    setClientSecretInput('');
+    setStep1Form((prev) => (prev.initialSecret ? { ...prev, initialSecret: '' } : prev));
   }, []);
 
   const clearSelectedConnectorState = useCallback(() => {
@@ -1131,6 +1431,13 @@ export function ExternalConnectors({
     setPolicyDrafts({});
     setSyncTruncationWarning(false);
     setReconnectOpen(false);
+    setCopiedRedirectUri(false);
+    setOAuthConfirmConnector(null);
+    setOAuthStartError('');
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
     clearCredentialInputs();
     setBusyToolKey(null);
   }, [clearCredentialInputs]);
@@ -1179,6 +1486,9 @@ export function ExternalConnectors({
         }
         if (!res || !res.connector) return;
         setDetail(res);
+        if (typeof res.oauthEnabled === 'boolean') {
+          setOAuthEnabled(res.oauthEnabled);
+        }
         setConnectors((prev) =>
           prev.some((c) => c.id === res.connector.id)
             ? prev.map((c) => (c.id === res.connector.id ? res.connector : c))
@@ -1263,6 +1573,7 @@ export function ExternalConnectors({
         }
         setStubbedUnavailable(false);
         setFeatureDisabled(false);
+        setOAuthEnabled(Boolean(res.oauthEnabled));
         setConnectors(res.connectors);
         const nextSelected =
           preferredId && res.connectors.some((c) => c.id === preferredId)
@@ -1323,19 +1634,29 @@ export function ExternalConnectors({
     setBusyToolKey(null);
     setBusyAction(null);
     setDeleteTarget(null);
+    setOAuthConfirmConnector(null);
+    setOAuthStartError('');
+    setOAuthEnabled(false);
     setBannerError('');
-    setBannerNotice('');
+    const oauthNotice = pluginOAuthConnectionNotice.take(
+      authStorage.getStoredTokens().user?.id,
+    );
+    setBannerNotice(oauthNotice ? 'Đã kết nối OAuth 2.0 thành công.' : '');
     setFeatureDisabled(false);
     setStubbedUnavailable(false);
     setLiveAnnouncement('');
     setLoadingList(true);
 
-    void loadConnectors(workspaceId);
+    void loadConnectors(workspaceId, oauthNotice?.connectorId ?? null);
 
     return () => {
       abortAllRequests();
       requestEpochRef.current += 1;
       detailEpochRef.current += 1;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     };
   }, [workspaceId, abortAllRequests, clearSelectedConnectorState, loadConnectors]);
 
@@ -1359,7 +1680,12 @@ export function ExternalConnectors({
       }
       const handleFocusIn = (event: FocusEvent) => {
         const target = event.target as Node | null;
-        if (target && !dialog.contains(target)) {
+        if (
+          target &&
+          !dialog.contains(target) &&
+          !oauthConfirmDialogRef.current?.contains(target) &&
+          !deleteDialogRef.current?.contains(target)
+        ) {
           const first = getDialogFocusables(dialog)[0];
           (first ?? dialog).focus();
         }
@@ -1409,6 +1735,50 @@ export function ExternalConnectors({
     }
   }, [deleteTarget]);
 
+  // Native modal <dialog> lifecycle for 3-Hostname OAuth2 Confirmation (Modern Web Guidance)
+  useLayoutEffect(() => {
+    const dialog = oauthConfirmDialogRef.current;
+    if (!dialog) return;
+    if (oauthConfirmConnector) {
+      if (!dialog.open) {
+        if (typeof dialog.showModal === 'function') {
+          dialog.showModal();
+        } else {
+          dialog.setAttribute('open', '');
+        }
+      }
+    } else if (dialog.open || dialog.hasAttribute('open')) {
+      if (typeof dialog.close === 'function' && dialog.open) {
+        dialog.close();
+        dialog.returnValue = '';
+      } else {
+        dialog.removeAttribute('open');
+        dialog.returnValue = '';
+      }
+    }
+  }, [oauthConfirmConnector]);
+
+  const closeOAuthConfirmModal = () => {
+    oauthStartControllerRef.current?.abort();
+    oauthStartControllerRef.current = null;
+    const dialog = oauthConfirmDialogRef.current;
+    if (dialog) {
+      if (typeof dialog.close === 'function' && dialog.open) {
+        dialog.close('cancel');
+      } else {
+        dialog.removeAttribute('open');
+      }
+      dialog.returnValue = '';
+    }
+    setOAuthConfirmConnector(null);
+    setOAuthStartError('');
+  };
+
+  const openOAuthConfirmModal = (connector: ConnectorSummary) => {
+    setOAuthStartError('');
+    setOAuthConfirmConnector(connector);
+  };
+
   const closeWizard = () => {
     setWizardOpen(false);
     setWizardBusy(false);
@@ -1453,6 +1823,7 @@ export function ExternalConnectors({
     setWizardNotice('');
     setSpecText('');
     setSyncTruncationWarning(false);
+    clearCredentialInputs();
     setWizardStep(initialStep);
     setWizardOpen(true);
   };
@@ -1487,6 +1858,10 @@ export function ExternalConnectors({
       { key: 'headerName', ref: headerNameRef, label: 'Tên header xác thực' },
       { key: 'paramName', ref: paramNameRef, label: 'Tên tham số query' },
       { key: 'basicUsername', ref: basicUsernameRef, label: 'Tên đăng nhập Basic Auth' },
+      { key: 'authorizationUrl', ref: authorizationUrlRef, label: 'Authorization URL' },
+      { key: 'tokenUrl', ref: tokenUrlRef, label: 'Token URL' },
+      { key: 'clientId', ref: clientIdRef, label: 'Client ID' },
+      { key: 'expectedIssuer', ref: expectedIssuerRef, label: 'Expected Issuer' },
     ];
 
     const firstInvalid = orderedKeys.find((item) => Boolean(currentErrors[item.key]));
@@ -1579,9 +1954,31 @@ export function ExternalConnectors({
         return;
       }
 
-      // Save initial secret immediately when entered so MCP sync in Step 2 works seamlessly
+      // Save initial secret immediately when entered so MCP sync / OAuth start works seamlessly
       if (
+        savedConnector.authType === 'oauth2_pkce' &&
+        step1Form.tokenEndpointAuthMethod !== 'none' &&
+        canManageShared &&
+        step1Form.initialSecret.trim().length > 0
+      ) {
+        await apiClient.saveExternalConnectorCredential(
+          savedConnector.id,
+          {
+            credentialKind: 'client_secret',
+            secretPayload: { clientSecret: step1Form.initialSecret.trim() },
+            expectedAuthConfigHash: savedConnector.authConfigHash,
+            expectedAuthConfigVersion: savedConnector.authConfigVersion,
+            expectedEndpointOrigin: savedConnector.endpointOrigin,
+          },
+          workspaceId,
+          controller.signal,
+        );
+        if (controller.signal.aborted || epoch !== requestEpochRef.current) return;
+        setStep1Form((prev) => ({ ...prev, initialSecret: '' }));
+        clearCredentialInputs();
+      } else if (
         savedConnector.authType !== 'none' &&
+        savedConnector.authType !== 'oauth2_pkce' &&
         step1Form.initialSecret.trim().length > 0
       ) {
         const credentialKind =
@@ -2084,6 +2481,193 @@ export function ExternalConnectors({
     }
   };
 
+  const handleSaveClientSecret = async (connector: ConnectorSummary) => {
+    if (!canManageShared) return;
+    const trimmed = clientSecretInput.trim();
+    if (!trimmed) {
+      const msg = 'Vui lòng nhập Client Secret trước khi lưu.';
+      setBannerError(msg);
+      setWizardError(msg);
+      setLiveAnnouncement(msg);
+      return;
+    }
+    const epoch = requestEpochRef.current;
+    const controller = registerController();
+    setBusyAction('client_secret');
+    setBannerError('');
+    setWizardError('');
+    try {
+      await apiClient.saveExternalConnectorCredential(
+        connector.id,
+        {
+          credentialKind: 'client_secret',
+          secretPayload: { clientSecret: trimmed },
+          expectedAuthConfigHash: connector.authConfigHash,
+          expectedAuthConfigVersion: connector.authConfigVersion,
+          expectedEndpointOrigin: connector.endpointOrigin,
+        },
+        workspaceId,
+        controller.signal,
+      );
+      if (controller.signal.aborted || epoch !== requestEpochRef.current) return;
+      setClientSecretInput('');
+      const msg = 'Đã lưu Client Secret thành công.';
+      setBannerNotice(msg);
+      setWizardNotice(msg);
+      await loadDetail(connector.id, workspaceId, epoch);
+    } catch (err) {
+      if (isAbortError(err) || epoch !== requestEpochRef.current) return;
+      const msg = mapExternalError(err);
+      setBannerError(msg);
+      setWizardError(msg);
+      if (getErrorCode(err) === 'CONNECTOR_CONFIG_CHANGED') {
+        void loadConnectors(workspaceId, connector.id);
+      }
+    } finally {
+      releaseController(controller);
+      if (epoch === requestEpochRef.current) {
+        setBusyAction(null);
+      }
+    }
+  };
+
+  const handleDeleteClientSecret = async (connector: ConnectorSummary) => {
+    if (!canManageShared) return;
+    const epoch = requestEpochRef.current;
+    const controller = registerController();
+    setBusyAction('client_secret_delete');
+    setBannerError('');
+    setWizardError('');
+    try {
+      await apiClient.deleteExternalConnectorCredential(
+        connector.id,
+        { credentialKind: 'client_secret' },
+        workspaceId,
+        controller.signal,
+      );
+      if (controller.signal.aborted || epoch !== requestEpochRef.current) return;
+      setClientSecretInput('');
+      const msg = 'Đã xoá Client Secret.';
+      setBannerNotice(msg);
+      setWizardNotice(msg);
+      await loadDetail(connector.id, workspaceId, epoch);
+    } catch (err) {
+      if (isAbortError(err) || epoch !== requestEpochRef.current) return;
+      const msg = mapExternalError(err);
+      setBannerError(msg);
+      setWizardError(msg);
+    } finally {
+      releaseController(controller);
+      if (epoch === requestEpochRef.current) {
+        setBusyAction(null);
+      }
+    }
+  };
+
+  const handleDisconnectOAuthGrant = async (connector: ConnectorSummary) => {
+    const epoch = requestEpochRef.current;
+    const controller = registerController();
+    setBusyAction('oauth_disconnect');
+    setBannerError('');
+    setWizardError('');
+    try {
+      // Omit credentialKind so the backend disconnects only the user/shared OAuth grant while keeping client_secret intact.
+      await apiClient.deleteExternalConnectorCredential(
+        connector.id,
+        undefined,
+        workspaceId,
+        controller.signal,
+      );
+      if (controller.signal.aborted || epoch !== requestEpochRef.current) return;
+      const msg = 'Đã ngắt kết nối OAuth 2.0.';
+      setBannerNotice(msg);
+      setWizardNotice(msg);
+      await loadDetail(connector.id, workspaceId, epoch);
+    } catch (err) {
+      if (isAbortError(err) || epoch !== requestEpochRef.current) return;
+      const msg = mapExternalError(err);
+      setBannerError(msg);
+      setWizardError(msg);
+    } finally {
+      releaseController(controller);
+      if (epoch === requestEpochRef.current) {
+        setBusyAction(null);
+      }
+    }
+  };
+
+  const resolvedOAuthConfirmConnector = oauthConfirmConnector
+    ? matchingDetail?.connector.id === oauthConfirmConnector.id
+      ? matchingDetail.connector
+      : (connectors.find((c) => c.id === oauthConfirmConnector.id) ?? oauthConfirmConnector)
+    : null;
+
+  const handleConfirmStartOAuth = async () => {
+    const connector = resolvedOAuthConfirmConnector;
+    const oauthMeta = connector?.authSummary?.oauthMeta;
+    if (!connector || !oauthMeta) return;
+
+    const epoch = requestEpochRef.current;
+    oauthStartControllerRef.current?.abort();
+    const controller = registerController();
+    oauthStartControllerRef.current = controller;
+    setBusyAction('oauth_start');
+    setOAuthStartError('');
+    setBannerError('');
+    setWizardError('');
+    try {
+      const res = await apiClient.startExternalConnectorOAuth(
+        connector.id,
+        {
+          confirmedHosts: {
+            authorizeHost: oauthMeta.authorizeHost,
+            tokenHost: oauthMeta.tokenHost,
+            resourceHost: oauthMeta.resourceHost,
+          },
+          returnTo: '/settings#external-connectors',
+        },
+        workspaceId,
+        controller.signal,
+      );
+      if (controller.signal.aborted || epoch !== requestEpochRef.current) return;
+      redirectToExternalOAuth(res.authorizationUrl);
+    } catch (err) {
+      if (isAbortError(err) || epoch !== requestEpochRef.current) return;
+      const msg = mapExternalError(err);
+      setOAuthStartError(msg);
+      setLiveAnnouncement(msg);
+      if (getErrorCode(err) === 'OAUTH_HOSTS_NOT_CONFIRMED') {
+        void loadDetail(connector.id, workspaceId, epoch);
+      }
+    } finally {
+      if (oauthStartControllerRef.current === controller) {
+        oauthStartControllerRef.current = null;
+      }
+      releaseController(controller);
+      if (epoch === requestEpochRef.current) {
+        setBusyAction(null);
+      }
+    }
+  };
+
+  const handleCopyRedirectUri = (uri: string) => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    const markCopied = () => {
+      setCopiedRedirectUri(true);
+      setLiveAnnouncement('Đã sao chép URL Callback.');
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedRedirectUri(false);
+        copyTimerRef.current = null;
+      }, 2000);
+    };
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      void navigator.clipboard.writeText(uri).then(markCopied).catch(() => {});
+    }
+  };
+
   const handleConfirmDeleteConnector = async () => {
     if (!deleteTarget || !canManageShared) return;
     const targetId = deleteTarget.id;
@@ -2130,7 +2714,19 @@ export function ExternalConnectors({
   const enabledTools = tools.filter(
     (t) => t.policyStatus === 'enabled' && t.discoveryStatus === 'present',
   );
-  const reconnectCreds = credentials.filter((c) => c.status === 'reconnect_required');
+  const activeCredentialKind: 'shared_secret' | 'member_grant' =
+    activeConnector?.authOwnership === 'per_member' ? 'member_grant' : 'shared_secret';
+
+  const activeCredentialRecord = credentials.find(
+    (c) => c.credentialKind === activeCredentialKind,
+  );
+
+  const reconnectCreds = credentials.filter(
+    (c) =>
+      c.status === 'reconnect_required' &&
+      (activeConnector?.authType !== 'oauth2_pkce' ||
+        c.credentialKind === activeCredentialKind),
+  );
 
   const isOrgMemberPerMember =
     !canManageShared &&
@@ -2143,20 +2739,170 @@ export function ExternalConnectors({
     activeConnector.authType !== 'none' &&
     (canManageShared || activeConnector.authOwnership === 'per_member');
 
-  const activeCredentialKind: 'shared_secret' | 'member_grant' =
-    activeConnector?.authOwnership === 'per_member' ? 'member_grant' : 'shared_secret';
-
-  const activeCredentialRecord = credentials.find(
-    (c) => c.credentialKind === activeCredentialKind,
-  );
-
   const wizardTitleId = `${uid}-wizard-title`;
   const deleteTitleId = `${uid}-delete-title`;
+  const oauthConfirmTitleId = `${uid}-oauth-confirm-title`;
   const sectionHeadingId = `${uid}-heading`;
+
+  const renderOAuthAuthSection = (connector: ConnectorSummary, prefix: 'detail' | 'step3') => {
+    const meta = connector.authSummary?.oauthMeta;
+    const requiresClientSecret = meta
+      ? meta.requiresClientSecret
+      : connector.authConfig?.tokenEndpointAuthMethod !== 'none';
+    const hasClientSecret = canManageShared ? meta?.hasClientSecret === true : undefined;
+    const isOAuthAvailable = oauthEnabled || Boolean(connector.authSummary?.oauthEnabled);
+    const missingAdminClientSecret =
+      canManageShared && requiresClientSecret && hasClientSecret === false;
+    const canStartOAuth =
+      isOAuthAvailable &&
+      connector.status === 'active' &&
+      Boolean(meta) &&
+      !missingAdminClientSecret;
+    const isConnected = activeCredentialRecord?.status === 'active';
+    const needsReconnect = activeCredentialRecord?.status === 'reconnect_required';
+
+    return (
+      <div className="space-y-3">
+        {canManageShared && meta?.redirectUri ? (
+          <OAuthRedirectUriBlock
+            oauthMeta={meta}
+            copied={copiedRedirectUri}
+            onCopy={handleCopyRedirectUri}
+          />
+        ) : null}
+
+        {canManageShared && requiresClientSecret ? (
+          <div className="border border-[#E3DACE] dark:border-[#2A231E] rounded-lg p-3.5 space-y-2.5 bg-[#FFFFFF] dark:bg-[#1A1614]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[#1a0e08] dark:text-[#F3EEE8]">
+                Client Secret (Ứng dụng OAuth2)
+              </span>
+              {hasClientSecret ? (
+                <span className="ext-pill ext-pill-positive">Client Secret: Đã lưu</span>
+              ) : (
+                <span className="ext-pill ext-pill-warning">Chưa lưu Client Secret</span>
+              )}
+            </div>
+            <form
+              className="flex flex-wrap items-end gap-2.5"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleSaveClientSecret(connector);
+              }}
+            >
+              <div className="min-w-[200px] flex-1">
+                <label
+                  htmlFor={`${uid}-${prefix}-client-secret`}
+                  className="ext-field-label"
+                >
+                  Client Secret
+                </label>
+                <input
+                  id={`${uid}-${prefix}-client-secret`}
+                  type="password"
+                  value={clientSecretInput}
+                  onChange={(e) => setClientSecretInput(e.target.value)}
+                  autoComplete="new-password"
+                  placeholder={
+                    hasClientSecret
+                      ? 'Đã lưu · nhập lại để thay đổi'
+                      : 'Nhập Client Secret từ nhà cung cấp OAuth2'
+                  }
+                  className="ext-field-input"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={Boolean(busyAction)}
+                className="ps-btn text-xs"
+              >
+                {busyAction === 'client_secret' ? 'Đang lưu...' : 'Lưu Client Secret'}
+              </button>
+              {hasClientSecret ? (
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  className="ps-btn-quiet ps-btn-danger text-xs"
+                  onClick={() => void handleDeleteClientSecret(connector)}
+                >
+                  Xoá Client Secret
+                </button>
+              ) : null}
+            </form>
+          </div>
+        ) : null}
+
+        {canManageShared || connector.authOwnership === 'per_member' ? (
+          <div className="border border-[#E3DACE] dark:border-[#2A231E] rounded-lg p-3.5 space-y-2.5 bg-[#FFFFFF] dark:bg-[#1A1614]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="text-sm font-semibold text-[#1a0e08] dark:text-[#F3EEE8]">
+                  {connector.authOwnership === 'per_member'
+                    ? 'Kết nối OAuth2 cá nhân'
+                    : 'Kết nối OAuth2 dùng chung'}
+                </h4>
+                <p className="text-xs text-[#6A5F56] dark:text-[#AFA59A]">
+                  {`Kiểu xác thực: OAuth 2.0 + PKCE · Đích gắn khoá: ${connector.endpointOrigin}`}
+                </p>
+              </div>
+              {activeCredentialRecord ? (
+                <span
+                  className={`ext-pill ext-pill-${credentialBadgeMeta(activeCredentialRecord.status).tone}`}
+                >
+                  {`${credentialBadgeMeta(activeCredentialRecord.status).label} (v${activeCredentialRecord.identityVersion})`}
+                </span>
+              ) : (
+                <span className="ext-pill ext-pill-neutral">Chưa kết nối OAuth2</span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={!canStartOAuth || Boolean(busyAction)}
+                className="ps-btn text-xs"
+                onClick={() => openOAuthConfirmModal(connector)}
+              >
+                {isConnected || needsReconnect ? 'Kết nối lại OAuth2' : 'Kết nối OAuth2'}
+              </button>
+              {isConnected ? (
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  className="ps-btn-quiet ps-btn-danger text-xs"
+                  onClick={() => void handleDisconnectOAuthGrant(connector)}
+                >
+                  Ngắt kết nối
+                </button>
+              ) : null}
+            </div>
+
+            {!isOAuthAvailable ? (
+              <p className="text-xs text-[#6A5F56] dark:text-[#AFA59A]">
+                Tính năng OAuth 2.0 cho kết nối mở rộng hiện đang tắt trên máy chủ.
+              </p>
+            ) : missingAdminClientSecret ? (
+              <p className="text-xs text-[#92400E] dark:text-[#FCD34D]">
+                Cần lưu Client Secret ở mục trên trước khi kết nối OAuth2.
+              </p>
+            ) : connector.status !== 'active' ? (
+              <p className="text-xs text-[#6A5F56] dark:text-[#AFA59A]">
+                Hãy kích hoạt lại kết nối trước khi bắt đầu OAuth2.
+              </p>
+            ) : null}
+          </div>
+        ) : (
+          <p className="text-xs text-[#6A5F56] dark:text-[#AFA59A]">
+            Kết nối OAuth2 dùng chung do quản trị viên tổ chức quản lý.
+          </p>
+        )}
+      </div>
+    );
+  };
 
   return (
     <section
-      id="external-connectors-section"
+      id="external-connectors"
       data-testid="external-connectors-section"
       aria-labelledby={sectionHeadingId}
       className="mt-12 space-y-5"
@@ -2179,7 +2925,7 @@ export function ExternalConnectors({
         ) : null}
       </div>
 
-      {!wizardOpen && !deleteTarget ? (
+      {!wizardOpen && !deleteTarget && !oauthConfirmConnector ? (
         <div aria-live="polite" className="sr-only">
           {liveAnnouncement}
         </div>
@@ -2395,17 +3141,38 @@ export function ExternalConnectors({
                       </p>
                     </div>
                     {canEditActiveCredential ? (
-                      <button
-                        type="button"
-                        className="ps-btn text-xs"
-                        onClick={() => setReconnectOpen((open) => !open)}
-                      >
-                        Kết nối lại ngay
-                      </button>
+                      activeConnector.authType === 'oauth2_pkce' ? (
+                        <button
+                          type="button"
+                          className="ps-btn text-xs"
+                          disabled={
+                            !(oauthEnabled || Boolean(activeConnector.authSummary?.oauthEnabled)) ||
+                            activeConnector.status !== 'active' ||
+                            !activeConnector.authSummary?.oauthMeta ||
+                            (canManageShared &&
+                              activeConnector.authSummary.oauthMeta.requiresClientSecret &&
+                              activeConnector.authSummary.oauthMeta.hasClientSecret === false) ||
+                            Boolean(busyAction)
+                          }
+                          onClick={() => openOAuthConfirmModal(activeConnector)}
+                        >
+                          Kết nối lại OAuth2
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="ps-btn text-xs"
+                          onClick={() => setReconnectOpen((open) => !open)}
+                        >
+                          Kết nối lại ngay
+                        </button>
+                      )
                     ) : null}
                   </div>
 
-                  {reconnectOpen && canEditActiveCredential ? (
+                  {reconnectOpen &&
+                  canEditActiveCredential &&
+                  activeConnector.authType !== 'oauth2_pkce' ? (
                     <form
                       className="space-y-3 pt-2 border-t border-[#FECACA] dark:border-[#7F1D1D]"
                       onSubmit={(e) => {
@@ -2481,125 +3248,131 @@ export function ExternalConnectors({
                 </div>
               ) : null}
 
-              {/* Credential status & member_grant panel */}
-              <div className="border border-[#E3DACE] dark:border-[#2A231E] rounded-lg p-4 space-y-3 bg-[#F8F4EE]/60 dark:bg-[#131010]">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h4 className="text-sm font-semibold text-[#1a0e08] dark:text-[#F3EEE8]">
-                      {activeConnector.authOwnership === 'per_member'
-                        ? 'Khoá xác thực cá nhân (member_grant)'
-                        : 'Thông tin xác thực kết nối'}
-                    </h4>
-                    <p className="text-xs text-[#6A5F56] dark:text-[#AFA59A]">
-                      {activeConnector.authType === 'none'
-                        ? 'Kết nối công khai không sử dụng khoá xác thực.'
-                        : `Kiểu xác thực: ${authTypeLabel(activeConnector.authType)} · Đích gắn khoá: ${activeConnector.endpointOrigin}`}
-                    </p>
-                  </div>
-                  {activeCredentialRecord ? (
-                    <span
-                      className={`ext-pill ext-pill-${credentialBadgeMeta(activeCredentialRecord.status).tone}`}
-                    >
-                      {`${credentialBadgeMeta(activeCredentialRecord.status).label} (v${activeCredentialRecord.identityVersion})`}
-                    </span>
-                  ) : activeConnector.authType !== 'none' ? (
-                    <span className="ext-pill ext-pill-neutral">Chưa gắn khoá</span>
-                  ) : null}
+              {/* Credential status & member_grant / OAuth2 panel */}
+              {activeConnector.authType === 'oauth2_pkce' ? (
+                <div className="border border-[#E3DACE] dark:border-[#2A231E] rounded-lg p-4 space-y-3 bg-[#F8F4EE]/60 dark:bg-[#131010]">
+                  {renderOAuthAuthSection(activeConnector, 'detail')}
                 </div>
+              ) : (
+                <div className="border border-[#E3DACE] dark:border-[#2A231E] rounded-lg p-4 space-y-3 bg-[#F8F4EE]/60 dark:bg-[#131010]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-sm font-semibold text-[#1a0e08] dark:text-[#F3EEE8]">
+                        {activeConnector.authOwnership === 'per_member'
+                          ? 'Khoá xác thực cá nhân (member_grant)'
+                          : 'Thông tin xác thực kết nối'}
+                      </h4>
+                      <p className="text-xs text-[#6A5F56] dark:text-[#AFA59A]">
+                        {activeConnector.authType === 'none'
+                          ? 'Kết nối công khai không sử dụng khoá xác thực.'
+                          : `Kiểu xác thực: ${authTypeLabel(activeConnector.authType)} · Đích gắn khoá: ${activeConnector.endpointOrigin}`}
+                      </p>
+                    </div>
+                    {activeCredentialRecord ? (
+                      <span
+                        className={`ext-pill ext-pill-${credentialBadgeMeta(activeCredentialRecord.status).tone}`}
+                      >
+                        {`${credentialBadgeMeta(activeCredentialRecord.status).label} (v${activeCredentialRecord.identityVersion})`}
+                      </span>
+                    ) : activeConnector.authType !== 'none' ? (
+                      <span className="ext-pill ext-pill-neutral">Chưa gắn khoá</span>
+                    ) : null}
+                  </div>
 
-                {isOrgMemberPerMember ||
-                (canManageShared && activeConnector.authType !== 'none') ? (
-                  <form
-                    className="flex flex-wrap items-end gap-3"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      void handleSaveCredential({
-                        connector: activeConnector,
-                        credentialKind: activeCredentialKind,
-                        secret: memberSecret,
-                        username: memberUsername,
-                      });
-                    }}
-                  >
-                    {activeConnector.authType === 'basic' ? (
-                      <div className="min-w-[180px] flex-1">
+                  {isOrgMemberPerMember ||
+                  (canManageShared && activeConnector.authType !== 'none') ? (
+                    <form
+                      className="flex flex-wrap items-end gap-3"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void handleSaveCredential({
+                          connector: activeConnector,
+                          credentialKind: activeCredentialKind,
+                          secret: memberSecret,
+                          username: memberUsername,
+                        });
+                      }}
+                    >
+                      {activeConnector.authType === 'basic' ? (
+                        <div className="min-w-[180px] flex-1">
+                          <label
+                            htmlFor={`${uid}-member-user`}
+                            className="ext-field-label"
+                          >
+                            {isOrgMemberPerMember
+                              ? 'Tên đăng nhập cá nhân'
+                              : 'Tên đăng nhập Basic Auth'}
+                          </label>
+                          <input
+                            id={`${uid}-member-user`}
+                            type="text"
+                            value={memberUsername}
+                            onChange={(e) => setMemberUsername(e.target.value)}
+                            placeholder={
+                              typeof activeConnector.authConfig?.username === 'string'
+                                ? activeConnector.authConfig.username
+                                : 'username'
+                            }
+                            className="ext-field-input"
+                          />
+                        </div>
+                      ) : null}
+                      <div className="min-w-[220px] flex-1">
                         <label
-                          htmlFor={`${uid}-member-user`}
+                          htmlFor={`${uid}-member-secret`}
                           className="ext-field-label"
                         >
-                          {isOrgMemberPerMember
-                            ? 'Tên đăng nhập cá nhân'
-                            : 'Tên đăng nhập Basic Auth'}
+                          {activeConnector.authOwnership === 'per_member'
+                            ? `Khoá cá nhân (${secretFieldLabel(activeConnector.authType)})`
+                            : secretFieldLabel(activeConnector.authType)}
                         </label>
                         <input
-                          id={`${uid}-member-user`}
-                          type="text"
-                          value={memberUsername}
-                          onChange={(e) => setMemberUsername(e.target.value)}
+                          id={`${uid}-member-secret`}
+                          type="password"
+                          value={memberSecret}
+                          onChange={(e) => setMemberSecret(e.target.value)}
+                          autoComplete="off"
                           placeholder={
-                            typeof activeConnector.authConfig?.username === 'string'
-                              ? activeConnector.authConfig.username
-                              : 'username'
+                            activeCredentialRecord?.status === 'active'
+                              ? 'Đã lưu · nhập lại để thay đổi'
+                              : 'Nhập khoá xác thực'
                           }
                           className="ext-field-input"
                         />
                       </div>
-                    ) : null}
-                    <div className="min-w-[220px] flex-1">
-                      <label
-                        htmlFor={`${uid}-member-secret`}
-                        className="ext-field-label"
+                      <button
+                        type="submit"
+                        disabled={Boolean(busyAction)}
+                        className="ps-btn text-xs"
                       >
                         {activeConnector.authOwnership === 'per_member'
-                          ? `Khoá cá nhân (${secretFieldLabel(activeConnector.authType)})`
-                          : secretFieldLabel(activeConnector.authType)}
-                      </label>
-                      <input
-                        id={`${uid}-member-secret`}
-                        type="password"
-                        value={memberSecret}
-                        onChange={(e) => setMemberSecret(e.target.value)}
-                        autoComplete="off"
-                        placeholder={
-                          activeCredentialRecord?.status === 'active'
-                            ? 'Đã lưu · nhập lại để thay đổi'
-                            : 'Nhập khoá xác thực'
-                        }
-                        className="ext-field-input"
-                      />
-                    </div>
-                    <button
-                      type="submit"
-                      disabled={Boolean(busyAction)}
-                      className="ps-btn text-xs"
-                    >
-                      {activeConnector.authOwnership === 'per_member'
-                        ? 'Lưu khoá cá nhân'
-                        : 'Lưu khoá'}
-                    </button>
-                    {activeCredentialRecord &&
-                    activeCredentialRecord.status === 'active' ? (
-                      <button
-                        type="button"
-                        disabled={Boolean(busyAction)}
-                        className="ps-btn-quiet ps-btn-danger text-xs"
-                        onClick={() =>
-                          void handleDeleteCredential(
-                            activeConnector,
-                            activeCredentialKind,
-                          )
-                        }
-                      >
-                        Ngắt kết nối khoá
+                          ? 'Lưu khoá cá nhân'
+                          : 'Lưu khoá'}
                       </button>
-                    ) : null}
-                  </form>
-                ) : !canManageShared && activeConnector.authType !== 'none' ? (
-                  <p className="text-xs text-[#6A5F56] dark:text-[#AFA59A]">
-                    Khoá dùng chung do quản trị viên tổ chức quản lý.
-                  </p>
-                ) : null}
-              </div>
+                      {activeCredentialRecord &&
+                      activeCredentialRecord.status === 'active' ? (
+                        <button
+                          type="button"
+                          disabled={Boolean(busyAction)}
+                          className="ps-btn-quiet ps-btn-danger text-xs"
+                          onClick={() =>
+                            void handleDeleteCredential(
+                              activeConnector,
+                              activeCredentialKind,
+                            )
+                          }
+                        >
+                          Ngắt kết nối khoá
+                        </button>
+                      ) : null}
+                    </form>
+                  ) : !canManageShared && activeConnector.authType !== 'none' ? (
+                    <p className="text-xs text-[#6A5F56] dark:text-[#AFA59A]">
+                      Khoá dùng chung do quản trị viên tổ chức quản lý.
+                    </p>
+                  ) : null}
+                </div>
+              )}
 
               {/* Detail Policy Table (hidden while Wizard open to avoid duplicate controls in accessibility tree) */}
               {!wizardOpen ? (
@@ -2710,9 +3483,11 @@ export function ExternalConnectors({
       >
         {wizardOpen ? (
           <>
-            <div aria-live="polite" className="sr-only">
-              {liveAnnouncement}
-            </div>
+            {!oauthConfirmConnector ? (
+              <div aria-live="polite" className="sr-only">
+                {liveAnnouncement}
+              </div>
+            ) : null}
             <div className="ext-dialog-header">
               <h2
                 id={wizardTitleId}
@@ -2947,6 +3722,7 @@ export function ExternalConnectors({
                           setStep1Form((prev) => ({
                             ...prev,
                             authType: nextAuth,
+                            initialSecret: '',
                             headerName:
                               nextAuth === 'api_key' ? 'X-API-Key' : 'Authorization',
                             prefix: nextAuth === 'bearer' ? 'Bearer' : '',
@@ -2958,9 +3734,16 @@ export function ExternalConnectors({
                         <option value="api_key">API Key</option>
                         <option value="bearer">Bearer Token</option>
                         <option value="basic">Basic Auth</option>
+                        {oauthEnabled || step1Form.authType === 'oauth2_pkce' ? (
+                          <option value="oauth2_pkce" disabled={!oauthEnabled}>
+                            OAuth 2.0 + PKCE
+                          </option>
+                        ) : null}
                       </select>
                       <p className="text-xs text-[#6A5F56] dark:text-[#AFA59A] mt-1">
-                        OAuth 2.0 (PKCE) sẽ được mở trong Giai đoạn 4.
+                        {oauthEnabled
+                          ? 'Hỗ trợ OAuth 2.0 + PKCE với xác minh chống trộn lẫn (RFC 9700).'
+                          : 'OAuth 2.0 (PKCE) sẽ được mở trong Giai đoạn 4.'}
                       </p>
                     </div>
 
@@ -3262,7 +4045,313 @@ export function ExternalConnectors({
                     </div>
                   ) : null}
 
-                  {step1Form.authType !== 'none' ? (
+                  {step1Form.authType === 'oauth2_pkce' ? (
+                    <div className="space-y-4 border border-[#E3DACE] dark:border-[#2A231E] rounded-lg p-4 bg-[#F8F4EE]/50 dark:bg-[#131010]">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label
+                            htmlFor={`${uid}-authorizationUrl`}
+                            className="ext-field-label"
+                          >
+                            Authorization URL
+                          </label>
+                          <input
+                            ref={authorizationUrlRef}
+                            id={`${uid}-authorizationUrl`}
+                            type="url"
+                            value={step1Form.authorizationUrl}
+                            aria-invalid={
+                              fieldInvalid('authorizationUrl') ? 'true' : 'false'
+                            }
+                            aria-describedby={
+                              fieldInvalid('authorizationUrl')
+                                ? `${uid}-authorizationUrl-err`
+                                : undefined
+                            }
+                            onBlur={() =>
+                              handleFieldBlur('authorizationUrl', 'Authorization URL')
+                            }
+                            onChange={(e) =>
+                              setStep1Form((prev) => ({
+                                ...prev,
+                                authorizationUrl: e.target.value,
+                              }))
+                            }
+                            placeholder="https://auth.northwind.example/authorize"
+                            className="ext-field-input font-mono"
+                          />
+                          {fieldInvalid('authorizationUrl') ? (
+                            <p
+                              id={`${uid}-authorizationUrl-err`}
+                              className="ext-field-error"
+                            >
+                              {step1Errors.authorizationUrl}
+                            </p>
+                          ) : null}
+                        </div>
+
+                        <div>
+                          <label htmlFor={`${uid}-tokenUrl`} className="ext-field-label">
+                            Token URL
+                          </label>
+                          <input
+                            ref={tokenUrlRef}
+                            id={`${uid}-tokenUrl`}
+                            type="url"
+                            value={step1Form.tokenUrl}
+                            aria-invalid={fieldInvalid('tokenUrl') ? 'true' : 'false'}
+                            aria-describedby={
+                              fieldInvalid('tokenUrl') ? `${uid}-tokenUrl-err` : undefined
+                            }
+                            onBlur={() => handleFieldBlur('tokenUrl', 'Token URL')}
+                            onChange={(e) =>
+                              setStep1Form((prev) => ({
+                                ...prev,
+                                tokenUrl: e.target.value,
+                              }))
+                            }
+                            placeholder="https://auth.northwind.example/token"
+                            className="ext-field-input font-mono"
+                          />
+                          {fieldInvalid('tokenUrl') ? (
+                            <p id={`${uid}-tokenUrl-err`} className="ext-field-error">
+                              {step1Errors.tokenUrl}
+                            </p>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label htmlFor={`${uid}-clientId`} className="ext-field-label">
+                            Client ID
+                          </label>
+                          <input
+                            ref={clientIdRef}
+                            id={`${uid}-clientId`}
+                            type="text"
+                            value={step1Form.clientId}
+                            aria-invalid={fieldInvalid('clientId') ? 'true' : 'false'}
+                            aria-describedby={
+                              fieldInvalid('clientId') ? `${uid}-clientId-err` : undefined
+                            }
+                            onBlur={() => handleFieldBlur('clientId', 'Client ID')}
+                            onChange={(e) =>
+                              setStep1Form((prev) => ({
+                                ...prev,
+                                clientId: e.target.value,
+                              }))
+                            }
+                            placeholder="planora-client-id"
+                            className="ext-field-input font-mono"
+                          />
+                          {fieldInvalid('clientId') ? (
+                            <p id={`${uid}-clientId-err`} className="ext-field-error">
+                              {step1Errors.clientId}
+                            </p>
+                          ) : null}
+                        </div>
+
+                        <div>
+                          <label htmlFor={`${uid}-scopes`} className="ext-field-label">
+                            Scopes (cách nhau bằng dấu cách hoặc dấu phẩy)
+                          </label>
+                          <input
+                            id={`${uid}-scopes`}
+                            type="text"
+                            value={step1Form.scopesText}
+                            aria-invalid={fieldInvalid('scopesText') ? 'true' : 'false'}
+                            aria-describedby={
+                              fieldInvalid('scopesText') ? `${uid}-scopes-err` : undefined
+                            }
+                            onBlur={() => handleFieldBlur('scopesText', 'Scopes')}
+                            onChange={(e) =>
+                              setStep1Form((prev) => ({
+                                ...prev,
+                                scopesText: e.target.value,
+                              }))
+                            }
+                            placeholder="read:records write:records"
+                            className="ext-field-input font-mono"
+                          />
+                          {fieldInvalid('scopesText') ? (
+                            <p id={`${uid}-scopes-err`} className="ext-field-error">
+                              {step1Errors.scopesText}
+                            </p>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label
+                            htmlFor={`${uid}-issuerMode`}
+                            className="ext-field-label"
+                          >
+                            Chế độ xác minh Issuer
+                          </label>
+                          <select
+                            id={`${uid}-issuerMode`}
+                            value={step1Form.issuerVerificationMode}
+                            onChange={(e) =>
+                              setStep1Form((prev) => ({
+                                ...prev,
+                                issuerVerificationMode: e.target
+                                  .value as ExternalOAuthIssuerVerificationMode,
+                              }))
+                            }
+                            className="ext-field-select"
+                          >
+                            <option value="rfc9207_iss">
+                              Shared callback (RFC 9207 iss)
+                            </option>
+                            <option value="dedicated_redirect_uri">
+                              Callback URL riêng theo từng kết nối
+                            </option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor={`${uid}-expectedIssuer`}
+                            className="ext-field-label"
+                          >
+                            Expected Issuer
+                          </label>
+                          <input
+                            ref={expectedIssuerRef}
+                            id={`${uid}-expectedIssuer`}
+                            type="url"
+                            value={step1Form.expectedIssuer}
+                            aria-invalid={
+                              fieldInvalid('expectedIssuer') ? 'true' : 'false'
+                            }
+                            aria-describedby={
+                              fieldInvalid('expectedIssuer')
+                                ? `${uid}-expectedIssuer-err`
+                                : undefined
+                            }
+                            onBlur={() =>
+                              handleFieldBlur('expectedIssuer', 'Expected Issuer')
+                            }
+                            onChange={(e) =>
+                              setStep1Form((prev) => ({
+                                ...prev,
+                                expectedIssuer: e.target.value,
+                              }))
+                            }
+                            placeholder="https://auth.northwind.example"
+                            className="ext-field-input font-mono"
+                          />
+                          {fieldInvalid('expectedIssuer') ? (
+                            <p
+                              id={`${uid}-expectedIssuer-err`}
+                              className="ext-field-error"
+                            >
+                              {step1Errors.expectedIssuer}
+                            </p>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                        <div>
+                          <label
+                            htmlFor={`${uid}-tokenAuthMethod`}
+                            className="ext-field-label"
+                          >
+                            Phương thức xác thực Token Endpoint
+                          </label>
+                          <select
+                            id={`${uid}-tokenAuthMethod`}
+                            value={step1Form.tokenEndpointAuthMethod}
+                            onChange={(e) =>
+                              setStep1Form((prev) => ({
+                                ...prev,
+                                tokenEndpointAuthMethod: e.target
+                                  .value as ExternalOAuthTokenAuthMethod,
+                                ...(e.target.value === 'none'
+                                  ? { initialSecret: '' }
+                                  : {}),
+                              }))
+                            }
+                            className="ext-field-select"
+                          >
+                            <option value="client_secret_post">
+                              Client Secret (POST body)
+                            </option>
+                            <option value="client_secret_basic">
+                              Client Secret (HTTP Basic)
+                            </option>
+                            <option value="none">
+                              Public PKCE (không dùng Client Secret)
+                            </option>
+                          </select>
+                        </div>
+
+                        <label
+                          htmlFor={`${uid}-rotatingRefresh`}
+                          className="flex items-start gap-2 text-xs text-[#1a0e08] dark:text-[#F3EEE8] cursor-pointer pt-5"
+                        >
+                          <input
+                            id={`${uid}-rotatingRefresh`}
+                            type="checkbox"
+                            checked={step1Form.rotatingRefreshTokens}
+                            onChange={(e) =>
+                              setStep1Form((prev) => ({
+                                ...prev,
+                                rotatingRefreshTokens: e.target.checked,
+                              }))
+                            }
+                            className="mt-0.5"
+                          />
+                          <span>Refresh token xoay vòng (Rotating)</span>
+                        </label>
+                      </div>
+
+                      {canManageShared && step1Form.tokenEndpointAuthMethod !== 'none' ? (
+                        <div>
+                          <label
+                            htmlFor={`${uid}-initialClientSecret`}
+                            className="ext-field-label"
+                          >
+                            Client Secret (tuỳ chọn khi tạo)
+                          </label>
+                          <input
+                            id={`${uid}-initialClientSecret`}
+                            type="password"
+                            value={step1Form.initialSecret}
+                            onChange={(e) =>
+                              setStep1Form((prev) => ({
+                                ...prev,
+                                initialSecret: e.target.value,
+                              }))
+                            }
+                            autoComplete="new-password"
+                            placeholder={
+                              editingConnectorId
+                                ? 'Nhập lại nếu muốn cập nhật Client Secret'
+                                : 'Lưu riêng trong kho mật mã (write-only)'
+                            }
+                            className="ext-field-input"
+                          />
+                        </div>
+                      ) : null}
+
+                      {editingConnectorId &&
+                      canManageShared &&
+                      activeConnector?.authSummary?.oauthMeta?.redirectUri ? (
+                        <OAuthRedirectUriBlock
+                          oauthMeta={activeConnector.authSummary.oauthMeta}
+                          copied={copiedRedirectUri}
+                          onCopy={handleCopyRedirectUri}
+                        />
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {step1Form.authType !== 'none' &&
+                  step1Form.authType !== 'oauth2_pkce' ? (
                     <div>
                       <label
                         htmlFor={`${uid}-initialSecret`}
@@ -3402,7 +4491,11 @@ export function ExternalConnectors({
                     </button>
                   </div>
 
-                  {activeConnector.authType !== 'none' ? (
+                  {activeConnector.authType === 'oauth2_pkce' ? (
+                    <div className="border border-[#E3DACE] dark:border-[#2A231E] rounded-lg p-4 space-y-3 bg-[#F8F4EE]/60 dark:bg-[#131010]">
+                      {renderOAuthAuthSection(activeConnector, 'step3')}
+                    </div>
+                  ) : activeConnector.authType !== 'none' ? (
                     <div className="border border-[#E3DACE] dark:border-[#2A231E] rounded-lg p-4 space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <p className="text-xs font-semibold text-[#1a0e08] dark:text-[#F3EEE8]">
@@ -3569,7 +4662,7 @@ export function ExternalConnectors({
       >
         {deleteTarget ? (
           <>
-            {!wizardOpen ? (
+            {!wizardOpen && !oauthConfirmConnector ? (
               <div aria-live="polite" className="sr-only">
                 {liveAnnouncement}
               </div>
@@ -3607,6 +4700,120 @@ export function ExternalConnectors({
             </div>
           </>
         ) : null}
+      </dialog>
+      {/* 3-Hostname OAuth2 Confirmation Native Modal <dialog> (Modern Web Guidance) */}
+      <dialog
+        ref={oauthConfirmDialogRef}
+        className="ext-confirm-dialog ext-oauth-confirm-dialog"
+        aria-labelledby={oauthConfirmTitleId}
+        onClose={() => {
+          oauthStartControllerRef.current?.abort();
+          oauthStartControllerRef.current = null;
+          if (oauthConfirmDialogRef.current) {
+            oauthConfirmDialogRef.current.returnValue = '';
+          }
+          setOAuthConfirmConnector(null);
+          setOAuthStartError('');
+        }}
+      >
+        {resolvedOAuthConfirmConnector && resolvedOAuthConfirmConnector.authSummary?.oauthMeta ? (() => {
+          const confirmMeta = resolvedOAuthConfirmConnector.authSummary.oauthMeta;
+          const hostsDiffer = areOAuthHostsDifferentBaseDomain(confirmMeta);
+          return (
+            <>
+              <div aria-live="polite" className="sr-only">
+                {liveAnnouncement}
+              </div>
+              <div className="ext-dialog-header">
+                <h2
+                  id={oauthConfirmTitleId}
+                  className="font-display text-base font-semibold text-[#1a0e08] dark:text-[#F3EEE8]"
+                >
+                  Xác nhận 3 miền OAuth2 trước khi chuyển hướng
+                </h2>
+              </div>
+              <div className="ext-dialog-body space-y-4">
+                <p className="text-xs text-[#51463E] dark:text-[#D7CEC4]">
+                  {`Kết nối "${resolvedOAuthConfirmConnector.displayName}" (${resolvedOAuthConfirmConnector.slug}) sẽ trao đổi quyền OAuth 2.0 với 3 máy chủ sau:`}
+                </p>
+
+                <table className="ext-host-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Thành phần</th>
+                      <th scope="col">Tên miền (Host)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <th scope="row">Máy chủ uỷ quyền (Authorize)</th>
+                      <td>{confirmMeta.authorizeHost}</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Máy chủ cấp token (Token)</th>
+                      <td>{confirmMeta.tokenHost}</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Máy chủ dữ liệu (API / MCP)</th>
+                      <td>{confirmMeta.resourceHost}</td>
+                    </tr>
+                  </tbody>
+                </table>
+
+                <dl className="ext-oauth-meta-list">
+                  <dt>Expected Issuer</dt>
+                  <dd className="font-mono">{confirmMeta.expectedIssuer}</dd>
+                  <dt>Chế độ xác minh</dt>
+                  <dd>
+                    {confirmMeta.issuerVerificationMode === 'rfc9207_iss'
+                      ? 'RFC 9207 iss'
+                      : 'Callback URL riêng'}
+                  </dd>
+                </dl>
+
+                {hostsDiffer ? (
+                  <div role="alert" className="ext-banner ext-banner-danger">
+                    Cảnh báo: 3 tên miền OAuth2 thuộc các miền gốc hoặc cổng khác nhau. Chỉ tiếp tục nếu bạn tin cậy cả 3 miền này để tránh rò rỉ token.
+                  </div>
+                ) : (
+                  <div className="ext-banner ext-banner-warning">
+                    Hãy kiểm tra kỹ cả 3 tên miền trước khi chuyển hướng sang trang cấp quyền OAuth2.
+                  </div>
+                )}
+
+                {oauthStartError ? (
+                  <div role="alert" className="ext-banner ext-banner-danger">
+                    {oauthStartError}
+                  </div>
+                ) : null}
+              </div>
+              <div className="ext-dialog-footer">
+                <button
+                  ref={(el) => {
+                    if (el) el.setAttribute('autofocus', '');
+                  }}
+                  type="button"
+                  autoFocus
+                  disabled={busyAction === 'oauth_start'}
+                  onClick={closeOAuthConfirmModal}
+                  className="ps-btn-quiet text-xs"
+                >
+                  Huỷ
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction === 'oauth_start'}
+                  onClick={() => void handleConfirmStartOAuth()}
+                  className="ps-btn text-xs"
+                >
+                  {busyAction === 'oauth_start'
+                    ? 'Đang chuyển hướng...'
+                    : 'Xác nhận & chuyển hướng'}
+                </button>
+              </div>
+            </>
+          );
+        })() : null}
       </dialog>
     </section>
   );

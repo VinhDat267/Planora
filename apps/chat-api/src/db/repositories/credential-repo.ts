@@ -32,6 +32,7 @@ export interface NativeRefreshLeaseSnapshot {
   workspaceId: string | null;
   refreshAttemptId: string;
   leaseExpiresAt: Date;
+  dbClockSkewMs?: number;
   decryptedConfig: Record<string, unknown>;
 }
 
@@ -909,9 +910,11 @@ export class CredentialRepo {
       }
 
       const attemptId = randomUUID();
+      const queryStartedAt = Date.now();
       const upsertRes = await client.query<{
         refresh_attempt_id: string;
         refresh_lease_expires_at: Date;
+        db_now: Date;
       }>(
         `INSERT INTO credential_refresh_leases (
            credential_id, refresh_state, refresh_attempt_id, refresh_lease_expires_at, updated_at
@@ -922,9 +925,14 @@ export class CredentialRepo {
              refresh_attempt_id = EXCLUDED.refresh_attempt_id,
              refresh_lease_expires_at = EXCLUDED.refresh_lease_expires_at,
              updated_at = now()
-         RETURNING refresh_attempt_id, refresh_lease_expires_at`,
+         RETURNING refresh_attempt_id, refresh_lease_expires_at, clock_timestamp() AS db_now`,
         [cred.id, attemptId, leaseTtlMs],
       );
+      const upsertRow = upsertRes.rows[0]!;
+      const dbClockSkewMs =
+        upsertRow.db_now instanceof Date && Number.isFinite(upsertRow.db_now.getTime())
+          ? upsertRow.db_now.getTime() - queryStartedAt
+          : undefined;
 
       await client.query('COMMIT');
       encryptedConfig = cred.config;
@@ -933,8 +941,9 @@ export class CredentialRepo {
         service: cred.service,
         userId: cred.user_id,
         workspaceId: cred.workspace_id ?? null,
-        refreshAttemptId: upsertRes.rows[0]!.refresh_attempt_id,
-        leaseExpiresAt: upsertRes.rows[0]!.refresh_lease_expires_at,
+        refreshAttemptId: upsertRow.refresh_attempt_id,
+        leaseExpiresAt: upsertRow.refresh_lease_expires_at,
+        ...(dbClockSkewMs !== undefined ? { dbClockSkewMs } : {}),
       };
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});

@@ -1,12 +1,25 @@
 import {
   EXTERNAL_OAUTH_ENABLED_IN_PHASE_3,
+  isExternalAuthType,
   isExternalStaticAuthType,
+  isIssuerVerificationMode,
   isPlainObject,
+  isTokenEndpointAuthMethod,
   isUnsafeObjectKey,
+  type ExternalAuthType,
+  type ExternalOAuth2AuthConfig,
+  type ExternalOAuthPublicMeta,
   type ExternalStaticAuthType,
+  type IssuerVerificationMode,
+  type TokenEndpointAuthMethod,
 } from '@wap/tool-schemas';
 import { StepError } from '../base-adapter.js';
-import { redactUrlForLog } from '../http/address-policy.js';
+import {
+  assertNoSecretQueryParams,
+  redactUrlForLog,
+  validateConnectorUrl,
+  type AddressPolicyConfig,
+} from '../http/address-policy.js';
 
 export { EXTERNAL_OAUTH_ENABLED_IN_PHASE_3 };
 
@@ -27,8 +40,9 @@ export interface AppliedStaticExternalAuth {
 export interface PublicExternalAuthSummary {
   authType: string;
   authConfig: Record<string, unknown>;
-  oauthEnabled: false;
+  oauthEnabled: boolean;
   targetUrl?: string;
+  oauthMeta?: ExternalOAuthPublicMeta;
 }
 
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
@@ -121,12 +135,15 @@ function scrubAuthConfigValue(value: unknown, depth = 0): unknown {
 }
 
 /**
- * Builds a secret-free public auth metadata summary for UI/DTOs with Phase 3 OAuth disabled.
+ * Builds a secret-free public auth metadata summary for UI/DTOs.
+ * Defaults `oauthEnabled` to `false` (Phase 3 compatibility) unless explicitly passed.
  */
 export function toPublicExternalAuthSummary(input: {
   authType: string;
   authConfig?: Record<string, unknown>;
   redactedTargetUrl?: string;
+  oauthEnabled?: boolean;
+  oauthMeta?: ExternalOAuthPublicMeta;
 }): PublicExternalAuthSummary {
   const scrubbed = isPlainObject(input.authConfig)
     ? (scrubAuthConfigValue(input.authConfig) as Record<string, unknown>)
@@ -134,8 +151,9 @@ export function toPublicExternalAuthSummary(input: {
   return {
     authType: input.authType,
     authConfig: scrubbed,
-    oauthEnabled: EXTERNAL_OAUTH_ENABLED_IN_PHASE_3,
+    oauthEnabled: input.oauthEnabled ?? EXTERNAL_OAUTH_ENABLED_IN_PHASE_3,
     ...(input.redactedTargetUrl ? { targetUrl: redactUrlForLog(input.redactedTargetUrl) } : {}),
+    ...(input.oauthMeta ? { oauthMeta: input.oauthMeta } : {}),
   };
 }
 
@@ -175,6 +193,351 @@ export function assertSupportedPhase3AuthType(
       },
     });
   }
+}
+
+/**
+ * Enforces supported external connector auth types gated by the `oauthEnabled` kill-switch.
+ * When `oauthEnabled` is not explicitly `true`, delegates to `assertSupportedPhase3AuthType`.
+ */
+export function assertSupportedExternalAuthType(
+  authType: unknown,
+  options?: { oauthEnabled?: boolean },
+): asserts authType is ExternalAuthType {
+  if (options?.oauthEnabled !== true) {
+    assertSupportedPhase3AuthType(authType);
+    return;
+  }
+  if (!isExternalAuthType(authType)) {
+    throw new StepError({
+      message: 'Unsupported external connector authType',
+      category: 'VALIDATION',
+      code: 'UNSUPPORTED_AUTH_TYPE',
+      statusCode: 400,
+      retryable: false,
+      details: {
+        requestSent: false,
+        code: 'UNSUPPORTED_AUTH_TYPE',
+        oauthEnabled: true,
+      },
+    });
+  }
+}
+
+const MAX_OAUTH_CLIENT_ID_LENGTH = 256;
+const MAX_OAUTH_SCOPES_COUNT = 50;
+const MAX_OAUTH_SCOPE_LENGTH = 256;
+const MAX_OAUTH_CONFIG_DEPTH = 16;
+
+function createOAuthConfigValidationError(code: string, message: string): StepError {
+  return new StepError({
+    message,
+    category: 'VALIDATION',
+    code,
+    statusCode: 400,
+    retryable: false,
+    details: {
+      requestSent: false,
+      code,
+    },
+  });
+}
+
+function assertNoUnsafeOrSecretKeysInOAuthConfig(value: unknown, depth = 0): void {
+  if (depth > MAX_OAUTH_CONFIG_DEPTH) {
+    throw createOAuthConfigValidationError(
+      'INVALID_OAUTH_CONFIG',
+      `OAuth2 authConfig exceeds maximum nesting depth (${MAX_OAUTH_CONFIG_DEPTH}).`,
+    );
+  }
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === 'string' ||
+    typeof value === 'boolean' ||
+    (typeof value === 'number' && Number.isFinite(value))
+  ) {
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      assertNoUnsafeOrSecretKeysInOAuthConfig(item, depth + 1);
+    }
+    return;
+  }
+  if (!isPlainObject(value)) {
+    throw createOAuthConfigValidationError(
+      'INVALID_OAUTH_CONFIG',
+      'OAuth2 authConfig must contain only JSON-serializable plain objects, arrays, and primitives.',
+    );
+  }
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (isUnsafeObjectKey(key)) {
+      throw createOAuthConfigValidationError(
+        'INVALID_OAUTH_CONFIG',
+        `Unsafe key '${key}' in OAuth2 authConfig.`,
+      );
+    }
+    if (isSecretConfigKey(key)) {
+      throw createOAuthConfigValidationError(
+        'CONNECTOR_AUTH_SECRET_FORBIDDEN',
+        `Secret-bearing field '${key}' is forbidden in OAuth2 authConfig; store secrets via ExternalCredentialVault.`,
+      );
+    }
+    const prop = Object.getOwnPropertyDescriptor(value, key)?.value;
+    if (prop !== undefined) {
+      assertNoUnsafeOrSecretKeysInOAuthConfig(prop, depth + 1);
+    }
+  }
+}
+
+function hasAuthorityAtSign(raw: string): boolean {
+  const schemeEnd = raw.indexOf('://');
+  if (schemeEnd === -1) return false;
+  const afterScheme = raw.slice(schemeEnd + 3);
+  const authEnd = afterScheme.search(/[/?#]/);
+  const authority = authEnd === -1 ? afterScheme : afterScheme.slice(0, authEnd);
+  return authority.includes('@');
+}
+
+function normalizeUrlValidationStepError(err: unknown, fallbackCode: string): never {
+  if (err instanceof StepError) {
+    if (err.statusCode === 400 && err.details?.requestSent === false) {
+      throw err;
+    }
+    throw new StepError({
+      message: err.message,
+      category: 'VALIDATION',
+      code: err.code || fallbackCode,
+      statusCode: 400,
+      retryable: false,
+      details: {
+        ...(err.details ?? {}),
+        requestSent: false,
+        code: err.code || fallbackCode,
+      },
+    });
+  }
+  throw err;
+}
+
+function validateOAuthConfigUrl(
+  rawUrl: unknown,
+  label: 'authorizationUrl' | 'tokenUrl' | 'revokeUrl',
+  policy?: AddressPolicyConfig,
+): URL {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim() || CONTROL_CHAR_RE.test(rawUrl)) {
+    throw createOAuthConfigValidationError(
+      'INVALID_OAUTH_CONFIG',
+      `${label} must be a valid HTTP(S) URL.`,
+    );
+  }
+  const trimmed = rawUrl.trim();
+  const forbidAnyQuery = label !== 'authorizationUrl';
+  let parsed: URL;
+  try {
+    parsed = validateConnectorUrl(trimmed, policy);
+    assertNoSecretQueryParams(parsed, { forbidAnyQuery });
+  } catch (err) {
+    normalizeUrlValidationStepError(err, 'EGRESS_BLOCKED');
+  }
+  const redacted = redactUrlForLog(parsed);
+  if (parsed.username !== '' || parsed.password !== '' || hasAuthorityAtSign(trimmed)) {
+    throw createOAuthConfigValidationError(
+      'EGRESS_BLOCKED',
+      `${label} must not contain userinfo (${redacted}).`,
+    );
+  }
+  if (parsed.hash !== '' || trimmed.includes('#')) {
+    throw createOAuthConfigValidationError(
+      'INVALID_OAUTH_CONFIG',
+      `${label} must not contain a URL fragment (${redacted}).`,
+    );
+  }
+  if (forbidAnyQuery && (parsed.search !== '' || trimmed.includes('?'))) {
+    throw createOAuthConfigValidationError(
+      'CONNECTOR_URL_SECRET_FORBIDDEN',
+      `${label} must not contain query parameters (${redacted}).`,
+    );
+  }
+  return parsed;
+}
+
+/**
+ * Validates and normalizes `ExternalOAuth2AuthConfig` for `oauth2_pkce` external connectors.
+ * Rejects secret keys, unsafe prototype keys, SSRF/egress violations, query params on
+ * `tokenUrl`/`revokeUrl`/`expectedIssuer`, and invalid scopes/modes.
+ */
+export function validateExternalOAuth2AuthConfig(
+  rawAuthConfig: unknown,
+  policy?: AddressPolicyConfig,
+): ExternalOAuth2AuthConfig {
+  if (!isPlainObject(rawAuthConfig)) {
+    throw createOAuthConfigValidationError(
+      'INVALID_OAUTH_CONFIG',
+      'OAuth2 authConfig must be a plain object.',
+    );
+  }
+  assertNoUnsafeOrSecretKeysInOAuthConfig(rawAuthConfig);
+
+  const parsedAuthUrl = validateOAuthConfigUrl(
+    rawAuthConfig.authorizationUrl,
+    'authorizationUrl',
+    policy,
+  );
+  const parsedTokenUrl = validateOAuthConfigUrl(
+    rawAuthConfig.tokenUrl,
+    'tokenUrl',
+    policy,
+  );
+
+  let revokeUrl: string | undefined;
+  const rawRevokeUrl = rawAuthConfig.revokeUrl;
+  if (rawRevokeUrl !== undefined && rawRevokeUrl !== null) {
+    if (typeof rawRevokeUrl !== 'string') {
+      throw createOAuthConfigValidationError(
+        'INVALID_OAUTH_CONFIG',
+        'revokeUrl must be a string when provided.',
+      );
+    }
+    if (rawRevokeUrl.trim().length > 0) {
+      revokeUrl = validateOAuthConfigUrl(rawRevokeUrl, 'revokeUrl', policy).href;
+    }
+  }
+
+  const rawClientId = rawAuthConfig.clientId;
+  if (typeof rawClientId !== 'string' || CONTROL_CHAR_RE.test(rawClientId)) {
+    throw createOAuthConfigValidationError(
+      'INVALID_OAUTH_CONFIG',
+      'clientId must be a non-empty string without control characters.',
+    );
+  }
+  const clientId = rawClientId.trim();
+  if (clientId.length === 0 || clientId.length > MAX_OAUTH_CLIENT_ID_LENGTH) {
+    throw createOAuthConfigValidationError(
+      'INVALID_OAUTH_CONFIG',
+      `clientId must be between 1 and ${MAX_OAUTH_CLIENT_ID_LENGTH} characters.`,
+    );
+  }
+
+  const scopes: string[] = [];
+  if (rawAuthConfig.scopes !== undefined) {
+    if (!Array.isArray(rawAuthConfig.scopes)) {
+      throw createOAuthConfigValidationError(
+        'INVALID_OAUTH_CONFIG',
+        'scopes must be an array of non-empty strings.',
+      );
+    }
+    if (rawAuthConfig.scopes.length > MAX_OAUTH_SCOPES_COUNT) {
+      throw createOAuthConfigValidationError(
+        'INVALID_OAUTH_CONFIG',
+        `scopes must contain at most ${MAX_OAUTH_SCOPES_COUNT} entries.`,
+      );
+    }
+    const seen = new Set<string>();
+    for (const rawScope of rawAuthConfig.scopes) {
+      if (typeof rawScope !== 'string' || CONTROL_CHAR_RE.test(rawScope)) {
+        throw createOAuthConfigValidationError(
+          'INVALID_OAUTH_CONFIG',
+          'Each OAuth scope must be a non-empty string without control characters.',
+        );
+      }
+      const trimmed = rawScope.trim();
+      if (
+        trimmed.length === 0 ||
+        trimmed.length > MAX_OAUTH_SCOPE_LENGTH ||
+        /\s/.test(trimmed)
+      ) {
+        throw createOAuthConfigValidationError(
+          'INVALID_OAUTH_CONFIG',
+          'Each OAuth scope must be a non-empty token without whitespace.',
+        );
+      }
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        scopes.push(trimmed);
+      }
+    }
+  }
+
+  let issuerVerificationMode: IssuerVerificationMode = 'rfc9207_iss';
+  if (rawAuthConfig.issuerVerificationMode !== undefined) {
+    if (!isIssuerVerificationMode(rawAuthConfig.issuerVerificationMode)) {
+      throw createOAuthConfigValidationError(
+        'INVALID_OAUTH_CONFIG',
+        'issuerVerificationMode must be rfc9207_iss or dedicated_redirect_uri.',
+      );
+    }
+    issuerVerificationMode = rawAuthConfig.issuerVerificationMode;
+  }
+
+  const rawIssuer = rawAuthConfig.expectedIssuer;
+  if (typeof rawIssuer !== 'string') {
+    throw createOAuthConfigValidationError(
+      'INVALID_OAUTH_CONFIG',
+      'expectedIssuer must be a valid HTTP(S) URL string.',
+    );
+  }
+  const expectedIssuer = rawIssuer.trim();
+  if (!expectedIssuer || /[\u0000-\u001F\u007F\s]/.test(expectedIssuer)) {
+    throw createOAuthConfigValidationError(
+      'INVALID_OAUTH_CONFIG',
+      'expectedIssuer must be a non-empty URL without whitespace or control characters.',
+    );
+  }
+  let parsedIssuer: URL;
+  try {
+    parsedIssuer = validateConnectorUrl(expectedIssuer, policy);
+  } catch (err) {
+    normalizeUrlValidationStepError(err, 'EGRESS_BLOCKED');
+  }
+  if (
+    parsedIssuer.search !== '' ||
+    parsedIssuer.hash !== '' ||
+    expectedIssuer.includes('?') ||
+    expectedIssuer.includes('#') ||
+    parsedIssuer.username !== '' ||
+    parsedIssuer.password !== '' ||
+    hasAuthorityAtSign(expectedIssuer)
+  ) {
+    throw createOAuthConfigValidationError(
+      'INVALID_OAUTH_CONFIG',
+      'expectedIssuer must not contain query parameters, fragments, or userinfo.',
+    );
+  }
+
+  let tokenEndpointAuthMethod: TokenEndpointAuthMethod = 'client_secret_post';
+  if (rawAuthConfig.tokenEndpointAuthMethod !== undefined) {
+    if (!isTokenEndpointAuthMethod(rawAuthConfig.tokenEndpointAuthMethod)) {
+      throw createOAuthConfigValidationError(
+        'INVALID_OAUTH_CONFIG',
+        'tokenEndpointAuthMethod must be client_secret_post, client_secret_basic, or none.',
+      );
+    }
+    tokenEndpointAuthMethod = rawAuthConfig.tokenEndpointAuthMethod;
+  }
+
+  let rotatingRefreshTokens = true;
+  if (rawAuthConfig.rotatingRefreshTokens !== undefined) {
+    if (typeof rawAuthConfig.rotatingRefreshTokens !== 'boolean') {
+      throw createOAuthConfigValidationError(
+        'INVALID_OAUTH_CONFIG',
+        'rotatingRefreshTokens must be a boolean.',
+      );
+    }
+    rotatingRefreshTokens = rawAuthConfig.rotatingRefreshTokens;
+  }
+
+  return {
+    authorizationUrl: parsedAuthUrl.href,
+    tokenUrl: parsedTokenUrl.href,
+    ...(revokeUrl !== undefined ? { revokeUrl } : {}),
+    clientId,
+    scopes,
+    issuerVerificationMode,
+    expectedIssuer,
+    tokenEndpointAuthMethod,
+    rotatingRefreshTokens,
+  };
 }
 
 function createAuthValidationError(

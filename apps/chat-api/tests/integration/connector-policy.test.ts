@@ -639,7 +639,16 @@ describe.skipIf(!process.env.DATABASE_URL)(
           baseUrl: initialUrl,
           authType: 'oauth2_pkce',
           authOwnership: 'shared',
-          authConfig: { issuer: 'https://auth.example.com' },
+          authConfig: {
+            authorizationUrl: 'https://auth.example.com/authorize',
+            tokenUrl: 'https://auth.example.com/token',
+            clientId: `race-${slug}`,
+            scopes: ['read'],
+            issuerVerificationMode: 'rfc9207_iss',
+            expectedIssuer: 'https://auth.example.com',
+            tokenEndpointAuthMethod: 'client_secret_post',
+            rotatingRefreshTokens: true,
+          },
         });
         const cred = await vault.upsertSecret(actor, {
           connectorId: c.id,
@@ -680,7 +689,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
             authType: 'oauth2_pkce',
             authOwnership: 'shared',
             endpointOrigin: 'https://api.example.com',
-            authConfig: { issuer: 'https://auth.example.com' },
+            authConfig: connector.authConfig,
           });
           await clientB.query(
             `UPDATE external_connectors
@@ -1305,7 +1314,16 @@ describe.skipIf(!process.env.DATABASE_URL)(
         baseUrl: 'https://p103-pm.example.com/v1',
         authType: 'oauth2_pkce',
         authOwnership: 'per_member',
-        authConfig: { issuer: 'https://idp.example.com' },
+        authConfig: {
+          authorizationUrl: 'https://idp.example.com/authorize',
+          tokenUrl: 'https://idp.example.com/token',
+          clientId: 'p103-pm-client',
+          scopes: ['read'],
+          issuerVerificationMode: 'rfc9207_iss',
+          expectedIssuer: 'https://idp.example.com',
+          tokenEndpointAuthMethod: 'client_secret_post',
+          rotatingRefreshTokens: true,
+        },
       });
       const memberCred = await vault.upsertSecret(memberActor, {
         connectorId: pmConn.id,
@@ -1444,7 +1462,16 @@ describe.skipIf(!process.env.DATABASE_URL)(
         baseUrl: 'https://p103-srot.example.com/v1',
         authType: 'oauth2_pkce',
         authOwnership: 'shared',
-        authConfig: { issuer: 'https://idp.example.com', rotatingRefreshTokens: true },
+        authConfig: {
+          authorizationUrl: 'https://idp.example.com/authorize',
+          tokenUrl: 'https://idp.example.com/token',
+          clientId: 'p103-srot-client',
+          scopes: ['read'],
+          issuerVerificationMode: 'rfc9207_iss',
+          expectedIssuer: 'https://idp.example.com',
+          tokenEndpointAuthMethod: 'client_secret_post',
+          rotatingRefreshTokens: true,
+        },
       });
       const sharedRotCred = await vault.upsertSecret(admin1Actor, {
         connectorId: sharedRotConn.id,
@@ -1458,7 +1485,16 @@ describe.skipIf(!process.env.DATABASE_URL)(
         baseUrl: 'https://p103-snrot.example.com/v1',
         authType: 'oauth2_pkce',
         authOwnership: 'shared',
-        authConfig: { issuer: 'https://idp.example.com', rotatingRefreshTokens: false },
+        authConfig: {
+          authorizationUrl: 'https://idp.example.com/authorize',
+          tokenUrl: 'https://idp.example.com/token',
+          clientId: 'p103-snrot-client',
+          scopes: ['read'],
+          issuerVerificationMode: 'rfc9207_iss',
+          expectedIssuer: 'https://idp.example.com',
+          tokenEndpointAuthMethod: 'client_secret_post',
+          rotatingRefreshTokens: false,
+        },
       });
       const sharedNonRotCred = await vault.upsertSecret(admin1Actor, {
         connectorId: sharedNonRotConn.id,
@@ -1529,7 +1565,16 @@ describe.skipIf(!process.env.DATABASE_URL)(
         driverType: 'openapi_rest',
         baseUrl: 'https://p103-pers.example.com/v1',
         authType: 'oauth2_pkce',
-        authConfig: { issuer: 'https://idp.example.com' },
+        authConfig: {
+          authorizationUrl: 'https://idp.example.com/authorize',
+          tokenUrl: 'https://idp.example.com/token',
+          clientId: 'p103-pers-client',
+          scopes: ['read'],
+          issuerVerificationMode: 'rfc9207_iss',
+          expectedIssuer: 'https://idp.example.com',
+          tokenEndpointAuthMethod: 'client_secret_post',
+          rotatingRefreshTokens: true,
+        },
       });
       const persCred = await vault.upsertSecret(persActor, {
         connectorId: persConn.id,
