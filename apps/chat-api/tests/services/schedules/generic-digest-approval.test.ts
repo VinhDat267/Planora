@@ -1952,46 +1952,54 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
     expect((await db.pool.query('SELECT version FROM schedules WHERE id=$1', [schedId])).rows[0].version).toBe(1);
   });
 
+  const waitForBlockedByPid = async (observer: pg.PoolClient, blockerPid: number) => {
+    await vi.waitFor(
+      async () => {
+        const blocked = await observer.query<{ blocked: boolean }>(
+          `SELECT EXISTS (
+             SELECT 1
+               FROM pg_stat_activity
+              WHERE pid <> $1
+                AND $1 = ANY(pg_blocking_pids(pid))
+           ) AS blocked`,
+          [blockerPid],
+        );
+        expect(blocked.rows[0]?.blocked).toBe(true);
+      },
+      { timeout: 3_000, interval: 10 },
+    );
+  };
+
+  const snapshotSchedule = async (scheduleId: string) =>
+    (
+      await db.pool.query<{
+        kind: string;
+        version: number;
+        status: string;
+        pause_reason: string | null;
+        next_run_at: Date | null;
+        last_proposal_id: string | null;
+        digest_config_hash: string | null;
+        digest_approved_at: Date | null;
+        digest_config: unknown;
+      }>(
+        `SELECT kind, version, status, pause_reason, next_run_at, last_proposal_id,
+                digest_config_hash, digest_approved_at, digest_config
+           FROM schedules
+          WHERE id = $1`,
+        [scheduleId],
+      )
+    ).rows[0]!;
+
+  const countProposalMessages = async (convId: string) =>
+    (
+      await db.pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_proposal'`,
+        [convId],
+      )
+    ).rows[0]!.n;
+
   describe('confirm decision-time expiry after locks (Task 4A/4B P2-06)', () => {
-    const waitForBlockedByPid = async (observer: pg.PoolClient, blockerPid: number) => {
-      await vi.waitFor(
-        async () => {
-          const blocked = await observer.query<{ blocked: boolean }>(
-            `SELECT EXISTS (
-               SELECT 1
-                 FROM pg_stat_activity
-                WHERE pid <> $1
-                  AND $1 = ANY(pg_blocking_pids(pid))
-             ) AS blocked`,
-            [blockerPid],
-          );
-          expect(blocked.rows[0]?.blocked).toBe(true);
-        },
-        { timeout: 3_000, interval: 10 },
-      );
-    };
-
-    const snapshotSchedule = async (scheduleId: string) =>
-      (
-        await db.pool.query<{
-          kind: string;
-          version: number;
-          status: string;
-          pause_reason: string | null;
-          next_run_at: Date | null;
-          last_proposal_id: string | null;
-          digest_config_hash: string | null;
-          digest_approved_at: Date | null;
-          digest_config: unknown;
-        }>(
-          `SELECT kind, version, status, pause_reason, next_run_at, last_proposal_id,
-                  digest_config_hash, digest_approved_at, digest_config
-             FROM schedules
-            WHERE id = $1`,
-          [scheduleId],
-        )
-      ).rows[0]!;
-
     it('expiresDuringAuthorityCheck (confirm): rejects 409 STALE_PROPOSAL when clock hits or passes expiresAt during authority check, while accepting 1ms before and checking once timing', async () => {
       const app = buildApp(makeService());
       const aliceApi = apiFor(app, alice);
@@ -3454,5 +3462,383 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
       expect(resClear.status, JSON.stringify(resClear.body)).toBe(200);
       expect(resClear.body.metadata.digestCandidate.config.focus).toBeUndefined();
     });
+  });
+
+  describe('refresh decision-time expiry and timing after locks (Task 4C P2-06)', () => {
+    it('expiresDuringAuthorityCheck (refresh): rejects 409 STALE_PROPOSAL when clock hits or passes expiresAt during authority check, while refreshing 1ms before from decisionAt', async () => {
+      const app = buildApp(makeService());
+      const aliceApi = apiFor(app, alice);
+      const origResolveDestination = bindingResolver.resolveDestination;
+
+      try {
+        // 1. Expires 200ms after deadline while destination resolver runs -> 409 STALE_PROPOSAL, zero proposal B
+        const t0 = new Date(NOW);
+        now = new Date(t0);
+        const convExpired = await makeConversation(alice);
+        const expMs1 = t0.getTime() + 1_500;
+        const prop1 = await proposeV1(convExpired, { expiresAt: new Date(expMs1).toISOString() });
+
+        bindingResolver.resolveDestination = async (ctx) => {
+          now = new Date(expMs1 + 200);
+          return origResolveDestination(ctx);
+        };
+        events.length = 0;
+        const resAfter = await aliceApi.post(
+          `/api/conversations/${convExpired}/schedule-proposals/${prop1.messageId}/refresh-preview`,
+          { expectedConfigHash: prop1.candidate.configHash, includeAiSummary: false },
+        );
+        expect(resAfter.status).toBe(409);
+        expect(resAfter.body.error?.code).toBe('STALE_PROPOSAL');
+        expect(await countProposalMessages(convExpired)).toBe(1);
+        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convExpired])).rows[0].n).toBe(0);
+        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedule_runs')).rows[0].n).toBe(0);
+        expect(events).toHaveLength(0);
+
+        // 2. Exact equality boundary (decisionAt === expiresAt) -> 409 STALE_PROPOSAL, zero proposal B
+        now = new Date(t0);
+        const convExact = await makeConversation(alice);
+        const expMs2 = t0.getTime() + 1_500;
+        const prop2 = await proposeV1(convExact, { expiresAt: new Date(expMs2).toISOString() });
+
+        bindingResolver.resolveDestination = async (ctx) => {
+          now = new Date(expMs2);
+          return origResolveDestination(ctx);
+        };
+        events.length = 0;
+        const resExact = await aliceApi.post(
+          `/api/conversations/${convExact}/schedule-proposals/${prop2.messageId}/refresh-preview`,
+          { expectedConfigHash: prop2.candidate.configHash, includeAiSummary: false },
+        );
+        expect(resExact.status).toBe(409);
+        expect(resExact.body.error?.code).toBe('STALE_PROPOSAL');
+        expect(await countProposalMessages(convExact)).toBe(1);
+        expect(events).toHaveLength(0);
+
+        // 3. 1ms before expiresAt -> 200 and new expiresAt uses decisionAt + 15m (not stale t0 + 15m)
+        now = new Date(t0);
+        const convValid = await makeConversation(alice);
+        const expMs3 = t0.getTime() + 1_500;
+        const prop3 = await proposeV1(convValid, { expiresAt: new Date(expMs3).toISOString() });
+        const expectedBExpiry = new Date(expMs3 - 1 + 15 * 60_000).toISOString();
+
+        bindingResolver.resolveDestination = async (ctx) => {
+          now = new Date(expMs3 - 1);
+          return origResolveDestination(ctx);
+        };
+        const resValid = await aliceApi.post(
+          `/api/conversations/${convValid}/schedule-proposals/${prop3.messageId}/refresh-preview`,
+          { expectedConfigHash: prop3.candidate.configHash, includeAiSummary: false },
+        );
+        expect(resValid.status, JSON.stringify(resValid.body)).toBe(200);
+        expect(resValid.body.expiresAt).toBe(expectedBExpiry);
+        expect(resValid.body.metadata.expiresAt).toBe(expectedBExpiry);
+        expect(await countProposalMessages(convValid)).toBe(2);
+      } finally {
+        bindingResolver.resolveDestination = origResolveDestination;
+      }
+    }, 15_000);
+
+    it('expiresWhileWaitingForConversationLock (refresh): rejects 409 STALE_PROPOSAL after conversation lock and service_credentials lock waits cross expiry', async () => {
+      const app = buildApp(makeService());
+      const aliceApi = apiFor(app, alice);
+
+      // Part A: Wait on conversations FOR UPDATE lock until clock crosses expiry
+      const t0 = new Date(NOW);
+      now = new Date(t0);
+      const convId = await makeConversation(alice);
+      const convExpMs = t0.getTime() + 1_500;
+      const prop = await proposeV1(convId, { expiresAt: new Date(convExpMs).toISOString() });
+
+      const blocker = await db.pool.connect();
+      const observer = await db.pool.connect();
+      let refreshReqPromise: Promise<request.Response> | undefined;
+      try {
+        await blocker.query('BEGIN');
+        const blockerPid = (await blocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+        await blocker.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [convId]);
+
+        events.length = 0;
+        refreshReqPromise = aliceApi
+          .post(`/api/conversations/${convId}/schedule-proposals/${prop.messageId}/refresh-preview`, {
+            expectedConfigHash: prop.candidate.configHash,
+            includeAiSummary: false,
+          })
+          .then((res) => res);
+
+        await waitForBlockedByPid(observer, blockerPid);
+        now = new Date(convExpMs + 200);
+        await blocker.query('COMMIT');
+
+        const res = await refreshReqPromise;
+        expect(res.status).toBe(409);
+        expect(res.body.error?.code).toBe('STALE_PROPOSAL');
+        expect(await countProposalMessages(convId)).toBe(1);
+        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convId])).rows[0].n).toBe(0);
+        expect(events).toHaveLength(0);
+      } finally {
+        await blocker.query('ROLLBACK').catch(() => undefined);
+        if (refreshReqPromise) await refreshReqPromise.catch(() => undefined);
+        blocker.release();
+        observer.release();
+      }
+
+      // Part B: Wait specifically on service_credentials FOR SHARE inside assertGenericDigestLocalInTx
+      // (after conversations FOR UPDATE has already been acquired!)
+      now = new Date(t0);
+      const credId = randomUUID();
+      await db.pool.query(
+        `INSERT INTO service_credentials (id, service, user_id, config, status)
+         VALUES ($1, 'trello', $2, 'v1:enc', 'active')`,
+        [credId, alice.id],
+      );
+      liveState.bindings.trello = { ...liveState.bindings.trello!, credentialId: credId };
+
+      const convCred = await makeConversation(alice);
+      const credExpMs = t0.getTime() + 1_500;
+      const propCred = await proposeV1(convCred, { expiresAt: new Date(credExpMs).toISOString() });
+
+      const credBlocker = await db.pool.connect();
+      const credObserver = await db.pool.connect();
+      let credReqPromise: Promise<request.Response> | undefined;
+      try {
+        await credBlocker.query('BEGIN');
+        const credBlockerPid = (await credBlocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+        await credBlocker.query('SELECT id FROM service_credentials WHERE id = $1 FOR UPDATE', [credId]);
+
+        events.length = 0;
+        credReqPromise = aliceApi
+          .post(`/api/conversations/${convCred}/schedule-proposals/${propCred.messageId}/refresh-preview`, {
+            expectedConfigHash: propCred.candidate.configHash,
+            includeAiSummary: false,
+          })
+          .then((res) => res);
+
+        await waitForBlockedByPid(credObserver, credBlockerPid);
+        // Exact equality boundary after passing conversation lock and waiting on credential lock
+        now = new Date(credExpMs);
+        await credBlocker.query('COMMIT');
+
+        const credRes = await credReqPromise;
+        expect(credRes.status).toBe(409);
+        expect(credRes.body.error?.code).toBe('STALE_PROPOSAL');
+        expect(await countProposalMessages(convCred)).toBe(1);
+        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convCred])).rows[0].n).toBe(0);
+        expect(events).toHaveLength(0);
+      } finally {
+        await credBlocker.query('ROLLBACK').catch(() => undefined);
+        if (credReqPromise) await credReqPromise.catch(() => undefined);
+        credBlocker.release();
+        credObserver.release();
+      }
+    }, 15_000);
+
+    it('refreshUsesDecisionTime: recomputes UTC nextRuns & expiresAt after crossing 08:00:00Z, rejects 59s once lead, and prefers STALE_PROPOSAL when both expire', async () => {
+      const utcApp = buildApp(makeService({ timeZone: 'UTC' }));
+      const utcApi = apiFor(utcApp, alice);
+      const origResolveDestination = bindingResolver.resolveDestination;
+
+      try {
+        // 1. UTC daily 08:00 crossing 08:00:00Z during live authority check:
+        //    A expires 08:10, starts at 07:59:59, finishes live check at 08:00:01 ->
+        //    nextRuns flips to 2026-12-21..23T08:00:00.000Z and B expires at 08:15:01.
+        const tStart = new Date('2026-12-20T07:59:59.000Z');
+        const tFinish = new Date('2026-12-20T08:00:01.000Z');
+        const expA = new Date('2026-12-20T08:10:00.000Z');
+        now = new Date(tStart);
+        const convUtcLive = await makeConversation(alice);
+        const propUtcLive = await proposeV1(convUtcLive, {
+          timeZone: 'UTC',
+          recurrence: { type: 'daily', time: '08:00' },
+          expiresAt: expA.toISOString(),
+          includeAiSummary: false,
+        });
+
+        bindingResolver.resolveDestination = async (ctx) => {
+          now = new Date(tFinish);
+          return origResolveDestination(ctx);
+        };
+        const resUtcLive = await utcApi.post(
+          `/api/conversations/${convUtcLive}/schedule-proposals/${propUtcLive.messageId}/refresh-preview`,
+          { expectedConfigHash: propUtcLive.candidate.configHash, includeAiSummary: true, focus: 'UTC live rollover' },
+        );
+        expect(resUtcLive.status, JSON.stringify(resUtcLive.body)).toBe(200);
+        expect(resUtcLive.body.expiresAt).toBe('2026-12-20T08:15:01.000Z');
+        expect(resUtcLive.body.metadata).toMatchObject({
+          timeZone: 'UTC',
+          expiresAt: '2026-12-20T08:15:01.000Z',
+          nextRuns: [
+            '2026-12-21T08:00:00.000Z',
+            '2026-12-22T08:00:00.000Z',
+            '2026-12-23T08:00:00.000Z',
+          ],
+        });
+        const persistedLive = (
+          await db.pool.query<{ metadata: ScheduleProposalMetadata }>(
+            'SELECT metadata FROM messages WHERE id = $1',
+            [resUtcLive.body.proposalMessageId],
+          )
+        ).rows[0]!.metadata;
+        expect(persistedLive.expiresAt).toBe('2026-12-20T08:15:01.000Z');
+        expect(persistedLive.nextRuns).toEqual([
+          '2026-12-21T08:00:00.000Z',
+          '2026-12-22T08:00:00.000Z',
+          '2026-12-23T08:00:00.000Z',
+        ]);
+        const liveCand = persistedLive.digestCandidate as Extract<GenericDigestCandidate, { canAutoDigest: true }>;
+        expect(liveCand.config.sources.map((s) => s.pluginId)).toEqual(['trello', 'github']);
+        expect(liveCand.config.destination.target).toEqual({ channelId: 'C12345' });
+
+        // 2. UTC daily 08:00 crossing 08:00:00Z while waiting on conversations FOR UPDATE lock
+        bindingResolver.resolveDestination = origResolveDestination;
+        now = new Date(tStart);
+        const convUtcLock = await makeConversation(alice);
+        const propUtcLock = await proposeV1(convUtcLock, {
+          timeZone: 'UTC',
+          recurrence: { type: 'daily', time: '08:00' },
+          expiresAt: expA.toISOString(),
+          includeAiSummary: false,
+        });
+
+        const lockBlocker = await db.pool.connect();
+        const lockObserver = await db.pool.connect();
+        let lockReqPromise: Promise<request.Response> | undefined;
+        try {
+          await lockBlocker.query('BEGIN');
+          const blockerPid = (await lockBlocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+          await lockBlocker.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [convUtcLock]);
+
+          lockReqPromise = utcApi
+            .post(`/api/conversations/${convUtcLock}/schedule-proposals/${propUtcLock.messageId}/refresh-preview`, {
+              expectedConfigHash: propUtcLock.candidate.configHash,
+              includeAiSummary: true,
+            })
+            .then((res) => res);
+
+          await waitForBlockedByPid(lockObserver, blockerPid);
+          now = new Date(tFinish);
+          await lockBlocker.query('COMMIT');
+
+          const resUtcLock = await lockReqPromise;
+          expect(resUtcLock.status, JSON.stringify(resUtcLock.body)).toBe(200);
+          expect(resUtcLock.body.expiresAt).toBe('2026-12-20T08:15:01.000Z');
+          expect(resUtcLock.body.metadata.expiresAt).toBe('2026-12-20T08:15:01.000Z');
+          expect(resUtcLock.body.metadata.nextRuns).toEqual([
+            '2026-12-21T08:00:00.000Z',
+            '2026-12-22T08:00:00.000Z',
+            '2026-12-23T08:00:00.000Z',
+          ]);
+        } finally {
+          await lockBlocker.query('ROLLBACK').catch(() => undefined);
+          if (lockReqPromise) await lockReqPromise.catch(() => undefined);
+          lockBlocker.release();
+          lockObserver.release();
+        }
+
+        // 3. Unexpired once proposal with 65s lead at t0 dropping to 59s lead during lock -> 409 SCHEDULE_IN_PAST, zero B
+        const tOnce0 = new Date('2026-12-20T07:59:55.000Z');
+        const tOnce59s = new Date('2026-12-20T08:00:01.000Z'); // 59s before 08:01:00Z
+        now = new Date(tOnce0);
+        const convOnce59 = await makeConversation(alice);
+        const propOnce59 = await proposeV1(convOnce59, {
+          timeZone: 'UTC',
+          recurrence: { type: 'once', date: '2026-12-20', time: '08:01' },
+          expiresAt: new Date('2026-12-20T08:10:00.000Z').toISOString(),
+        });
+
+        const onceBlocker = await db.pool.connect();
+        const onceObserver = await db.pool.connect();
+        let onceReqPromise: Promise<request.Response> | undefined;
+        try {
+          await onceBlocker.query('BEGIN');
+          const blockerPid = (await onceBlocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+          await onceBlocker.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [convOnce59]);
+
+          onceReqPromise = utcApi
+            .post(`/api/conversations/${convOnce59}/schedule-proposals/${propOnce59.messageId}/refresh-preview`, {
+              expectedConfigHash: propOnce59.candidate.configHash,
+              includeAiSummary: true,
+            })
+            .then((res) => res);
+
+          await waitForBlockedByPid(onceObserver, blockerPid);
+          now = new Date(tOnce59s);
+          await onceBlocker.query('COMMIT');
+
+          const resOnce59 = await onceReqPromise;
+          expect(resOnce59.status).toBe(409);
+          expect(resOnce59.body.error?.code).toBe('SCHEDULE_IN_PAST');
+          expect(await countProposalMessages(convOnce59)).toBe(1);
+        } finally {
+          await onceBlocker.query('ROLLBACK').catch(() => undefined);
+          if (onceReqPromise) await onceReqPromise.catch(() => undefined);
+          onceBlocker.release();
+          onceObserver.release();
+        }
+
+        // 4. Proposal that BOTH expires (decisionAt === expiresAt) AND has once lead < 60s -> 409 STALE_PROPOSAL (not SCHEDULE_IN_PAST)
+        now = new Date(tOnce0);
+        const convBoth = await makeConversation(alice);
+        const propBoth = await proposeV1(convBoth, {
+          timeZone: 'UTC',
+          recurrence: { type: 'once', date: '2026-12-20', time: '08:01' },
+          expiresAt: tOnce59s.toISOString(),
+        });
+
+        bindingResolver.resolveDestination = async (ctx) => {
+          now = new Date(tOnce59s);
+          return origResolveDestination(ctx);
+        };
+        const resBoth = await utcApi.post(
+          `/api/conversations/${convBoth}/schedule-proposals/${propBoth.messageId}/refresh-preview`,
+          { expectedConfigHash: propBoth.candidate.configHash, includeAiSummary: true },
+        );
+        expect(resBoth.status).toBe(409);
+        expect(resBoth.body.error?.code).toBe('STALE_PROPOSAL');
+        expect(await countProposalMessages(convBoth)).toBe(1);
+
+        // 5. Two concurrent refreshes that both expire while blocked on conversation lock -> both 409 STALE_PROPOSAL, zero B
+        bindingResolver.resolveDestination = origResolveDestination;
+        now = new Date(tStart);
+        const convConcExp = await makeConversation(alice);
+        const expConcMs = tStart.getTime() + 1_500;
+        const propConcExp = await proposeV1(convConcExp, {
+          timeZone: 'UTC',
+          recurrence: { type: 'daily', time: '08:00' },
+          expiresAt: new Date(expConcMs).toISOString(),
+        });
+        const concBlocker = await db.pool.connect();
+        const concObserver = await db.pool.connect();
+        let concPromises: Promise<[request.Response, request.Response]> | undefined;
+        try {
+          await concBlocker.query('BEGIN');
+          const blockerPid = (await concBlocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+          await concBlocker.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [convConcExp]);
+
+          const refreshUrl = `/api/conversations/${convConcExp}/schedule-proposals/${propConcExp.messageId}/refresh-preview`;
+          concPromises = Promise.all([
+            utcApi.post(refreshUrl, { expectedConfigHash: propConcExp.candidate.configHash, includeAiSummary: true, focus: 'One' }),
+            utcApi.post(refreshUrl, { expectedConfigHash: propConcExp.candidate.configHash, includeAiSummary: true, focus: 'Two' }),
+          ]);
+
+          await waitForBlockedByPid(concObserver, blockerPid);
+          now = new Date(expConcMs + 100);
+          await concBlocker.query('COMMIT');
+
+          const [r1, r2] = await concPromises;
+          expect(r1.status).toBe(409);
+          expect(r2.status).toBe(409);
+          expect(r1.body.error?.code).toBe('STALE_PROPOSAL');
+          expect(r2.body.error?.code).toBe('STALE_PROPOSAL');
+          expect(await countProposalMessages(convConcExp)).toBe(1);
+        } finally {
+          await concBlocker.query('ROLLBACK').catch(() => undefined);
+          if (concPromises) await concPromises.catch(() => undefined);
+          concBlocker.release();
+          concObserver.release();
+        }
+      } finally {
+        bindingResolver.resolveDestination = origResolveDestination;
+      }
+    }, 15_000);
   });
 });

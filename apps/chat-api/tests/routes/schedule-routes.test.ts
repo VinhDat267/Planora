@@ -1,9 +1,12 @@
+import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type pg from 'pg';
 import request from 'supertest';
-import type { ScheduleProposalMetadata, ScheduleResponse } from '@wap/tool-schemas';
+import type { ScheduleProposalMetadata, ScheduleResponse, ServicePlugin } from '@wap/tool-schemas';
 import { createApp } from '../../src/app.js';
 import { generateAccessToken } from '../../src/auth/jwt.js';
+import { PluginRegistry } from '../../src/services/plugins/registry.js';
+import { buildGenericDigestCandidate, type GenericDigestBindingResolver } from '../../src/services/schedules/generic-digest-candidate.js';
 import { ScheduleService } from '../../src/services/schedules/schedule-service.js';
 import { createMigratedSchema } from '../helpers/gmail-test-db.js';
 import {MessageRepo} from '../../src/db/repositories/message-repo.js';
@@ -40,6 +43,23 @@ describe('schedule routes over HTTP and PostgreSQL', () => {
   };
   const stateMessages = async (convId: string) => (await db.pool.query(
     "SELECT metadata FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state' ORDER BY created_at, id", [convId])).rows.map((r) => r.metadata);
+  const waitForBlockedByPid = async (observer: pg.PoolClient, blockerPid: number) => {
+    await vi.waitFor(
+      async () => {
+        const blocked = await observer.query<{ blocked: boolean }>(
+          `SELECT EXISTS (
+             SELECT 1
+               FROM pg_stat_activity
+              WHERE pid <> $1
+                AND $1 = ANY(pg_blocking_pids(pid))
+           ) AS blocked`,
+          [blockerPid],
+        );
+        expect(blocked.rows[0]?.blocked).toBe(true);
+      },
+      { timeout: 3_000, interval: 10 },
+    );
+  };
   const run = async (scheduleId: string, status: string, plan?: { status: string; expiresAt: Date }) => {
     const owner = (await db.pool.query('SELECT user_id FROM schedules WHERE id=$1', [scheduleId])).rows[0].user_id;
     const convId = (await db.pool.query('INSERT INTO conversations(user_id) VALUES($1) RETURNING id', [owner])).rows[0].id;
@@ -231,21 +251,7 @@ describe('schedule routes over HTTP and PostgreSQL', () => {
           })
           .then((res) => res);
 
-        await vi.waitFor(
-          async () => {
-            const blocked = await observer.query<{ blocked: boolean }>(
-              `SELECT EXISTS (
-                 SELECT 1
-                   FROM pg_stat_activity
-                  WHERE pid <> $1
-                    AND $1 = ANY(pg_blocking_pids(pid))
-               ) AS blocked`,
-              [blockerPid],
-            );
-            expect(blocked.rows[0]?.blocked).toBe(true);
-          },
-          { timeout: 3_000, interval: 10 },
-        );
+        await waitForBlockedByPid(observer, blockerPid);
 
         now = new Date(expiresMs);
         await blocker.query('COMMIT');
@@ -521,5 +527,178 @@ describe('schedule routes over HTTP and PostgreSQL', () => {
       expect(badConv.status).toBe(404);
       expect(badMsg.status).toBe(404);
     });
+
+    it('expiresWhileWaitingForConversationLock (refresh): forwards live route clock to refreshGenericDigestPreview and rejects 409 STALE_PROPOSAL without writing proposal B', async () => {
+      const registry = new PluginRegistry();
+      const trelloPlugin: ServicePlugin = {
+        id: 'trello',
+        kind: 'native',
+        displayName: 'Trello',
+        description: 'Trello source',
+        ui: { category: 'pm', iconKey: 'trello', connectMode: 'oauth2' },
+        resolveRuntime: async () => null,
+        digestSource: {
+          supportedWorkspaceModes: ['personal'],
+          readItems: async () => ({ items: [] }),
+        },
+      };
+      const slackPlugin: ServicePlugin = {
+        id: 'slack',
+        kind: 'native',
+        displayName: 'Slack',
+        description: 'Slack destination',
+        ui: { category: 'chat', iconKey: 'slack', connectMode: 'oauth2' },
+        resolveRuntime: async () => null,
+        digestDestination: {
+          supportedWorkspaceModes: ['personal'],
+          deliver: async () => ({ externalId: 'ts-123' }),
+        },
+      };
+      registry.register(trelloPlugin);
+      registry.register(slackPlugin);
+
+      const bindingResolver: GenericDigestBindingResolver = {
+        resolveSource: async () => ({
+          ok: true,
+          binding: {
+            pluginId: 'trello',
+            bindingKey: 'native:trello',
+            credentialId: 'cred-trello-1',
+            identityVersion: 1,
+            scopeHash: 'scope-trello-1',
+          },
+          params: {},
+        }),
+        resolveDestination: async () => ({
+          ok: true,
+          binding: {
+            pluginId: 'slack',
+            bindingKey: 'native:slack',
+            credentialId: 'cred-slack-1',
+            identityVersion: 1,
+            scopeHash: 'scope-slack-1',
+          },
+          target: { channelId: 'C12345' },
+        }),
+      };
+
+      const v1Service = new ScheduleService({
+        pool: db.pool,
+        timeZone: VN,
+        pluginRegistry: registry,
+        genericDigestCreateEnabled: true,
+        genericDigestBindingResolver: bindingResolver,
+      });
+      const v1App = createApp({
+        jwtSecret: secret,
+        userRepo: db.users,
+        pool: db.pool,
+        schedules: {
+          service: v1Service,
+          pool: db.pool,
+          clock: () => now,
+          emit: async (convId: string, event: string, payload: any) => {
+            events.push({ convId, event, payload, committed: true });
+          },
+        },
+      } as any);
+
+      const convId = await conversation(alice);
+      const proposal = create();
+      const candidate = buildGenericDigestCandidate({
+        config: {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [
+            {
+              pluginId: 'trello',
+              binding: {
+                pluginId: 'trello',
+                bindingKey: 'native:trello',
+                credentialId: 'cred-trello-1',
+                identityVersion: 1,
+                scopeHash: 'scope-trello-1',
+              },
+              params: {},
+            },
+          ],
+          destination: {
+            pluginId: 'slack',
+            binding: {
+              pluginId: 'slack',
+              bindingKey: 'native:slack',
+              credentialId: 'cred-slack-1',
+              identityVersion: 1,
+              scopeHash: 'scope-slack-1',
+            },
+            target: { channelId: 'C12345' },
+          },
+          includeAiSummary: false,
+        },
+        recurrence: proposal.recurrence!,
+        plugins: registry.list(),
+        now: new Date(NOW),
+        timeZone: VN,
+      });
+      expect(candidate.canAutoDigest).toBe(true);
+      if (!candidate.canAutoDigest) return;
+
+      const expiresMs = NOW.getTime() + 1_500;
+      const msg = await new MessageRepo(db.pool).createMessage(convId, 'assistant', proposal.summary, {
+        type: 'schedule_proposal',
+        proposal,
+        scheduleId: null,
+        baseVersion: null,
+        services: ['trello', 'slack'],
+        nextRuns: [],
+        timeZone: VN,
+        previous: null,
+        expiresAt: new Date(expiresMs).toISOString(),
+        digestCandidate: candidate,
+      } as ScheduleProposalMetadata);
+
+      const blocker = await db.pool.connect();
+      const observer = await db.pool.connect();
+      let refreshPromise: Promise<request.Response> | undefined;
+      try {
+        await blocker.query('BEGIN');
+        const blockerPid = (await blocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+        await blocker.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [convId]);
+
+        events.length = 0;
+        refreshPromise = request(v1App)
+          .post(`/api/conversations/${convId}/schedule-proposals/${msg.id}/refresh-preview`)
+          .set('Authorization', bearer(alice))
+          .send({
+            expectedConfigHash: candidate.configHash,
+            includeAiSummary: true,
+            focus: `Focus-${randomUUID().slice(0, 6)}`,
+          })
+          .then((res) => res);
+
+        await waitForBlockedByPid(observer, blockerPid);
+        now = new Date(expiresMs);
+        await blocker.query('COMMIT');
+
+        const res = await refreshPromise;
+        expect(res.status).toBe(409);
+        expect(res.body.error?.code).toBe('STALE_PROPOSAL');
+        expect(
+          (
+            await db.pool.query<{ n: number }>(
+              `SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_proposal'`,
+              [convId],
+            )
+          ).rows[0]!.n,
+        ).toBe(1);
+        expect(events).toHaveLength(0);
+      } finally {
+        await blocker.query('ROLLBACK').catch(() => undefined);
+        if (refreshPromise) await refreshPromise.catch(() => undefined);
+        blocker.release();
+        observer.release();
+      }
+    }, 15_000);
   });
 });

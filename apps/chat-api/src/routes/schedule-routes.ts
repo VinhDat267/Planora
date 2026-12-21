@@ -234,6 +234,7 @@ export function createScheduleRoutes(options: ScheduleRoutesOptions): Router {
       includeAiSummary: rawIncludeAiSummary,
       ...(typeof rawFocus === 'string' ? { focus: rawFocus } : {}),
       now: now(),
+      clock: now,
       scope,
     });
     res.json(refreshed);

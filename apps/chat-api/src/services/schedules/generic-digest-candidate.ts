@@ -23,8 +23,8 @@ export const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
 export const GENERIC_DIGEST_DISABLED_ON_SERVER =
   'Lịch tổng hợp tự động thế hệ mới (v1) chưa được bật trên máy chủ.';
 
-const MIN_ONCE_LEAD_MS = 60_000;
-const MAX_ONCE_LEAD_MS = 365 * 24 * 3_600_000;
+export const MIN_ONCE_LEAD_MS = 60_000;
+export const MAX_ONCE_LEAD_MS = 365 * 24 * 3_600_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function isGenericDigestCandidate(candidate: unknown): candidate is GenericDigestCandidate {
@@ -577,6 +577,80 @@ export function digestHash(
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
+export interface ValidateGenericDigestOnceTimingInput {
+  recurrence: ScheduleRecurrence;
+  timeZone: string;
+  now?: Date;
+}
+
+export type ValidateGenericDigestOnceTimingResult =
+  | { ok: true }
+  | { ok: false; reason: string };
+
+/**
+ * Validates that `timeZone` is a valid IANA zone and, for `once` recurrences,
+ * that the scheduled instant is between 60 seconds and 365 days after `now`.
+ */
+export function validateGenericDigestOnceTiming(
+  input: ValidateGenericDigestOnceTimingInput,
+): ValidateGenericDigestOnceTimingResult {
+  if (typeof input.timeZone !== 'string' || !input.timeZone.trim()) {
+    return {
+      ok: false,
+      reason: 'timeZone must be a valid IANA time zone.',
+    };
+  }
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: input.timeZone });
+  } catch {
+    return {
+      ok: false,
+      reason: `Invalid IANA time zone: ${input.timeZone}`,
+    };
+  }
+
+  if (input.recurrence.type !== 'once') {
+    return { ok: true };
+  }
+
+  const recurrenceRes = normalizeDigestRecurrence(input.recurrence);
+  if (!recurrenceRes.ok) {
+    return { ok: false, reason: recurrenceRes.error };
+  }
+
+  const now = input.now ?? new Date();
+  if (Number.isNaN(now.getTime())) {
+    return {
+      ok: false,
+      reason: 'Invalid schedule time or timeZone: Invalid reference Date.',
+    };
+  }
+
+  let at: Date | null;
+  try {
+    at = nextOccurrence(recurrenceRes.value, now, input.timeZone);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Invalid schedule time or timeZone: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  const lead = at ? at.getTime() - now.getTime() : -1;
+  if (lead < MIN_ONCE_LEAD_MS) {
+    return {
+      ok: false,
+      reason: 'A one-off time must be at least one minute in the future.',
+    };
+  }
+  if (lead > MAX_ONCE_LEAD_MS) {
+    return {
+      ok: false,
+      reason: 'A one-off time must be within 365 days.',
+    };
+  }
+  return { ok: true };
+}
+
 export interface BuildGenericDigestCandidateInput {
   config: DigestInput;
   recurrence: ScheduleRecurrence;
@@ -602,50 +676,17 @@ export function buildGenericDigestCandidate(
     return { kind: 'digest', canAutoDigest: false, disabledReason: recurrenceRes.error };
   }
 
-  if (typeof input.timeZone !== 'string' || !input.timeZone.trim()) {
+  const timing = validateGenericDigestOnceTiming({
+    recurrence: recurrenceRes.value,
+    timeZone: input.timeZone,
+    now: input.now,
+  });
+  if (!timing.ok) {
     return {
       kind: 'digest',
       canAutoDigest: false,
-      disabledReason: 'timeZone must be a valid IANA time zone.',
+      disabledReason: timing.reason,
     };
-  }
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: input.timeZone });
-  } catch {
-    return {
-      kind: 'digest',
-      canAutoDigest: false,
-      disabledReason: `Invalid IANA time zone: ${input.timeZone}`,
-    };
-  }
-
-  if (recurrenceRes.value.type === 'once') {
-    const now = input.now ?? new Date();
-    let at: Date | null;
-    try {
-      at = nextOccurrence(recurrenceRes.value, now, input.timeZone);
-    } catch (err) {
-      return {
-        kind: 'digest',
-        canAutoDigest: false,
-        disabledReason: `Invalid schedule time or timeZone: ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-    const lead = at ? at.getTime() - now.getTime() : -1;
-    if (lead < MIN_ONCE_LEAD_MS) {
-      return {
-        kind: 'digest',
-        canAutoDigest: false,
-        disabledReason: 'A one-off time must be at least one minute in the future.',
-      };
-    }
-    if (lead > MAX_ONCE_LEAD_MS) {
-      return {
-        kind: 'digest',
-        canAutoDigest: false,
-        disabledReason: 'A one-off time must be within 365 days.',
-      };
-    }
   }
 
   const configHash = digestHash(configRes.value, recurrenceRes.value);

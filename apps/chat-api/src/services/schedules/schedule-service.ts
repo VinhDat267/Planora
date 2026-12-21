@@ -113,6 +113,7 @@ import {
   isGenericDigestCandidate,
   resolveGenericDigestCandidate,
   stripRootConfigHash,
+  validateGenericDigestOnceTiming,
   verifyGenericDigestLiveAuthority,
   type GenericDigestBindingResolver,
 } from './generic-digest-candidate.js';
@@ -3086,11 +3087,13 @@ export class ScheduleService {
       convId: string;
       messageId: string;
       now?: Date;
+      clock?: () => Date;
       scope?: ScheduleScope;
     },
   ): Promise<RefreshedDigestPreview> {
     const { userId, convId, messageId, expectedConfigHash, includeAiSummary, focus, scope } = input;
-    const now = input.now ?? new Date();
+    const decisionClock = input.clock ?? this.clock ?? (() => input.now ?? new Date());
+    const initialNow = input.now ?? decisionClock();
     if (!isUuid(userId) || !isUuid(convId) || !isUuid(messageId)) throw new ScheduleNotFound();
     if (typeof expectedConfigHash !== 'string' || !HEX_SHA256_RE.test(expectedConfigHash)) {
       throw new ScheduleBadRequest('INVALID_CONFIG_HASH');
@@ -3207,16 +3210,7 @@ export class ScheduleService {
     if (latestSnap.rows[0]?.id !== messageId) {
       throw new ScheduleConflict('STALE_PROPOSAL');
     }
-    if (
-      !preview.expiresAt ||
-      Number.isNaN(Date.parse(preview.expiresAt)) ||
-      Date.parse(preview.expiresAt) < now.getTime()
-    ) {
-      throw new ScheduleConflict(
-        'STALE_PROPOSAL',
-        'Đề xuất lịch tổng hợp v1 đã hết hạn hoặc thiếu thời hạn hợp lệ. Vui lòng tạo lại bản xem trước.',
-      );
-    }
+    checkDigestExpiryAtWrite(preview.expiresAt, () => initialNow);
     if (proposal.action === 'create') {
       if (snap.existing_id) throw new ScheduleConflict('CONVERSATION_HAS_SCHEDULE');
       if (preview.scheduleId !== null) throw new ScheduleConflict('STALE_PROPOSAL');
@@ -3291,6 +3285,15 @@ export class ScheduleService {
       );
     }
 
+    const initialOnceTiming = validateGenericDigestOnceTiming({
+      recurrence: proposal.recurrence,
+      timeZone: this.options.timeZone,
+      now: initialNow,
+    });
+    if (!initialOnceTiming.ok) {
+      throw new ScheduleConflict('SCHEDULE_IN_PAST', initialOnceTiming.reason);
+    }
+
     // Snapshot active UUID credentials BEFORE live provider calls to close TOCTOU deletion gaps.
     const expectedCredentialIds = await this.snapshotGenericDigestCredentialIds(validated.value);
     const live = await verifyGenericDigestLiveAuthority({
@@ -3329,27 +3332,24 @@ export class ScheduleService {
       ...(effectiveFocus !== undefined ? { focus: effectiveFocus } : {}),
     };
 
-    const firstRun = this.next({ recurrence: proposal.recurrence }, now);
     const rebuilt = buildGenericDigestCandidate({
       config: nextConfigInput,
       recurrence: proposal.recurrence,
       plugins: this.options.pluginRegistry.list(),
-      now,
+      now: initialNow,
       timeZone: this.options.timeZone,
     });
     if (!rebuilt.canAutoDigest) {
-      if (proposal.recurrence.type === 'once' && firstRun.getTime() - now.getTime() < 60_000) {
-        throw new ScheduleConflict('SCHEDULE_IN_PAST', rebuilt.disabledReason);
+      const onceTiming = validateGenericDigestOnceTiming({
+        recurrence: proposal.recurrence,
+        timeZone: this.options.timeZone,
+        now: initialNow,
+      });
+      if (!onceTiming.ok) {
+        throw new ScheduleConflict('SCHEDULE_IN_PAST', onceTiming.reason);
       }
       throw new ScheduleConflict('DIGEST_PREVIEW_CHANGED', rebuilt.disabledReason);
     }
-
-    const timeZone = this.options.timeZone;
-    const upcoming = [
-      firstRun,
-      ...nextRuns(proposal.recurrence, firstRun, timeZone, 2),
-    ].map((d) => d.toISOString());
-    const expiresAt = new Date(now.getTime() + 15 * 60_000).toISOString();
 
     // Phase B (Short DB Transaction): Lock in canonical order:
     // Slack sources -> conversations FOR UPDATE -> schedules FOR UPDATE (if any) ->
@@ -3443,16 +3443,7 @@ export class ScheduleService {
         throw new ScheduleConflict('STALE_PROPOSAL');
       }
 
-      if (
-        !txMetadata.expiresAt ||
-        Number.isNaN(Date.parse(txMetadata.expiresAt)) ||
-        Date.parse(txMetadata.expiresAt) < now.getTime()
-      ) {
-        throw new ScheduleConflict(
-          'STALE_PROPOSAL',
-          'Đề xuất lịch tổng hợp v1 đã hết hạn hoặc thiếu thời hạn hợp lệ. Vui lòng tạo lại bản xem trước.',
-        );
-      }
+      checkDigestExpiryAtWrite(txMetadata.expiresAt, () => initialNow);
 
       const txProposal = txMetadata.proposal;
       if (
@@ -3533,6 +3524,24 @@ export class ScheduleService {
         config: rebuilt.config,
         expectedCredentialIds,
       });
+
+      const decisionAt = checkDigestExpiryAtWrite(txMetadata.expiresAt, decisionClock);
+      const timeZone = this.options.timeZone;
+      const onceTiming = validateGenericDigestOnceTiming({
+        recurrence: txProposal.recurrence,
+        timeZone,
+        now: decisionAt,
+      });
+      if (!onceTiming.ok) {
+        throw new ScheduleConflict('SCHEDULE_IN_PAST', onceTiming.reason);
+      }
+
+      const firstRun = this.next({ recurrence: txProposal.recurrence }, decisionAt);
+      const upcoming = [
+        firstRun,
+        ...nextRuns(txProposal.recurrence, firstRun, timeZone, 2),
+      ].map((d) => d.toISOString());
+      const expiresAt = new Date(decisionAt.getTime() + 15 * 60_000).toISOString();
 
       const sanitizedProposal: ScheduleResponse = {
         kind: 'schedule',
