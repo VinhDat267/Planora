@@ -4,6 +4,8 @@ import { randomUUID } from 'node:crypto';
 import type { ScheduleResponse } from '@wap/tool-schemas';
 import { ScheduleRunner } from '../../../src/services/schedules/schedule-runner.js';
 import { ScheduleConflict, ScheduleService } from '../../../src/services/schedules/schedule-service.js';
+import { ScheduleRepo } from '../../../src/db/repositories/schedule-repo.js';
+import { DigestLockLinkageChangedError } from '../../../src/services/schedules/digest-locks.js';
 import { createMigratedSchema } from '../../helpers/gmail-test-db.js';
 import {MessageRepo} from '../../../src/db/repositories/message-repo.js';
 
@@ -137,5 +139,66 @@ describe('schedule lock order on PostgreSQL', () => {
     await runner.stop();
     expect(await scheduleRow(scheduleId)).toEqual({ status: 'completed', version: 1 });
     expect((await db.pool.query('SELECT status FROM schedule_runs WHERE schedule_id=$1', [scheduleId])).rows).toEqual([{ status: 'needs_attention' }]);
+  });
+
+  it('locks ownedSchedule in H-13 order via digest-locks and rejects linkage mutation', async () => {
+    const service = new ScheduleService({ pool: db.pool, timeZone: VN });
+    const repo = new ScheduleRepo(db.pool, VN);
+    const otherUser = await db.person('Người khác');
+    const { convId, scheduleId } = await confirmed(service);
+    const movedConvId = (
+      await db.pool.query('INSERT INTO conversations(user_id) VALUES($1) RETURNING id', [owner.id])
+    ).rows[0].id as string;
+
+    const holder = await db.pool.connect();
+    const locker = await db.pool.connect();
+    const observer = await db.pool.connect();
+    let ownedPromise: Promise<unknown> | undefined;
+    try {
+      const holderPid = (await holder.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+      const lockerPid = (await locker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+
+      // Non-owner returns null without taking any lock on the owner's conversation.
+      await holder.query('BEGIN');
+      await holder.query('SELECT id FROM conversations WHERE id=$1 FOR UPDATE', [convId]);
+      await locker.query('BEGIN');
+      const notOwned = await repo.ownedSchedule(scheduleId, otherUser.id, locker, true);
+      expect(notOwned).toBeNull();
+      await locker.query('ROLLBACK');
+
+      // Owner waits on conversations(schedule.conv_id); moving schedule.conv_id mid-wait raises DigestLockLinkageChangedError.
+      await locker.query('BEGIN');
+      ownedPromise = repo.ownedSchedule(scheduleId, owner.id, locker, true);
+      await vi.waitFor(
+        async () => {
+          const blockers = (
+            await observer.query<{ blockers: number[] }>('SELECT pg_blocking_pids($1) AS blockers', [lockerPid])
+          ).rows[0]?.blockers ?? [];
+          expect(blockers).toContain(holderPid);
+        },
+        { timeout: 5_000, interval: 15 },
+      );
+
+      await holder.query('UPDATE schedules SET conv_id=$2 WHERE id=$1', [scheduleId, movedConvId]);
+      await holder.query('COMMIT');
+
+      await expect(ownedPromise).rejects.toBeInstanceOf(DigestLockLinkageChangedError);
+      await locker.query('ROLLBACK');
+
+      // Retrying in a fresh TX locks the moved conversation and returns the schedule row.
+      await locker.query('BEGIN');
+      const locked = await repo.ownedSchedule(scheduleId, owner.id, locker, true);
+      expect(locked?.id).toBe(scheduleId);
+      expect(locked?.conv_id).toBe(movedConvId);
+      await locker.query('COMMIT');
+    } finally {
+      await holder.query('ROLLBACK').catch(() => undefined);
+      await ownedPromise?.catch(() => undefined);
+      await locker.query('ROLLBACK').catch(() => undefined);
+      await observer.query('ROLLBACK').catch(() => undefined);
+      holder.release();
+      locker.release();
+      observer.release();
+    }
   });
 });

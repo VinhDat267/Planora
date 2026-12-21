@@ -2,6 +2,7 @@ import {PlanRepo} from './plan-repo.js';
 import type pg from 'pg';
 import type { CalendarDigestConfig, GenericDigestConfigV1, GithubDigestConfig, NotionDigestConfig, ScheduleKind, ScheduleRecurrence, ScheduleStatus, ScheduleView, SheetsDigestConfig, SlackDigestConfig, TelegramDigestConfig, TrelloDigestConfig } from '@wap/tool-schemas';
 import { RUN_SELECT, runView, type RunRow } from '../../services/schedules/run-state.js';
+import { lockDigestSchedule } from '../../services/schedules/digest-locks.js';
 import { localLabel, nextRuns } from '../../services/schedules/next-occurrence.js';
 import { readScheduleArtifact,scheduleSourceContext,tagScheduleContext,maskScheduleArtifact } from '../../services/slack/slack-schedule-lineage.js';
 import { isUuid } from './uuid.js';
@@ -242,6 +243,10 @@ export class ScheduleRepo {
       }
       return row;
     }
+    if (lock) {
+      const locked = await lockDigestSchedule(db as pg.PoolClient, id, { userId, scope });
+      return locked?.schedule ?? null;
+    }
     let scopeClause = '';
     const args: any[] = [id, userId];
     if (scope) {
@@ -254,14 +259,8 @@ export class ScheduleRepo {
         scopeClause = " AND workspace_id IS NULL";
       }
     }
-    if (lock) {
-      // conv_id never changes, so it can be read before the locks.
-      const found = await db.query(`SELECT conv_id FROM schedules WHERE id = $1 AND user_id = $2${scopeClause}`, args);
-      if (!found.rowCount) return null;
-      await db.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [found.rows[0].conv_id]);
-    }
     const res = await db.query(
-      `SELECT * FROM schedules WHERE id = $1 AND user_id = $2${scopeClause}${lock ? ' FOR UPDATE' : ''}`,
+      `SELECT * FROM schedules WHERE id = $1 AND user_id = $2${scopeClause}`,
       args
     );
     return res.rows[0] ?? null;
