@@ -95,7 +95,7 @@ export interface GenericDigestBindingResolver {
   ): Promise<GenericDigestBindingResolution>;
 }
 
-function lookupPluginEntry(
+export function lookupPluginEntry(
   plugins: DigestPluginLookup,
   pluginId: string,
 ): ServicePlugin | undefined {
@@ -105,7 +105,7 @@ function lookupPluginEntry(
   return Object.hasOwn(record, pluginId) ? record[pluginId] : undefined;
 }
 
-function normalizeEffectiveWorkspace(
+export function normalizeEffectiveWorkspace(
   workspaceMode: 'legacy' | 'personal' | 'organization',
   workspaceId: string | null,
 ):
@@ -133,7 +133,7 @@ function normalizeEffectiveWorkspace(
   return { ok: true, workspaceMode: 'personal', workspaceId: null };
 }
 
-async function resolveNativePluginBinding(
+export async function resolveNativePluginBinding(
   plugin: ServicePlugin,
   ctx: {
     userId: string;

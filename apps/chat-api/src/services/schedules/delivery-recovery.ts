@@ -1,21 +1,29 @@
 import type pg from 'pg';
 import {
-  canonicalizeJsonValue,
   validateGenericDigestConfigV1,
   type DeliveryReceipt,
   type DigestPluginLookup,
   type GenericDigestConfigV1,
 } from '@wap/tool-schemas';
 import { MessageRepo } from '../../db/repositories/message-repo.js';
-import type { Queryable, ScheduleRow, ScheduleScope } from '../../db/repositories/schedule-repo.js';
+import type { ScheduleRow, ScheduleScope } from '../../db/repositories/schedule-repo.js';
 import { isUuid } from '../../db/repositories/uuid.js';
 import {
   DigestLockLinkageChangedError,
   isScheduleRunStatusEligible,
   lockDigestRunWithContext,
   withDigestLockRetry,
-  type LockedConversationRow,
 } from './digest-locks.js';
+import {
+  assertGenericDigestLocalAuthorityInTx,
+  extractGenericDigestCredentialIds,
+  lockGenericDigestCredentialsInTx,
+  snapshotGenericDigestCredentialIds,
+  verifyApprovedGenericDigestScheduleRecord,
+  verifyLockedGenericDigestCredentials,
+  type LockedGenericDigestCredentialRow,
+  type VerifyGenericDigestLocalInTxFn,
+} from './generic-digest-authority.js';
 import { digestHash, HEX_SHA256_RE } from './generic-digest-candidate.js';
 import {
   DIGEST_DELIVERY_UNKNOWN,
@@ -30,19 +38,12 @@ import {
 export {
   DIGEST_DELIVERY_UNKNOWN,
   DIGEST_DELIVERY_UNKNOWN_MESSAGE,
+  extractGenericDigestCredentialIds,
   isGenericDigestDispatchedSnapshot,
+  snapshotGenericDigestCredentialIds,
   type GenericDigestDelivery,
+  type VerifyGenericDigestLocalInTxFn,
 };
-
-export type VerifyGenericDigestLocalInTxFn = (
-  client: pg.PoolClient,
-  input: {
-    userId: string;
-    workspaceMode: 'personal' | 'organization';
-    workspaceId: string | null;
-    config: GenericDigestConfigV1;
-  },
-) => Promise<{ ok: true } | { ok: false; code?: string; reason: string }>;
 
 export interface ClaimGenericDigestDispatchInput {
   pool: pg.Pool;
@@ -146,143 +147,6 @@ class ClaimEarlyRejectError extends Error {
 function resolveNow(now: Date | (() => Date) | undefined): Date {
   if (typeof now === 'function') return now();
   return now ?? new Date();
-}
-
-/**
- * Extracts all unique UUID credential IDs referenced by a V1 generic digest
- * config (and optional extra snapshotted IDs) in deterministic ascending
- * lowercase UUID order to prevent row-lock inversions.
- */
-export function extractGenericDigestCredentialIds(
-  config: unknown,
-  extraIds?: ReadonlySet<string> | readonly string[],
-): string[] {
-  const collected = new Set<string>();
-  if (config && typeof config === 'object') {
-    const cfg = config as {
-      sources?: Array<{ binding?: { credentialId?: unknown } }>;
-      destination?: { binding?: { credentialId?: unknown } };
-    };
-    if (Array.isArray(cfg.sources)) {
-      for (const source of cfg.sources) {
-        const id = source?.binding?.credentialId;
-        if (typeof id === 'string' && isUuid(id)) {
-          collected.add(id.toLowerCase());
-        }
-      }
-    }
-    const destId = cfg.destination?.binding?.credentialId;
-    if (typeof destId === 'string' && isUuid(destId)) {
-      collected.add(destId.toLowerCase());
-    }
-  }
-  if (extraIds) {
-    for (const id of extraIds) {
-      if (typeof id === 'string' && isUuid(id)) {
-        collected.add(id.toLowerCase());
-      }
-    }
-  }
-  return [...collected].sort();
-}
-
-/**
- * Snapshots active UUID `service_credentials` referenced by a V1 generic digest
- * config prior to live provider checks so concurrent credential deletions are
- * detected inside the claim transaction.
- */
-export async function snapshotGenericDigestCredentialIds(
-  db: Queryable,
-  config: unknown,
-): Promise<Set<string>> {
-  const uuidIds = extractGenericDigestCredentialIds(config);
-  if (uuidIds.length === 0) return new Set();
-  const res = await db.query<{ id: string }>(
-    `SELECT id
-       FROM service_credentials
-      WHERE id = ANY($1::uuid[])
-        AND status = 'active'
-      ORDER BY id ASC`,
-    [uuidIds],
-  );
-  return new Set(res.rows.map((row) => row.id.toLowerCase()));
-}
-
-function matchesLockedWorkspaceScope(
-  config: GenericDigestConfigV1,
-  schedule: ScheduleRow,
-  scheduleConv: LockedConversationRow,
-): boolean {
-  if (config.workspaceMode === 'organization') {
-    const cfgWsId = config.workspaceId?.toLowerCase() ?? null;
-    const schedWsId = schedule.workspace_id?.toLowerCase() ?? null;
-    const convWsId = scheduleConv.workspace_id?.toLowerCase() ?? null;
-    return (
-      cfgWsId !== null &&
-      schedule.workspace_mode === 'organization' &&
-      scheduleConv.workspace_mode === 'organization' &&
-      schedWsId === cfgWsId &&
-      convWsId === cfgWsId
-    );
-  }
-  const schedMode = schedule.workspace_mode ?? 'legacy';
-  return (
-    config.workspaceId === null &&
-    (schedMode === 'personal' || schedMode === 'legacy') &&
-    (schedule.workspace_id ?? null) === null &&
-    (scheduleConv.workspace_id ?? null) === null &&
-    scheduleConv.workspace_mode !== 'organization'
-  );
-}
-
-interface LockedCredentialRow {
-  id: string;
-  service: string;
-  user_id: string | null;
-  workspace_id: string | null;
-  status: string;
-}
-
-function assertCredentialRowAuthorized(
-  credRow: LockedCredentialRow,
-  ownerUserId: string,
-  workspaceMode: 'personal' | 'organization',
-  workspaceId: string | null,
-  label: string,
-  expectedPluginIds?: ReadonlySet<string>,
-): void {
-  if (credRow.status !== 'active') {
-    throw new ClaimEarlyRejectError(
-      'authority_revoked',
-      `Credential for '${label}' is no longer active (status=${credRow.status}).`,
-    );
-  }
-  const credWsId = credRow.workspace_id?.toLowerCase() ?? null;
-  const targetWsId = workspaceId?.toLowerCase() ?? null;
-  const authorized =
-    workspaceMode === 'personal'
-      ? credRow.user_id === ownerUserId && credWsId === null
-      : credWsId === null
-        ? credRow.user_id === ownerUserId
-        : targetWsId !== null &&
-          credWsId === targetWsId &&
-          (credRow.user_id === null || credRow.user_id === ownerUserId);
-  if (!authorized) {
-    throw new ClaimEarlyRejectError(
-      'authority_revoked',
-      `Credential for '${label}' does not match schedule owner or workspace scope.`,
-    );
-  }
-  if (expectedPluginIds) {
-    for (const expectedPluginId of expectedPluginIds) {
-      if (credRow.service !== expectedPluginId) {
-        throw new ClaimEarlyRejectError(
-          'authority_revoked',
-          `Credential for '${label}' does not match binding plugin '${expectedPluginId}'.`,
-        );
-      }
-    }
-  }
 }
 
 async function verifyAmbiguousClaimCommit(
@@ -458,169 +322,33 @@ export async function claimGenericDigestDispatch(
               'Schedule version changed before dispatch claim.',
             );
           }
-          if (schedule.digest_approved_at == null) {
-            throw new ClaimEarlyRejectError(
-              'not_eligible',
-              'Generic digest schedule is missing durable approval timestamp.',
-            );
-          }
-          if (
-            typeof schedule.digest_config_hash !== 'string' ||
-            !HEX_SHA256_RE.test(schedule.digest_config_hash) ||
-            schedule.digest_config_hash !== input.expectedConfigHash
-          ) {
-            throw new ClaimEarlyRejectError(
-              'not_eligible',
-              'Schedule digest_config_hash changed or is invalid.',
-            );
-          }
-
-          const validated = validateGenericDigestConfigV1(schedule.digest_config, {
+          const recordCheck = verifyApprovedGenericDigestScheduleRecord({
+            schedule,
+            scheduleConv,
             plugins: input.plugins,
+            expectedScheduleVersion: input.expectedScheduleVersion,
+            expectedConfigHash: input.expectedConfigHash,
           });
-          if (!validated.ok) {
-            throw new ClaimEarlyRejectError('not_eligible', validated.error);
-          }
-
-          let hash: string;
-          try {
-            hash = digestHash(validated.value, schedule.recurrence);
-          } catch (err) {
-            throw new ClaimEarlyRejectError(
-              'not_eligible',
-              err instanceof Error ? err.message : String(err),
-            );
-          }
-          if (
-            hash !== input.expectedConfigHash ||
-            validated.value.configHash !== input.expectedConfigHash
-          ) {
-            throw new ClaimEarlyRejectError(
-              'not_eligible',
-              'Recomputed generic digest hash does not match approved hash.',
-            );
-          }
-
-          if (!matchesLockedWorkspaceScope(validated.value, schedule, scheduleConv)) {
-            throw new ClaimEarlyRejectError(
-              'not_eligible',
-              'Generic digest config workspace scope does not match locked schedule or conversation.',
-            );
+          if (!recordCheck.ok) {
+            throw new ClaimEarlyRejectError('not_eligible', recordCheck.reason);
           }
 
           // Strict 5A local DB authority lock order:
           // users (FOR SHARE) -> workspace_members (FOR SHARE, org) -> service_credentials ORDER BY id ASC (FOR SHARE)
-          const userRes = await client.query<{ status: string }>(
-            'SELECT status FROM users WHERE id = $1 FOR SHARE',
-            [schedule.user_id],
-          );
-          if (userRes.rows[0]?.status !== 'active') {
-            throw new ClaimEarlyRejectError(
-              'authority_revoked',
-              'Schedule owner user account is not active.',
-            );
+          const localAuthority = await assertGenericDigestLocalAuthorityInTx(client, {
+            userId: schedule.user_id,
+            workspaceMode: recordCheck.workspaceMode,
+            workspaceId: recordCheck.workspaceId,
+            config: recordCheck.config,
+            expectedCredentialIds: expectedCredSet,
+            verifyLocalInTx: input.verifyLocalInTx,
+          });
+          if (!localAuthority.ok) {
+            throw new ClaimEarlyRejectError('authority_revoked', localAuthority.reason);
           }
 
-          if (validated.value.workspaceMode === 'organization') {
-            const memberRes = await client.query<{ status: string }>(
-              'SELECT status FROM workspace_members WHERE workspace_id = $1 AND user_id = $2 FOR SHARE',
-              [validated.value.workspaceId, schedule.user_id],
-            );
-            if (memberRes.rows[0]?.status !== 'active') {
-              throw new ClaimEarlyRejectError(
-                'authority_revoked',
-                'Organization workspace membership is not active.',
-              );
-            }
-          }
-
-          const credIds = extractGenericDigestCredentialIds(validated.value, expectedCredSet);
-          if (credIds.length > 0) {
-            const credRes = await client.query<LockedCredentialRow>(
-              `SELECT id, service, user_id, workspace_id, status
-                 FROM service_credentials
-                WHERE id = ANY($1::uuid[])
-                ORDER BY id ASC
-                FOR SHARE`,
-              [credIds],
-            );
-            const credById = new Map<string, LockedCredentialRow>();
-            for (const row of credRes.rows) {
-              credById.set(row.id.toLowerCase(), row);
-            }
-
-            const bindings = [
-              ...validated.value.sources.map((s) => s.binding),
-              validated.value.destination.binding,
-            ];
-            const expectedPluginIdsByCredId = new Map<string, Set<string>>();
-            for (const binding of bindings) {
-              if (!isUuid(binding.credentialId)) continue;
-              const idLower = binding.credentialId.toLowerCase();
-              let set = expectedPluginIdsByCredId.get(idLower);
-              if (!set) {
-                set = new Set<string>();
-                expectedPluginIdsByCredId.set(idLower, set);
-              }
-              set.add(binding.pluginId);
-            }
-
-            for (const binding of bindings) {
-              if (!isUuid(binding.credentialId)) continue;
-              const idLower = binding.credentialId.toLowerCase();
-              const credRow = credById.get(idLower);
-              if (!credRow) {
-                if (expectedCredSet.has(idLower)) {
-                  throw new ClaimEarlyRejectError(
-                    'authority_revoked',
-                    `Credential for '${binding.pluginId}' was removed before dispatch.`,
-                  );
-                }
-                continue;
-              }
-              assertCredentialRowAuthorized(
-                credRow,
-                schedule.user_id,
-                validated.value.workspaceMode,
-                validated.value.workspaceId,
-                binding.pluginId,
-                expectedPluginIdsByCredId.get(idLower),
-              );
-            }
-
-            for (const expectedId of expectedCredSet) {
-              const credRow = credById.get(expectedId);
-              if (!credRow) {
-                throw new ClaimEarlyRejectError(
-                  'authority_revoked',
-                  'Snapshotted credential was removed before dispatch.',
-                );
-              }
-              assertCredentialRowAuthorized(
-                credRow,
-                schedule.user_id,
-                validated.value.workspaceMode,
-                validated.value.workspaceId,
-                expectedId,
-                expectedPluginIdsByCredId.get(expectedId),
-              );
-            }
-          }
-
-          if (input.verifyLocalInTx) {
-            const localRes = await input.verifyLocalInTx(client, {
-              userId: schedule.user_id,
-              workspaceMode: validated.value.workspaceMode,
-              workspaceId: validated.value.workspaceId,
-              config: validated.value,
-            });
-            if (!localRes.ok) {
-              throw new ClaimEarlyRejectError('authority_revoked', localRes.reason);
-            }
-          }
-
-          validatedConfig = validated.value;
-          computedHash = hash;
+          validatedConfig = recordCheck.config;
+          computedHash = recordCheck.configHash;
         },
       });
 
@@ -1539,74 +1267,6 @@ export function buildConfirmedGenericDigestDelivery(input: {
   };
 }
 
-function verifyLockedCredentialsForConfig(input: {
-  config: GenericDigestConfigV1;
-  ownerUserId: string;
-  workspaceMode: 'personal' | 'organization';
-  workspaceId: string | null;
-  credById: ReadonlyMap<string, LockedCredentialRow>;
-  expectedCredSet: ReadonlySet<string>;
-}): { ok: true } | { ok: false; reason: string } {
-  const bindings = [
-    ...input.config.sources.map((s) => s.binding),
-    input.config.destination.binding,
-  ];
-  const expectedPluginIdsByCredId = new Map<string, Set<string>>();
-  for (const binding of bindings) {
-    if (!isUuid(binding.credentialId)) continue;
-    const idLower = binding.credentialId.toLowerCase();
-    let set = expectedPluginIdsByCredId.get(idLower);
-    if (!set) {
-      set = new Set<string>();
-      expectedPluginIdsByCredId.set(idLower, set);
-    }
-    set.add(binding.pluginId);
-  }
-
-  try {
-    for (const binding of bindings) {
-      if (!isUuid(binding.credentialId)) continue;
-      const idLower = binding.credentialId.toLowerCase();
-      const credRow = input.credById.get(idLower);
-      if (!credRow) {
-        if (input.expectedCredSet.has(idLower)) {
-          return { ok: false, reason: `Credential for '${binding.pluginId}' was removed before retry.` };
-        }
-        continue;
-      }
-      assertCredentialRowAuthorized(
-        credRow,
-        input.ownerUserId,
-        input.workspaceMode,
-        input.workspaceId,
-        binding.pluginId,
-        expectedPluginIdsByCredId.get(idLower),
-      );
-    }
-
-    for (const expectedId of input.expectedCredSet) {
-      const credRow = input.credById.get(expectedId);
-      if (!credRow) {
-        return { ok: false, reason: 'Snapshotted credential was removed before retry.' };
-      }
-      assertCredentialRowAuthorized(
-        credRow,
-        input.ownerUserId,
-        input.workspaceMode,
-        input.workspaceId,
-        expectedId,
-        expectedPluginIdsByCredId.get(expectedId),
-      );
-    }
-    return { ok: true };
-  } catch (err) {
-    if (err instanceof ClaimEarlyRejectError) {
-      return { ok: false, reason: err.reason };
-    }
-    throw err;
-  }
-}
-
 export interface V1RetryLiveCheckResult {
   ok: boolean;
   verifiedHash?: string;
@@ -1685,7 +1345,7 @@ export async function resolveDigestDeliveryInTx<TLegacyKind extends string>(
   let userActive = false;
   let orgMemberChecked = false;
   let orgMemberActive = true;
-  const lockedCredById = new Map<string, LockedCredentialRow>();
+  let lockedCredById = new Map<string, LockedGenericDigestCredentialRow>();
 
   const locked = await lockDigestRunWithContext(client, runId, {
     userId,
@@ -1713,20 +1373,11 @@ export async function resolveDigestDeliveryInTx<TLegacyKind extends string>(
       }
 
       if (resolution === 'retry_new_run' && schedule.kind === 'digest') {
-        const credIds = extractGenericDigestCredentialIds(schedule.digest_config, expectedCredSet);
-        if (credIds.length > 0) {
-          const credRes = await client.query<LockedCredentialRow>(
-            `SELECT id, service, user_id, workspace_id, status
-               FROM service_credentials
-              WHERE id = ANY($1::uuid[])
-              ORDER BY id ASC
-              FOR SHARE`,
-            [credIds],
-          );
-          for (const row of credRes.rows) {
-            lockedCredById.set(row.id.toLowerCase(), row);
-          }
-        }
+        lockedCredById = await lockGenericDigestCredentialsInTx(
+          client,
+          schedule.digest_config,
+          expectedCredSet,
+        );
       }
     },
   });
@@ -1891,34 +1542,26 @@ export async function resolveDigestDeliveryInTx<TLegacyKind extends string>(
       return input.onConflict('REAUTHORIZATION_REQUIRED');
     }
 
-    const validated = validateGenericDigestConfigV1(schedule.digest_config, {
-      ...(input.plugins ? { plugins: input.plugins } : {}),
+    const recordCheck = verifyApprovedGenericDigestScheduleRecord({
+      schedule,
+      scheduleConv,
+      plugins: input.plugins,
+      expectedScheduleVersion: run.schedule_version,
+      dispatchedSnapshot: {
+        config: run.dispatched_config,
+        configHash: run.dispatched_config_hash,
+      },
     });
-    if (!validated.ok) {
-      return input.onConflict('CONFIG_CHANGED_SINCE_RUN', validated.error);
-    }
-    let expectedHash: string;
-    try {
-      expectedHash = digestHash(validated.value, schedule.recurrence);
-    } catch {
-      return input.onConflict('CONFIG_CHANGED_SINCE_RUN');
-    }
-    if (
-      expectedHash !== schedule.digest_config_hash ||
-      validated.value.configHash !== schedule.digest_config_hash ||
-      snapshotHash !== expectedHash ||
-      JSON.stringify(canonicalizeJsonValue(snapshotValidated.value)) !==
-        JSON.stringify(canonicalizeJsonValue(validated.value))
-    ) {
-      return input.onConflict('CONFIG_CHANGED_SINCE_RUN');
-    }
-    if (!matchesLockedWorkspaceScope(validated.value, schedule, scheduleConv)) {
-      return input.onConflict('REAUTHORIZATION_REQUIRED');
+    if (!recordCheck.ok) {
+      if (recordCheck.code === 'WORKSPACE_SCOPE_MISMATCH' || recordCheck.code === 'APPROVAL_MISSING') {
+        return input.onConflict('REAUTHORIZATION_REQUIRED', recordCheck.reason);
+      }
+      return input.onConflict('CONFIG_CHANGED_SINCE_RUN', recordCheck.reason);
     }
     if (
       !input.v1LiveCheck ||
       !input.v1LiveCheck.ok ||
-      input.v1LiveCheck.verifiedHash !== expectedHash
+      input.v1LiveCheck.verifiedHash !== recordCheck.configHash
     ) {
       return input.onConflict(
         'REAUTHORIZATION_REQUIRED',
@@ -1926,13 +1569,13 @@ export async function resolveDigestDeliveryInTx<TLegacyKind extends string>(
       );
     }
 
-    const credCheck = verifyLockedCredentialsForConfig({
-      config: validated.value,
+    const credCheck = verifyLockedGenericDigestCredentials({
+      config: recordCheck.config,
       ownerUserId: schedule.user_id,
-      workspaceMode: validated.value.workspaceMode,
-      workspaceId: validated.value.workspaceId,
+      workspaceMode: recordCheck.workspaceMode,
+      workspaceId: recordCheck.workspaceId,
       credById: lockedCredById,
-      expectedCredSet,
+      expectedCredentialIds: expectedCredSet,
     });
     if (!credCheck.ok) {
       return input.onConflict('REAUTHORIZATION_REQUIRED', credCheck.reason);
@@ -1941,9 +1584,9 @@ export async function resolveDigestDeliveryInTx<TLegacyKind extends string>(
     if (input.verifyV1LocalInTx) {
       const localRes = await input.verifyV1LocalInTx(client, {
         userId: schedule.user_id,
-        workspaceMode: validated.value.workspaceMode,
-        workspaceId: validated.value.workspaceId,
-        config: validated.value,
+        workspaceMode: recordCheck.workspaceMode,
+        workspaceId: recordCheck.workspaceId,
+        config: recordCheck.config,
       });
       if (!localRes.ok) {
         return input.onConflict(localRes.code ?? 'REAUTHORIZATION_REQUIRED', localRes.reason);

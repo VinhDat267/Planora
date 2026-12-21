@@ -68,8 +68,14 @@ import {
 } from './run-state.js';
 import {
   resolveDigestDeliveryInTx,
-  snapshotGenericDigestCredentialIds as snapshotGenericDigestCredentialIdsShared,
 } from './delivery-recovery.js';
+import {
+  assertGenericDigestLocalAuthorityInTx,
+  extractGenericDigestCredentialIds as extractGenericDigestCredentialIdsShared,
+  snapshotGenericDigestCredentialIds as snapshotGenericDigestCredentialIdsShared,
+  verifyApprovedGenericDigestLive,
+  verifyApprovedGenericDigestScheduleRecord,
+} from './generic-digest-authority.js';
 import { nextOccurrence, nextRuns } from './next-occurrence.js';
 import { captureScheduleArtifact, guardScheduleArtifact, prelockScheduleArtifacts, registerScheduleFields, scheduleRegistry, scheduleSourceContext, tagScheduleContext } from '../slack/slack-schedule-lineage.js';
 import { messageOutputSelectors } from '../slack/slack-message-selectors.js';
@@ -563,10 +569,12 @@ export class ScheduleService {
       workspace_id: string | null;
       workspace_mode: string | null;
       existing_kind: ScheduleKind | null;
+      existing_version: number | null;
       existing_status: string | null;
       existing_last_proposal_id: string | null;
       existing_digest_config: unknown;
       existing_digest_config_hash: string | null;
+      existing_digest_approved_at: string | Date | null;
       existing_recurrence: ScheduleRow['recurrence'] | null;
       existing_request: string | null;
       existing_services: string[] | null;
@@ -575,10 +583,12 @@ export class ScheduleService {
               c.workspace_id,
               c.workspace_mode,
               s.kind AS existing_kind,
+              s.version AS existing_version,
               s.status AS existing_status,
               s.last_proposal_id AS existing_last_proposal_id,
               s.digest_config AS existing_digest_config,
               s.digest_config_hash AS existing_digest_config_hash,
+              s.digest_approved_at AS existing_digest_approved_at,
               s.recurrence AS existing_recurrence,
               s.request AS existing_request,
               s.services AS existing_services
@@ -670,10 +680,12 @@ export class ScheduleService {
       ) {
         resumeGenericLiveCheck = await this.checkGenericDigestLiveForRow({
           userId,
+          version: genericPreviewRow.existing_version ?? 1,
           workspaceMode: resolveTrustedScheduleScope(genericPreviewRow).workspaceMode,
           workspaceId: resolveTrustedScheduleScope(genericPreviewRow).workspaceId,
           digestConfig: genericPreviewRow.existing_digest_config,
           digestConfigHash: genericPreviewRow.existing_digest_config_hash,
+          digestApprovedAt: genericPreviewRow.existing_digest_approved_at,
           recurrence: genericPreviewRow.existing_recurrence,
           request: genericPreviewRow.existing_request ?? '',
           services: genericPreviewRow.existing_services ?? [],
@@ -2223,37 +2235,21 @@ export class ScheduleService {
   }
 
   private extractGenericDigestCredentialIds(config: unknown): string[] {
-    if (!config || typeof config !== 'object') return [];
-    const cfg = config as {
-      sources?: Array<{ binding?: { credentialId?: unknown } }>;
-      destination?: { binding?: { credentialId?: unknown } };
-    };
-    const rawIds: unknown[] = [];
-    if (Array.isArray(cfg.sources)) {
-      for (const s of cfg.sources) {
-        rawIds.push(s?.binding?.credentialId);
-      }
-    }
-    rawIds.push(cfg.destination?.binding?.credentialId);
-    return [...new Set(rawIds.filter((id): id is string => typeof id === 'string' && isUuid(id)))].sort();
+    return extractGenericDigestCredentialIdsShared(config);
   }
 
   private async snapshotGenericDigestCredentialIds(config: unknown): Promise<Set<string>> {
-    const uuidIds = this.extractGenericDigestCredentialIds(config);
-    if (uuidIds.length === 0) return new Set();
-    const res = await this.options.pool.query<{ id: string }>(
-      `SELECT id FROM service_credentials WHERE id = ANY($1::uuid[]) AND status = 'active' ORDER BY id ASC`,
-      [uuidIds],
-    );
-    return new Set(res.rows.map((r) => r.id));
+    return snapshotGenericDigestCredentialIdsShared(this.options.pool, config);
   }
 
   private async checkGenericDigestLiveForRow(input: {
     userId: string;
+    version: number;
     workspaceMode: 'legacy' | 'personal' | 'organization';
     workspaceId: string | null;
     digestConfig: unknown;
     digestConfigHash: string | null;
+    digestApprovedAt: string | Date | null | undefined;
     recurrence: ScheduleRow['recurrence'];
     request: string;
     services: readonly string[];
@@ -2261,33 +2257,40 @@ export class ScheduleService {
     | { ok: true; verifiedHash: string; expectedCredentialIds: Set<string> }
     | { ok: false; code: 'DIGEST_PREVIEW_CHANGED' | 'REAUTHORIZATION_REQUIRED'; reason: string }
   > {
-    if (!input.digestConfig || !input.digestConfigHash || !HEX_SHA256_RE.test(input.digestConfigHash)) {
-      return { ok: false, code: 'REAUTHORIZATION_REQUIRED', reason: SCHEDULE_CONFLICTS.REAUTHORIZATION_REQUIRED };
-    }
     if (!this.options.pluginRegistry) {
       return { ok: false, code: 'REAUTHORIZATION_REQUIRED', reason: GENERIC_DIGEST_DISABLED_ON_SERVER };
     }
-    // Snapshot active UUID credentials BEFORE live provider calls to close TOCTOU deletion gaps.
-    const expectedCredentialIds = await this.snapshotGenericDigestCredentialIds(input.digestConfig);
-    const live = await verifyGenericDigestLiveAuthority({
+    const live = await verifyApprovedGenericDigestLive({
+      db: this.options.pool,
       userId: input.userId,
-      workspaceMode: input.workspaceMode,
-      workspaceId: input.workspaceId,
-      config: input.digestConfig,
-      recurrence: input.recurrence,
-      request: input.request,
-      services: input.services,
+      schedule: {
+        kind: 'digest',
+        version: input.version,
+        workspace_mode: input.workspaceMode,
+        workspace_id: input.workspaceId,
+        recurrence: input.recurrence,
+        request: input.request,
+        services: input.services,
+        digest_config: input.digestConfig,
+        digest_config_hash: input.digestConfigHash,
+        digest_approved_at: input.digestApprovedAt,
+      },
       plugins: this.options.pluginRegistry.list(),
       bindingResolver: this.options.genericDigestBindingResolver,
       signal: AbortSignal.timeout(10_000),
     });
     if (!live.ok) {
-      return { ok: false, code: 'REAUTHORIZATION_REQUIRED', reason: live.reason };
+      return {
+        ok: false,
+        code: 'REAUTHORIZATION_REQUIRED',
+        reason: live.reason,
+      };
     }
-    if (live.configHash !== input.digestConfigHash) {
-      return { ok: false, code: 'REAUTHORIZATION_REQUIRED', reason: SCHEDULE_CONFLICTS.REAUTHORIZATION_REQUIRED };
-    }
-    return { ok: true, verifiedHash: live.configHash, expectedCredentialIds };
+    return {
+      ok: true,
+      verifiedHash: live.configHash,
+      expectedCredentialIds: live.expectedCredentialIds,
+    };
   }
 
   private async assertGenericDigestLocalInTx(
@@ -2300,80 +2303,19 @@ export class ScheduleService {
       expectedCredentialIds: ReadonlySet<string>;
     },
   ): Promise<void> {
-    const userRes = await client.query<{ status: string }>(
-      'SELECT status FROM users WHERE id = $1 FOR SHARE',
-      [input.userId],
-    );
-    if (userRes.rows[0]?.status !== 'active') {
-      throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', 'Tài khoản người dùng không còn hoạt động.');
-    }
-    if (input.workspaceMode === 'organization') {
-      if (!input.workspaceId || !isUuid(input.workspaceId)) {
-        throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', 'Lịch Tổ chức thiếu định danh không gian làm việc hợp lệ.');
-      }
-      const memberRes = await client.query<{ status: string }>(
-        'SELECT status FROM workspace_members WHERE workspace_id = $1 AND user_id = $2 FOR SHARE',
-        [input.workspaceId, input.userId],
+    const res = await assertGenericDigestLocalAuthorityInTx(client, {
+      userId: input.userId,
+      workspaceMode: input.workspaceMode,
+      workspaceId: input.workspaceId,
+      config: input.config,
+      expectedCredentialIds: input.expectedCredentialIds,
+      verifyLocalInTx: this.options.verifyGenericDigestLocalInTx,
+    });
+    if (!res.ok) {
+      throw new ScheduleConflict(
+        (res.customCode ?? 'REAUTHORIZATION_REQUIRED') as keyof typeof SCHEDULE_CONFLICTS,
+        res.reason,
       );
-      if (memberRes.rows[0]?.status !== 'active') {
-        throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', 'Quyền thành viên trong Tổ chức không còn hiệu lực.');
-      }
-    }
-    const bindings = [
-      ...input.config.sources.map((s) => s.binding),
-      input.config.destination.binding,
-    ];
-    const credIds = this.extractGenericDigestCredentialIds(input.config);
-    const credById = new Map<
-      string,
-      { id: string; user_id: string | null; workspace_id: string | null; status: string }
-    >();
-    if (credIds.length > 0) {
-      const credRes = await client.query<{
-        id: string;
-        user_id: string | null;
-        workspace_id: string | null;
-        status: string;
-      }>(
-        'SELECT id, user_id, workspace_id, status FROM service_credentials WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR SHARE',
-        [credIds],
-      );
-      for (const row of credRes.rows) {
-        credById.set(row.id, row);
-      }
-    }
-    for (const binding of bindings) {
-      if (!isUuid(binding.credentialId)) continue;
-      const credRow = credById.get(binding.credentialId);
-      if (!credRow) {
-        if (input.expectedCredentialIds.has(binding.credentialId)) {
-          throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', `Kết nối '${binding.pluginId}' đã bị gỡ.`);
-        }
-        continue;
-      }
-      if (credRow.status !== 'active') {
-        throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', `Kết nối '${binding.pluginId}' đã bị thu hồi.`);
-      }
-      if (credRow.user_id !== null && credRow.user_id !== input.userId) {
-        throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', `Kết nối '${binding.pluginId}' không thuộc người dùng này.`);
-      }
-      if (
-        (input.workspaceMode === 'organization' && credRow.workspace_id !== null && credRow.workspace_id !== input.workspaceId) ||
-        (input.workspaceMode === 'personal' && credRow.workspace_id !== null)
-      ) {
-        throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', `Kết nối '${binding.pluginId}' không thuộc không gian làm việc này.`);
-      }
-    }
-    if (this.options.verifyGenericDigestLocalInTx) {
-      const localRes = await this.options.verifyGenericDigestLocalInTx(client, {
-        userId: input.userId,
-        workspaceMode: input.workspaceMode,
-        workspaceId: input.workspaceId,
-        config: input.config,
-      });
-      if (!localRes.ok) {
-        throw new ScheduleConflict(localRes.code ?? 'REAUTHORIZATION_REQUIRED', localRes.reason);
-      }
     }
   }
 
@@ -2385,26 +2327,15 @@ export class ScheduleService {
       | { ok: false; code: 'DIGEST_PREVIEW_CHANGED' | 'REAUTHORIZATION_REQUIRED'; reason: string }
       | undefined,
   ): Promise<void> {
-    if (this.isReauthPauseReason(row) || !row.digest_config || !row.digest_config_hash) {
+    if (this.isReauthPauseReason(row)) {
       throw new ScheduleConflict('REAUTHORIZATION_REQUIRED');
     }
-    const validated = validateGenericDigestConfigV1(row.digest_config, {
-      ...(this.options.pluginRegistry ? { plugins: this.options.pluginRegistry.list() } : {}),
+    const recordCheck = verifyApprovedGenericDigestScheduleRecord({
+      schedule: row,
+      plugins: this.options.pluginRegistry?.list(),
     });
-    if (!validated.ok) {
-      throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', validated.error);
-    }
-    let expectedHash: string;
-    try {
-      expectedHash = digestHash(validated.value, row.recurrence);
-    } catch {
-      throw new ScheduleConflict('REAUTHORIZATION_REQUIRED');
-    }
-    if (
-      expectedHash !== row.digest_config_hash ||
-      validated.value.configHash !== row.digest_config_hash
-    ) {
-      throw new ScheduleConflict('REAUTHORIZATION_REQUIRED');
+    if (!recordCheck.ok) {
+      throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', recordCheck.reason);
     }
     if (!liveCheck) {
       throw new ScheduleConflict('REAUTHORIZATION_REQUIRED');
@@ -2412,24 +2343,14 @@ export class ScheduleService {
     if (!liveCheck.ok) {
       throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', liveCheck.reason);
     }
-    if (liveCheck.verifiedHash !== expectedHash) {
-      throw new ScheduleConflict('REAUTHORIZATION_REQUIRED');
-    }
-    const trustedScope = resolveTrustedScheduleScope(row);
-    const effectiveWsMode: 'personal' | 'organization' =
-      trustedScope.workspaceMode === 'organization' ? 'organization' : 'personal';
-    const effectiveWsId = effectiveWsMode === 'organization' ? trustedScope.workspaceId : null;
-    if (
-      validated.value.workspaceMode !== effectiveWsMode ||
-      validated.value.workspaceId !== effectiveWsId
-    ) {
+    if (liveCheck.verifiedHash !== recordCheck.configHash) {
       throw new ScheduleConflict('REAUTHORIZATION_REQUIRED');
     }
     await this.assertGenericDigestLocalInTx(client, {
       userId: row.user_id,
-      workspaceMode: effectiveWsMode,
-      workspaceId: effectiveWsId,
-      config: validated.value,
+      workspaceMode: recordCheck.workspaceMode,
+      workspaceId: recordCheck.workspaceId,
+      config: recordCheck.config,
       expectedCredentialIds: liveCheck.expectedCredentialIds,
     });
   }
@@ -4224,10 +4145,12 @@ export class ScheduleService {
         const trustedScope = resolveTrustedScheduleScope(snap);
         resumeGenericLiveCheck = await this.checkGenericDigestLiveForRow({
           userId: input.userId,
+          version: snap.version,
           workspaceMode: trustedScope.workspaceMode,
           workspaceId: trustedScope.workspaceId,
           digestConfig: snap.digest_config,
           digestConfigHash: snap.digest_config_hash ?? null,
+          digestApprovedAt: snap.digest_approved_at,
           recurrence: snap.recurrence,
           request: snap.request,
           services: snap.services,
@@ -4469,7 +4392,7 @@ export class ScheduleService {
       resolution === 'retry_new_run' &&
       meta.schedule_kind === 'digest' &&
       meta.digest_approved_at != null &&
-      meta.run_status === 'needs_attention' &&
+      (meta.run_status === 'needs_attention' || meta.run_status === 'planning') &&
       meta.delivery_started_at != null &&
       meta.delivery_resolution == null &&
       (meta.schedule_status === 'active' ||
@@ -4501,35 +4424,37 @@ export class ScheduleService {
           reason: GENERIC_DIGEST_DISABLED_ON_SERVER,
         };
       } else {
-        const expectedCredentialIds = await snapshotGenericDigestCredentialIdsShared(
-          this.options.pool,
-          meta.digest_config,
-        );
-        const live = await verifyGenericDigestLiveAuthority({
+        const live = await verifyApprovedGenericDigestLive({
+          db: this.options.pool,
           userId,
-          workspaceMode: trustedScope.workspaceMode,
-          workspaceId: trustedScope.workspaceId,
-          config: meta.digest_config,
-          recurrence: meta.recurrence,
-          request: meta.request,
-          services: meta.services,
+          schedule: {
+            kind: meta.schedule_kind,
+            version: meta.schedule_version,
+            workspace_mode: trustedScope.workspaceMode,
+            workspace_id: trustedScope.workspaceId,
+            recurrence: meta.recurrence,
+            request: meta.request,
+            services: meta.services,
+            digest_config: meta.digest_config,
+            digest_config_hash: meta.digest_config_hash,
+            digest_approved_at: meta.digest_approved_at,
+          },
           plugins: this.options.pluginRegistry.list(),
           bindingResolver: this.options.genericDigestBindingResolver,
+          expectedScheduleVersion: meta.run_schedule_version,
+          dispatchedSnapshot: {
+            config: meta.dispatched_config,
+            configHash: meta.dispatched_config_hash,
+          },
           signal: AbortSignal.timeout(10_000),
         });
         if (!live.ok) {
           v1LiveCheck = { ok: false, code: 'REAUTHORIZATION_REQUIRED', reason: live.reason };
-        } else if (live.configHash !== meta.digest_config_hash) {
-          v1LiveCheck = {
-            ok: false,
-            code: 'REAUTHORIZATION_REQUIRED',
-            reason: SCHEDULE_CONFLICTS.REAUTHORIZATION_REQUIRED,
-          };
         } else {
           v1LiveCheck = {
             ok: true,
             verifiedHash: live.configHash,
-            expectedCredentialIds,
+            expectedCredentialIds: live.expectedCredentialIds,
           };
         }
       }

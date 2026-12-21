@@ -1,7 +1,25 @@
 import type pg from 'pg';
 import { decryptCredentials } from '@wap/tool-adapters';
-import { normalizeTelegramChatId, TELEGRAM_CHAT_ID_PATTERN, type SlackDigestConfig, type TelegramDigestConfig } from '@wap/tool-schemas';
+import { normalizeTelegramChatId, TELEGRAM_CHAT_ID_PATTERN, type DigestPluginLookup, type ScheduleRecurrence, type SlackDigestConfig, type TelegramDigestConfig } from '@wap/tool-schemas';
 import { isUuid } from '../../db/repositories/uuid.js';
+import {
+  assertGenericDigestLocalAuthorityInTx,
+  extractGenericDigestCredentialIds,
+  verifyApprovedGenericDigestLive,
+  verifyApprovedGenericDigestScheduleRecord,
+  verifyGenericDigestDestinationLive,
+  verifyGenericDigestSourceLive,
+  verifyLockedGenericDigestCredentials,
+  type LockedGenericDigestCredentialRow,
+} from './generic-digest-authority.js';
+
+export {
+  assertGenericDigestLocalAuthorityInTx,
+  verifyApprovedGenericDigestLive,
+  verifyApprovedGenericDigestScheduleRecord,
+  verifyGenericDigestDestinationLive,
+  verifyGenericDigestSourceLive,
+};
 import {
   assertGmailDigestBinding,
   validateTelegramDigestGmailConfig,
@@ -31,6 +49,7 @@ export type DigestScopeGuardCode =
   | 'DIGEST_JIRA_BINDING_INVALID'
   | 'DIGEST_MYCALENDAR_BINDING_INVALID'
   | 'DIGEST_MYSHEETS_BINDING_INVALID'
+  | 'DIGEST_GENERIC_CONFIG_INVALID'
   | GmailBindingGuardCode;
 
 export interface DigestScopeGuardInput {
@@ -42,6 +61,9 @@ export interface DigestScopeGuardInput {
   mycalendarOAuthClientId?: string;
   mysheetsOAuthClientId?: string;
   expectedTelegramDigestConfigHash?: string;
+  expectedGenericDigestConfigHash?: string;
+  expectedScheduleVersion?: number;
+  plugins?: DigestPluginLookup;
   lockTelegramJiraAuthority?: boolean;
   lockMyCalendarAuthority?: 'share' | 'nowait';
   lockMySheetsAuthority?: 'share' | 'nowait';
@@ -80,9 +102,12 @@ interface ScheduleGuardRow {
   workspace_id: string | null;
   workspace_mode: string | null;
   kind: string | null;
+  version: number;
+  recurrence: ScheduleRecurrence;
   services: string[] | null;
   digest_config: Record<string, unknown> | null;
   digest_config_hash: string | null;
+  digest_approved_at: string | Date | null;
   user_status: string | null;
 }
 
@@ -165,7 +190,8 @@ async function loadScheduleRow(pool: Queryable, scheduleId: string): Promise<Sch
   if (!isUuid(scheduleId)) return undefined;
   return (
     await pool.query<ScheduleGuardRow>(
-      `SELECT s.id, s.user_id, s.workspace_id, s.workspace_mode, s.kind, s.services, s.digest_config, s.digest_config_hash, u.status AS user_status
+      `SELECT s.id, s.user_id, s.workspace_id, s.workspace_mode, s.kind, s.version, s.recurrence, s.services,
+              s.digest_config, s.digest_config_hash, s.digest_approved_at, u.status AS user_status
          FROM schedules s
          JOIN users u ON u.id = s.user_id
         WHERE s.id = $1`,
@@ -653,6 +679,66 @@ export async function assertDigestScheduleLiveScopeAndAuth(
         );
       }
     }
+  }
+
+  if (row.kind === 'digest') {
+    if (input.plugins === undefined) {
+      return deny(
+        'DIGEST_GENERIC_CONFIG_INVALID',
+        'Thiếu danh sách plugin để xác minh lịch tổng hợp tự động.',
+        trustedWorkspaceId,
+        trustedWorkspaceMode,
+      );
+    }
+    const recordCheck = verifyApprovedGenericDigestScheduleRecord({
+      schedule: row,
+      plugins: input.plugins,
+      expectedScheduleVersion: input.expectedScheduleVersion,
+      expectedConfigHash: input.expectedGenericDigestConfigHash,
+    });
+    if (!recordCheck.ok) {
+      return deny(
+        recordCheck.code === 'WORKSPACE_SCOPE_MISMATCH'
+          ? 'DIGEST_CROSS_TENANT_SCOPE_MISMATCH'
+          : 'DIGEST_GENERIC_CONFIG_INVALID',
+        recordCheck.reason,
+        trustedWorkspaceId,
+        trustedWorkspaceMode,
+      );
+    }
+    const credIds = extractGenericDigestCredentialIds(recordCheck.config);
+    const credById = new Map<string, LockedGenericDigestCredentialRow>();
+    if (credIds.length > 0) {
+      const credRes = await pool.query<LockedGenericDigestCredentialRow>(
+        `SELECT id, service, user_id, workspace_id, status
+           FROM service_credentials
+          WHERE id = ANY($1::uuid[])
+          ORDER BY id ASC`,
+        [credIds],
+      );
+      for (const credRow of credRes.rows) {
+        credById.set(credRow.id.toLowerCase(), credRow);
+      }
+    }
+    const credCheck = verifyLockedGenericDigestCredentials({
+      config: recordCheck.config,
+      ownerUserId: row.user_id,
+      workspaceMode: recordCheck.workspaceMode,
+      workspaceId: recordCheck.workspaceId,
+      credById,
+    });
+    if (!credCheck.ok) {
+      const mappedCode: DigestScopeGuardCode =
+        credCheck.code === 'CREDENTIAL_SERVICE_MISMATCH'
+          ? 'DIGEST_CREDENTIAL_SERVICE_MISMATCH'
+          : credCheck.code === 'CREDENTIAL_SCOPE_MISMATCH'
+            ? 'DIGEST_CROSS_TENANT_SCOPE_MISMATCH'
+            : credCheck.code === 'CREDENTIAL_INACTIVE'
+              ? 'DIGEST_CREDENTIAL_INACTIVE'
+              : 'DIGEST_CREDENTIAL_INVALID';
+      return deny(mappedCode, credCheck.reason, trustedWorkspaceId, trustedWorkspaceMode);
+    }
+    return { allowed: true, trustedWorkspaceId, trustedWorkspaceMode };
   }
 
   return { allowed: true, trustedWorkspaceId, trustedWorkspaceMode };
