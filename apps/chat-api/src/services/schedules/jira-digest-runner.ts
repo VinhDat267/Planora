@@ -8,6 +8,12 @@ import { isUuid } from '../../db/repositories/uuid.js';
 import { WorkspaceRepoError } from '../../db/repositories/workspace/errors.js';
 import { assertDigestScheduleLiveScopeAndAuth } from './digest-scope-guard.js';
 import {
+  clearDigestDeliveryMarker,
+  isScheduleRunStatusEligible,
+  lockDigestRunWithContext,
+  withDigestLockRetry,
+} from './digest-locks.js';
+import {
   computeJiraDigestConfigHash,
   type JiraConnectionLookupResult,
   type JiraDigestConfig,
@@ -519,10 +525,10 @@ async function claimJiraDigestDelivery(
   run: MyJiraDigestRunInput,
   config: JiraDigestConfig,
   signal: AbortSignal,
-): Promise<'claimed' | 'discarded' | 'blocked_auth'> {
+): Promise<{ status: 'claimed'; deliveryStartedAt?: string } | { status: 'discarded' | 'blocked_auth' }> {
   const dispatchedConfig = JSON.stringify(config);
   if (typeof pool.connect !== 'function') {
-    const marked = await pool.query(
+    const marked = await pool.query<{ id: string; delivery_started_at?: string }>(
       `UPDATE schedule_runs r
           SET delivery_started_at = clock_timestamp(), updated_at = now(),
               dispatched_config = $4::jsonb, dispatched_config_hash = $5
@@ -534,97 +540,130 @@ async function claimJiraDigestDelivery(
           AND r.status = 'planning'
           AND r.delivery_started_at IS NULL
           AND s.version = $3
-          AND s.status IN ('active', 'completed')
+          AND (
+            s.status = 'active'
+            OR (
+              s.status = 'completed' AND s.recurrence->>'type' = 'once'
+              AND (
+                r.trigger IN ('scheduled', 'replan')
+                OR EXISTS (
+                  SELECT 1 FROM schedule_runs prev
+                   WHERE prev.schedule_id = s.id AND prev.delivery_followup_run_id = r.id
+                )
+              )
+            )
+          )
           AND (r.dispatched_config IS NULL OR r.dispatched_config = $4::jsonb)
           AND (r.dispatched_config_hash IS NULL OR r.dispatched_config_hash = $5)
-        RETURNING r.id`,
+        RETURNING r.id, r.delivery_started_at::text AS delivery_started_at`,
       [run.runId, run.scheduleId, run.scheduleVersion, dispatchedConfig, run.digestConfigHash],
     );
-    return marked.rowCount ? 'claimed' : 'discarded';
+    return marked.rowCount
+      ? {
+          status: 'claimed',
+          ...(marked.rows[0]?.delivery_started_at ? { deliveryStartedAt: marked.rows[0].delivery_started_at } : {}),
+        }
+      : { status: 'discarded' };
   }
 
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
+  return withDigestLockRetry(
+    pool,
+    async (
+      client,
+    ): Promise<{ status: 'claimed'; deliveryStartedAt?: string } | { status: 'discarded' | 'blocked_auth' }> => {
     await client.query("SET LOCAL lock_timeout = '10s'");
-    const scheduleRes = await client.query(
-      `SELECT s.* FROM schedules s
-       JOIN conversations c ON c.id = s.conv_id
-       JOIN users u ON u.id = s.user_id AND u.status = 'active'
-       WHERE s.id = $1 AND s.digest_config = $2::jsonb FOR UPDATE OF c, s`,
-      [run.scheduleId, dispatchedConfig],
-    );
-    const schedule = scheduleRes.rows[0];
-    const currentRun = (
-      await client.query(
-        'SELECT status, delivery_started_at FROM schedule_runs WHERE id = $1 AND schedule_id = $2 FOR UPDATE',
-        [run.runId, run.scheduleId],
-      )
-    ).rows[0];
+    const authState: { status: 'ok' | 'discarded' | 'blocked_auth' } = { status: 'ok' };
+    const locked = await lockDigestRunWithContext(client, run.runId, {
+      lockRunConv: false,
+      afterScheduleLock: async ({ schedule }) => {
+        const userRow = (
+          await client.query<{ status: string }>('SELECT status FROM users WHERE id = $1 FOR SHARE', [
+            schedule.user_id,
+          ])
+        ).rows[0];
+        const sameConfig = (
+          await client.query<{ same: boolean }>(
+            'SELECT (digest_config = $2::jsonb) AS same FROM schedules WHERE id = $1',
+            [schedule.id, dispatchedConfig],
+          )
+        ).rows[0]?.same;
+        if (
+          userRow?.status !== 'active' ||
+          !sameConfig ||
+          schedule.id !== run.scheduleId ||
+          schedule.user_id !== run.userId ||
+          schedule.kind !== 'myjira_digest' ||
+          schedule.workspace_mode !== 'organization' ||
+          schedule.workspace_id !== config.workspaceId ||
+          schedule.version !== run.scheduleVersion ||
+          schedule.digest_config_hash !== run.digestConfigHash ||
+          schedule.status === 'cancelled' ||
+          schedule.status === 'paused'
+        ) {
+          authState.status = 'discarded';
+          return;
+        }
+        const authorized = await verifyJiraWorkspaceAuthorityInClient(client, run.userId, config);
+        if (!authorized) {
+          authState.status = 'blocked_auth';
+          return;
+        }
+        if (config.telegramCredentialId) {
+          const tgCred = await client.query(
+            `SELECT id FROM service_credentials
+             WHERE id = $1 AND user_id = $2 AND service = 'telegram' AND workspace_id IS NULL AND status = 'active' FOR SHARE`,
+            [config.telegramCredentialId, run.userId],
+          );
+          if (!tgCred.rowCount) {
+            authState.status = 'blocked_auth';
+            return;
+          }
+        }
+      },
+    });
     signal.throwIfAborted();
-
+    if (!locked || authState.status === 'discarded') {
+      return { status: 'discarded' };
+    }
+    if (authState.status === 'blocked_auth') {
+      return { status: 'blocked_auth' };
+    }
+    const { schedule, run: currentRun } = locked;
     if (
-      !schedule ||
-      currentRun?.status !== 'planning' ||
+      currentRun.status !== 'planning' ||
       currentRun.delivery_started_at !== null ||
-      schedule.user_id !== run.userId ||
-      schedule.kind !== 'myjira_digest' ||
-      schedule.workspace_mode !== 'organization' ||
-      schedule.workspace_id !== config.workspaceId ||
-      schedule.version !== run.scheduleVersion ||
-      schedule.digest_config_hash !== run.digestConfigHash ||
-      schedule.status === 'cancelled' ||
-      schedule.status === 'paused'
+      !(await isScheduleRunStatusEligible(client, schedule, currentRun))
     ) {
-      await client.query('COMMIT');
-      return 'discarded';
+      return { status: 'discarded' };
     }
-
-    const authorized = await verifyJiraWorkspaceAuthorityInClient(client, run.userId, config);
-    if (!authorized) {
-      await client.query('COMMIT');
-      return 'blocked_auth';
-    }
-
-    if (config.telegramCredentialId) {
-      const tgCred = await client.query(
-        `SELECT id FROM service_credentials
-         WHERE id = $1 AND user_id = $2 AND service = 'telegram' AND workspace_id IS NULL AND status = 'active'`,
-        [config.telegramCredentialId, run.userId],
-      );
-      if (!tgCred.rowCount) {
-        await client.query('COMMIT');
-        return 'blocked_auth';
-      }
-    }
-
-    const marked = await client.query(
+    const marked = await client.query<{ id: string; delivery_started_at?: string }>(
       `UPDATE schedule_runs
        SET delivery_started_at = clock_timestamp(), updated_at = now(),
            dispatched_config = $3::jsonb, dispatched_config_hash = $4
        WHERE id = $1 AND schedule_version = $2 AND status = 'planning' AND delivery_started_at IS NULL
          AND (dispatched_config IS NULL OR dispatched_config = $3::jsonb)
          AND (dispatched_config_hash IS NULL OR dispatched_config_hash = $4)
-       RETURNING id`,
+       RETURNING id, delivery_started_at::text AS delivery_started_at`,
       [run.runId, run.scheduleVersion, dispatchedConfig, run.digestConfigHash],
     );
-    await client.query('COMMIT');
-    return marked.rowCount ? 'claimed' : 'discarded';
-  } catch (err) {
-    await client.query('ROLLBACK').catch(() => {});
-    throw err;
-  } finally {
-    client.release();
-  }
+    return marked.rowCount
+      ? {
+          status: 'claimed',
+          ...(marked.rows[0]?.delivery_started_at ? { deliveryStartedAt: marked.rows[0].delivery_started_at } : {}),
+        }
+      : { status: 'discarded' };
+  });
 }
 
-async function clearJiraDigestDelivery(pool: pg.Pool, runId: string): Promise<void> {
-  await pool.query(
-    `UPDATE schedule_runs SET delivery_started_at = NULL, dispatched_config = NULL,
-       dispatched_config_hash = NULL, updated_at = now()
-     WHERE id = $1 AND status = 'planning'`,
-    [runId],
-  );
+async function clearJiraDigestDelivery(
+  pool: pg.Pool,
+  runId: string,
+  expectedDeliveryStartedAt?: string,
+): Promise<void> {
+  await clearDigestDeliveryMarker(pool, runId, {
+    clearDispatchedSnapshot: true,
+    ...(expectedDeliveryStartedAt ? { expectedDeliveryStartedAt } : {}),
+  });
 }
 
 export function buildConfirmedJiraDigestDelivery(input: {
@@ -1154,16 +1193,18 @@ export function createJiraDigestExecutor(options: CreateJiraDigestExecutorOption
     // Atomic pre-send claim inside short PG transaction
     signal.throwIfAborted();
     let deliveryStarted = false;
+    let claimedDeliveryStartedAt: string | undefined;
     if (isUuid(run.runId)) {
-      const claimState = await claimJiraDigestDelivery(options.pool, run, config, signal);
-      if (claimState === 'blocked_auth') {
+      const claimResult = await claimJiraDigestDelivery(options.pool, run, config, signal);
+      if (claimResult.status === 'blocked_auth') {
         const msg = 'Kết nối hoặc phạm vi dự án Jira đã bị thu hồi trước khi gửi.';
         return { state: 'blocked', error: msg, pauseReason: msg };
       }
-      if (claimState !== 'claimed') {
+      if (claimResult.status !== 'claimed') {
         return { state: 'discarded' };
       }
       deliveryStarted = true;
+      claimedDeliveryStartedAt = claimResult.deliveryStartedAt;
     }
 
     if (isTelegramDest) {
@@ -1196,7 +1237,7 @@ export function createJiraDigestExecutor(options: CreateJiraDigestExecutorOption
           return { state: 'delivery_unknown', error: MYJIRA_DELIVERY_UNKNOWN };
         }
         if (deliveryStarted) {
-          await clearJiraDigestDelivery(options.pool, run.runId);
+          await clearJiraDigestDelivery(options.pool, run.runId, claimedDeliveryStartedAt);
         }
         return {
           state: 'digest_failed',
@@ -1235,7 +1276,7 @@ export function createJiraDigestExecutor(options: CreateJiraDigestExecutorOption
         return { state: 'delivery_unknown', error: MYJIRA_DELIVERY_UNKNOWN };
       }
       if (deliveryStarted) {
-        await clearJiraDigestDelivery(options.pool, run.runId);
+        await clearJiraDigestDelivery(options.pool, run.runId, claimedDeliveryStartedAt);
       }
       return {
         state: 'digest_failed',

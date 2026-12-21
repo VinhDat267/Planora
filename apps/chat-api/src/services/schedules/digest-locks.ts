@@ -52,6 +52,14 @@ export interface DigestLockOptions {
    */
   nowait?: boolean;
   /**
+   * Uses `FOR UPDATE NOWAIT` ONLY on the `schedule_runs` row (Step 4) while
+   * keeping blocking `FOR UPDATE` on `conversations(schedule.conv_id)` and
+   * `schedules` (Steps 2-3). Mutually exclusive with `skipLocked`.
+   * Allows legacy runners to release `c -> s` immediately if another session
+   * holds `schedule_runs` directly without blocking `setStatus`.
+   */
+  runNowait?: boolean;
+  /**
    * When locking a run, controls whether `conversations(run.conv_id)` is also
    * locked when non-null and distinct from `schedule.conv_id`. Defaults to `true`.
    */
@@ -102,10 +110,15 @@ function normalizeWorkspaceMode(mode: string | null | undefined): DigestWorkspac
 }
 
 function sameWorkspaceFields(a: WorkspaceScopedRow, b: WorkspaceScopedRow): boolean {
-  return (
-    normalizeWorkspaceMode(a.workspace_mode) === normalizeWorkspaceMode(b.workspace_mode) &&
-    (a.workspace_id ?? null) === (b.workspace_id ?? null)
-  );
+  const modeA = normalizeWorkspaceMode(a.workspace_mode);
+  const modeB = normalizeWorkspaceMode(b.workspace_mode);
+  const idA = a.workspace_id ?? null;
+  const idB = b.workspace_id ?? null;
+  if (idA !== idB) return false;
+  if (modeA === 'organization' || modeB === 'organization') {
+    return modeA === 'organization' && modeB === 'organization' && idA !== null;
+  }
+  return idA === null;
 }
 
 function matchesScheduleScope(row: WorkspaceScopedRow, scope: ScheduleScope): boolean {
@@ -114,8 +127,8 @@ function matchesScheduleScope(row: WorkspaceScopedRow, scope: ScheduleScope): bo
   if (scope.workspaceMode === 'personal') {
     return workspaceId === null && (mode === 'personal' || mode === 'legacy');
   }
-  if (scope.workspaceMode === 'organization' && scope.workspaceId) {
-    return mode === 'organization' && workspaceId === scope.workspaceId;
+  if (scope.workspaceMode === 'organization') {
+    return Boolean(scope.workspaceId) && mode === 'organization' && workspaceId === scope.workspaceId;
   }
   if (scope.workspaceMode === 'legacy') {
     return workspaceId === null;
@@ -168,8 +181,11 @@ async function acquireDigestLocks(
 ): Promise<LockedDigestScheduleContext | LockedDigestRunContext | null> {
   const skipLocked = options?.skipLocked === true;
   const nowait = options?.nowait === true;
-  if (skipLocked && nowait) {
-    throw new TypeError('DigestLockOptions.skipLocked and DigestLockOptions.nowait are mutually exclusive.');
+  const runNowait = options?.runNowait === true;
+  if (skipLocked && (nowait || runNowait)) {
+    throw new TypeError(
+      'DigestLockOptions.skipLocked cannot be combined with DigestLockOptions.nowait or DigestLockOptions.runNowait.',
+    );
   }
 
   const targetId = target.kind === 'schedule' ? target.scheduleId : target.runId;
@@ -348,11 +364,12 @@ async function acquireDigestLocks(
     }
 
     // Step 4: Lock schedule_runs(runId) in its own statement.
+    const runLockClause = runNowait ? 'FOR UPDATE NOWAIT' : lockClause;
     const runRes = await client.query<RunRow>(
       `SELECT *
          FROM schedule_runs
         WHERE id = $1
-        ${lockClause}`,
+        ${runLockClause}`,
       [target.runId],
     );
     const run = runRes.rows[0];
@@ -503,4 +520,94 @@ export async function withDigestLockRetry<T>(
     }
   }
   throw new DigestLockLinkageChangedError('schedule_conversation_changed');
+}
+
+/**
+ * Shared schedule-status and trigger admission check evaluated strictly under
+ * H-13 lock before starting work or claiming dispatch authority.
+ *
+ * - Version mismatch or `cancelled` is always rejected.
+ * - `active` is allowed.
+ * - `paused` blocks all automatic `scheduled` runs and all auto-digest runs;
+ *   manual-approval `plan` schedules retain existing `manual`/`replan` rules.
+ * - `completed` is allowed ONLY for one-off (`recurrence.type === 'once'`)
+ *   schedules with matching version for:
+ *   - their due `scheduled` run created right before `tick()` advanced the
+ *     schedule to `completed`,
+ *   - explicit `replan` of a failed/interrupted run, or
+ *   - a `manual` follow-up explicitly linked via `delivery_followup_run_id`.
+ */
+export async function isScheduleRunStatusEligible(
+  client: Pick<pg.PoolClient, 'query'>,
+  schedule: Pick<ScheduleRow, 'id' | 'status' | 'version' | 'recurrence' | 'kind'>,
+  run: Pick<RunRow, 'id' | 'schedule_version' | 'trigger'>,
+): Promise<boolean> {
+  if (run.schedule_version !== schedule.version) return false;
+  if (schedule.status === 'cancelled') return false;
+  if (schedule.status === 'active') return true;
+  if (schedule.status === 'paused') {
+    const isPlanSchedule = !schedule.kind || schedule.kind === 'plan';
+    return isPlanSchedule && (run.trigger === 'manual' || run.trigger === 'replan');
+  }
+  if (schedule.status === 'completed') {
+    if (schedule.recurrence?.type !== 'once') return false;
+    if (run.trigger === 'scheduled' || run.trigger === 'replan') return true;
+    if (run.trigger === 'manual') {
+      const linked = await client.query(
+        'SELECT 1 FROM schedule_runs WHERE schedule_id = $1 AND delivery_followup_run_id = $2 LIMIT 1',
+        [schedule.id, run.id],
+      );
+      return (linked.rowCount ?? 0) > 0;
+    }
+    return false;
+  }
+  return false;
+}
+
+/**
+ * Clears `delivery_started_at` (and optionally the dispatched snapshot) after
+ * a definite pre-acceptance rejection strictly under H-13 lock and guarded by
+ * `status = 'planning' AND delivery_resolution IS NULL`, so a late clear never
+ * mutates a finalized or resolved run.
+ */
+export async function clearDigestDeliveryMarker(
+  pool: Pick<pg.Pool, 'query'> & Partial<Pick<pg.Pool, 'connect'>>,
+  runId: string,
+  options?: { clearDispatchedSnapshot?: boolean; expectedDeliveryStartedAt?: Date | string },
+): Promise<boolean> {
+  if (!isUuid(runId)) return false;
+  const clearSnapshotSql = options?.clearDispatchedSnapshot
+    ? ', dispatched_config = NULL, dispatched_config_hash = NULL'
+    : '';
+  const hasExpectedTs =
+    options?.expectedDeliveryStartedAt !== undefined && options?.expectedDeliveryStartedAt !== null;
+  if (typeof pool.connect !== 'function') {
+    const res = await pool.query(
+      `UPDATE schedule_runs
+          SET delivery_started_at = NULL${clearSnapshotSql}, updated_at = now()
+        WHERE id = $1
+          AND status = 'planning'
+          AND delivery_resolution IS NULL${hasExpectedTs ? '\n          AND delivery_started_at = $2::timestamptz' : ''}`,
+      hasExpectedTs ? [runId, options!.expectedDeliveryStartedAt] : [runId],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+  return withDigestLockRetry(pool as pg.Pool, async (client) => {
+    const locked = await lockDigestRunWithContext(client, runId, { lockRunConv: false });
+    if (!locked || locked.run.status !== 'planning' || locked.run.delivery_resolution != null) {
+      return false;
+    }
+    const res = await client.query(
+      `UPDATE schedule_runs
+          SET delivery_started_at = NULL${clearSnapshotSql}, updated_at = now()
+        WHERE id = $1
+          AND schedule_id = $2
+          AND status = 'planning'
+          AND delivery_resolution IS NULL${hasExpectedTs ? '\n          AND delivery_started_at = $3::timestamptz' : ''}`,
+      hasExpectedTs
+        ? [locked.run.id, locked.schedule.id, options!.expectedDeliveryStartedAt]
+        : [locked.run.id, locked.schedule.id],
+    );
+    return (res.rowCount ?? 0) > 0;
+  });
 }

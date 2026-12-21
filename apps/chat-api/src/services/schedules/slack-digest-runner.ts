@@ -33,6 +33,12 @@ import { buildSlackDigestBlocks } from '../slack/slack-digest-blocks.js';
 import { fetchSlackMentionIndexSafe, type SlackMentionIndex } from '../slack/slack-mention-resolver.js';
 import { escapeSlackMrkdwn } from './github-digest-runner.js';
 import { SLACK_DIGEST_DELIVERY_UNKNOWN } from './run-state.js';
+import {
+  clearDigestDeliveryMarker,
+  DigestLockLinkageChangedError,
+  isScheduleRunStatusEligible,
+  lockDigestRunWithContext,
+} from './digest-locks.js';
 
 export { SLACK_DIGEST_DELIVERY_UNKNOWN };
 
@@ -116,7 +122,10 @@ export class SlackDigestRunner {
       : null,
     slackCredential: AdapterContext['expectedCredential'],
     signal: AbortSignal,
-  ): Promise<{ allowed: true; claimedInDb: boolean } | { allowed: false; outcome: SlackDigestRunOutcome }> {
+  ): Promise<
+    | { allowed: true; claimedInDb: boolean; deliveryStartedAt?: string }
+    | { allowed: false; outcome: SlackDigestRunOutcome }
+  > {
     const pool = this.options.pool;
     if (!pool) {
       if (gmailBinding) {
@@ -159,166 +168,186 @@ export class SlackDigestRunner {
       return { allowed: true, claimedInDb: false };
     }
 
-    const client = await (pool as pg.Pool).connect();
-    try {
-      await client.query('BEGIN');
-      await client.query("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s';");
-
-      const userRow = (
-        await client.query<{ status: string }>('SELECT status FROM users WHERE id = $1 FOR SHARE NOWAIT', [run.userId])
-      ).rows[0];
-      if (!userRow || userRow.status !== 'active') {
-        await client.query('COMMIT');
-        return {
-          allowed: false,
-          outcome: { status: 'blocked', error: 'Tài khoản không còn hoạt động.', pauseSchedule: true },
-        };
+    class SlackEarlyOutcomeAbort extends Error {
+      constructor(readonly outcome: SlackDigestRunOutcome) {
+        super('Slack digest early outcome');
       }
+    }
 
-      if (gmailBinding) {
-        const gmailCheck = await assertGmailDigestBinding(
-          client,
-          run.userId,
-          gmailBinding,
-          this.options.gmailOAuthClientId,
-          { encryptionKey: this.options.encryptionKey, lock: 'share_nowait' },
-        );
-        if (!gmailCheck.allowed) {
-          await client.query('COMMIT');
-          return {
-            allowed: false,
-            outcome: { status: 'blocked', error: gmailCheck.reason, pauseSchedule: true },
-          };
-        }
-      }
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const client = await (pool as pg.Pool).connect();
+      try {
+        await client.query('BEGIN');
+        await client.query("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s';");
 
-      const convRow = (
-        await client.query(
-          'SELECT id, user_id, workspace_id, workspace_mode FROM conversations WHERE id = (SELECT conv_id FROM schedules WHERE id = $1) FOR UPDATE NOWAIT',
-          [run.scheduleId],
-        )
-      ).rows[0];
-      const schedule = (
-        await client.query('SELECT * FROM schedules WHERE id = $1 FOR UPDATE NOWAIT', [run.scheduleId])
-      ).rows[0];
-      const currentRun = (
-        await client.query(
-          'SELECT id, status, delivery_started_at FROM schedule_runs WHERE id = $1 AND schedule_id = $2 FOR UPDATE NOWAIT',
-          [run.runId, run.scheduleId],
-        )
-      ).rows[0];
+        // Canonical H-13 lock order: conversations(schedule.conv_id) -> schedules ->
+        // [users -> workspace_members -> service_credentials] -> schedule_runs (all NOWAIT).
+        const locked = await lockDigestRunWithContext(client, run.runId, {
+          nowait: true,
+          lockRunConv: false,
+          afterScheduleLock: async ({ schedule }) => {
+            const userRow = (
+              await client.query<{ status: string }>('SELECT status FROM users WHERE id = $1 FOR SHARE NOWAIT', [run.userId])
+            ).rows[0];
+            if (!userRow || userRow.status !== 'active') {
+              throw new SlackEarlyOutcomeAbort({
+                status: 'blocked',
+                error: 'Tài khoản không còn hoạt động.',
+                pauseSchedule: true,
+              });
+            }
 
-      signal.throwIfAborted();
+            if (gmailBinding) {
+              const gmailCheck = await assertGmailDigestBinding(
+                client,
+                run.userId,
+                gmailBinding,
+                this.options.gmailOAuthClientId,
+                { encryptionKey: this.options.encryptionKey, lock: 'share_nowait' },
+              );
+              if (!gmailCheck.allowed) {
+                throw new SlackEarlyOutcomeAbort({
+                  status: 'blocked',
+                  error: gmailCheck.reason,
+                  pauseSchedule: true,
+                });
+              }
+            }
 
-      const validCompletedOnce =
-        schedule?.status === 'completed' &&
-        schedule?.recurrence?.type === 'once';
-      if (
-        !convRow ||
-        !schedule ||
-        currentRun?.status !== 'planning' ||
-        currentRun.delivery_started_at != null ||
-        schedule.user_id !== run.userId ||
-        schedule.kind !== 'slack_digest' ||
-        schedule.version !== run.scheduleVersion ||
-        schedule.digest_config_hash !== run.digestConfigHash ||
-        (!validCompletedOnce && schedule.status !== 'active')
-      ) {
-        await client.query('COMMIT');
-        return { allowed: false, outcome: { status: 'discarded' } };
-      }
+            if (
+              schedule.id !== run.scheduleId ||
+              schedule.user_id !== run.userId ||
+              schedule.kind !== 'slack_digest' ||
+              schedule.version !== run.scheduleVersion ||
+              schedule.digest_config_hash !== run.digestConfigHash
+            ) {
+              throw new SlackEarlyOutcomeAbort({ status: 'discarded' });
+            }
 
-      const hasJira = run.digestConfig?.sources.some((s) => s.service === 'myjira');
-      const guard = await assertDigestScheduleLiveScopeAndAuth({
-        pool: client,
-        scheduleId: run.scheduleId,
-        claimedWorkspaceId: run.workspaceId,
-        encryptionKey: this.options.encryptionKey,
-        gmailOAuthClientId: this.options.gmailOAuthClientId,
-        mycalendarOAuthClientId: this.options.mycalendarOAuthClientId,
-        mysheetsOAuthClientId: this.options.mysheetsOAuthClientId,
-        lockTelegramJiraAuthority: hasJira,
-        lockMyCalendarAuthority: 'nowait',
-        lockMySheetsAuthority: 'nowait',
-        lockOrgSheetsAuthority: 'nowait',
-      });
-      if (!guard.allowed) {
-        await client.query('COMMIT');
-        return {
-          allowed: false,
-          outcome: {
-            status: 'blocked',
-            error: guard.pauseReason ?? 'Kết nối hoặc phạm vi lịch chạy không còn hợp lệ.',
-            pauseSchedule: true,
+            const hasJira = run.digestConfig?.sources.some((s) => s.service === 'myjira');
+            const guard = await assertDigestScheduleLiveScopeAndAuth({
+              pool: client,
+              scheduleId: run.scheduleId,
+              claimedWorkspaceId: run.workspaceId,
+              encryptionKey: this.options.encryptionKey,
+              gmailOAuthClientId: this.options.gmailOAuthClientId,
+              mycalendarOAuthClientId: this.options.mycalendarOAuthClientId,
+              mysheetsOAuthClientId: this.options.mysheetsOAuthClientId,
+              lockTelegramJiraAuthority: hasJira,
+              lockMyCalendarAuthority: 'nowait',
+              lockMySheetsAuthority: 'nowait',
+              lockOrgSheetsAuthority: 'nowait',
+            });
+            if (!guard.allowed) {
+              throw new SlackEarlyOutcomeAbort({
+                status: 'blocked',
+                error: guard.pauseReason ?? 'Kết nối hoặc phạm vi lịch chạy không còn hợp lệ.',
+                pauseSchedule: true,
+              });
+            }
+
+            if (claimDelivery) {
+              const liveCredential = slackCredential && (
+                await client.query<{ config: string }>(
+                  "SELECT config FROM service_credentials WHERE id = $1 AND status = 'active' FOR SHARE NOWAIT",
+                  [slackCredential.id],
+                )
+              ).rows[0];
+              // The adapter is bound to the ciphertext checked before reading sources. Settings can
+              // change that ciphertext without changing the credential ID or the schedule's version.
+              if (!liveCredential || liveCredential.config !== slackCredential?.config) {
+                let allowed = false;
+                try {
+                  allowed = Boolean(liveCredential && this.allowsSlackChannel(liveCredential.config, run.digestConfig!.channelId));
+                } catch {
+                  // Unreadable credentials cannot authorize a send.
+                }
+                throw new SlackEarlyOutcomeAbort(
+                  allowed
+                    ? { status: 'digest_failed', error: 'Kết nối hoặc phạm vi Slack vừa thay đổi trong lúc tổng hợp bản tin.' }
+                    : { status: 'blocked', error: 'Kênh Slack nhận bản tin không còn nằm trong phạm vi cho phép.', pauseSchedule: true },
+                );
+              }
+            }
           },
-        };
-      }
-
-      if (claimDelivery) {
-        const liveCredential = slackCredential && (
-          await client.query<{ config: string }>(
-            "SELECT config FROM service_credentials WHERE id = $1 AND status = 'active' FOR SHARE NOWAIT",
-            [slackCredential.id],
-          )
-        ).rows[0];
-        // The adapter is bound to the ciphertext checked before reading sources. Settings can
-        // change that ciphertext without changing the credential ID or the schedule's version.
-        if (!liveCredential || liveCredential.config !== slackCredential?.config) {
-          let allowed = false;
-          try {
-            allowed = Boolean(liveCredential && this.allowsSlackChannel(liveCredential.config, run.digestConfig!.channelId));
-          } catch {
-            // Unreadable credentials cannot authorize a send.
-          }
-          await client.query('COMMIT');
-          return {
-            allowed: false,
-            outcome: allowed
-              ? { status: 'digest_failed', error: 'Kết nối hoặc phạm vi Slack vừa thay đổi trong lúc tổng hợp bản tin.' }
-              : { status: 'blocked', error: 'Kênh Slack nhận bản tin không còn nằm trong phạm vi cho phép.', pauseSchedule: true },
-          };
-        }
+        });
 
         signal.throwIfAborted();
-        const claimed = await client.query(
-          `UPDATE schedule_runs
-           SET delivery_started_at = now(), updated_at = now(),
-               dispatched_config = COALESCE($3::jsonb, dispatched_config),
-               dispatched_config_hash = COALESCE($4, dispatched_config_hash)
-           WHERE id = $1 AND schedule_id = $2 AND status = 'planning' AND delivery_started_at IS NULL
-           RETURNING id`,
-          [
-            run.runId,
-            run.scheduleId,
-            schedule.digest_config ? JSON.stringify(schedule.digest_config) : null,
-            schedule.digest_config_hash ?? null,
-          ],
-        );
-        if (claimed.rowCount === 0) {
+
+        if (
+          !locked ||
+          locked.run.status !== 'planning' ||
+          locked.run.delivery_started_at != null ||
+          !(await isScheduleRunStatusEligible(client, locked.schedule, locked.run))
+        ) {
           await client.query('COMMIT');
           return { allowed: false, outcome: { status: 'discarded' } };
         }
-      }
 
-      await client.query('COMMIT');
-      return { allowed: true, claimedInDb: claimDelivery };
-    } catch (error: any) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      if (signal.aborted) throw error;
-      if (error?.code === '55P03') {
+        let claimedDeliveryStartedAt: string | undefined;
+        if (claimDelivery) {
+          signal.throwIfAborted();
+          const claimed = await client.query<{ id: string; delivery_started_at?: string }>(
+            `UPDATE schedule_runs
+             SET delivery_started_at = now(), updated_at = now(),
+                 dispatched_config = COALESCE($3::jsonb, dispatched_config),
+                 dispatched_config_hash = COALESCE($4, dispatched_config_hash)
+             WHERE id = $1 AND schedule_id = $2 AND status = 'planning' AND delivery_started_at IS NULL
+             RETURNING id, delivery_started_at::text AS delivery_started_at`,
+            [
+              run.runId,
+              run.scheduleId,
+              locked.schedule.digest_config ? JSON.stringify(locked.schedule.digest_config) : null,
+              locked.schedule.digest_config_hash ?? null,
+            ],
+          );
+          if (claimed.rowCount === 0) {
+            await client.query('COMMIT');
+            return { allowed: false, outcome: { status: 'discarded' } };
+          }
+          claimedDeliveryStartedAt = claimed.rows[0]?.delivery_started_at;
+        }
+
+        await client.query('COMMIT');
         return {
-          allowed: false,
-          outcome: {
-            status: 'digest_failed',
-            error: 'Tài nguyên kết nối hoặc lịch đang bận cập nhật (chưa gửi bản tin).',
-            pauseSchedule: false,
-          },
+          allowed: true,
+          claimedInDb: claimDelivery,
+          ...(claimedDeliveryStartedAt ? { deliveryStartedAt: claimedDeliveryStartedAt } : {}),
         };
+      } catch (error: any) {
+        if (error instanceof SlackEarlyOutcomeAbort) {
+          await client.query('COMMIT').catch(() => client.query('ROLLBACK').catch(() => undefined));
+          return { allowed: false, outcome: error.outcome };
+        }
+        await client.query('ROLLBACK').catch(() => undefined);
+        if (signal.aborted) throw error;
+        if (error instanceof DigestLockLinkageChangedError && attempt < maxAttempts) {
+          continue;
+        }
+        if (error?.code === '55P03') {
+          return {
+            allowed: false,
+            outcome: {
+              status: 'digest_failed',
+              error: 'Tài nguyên kết nối hoặc lịch đang bận cập nhật (chưa gửi bản tin).',
+              pauseSchedule: false,
+            },
+          };
+        }
+        throw error;
+      } finally {
+        client.release();
       }
-      throw error;
-    } finally {
-      client.release();
     }
+    return {
+      allowed: false,
+      outcome: {
+        status: 'digest_failed',
+        error: 'Tài nguyên kết nối hoặc lịch đang bận cập nhật (chưa gửi bản tin).',
+        pauseSchedule: false,
+      },
+    };
   }
 
   async execute(run: SlackDigestRunInput, signal: AbortSignal): Promise<SlackDigestRunOutcome> {
@@ -672,6 +701,7 @@ export class SlackDigestRunner {
 
     let preventedOutcome: SlackDigestRunOutcome | undefined;
     let deliveryStarted = false;
+    let claimedDeliveryStartedAt: string | undefined;
     let dispatchApproved = false;
     let sendDispatched = false;
     const nativeSlack = slackAdapter instanceof SlackAdapter;
@@ -683,6 +713,7 @@ export class SlackDigestRunner {
         throw new Error('Slack digest delivery was not claimed');
       }
       deliveryStarted = claim.claimedInDb;
+      claimedDeliveryStartedAt = claim.deliveryStartedAt;
       dispatchApproved = true;
     };
     try {
@@ -732,12 +763,11 @@ export class SlackDigestRunner {
       }
       if (deliveryStarted && sendDispatched) {
         if (isDefiniteSlackRejection(err) && this.options.pool) {
-          await this.options.pool
-            .query(
-              "UPDATE schedule_runs SET delivery_started_at = NULL, updated_at = now() WHERE id = $1 AND status = 'planning'",
-              [run.runId],
-            )
-            .catch(() => undefined);
+          await clearDigestDeliveryMarker(
+            this.options.pool,
+            run.runId,
+            claimedDeliveryStartedAt ? { expectedDeliveryStartedAt: claimedDeliveryStartedAt } : undefined,
+          ).catch(() => undefined);
           return {
             status: 'digest_failed',
             error: 'Không gửi được bản tin tổng hợp tới Slack.',

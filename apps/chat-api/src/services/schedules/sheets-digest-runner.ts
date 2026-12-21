@@ -16,6 +16,11 @@ import {
 } from './sheets-digest-candidate.js';
 import { hasGoogleCredentialOrigin } from '../gmail/credential-origin.js';
 import { buildSlackMarkdownDigestBlocks } from '../slack/slack-digest-blocks.js';
+import {
+  DigestLockLinkageChangedError,
+  isScheduleRunStatusEligible,
+  lockDigestRunWithContext,
+} from './digest-locks.js';
 
 export const SHEETS_DELIVERY_UNKNOWN =
   'SHEETS_DELIVERY_UNKNOWN: Đã bắt đầu gửi báo cáo nhưng mất kết nối trước khi nhận xác nhận từ dịch vụ đích. Hệ thống tạm dừng tự động gửi lại để tránh trùng lặp.';
@@ -839,6 +844,14 @@ export class SheetsDigestRunner {
       };
     }
 
+    class SheetsClaimEarlyExit extends Error {
+      constructor(
+        readonly outcome: { status: 'discarded' } | { status: 'blocked'; pauseReason: string },
+      ) {
+        super(outcome.status);
+      }
+    }
+
     const backoffs = [25, 50, 100];
     for (let attempt = 0; attempt <= backoffs.length; attempt++) {
       const client = await pool.connect();
@@ -846,93 +859,99 @@ export class SheetsDigestRunner {
         await client.query('BEGIN');
         await client.query("SET LOCAL lock_timeout = '5s'");
 
-        // 1. Lock conversation
-        await client.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [schedule.conv_id]);
+        let verifiedConfig: SheetsDigestConfig | null = null;
+        // Canonical H-13 lock order:
+        // conversations(schedule.conv_id) -> schedules -> users (FOR SHARE NOWAIT) ->
+        // workspace_members (FOR SHARE NOWAIT) -> service_credentials ORDER BY id ASC (FOR SHARE NOWAIT) ->
+        // schedule_runs (FOR UPDATE NOWAIT).
+        const locked = await lockDigestRunWithContext(client, runId, {
+          runNowait: true,
+          lockRunConv: false,
+          afterScheduleLock: async ({ schedule: s }) => {
+            if (
+              s.id !== schedule.id ||
+              s.version !== runVersion ||
+              s.status === 'cancelled' ||
+              s.status === 'paused' ||
+              (s.status !== 'active' && !(s.status === 'completed' && s.recurrence?.type === 'once'))
+            ) {
+              throw new SheetsClaimEarlyExit({ status: 'discarded' });
+            }
 
-        // 2. Lock schedule
-        const schedRes = await client.query<ScheduleRow>(
-          'SELECT * FROM schedules WHERE id = $1 FOR UPDATE',
-          [schedule.id]
-        );
-        const s = schedRes.rows[0];
-        if (
-          !s ||
-          s.version !== runVersion ||
-          s.status === 'cancelled' ||
-          s.status === 'paused' ||
-          (s.status !== 'active' && !(s.status === 'completed' && s.recurrence?.type === 'once'))
-        ) {
+            // 3. Lock user row (FOR SHARE NOWAIT)
+            const userRes = await client.query<{ status: string }>(
+              'SELECT status FROM users WHERE id = $1 FOR SHARE NOWAIT',
+              [s.user_id]
+            );
+            if (userRes.rows[0]?.status !== 'active') {
+              throw new SheetsClaimEarlyExit({
+                status: 'blocked',
+                pauseReason: 'Tài khoản người dùng không còn hoạt động.',
+              });
+            }
+
+            // 4. Lock workspace_members row when in organization mode (FOR SHARE NOWAIT)
+            if (s.workspace_mode === 'organization') {
+              if (!s.workspace_id) {
+                throw new SheetsClaimEarlyExit({
+                  status: 'blocked',
+                  pauseReason: 'Lịch Tổ chức thiếu định danh không gian làm việc.',
+                });
+              }
+              const wmRes = await client.query<{ status: string }>(
+                'SELECT status FROM workspace_members WHERE workspace_id = $1 AND user_id = $2 FOR SHARE NOWAIT',
+                [s.workspace_id, s.user_id]
+              );
+              if (wmRes.rows[0]?.status !== 'active') {
+                throw new SheetsClaimEarlyExit({
+                  status: 'blocked',
+                  pauseReason: 'Quyền thành viên trong Tổ chức không còn hiệu lực.',
+                });
+              }
+            }
+
+            // 5. Lock pinned service_credentials in ascending UUID order (FOR SHARE NOWAIT) & verify scope
+            const rawCfg = s.digest_config as SheetsDigestConfig | null;
+            const credIds = [
+              rawCfg?.source?.credentialId,
+              rawCfg?.destination && 'credentialId' in rawCfg.destination
+                ? rawCfg.destination.credentialId
+                : undefined,
+            ]
+              .filter((id): id is string => typeof id === 'string' && UUID_RE.test(id))
+              .sort();
+            const uniqueCredIds = [...new Set(credIds)];
+            if (uniqueCredIds.length > 0) {
+              await client.query(
+                'SELECT id FROM service_credentials WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR SHARE NOWAIT',
+                [uniqueCredIds]
+              );
+            }
+
+            const scopeCheck = await this.verifyConfigAndScope(s, client);
+            if (!scopeCheck.ok) {
+              throw new SheetsClaimEarlyExit({ status: 'blocked', pauseReason: scopeCheck.reason });
+            }
+            verifiedConfig = scopeCheck.config;
+          },
+        });
+
+        if (!locked || !verifiedConfig) {
+          await client.query('ROLLBACK');
+          return {
+            status: 'digest_failed',
+            error: 'Lượt chạy không hợp lệ hoặc đã được xử lý trước đó.',
+          };
+        }
+
+        if (!(await isScheduleRunStatusEligible(client, locked.schedule, locked.run))) {
           await client.query('ROLLBACK');
           return { status: 'discarded' };
         }
 
-        // 3. Lock user row (FOR SHARE NOWAIT)
-        const userRes = await client.query<{ status: string }>(
-          'SELECT status FROM users WHERE id = $1 FOR SHARE NOWAIT',
-          [s.user_id]
-        );
-        if (userRes.rows[0]?.status !== 'active') {
-          await client.query('ROLLBACK');
-          return { status: 'blocked', pauseReason: 'Tài khoản người dùng không còn hoạt động.' };
-        }
-
-        // 4. Lock workspace_members row when in organization mode (FOR SHARE NOWAIT)
-        if (s.workspace_mode === 'organization') {
-          if (!s.workspace_id) {
-            await client.query('ROLLBACK');
-            return { status: 'blocked', pauseReason: 'Lịch Tổ chức thiếu định danh không gian làm việc.' };
-          }
-          const wmRes = await client.query<{ status: string }>(
-            'SELECT status FROM workspace_members WHERE workspace_id = $1 AND user_id = $2 FOR SHARE NOWAIT',
-            [s.workspace_id, s.user_id]
-          );
-          if (wmRes.rows[0]?.status !== 'active') {
-            await client.query('ROLLBACK');
-            return { status: 'blocked', pauseReason: 'Quyền thành viên trong Tổ chức không còn hiệu lực.' };
-          }
-        }
-
-        // 5. Lock pinned service_credentials in ascending UUID order (FOR SHARE NOWAIT) & verify scope
-        const rawCfg = s.digest_config as SheetsDigestConfig | null;
-        const credIds = [
-          rawCfg?.source?.credentialId,
-          rawCfg?.destination && 'credentialId' in rawCfg.destination
-            ? rawCfg.destination.credentialId
-            : undefined,
-        ]
-          .filter((id): id is string => typeof id === 'string' && UUID_RE.test(id))
-          .sort();
-        const uniqueCredIds = [...new Set(credIds)];
-        if (uniqueCredIds.length > 0) {
-          await client.query(
-            'SELECT id FROM service_credentials WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR SHARE NOWAIT',
-            [uniqueCredIds]
-          );
-        }
-
-        const scopeCheck = await this.verifyConfigAndScope(s, client);
-        if (!scopeCheck.ok) {
-          await client.query('ROLLBACK');
-          return { status: 'blocked', pauseReason: scopeCheck.reason };
-        }
-
-        // 6. Lock schedule_runs (FOR UPDATE NOWAIT) & write-once delivery_started_at = now()
-        const runRes = await client.query<{
-          id: string;
-          status: string;
-          schedule_id: string;
-          schedule_version: number;
-          delivery_started_at: Date | null;
-        }>(
-          `SELECT id, status, schedule_id, schedule_version, delivery_started_at
-           FROM schedule_runs
-           WHERE id = $1
-           FOR UPDATE NOWAIT`,
-          [runId]
-        );
-        const runRow = runRes.rows[0];
+        const s = locked.schedule;
+        const runRow = locked.run;
         if (
-          !runRow ||
           runRow.schedule_id !== s.id ||
           runRow.schedule_version !== runVersion ||
           runRow.status !== 'planning' ||
@@ -960,7 +979,7 @@ export class SheetsDigestRunner {
             runId,
             s.id,
             runVersion,
-            JSON.stringify(scopeCheck.config),
+            JSON.stringify(verifiedConfig),
             s.digest_config_hash ?? null,
           ]
         );
@@ -973,10 +992,13 @@ export class SheetsDigestRunner {
         }
 
         await client.query('COMMIT');
-        return { status: 'claimed', config: scopeCheck.config };
+        return { status: 'claimed', config: verifiedConfig };
       } catch (err: any) {
         await client.query('ROLLBACK').catch(() => undefined);
-        if (err?.code === '55P03' && attempt < backoffs.length) {
+        if (err instanceof SheetsClaimEarlyExit) {
+          return err.outcome;
+        }
+        if ((err?.code === '55P03' || err instanceof DigestLockLinkageChangedError) && attempt < backoffs.length) {
           const waitMs = backoffs[attempt]!;
           await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
           if (outerSignal?.aborted) {

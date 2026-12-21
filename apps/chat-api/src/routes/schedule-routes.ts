@@ -293,6 +293,7 @@ export function createScheduleRoutes(options: ScheduleRoutesOptions): Router {
       userId,
       scheduleId: String(req.params.id),
       now: now(),
+      clock: now,
       scope,
       ...(typeof rawIncludeAiSummary === 'boolean' ? { includeAiSummary: rawIncludeAiSummary } : {}),
       ...(typeof rawFocus === 'string' ? { focus: rawFocus } : {}),

@@ -280,6 +280,26 @@ export class ScheduleRepo {
     return res.rows[0] ? (db===this.pool?this.safeRun(res.rows[0]):res.rows[0]) : null;
   }
 
+  async findDueCandidateIds(
+    now: Date,
+    limit: number,
+    cursor?: { at: string; id: string } | null,
+    db: Queryable = this.pool,
+  ): Promise<Array<{ id: string; cursor_at: string }>> {
+    const res = await db.query<{ id: string; cursor_at: string }>(
+      `SELECT id, next_run_at::text AS cursor_at
+         FROM schedules
+        WHERE status = 'active'
+          AND next_run_at IS NOT NULL
+          AND next_run_at <= $1
+          AND ($2::timestamptz IS NULL OR (next_run_at, id) > ($2::timestamptz, $3::uuid))
+        ORDER BY next_run_at ASC, id ASC
+        LIMIT $4`,
+      [now, cursor?.at ?? null, cursor?.id ?? null, limit],
+    );
+    return res.rows;
+  }
+
   async runForUpdate(runId: string, client: pg.PoolClient): Promise<RunRow | null> {
     if (!isUuid(runId)) return null;
     const res = await client.query<RunRow>(

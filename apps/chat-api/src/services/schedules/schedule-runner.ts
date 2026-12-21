@@ -2,7 +2,15 @@ import {captureScheduleArtifact,guardScheduleArtifact,prelockScheduleArtifacts,r
 import type pg from 'pg';
 import { JIRA_LLM_EGRESS_DISABLED_IN_G2A, type CalendarDigestConfig, type GithubDigestConfig, type MyJiraDigestConfig, type NotionDigestConfig, type ScheduleKind, type ScheduleRecurrence, type ScheduleRunMessageMetadata, type SlackDigestConfig, type TelegramDigestConfig, type TrelloDigestConfig } from '@wap/tool-schemas';
 import { MessageRepo } from '../../db/repositories/message-repo.js';
-import type { Queryable, ScheduleRow } from '../../db/repositories/schedule-repo.js';
+import { ScheduleRepo, type Queryable, type ScheduleRow } from '../../db/repositories/schedule-repo.js';
+import {
+  DigestLockLinkageChangedError,
+  isScheduleRunStatusEligible,
+  lockDigestRunWithContext,
+  lockDigestSchedule,
+  withDigestLockRetry,
+  type LockedDigestRunContext,
+} from './digest-locks.js';
 import type { DigestRunOutcome as CalendarDigestRunOutcome, RunCalendarDigest } from './calendar-digest-runner.js';
 import { CALENDAR_DELIVERY_UNKNOWN } from './calendar-digest-runner.js';
 import { RUN_SELECT, runState, type RunRow } from './run-state.js';
@@ -196,6 +204,7 @@ export async function reconcileScheduleRuns(pool: pg.Pool): Promise<void> {
  */
 export class ScheduleRunner {
   private messages: MessageRepo;
+  private schedules: ScheduleRepo;
   private registry;
   private now: () => Date;
   private planTimeoutMs: number;
@@ -203,11 +212,13 @@ export class ScheduleRunner {
   private ticking: Promise<void> | null = null;
   private queue: Promise<void> = Promise.resolve();
   private current: AbortController | null = null;
+  private activeLockWaitCancel: (() => void) | null = null;
   private stopping = false;
   private scanCursor: { at: string; id: string } | null = null;
 
   constructor(private options: ScheduleRunnerOptions) {
     this.messages = new MessageRepo(options.pool);
+    this.schedules = new ScheduleRepo(options.pool, options.timeZone);
     this.registry = scheduleRegistry(options.pool);
     this.now = options.now ?? (() => new Date());
     this.planTimeoutMs = options.planTimeoutMs ?? 180_000;
@@ -229,6 +240,7 @@ export class ScheduleRunner {
     this.stopping = true;
     if (this.timer) clearInterval(this.timer);
     this.current?.abort();
+    this.activeLockWaitCancel?.();
     await this.ticking;
     await this.queue;
   }
@@ -284,22 +296,16 @@ export class ScheduleRunner {
     const { timeZone } = this.options;
     const toPlan: string[] = [];
     const changes: ScheduleChange[] = [];
-    // Read only bounded IDs first. Each candidate takes its complete source union
-    // before conversation/schedule claims; SKIP LOCKED still applies to both.
-    // A refused source-free row keeps its due time, so the cursor moves past it.
+    // Read only bounded candidate IDs first. Each candidate runs in its own TX,
+    // acquires Slack source prelocks, then acquires H-13 locks via
+    // lockDigestSchedule(skipLocked: true). Busy/changed rows roll back cleanly
+    // so later due candidates in the queue are never blocked.
     let inspected = 0;
-    while (toPlan.length < DUE_PER_TICK && inspected < SCAN_CAP) {
+    while (!this.stopping && toPlan.length < DUE_PER_TICK && inspected < SCAN_CAP) {
       const scan = await this.options.pool.connect();
-      let candidates: any[];
+      let candidates: Array<{ id: string; cursor_at: string }>;
       try {
-        candidates = (
-          await scan.query(
-            `SELECT id, next_run_at::text AS cursor_at FROM schedules WHERE status='active' AND next_run_at<=$1
-             AND ($2::timestamptz IS NULL OR (next_run_at, id) > ($2::timestamptz, $3::uuid))
-             ORDER BY next_run_at, id LIMIT ${DUE_PER_TICK}`,
-            [now, this.scanCursor?.at ?? null, this.scanCursor?.id ?? null],
-          )
-        ).rows;
+        candidates = await this.schedules.findDueCandidateIds(now, DUE_PER_TICK, this.scanCursor, scan);
       } finally {
         scan.release();
       }
@@ -309,72 +315,166 @@ export class ScheduleRunner {
       }
       let last: { id: string; cursor_at: string } | null = null;
       for (const candidate of candidates) {
-        if (toPlan.length >= DUE_PER_TICK) break;
+        if (this.stopping || toPlan.length >= DUE_PER_TICK) break;
         inspected++;
         last = candidate;
-        const committed = await inTransaction(this.options.pool, async (client) => {
-          const changes: ScheduleChange[] = [];
-          const state = await captureScheduleArtifact(client, this.registry, 'schedules', candidate.id);
-          if (!state) return changes;
-          await prelockScheduleArtifacts(client, this.registry, [state]);
-          const due = await client.query(
-            `SELECT s.*, u.status AS owner_status, wm.status AS member_status FROM schedules s
-             JOIN conversations c ON c.id = s.conv_id JOIN users u ON u.id = s.user_id
-             LEFT JOIN workspace_members wm ON wm.workspace_id = s.workspace_id AND wm.user_id = s.user_id
-             WHERE s.id = $2 AND s.status = 'active' AND s.next_run_at <= $1 FOR UPDATE OF c, s SKIP LOCKED`,
-            [now, candidate.id],
-          );
-          for (const row of due.rows as Array<ScheduleRow & { owner_status: string; member_status?: string }>) {
-            const checked = await guardScheduleArtifact(client, this.registry, state, 'planning', 'UPDATE');
-            if (!checked.allowed) {
-              if (checked.source) await this.pause(client, row.id, 'slack_source_invalidated');
-              continue;
-            }
-            const segments = checked.segments;
-            tagScheduleContext(row, segments);
-            // A run started by hand is still planning; look again next tick.
-            if ((await client.query("SELECT 1 FROM schedule_runs WHERE schedule_id=$1 AND status='planning'", [row.id])).rowCount) continue;
-            const dueAt = new Date(row.next_run_at!);
-            if (row.owner_status !== 'active' || (row.workspace_mode === 'organization' && row.member_status !== 'active')) {
-              await this.insertRun(client, row, dueAt, 'blocked', { error: BLOCKED });
-              changes.push(await this.options.recordState(client, tagScheduleContext(await this.pause(client, row.id, BLOCKED), segments), now));
-              continue;
-            }
-            if (now.getTime() - dueAt.getTime() > LATE_MS) {
-              // Missed while the server was off: one row for all of them, no write is ever replayed.
-              let missed = 0;
-              let next: Date | null = dueAt;
-              while (next && next.getTime() <= now.getTime() && missed < MAX_MISSED) {
-                missed++;
-                next = nextOccurrence(row.recurrence, next, timeZone);
-              }
-              await this.insertRun(client, row, dueAt, 'missed', { missedCount: missed });
-              const moved = await this.advance(client, row.id, next);
-              if (moved.status === 'completed') changes.push(await this.options.recordState(client, tagScheduleContext(moved, segments), now));
-              continue;
-            }
-            if (row.kind !== 'github_digest' && row.kind !== 'trello_digest' && row.kind !== 'notion_digest' && row.kind !== 'myjira_digest' && row.kind !== 'telegram_digest' && row.kind !== 'slack_digest' && await this.lastThreeExpired(client, row.id, now)) {
-              changes.push(await this.options.recordState(client, tagScheduleContext(await this.pause(client, row.id, UNAPPROVED), segments), now));
-              continue;
-            }
-            if (row.kind === 'calendar_digest' && await this.lastThreeDigestFailed(client, row.id)) {
-              changes.push(await this.options.recordState(client, tagScheduleContext(await this.pause(client, row.id, DIGEST_FAILED_3X), segments), now));
-              continue;
-            }
-            const inserted = await this.insertRun(client, row, dueAt, 'planning');
-            const moved = await this.advance(client, row.id, nextOccurrence(row.recurrence, new Date(Math.max(now.getTime(), dueAt.getTime())), timeZone));
-            if (moved.status === 'completed') changes.push(await this.options.recordState(client, tagScheduleContext(moved, segments), now));
-            if (inserted.rowCount) toPlan.push(inserted.rows[0].id);
-          }
-          return changes;
-        });
+        const committed = await this.claimDueScheduleCandidate(candidate.id, now, timeZone, toPlan);
         changes.push(...committed);
       }
-      this.scanCursor = last && candidates.length === DUE_PER_TICK && toPlan.length < DUE_PER_TICK ? { at: last.cursor_at, id: last.id } : null;
+      this.scanCursor =
+        last && candidates.length === DUE_PER_TICK && toPlan.length < DUE_PER_TICK
+          ? { at: last.cursor_at, id: last.id }
+          : null;
       if (this.scanCursor === null) break;
     }
     this.announce(changes);
-    for (const runId of toPlan) await this.planNow(runId);
+    for (const runId of toPlan) {
+      if (this.stopping) break;
+      await this.planNow(runId);
+    }
+  }
+
+  private async claimDueScheduleCandidate(
+    candidateId: string,
+    now: Date,
+    timeZone: string,
+    toPlan: string[],
+  ): Promise<ScheduleChange[]> {
+    const client = await this.options.pool.connect();
+    let connectionErr: Error | undefined;
+    const onError = (err: unknown) => {
+      connectionErr = err instanceof Error ? err : new Error(String(err));
+    };
+    (client as any).on?.('error', onError);
+    try {
+      await client.query('BEGIN');
+      const candidateChanges: ScheduleChange[] = [];
+      const state = await captureScheduleArtifact(client, this.registry, 'schedules', candidateId);
+      if (!state) {
+        await client.query('ROLLBACK');
+        return [];
+      }
+      await prelockScheduleArtifacts(client, this.registry, [state]);
+      const locked = await lockDigestSchedule(client, candidateId, { skipLocked: true });
+      if (!locked) {
+        await client.query('ROLLBACK');
+        return [];
+      }
+      const row = locked.schedule;
+      if (
+        locked.scheduleConv.id !== state.convId ||
+        row.user_id !== state.owner ||
+        row.status !== 'active' ||
+        !row.next_run_at ||
+        new Date(row.next_run_at).getTime() > now.getTime()
+      ) {
+        await client.query('ROLLBACK');
+        return [];
+      }
+      const checked = await guardScheduleArtifact(client, this.registry, state, 'planning', 'UPDATE');
+      if (!checked.allowed) {
+        if (checked.source) await this.pause(client, row.id, 'slack_source_invalidated');
+        await client.query('COMMIT');
+        return candidateChanges;
+      }
+      const segments = checked.segments;
+      tagScheduleContext(row, segments);
+      // A run started by hand is still planning; look again next tick.
+      if ((await client.query("SELECT 1 FROM schedule_runs WHERE schedule_id=$1 AND status='planning'", [row.id])).rowCount) {
+        await client.query('ROLLBACK');
+        return [];
+      }
+      const ownerStatus = (
+        await client.query<{ status: string }>('SELECT status FROM users WHERE id = $1', [row.user_id])
+      ).rows[0]?.status;
+      const memberStatus =
+        row.workspace_mode === 'organization' && row.workspace_id
+          ? (
+              await client.query<{ status: string }>(
+                'SELECT status FROM workspace_members WHERE workspace_id = $1 AND user_id = $2',
+                [row.workspace_id, row.user_id],
+              )
+            ).rows[0]?.status
+          : undefined;
+      const dueAt = new Date(row.next_run_at);
+      if (ownerStatus !== 'active' || (row.workspace_mode === 'organization' && memberStatus !== 'active')) {
+        await this.insertRun(client, row, dueAt, 'blocked', { error: BLOCKED });
+        candidateChanges.push(
+          await this.options.recordState(client, tagScheduleContext(await this.pause(client, row.id, BLOCKED), segments), now),
+        );
+        await client.query('COMMIT');
+        return candidateChanges;
+      }
+      if (now.getTime() - dueAt.getTime() > LATE_MS) {
+        // Missed while the server was off: one row for all of them, no write is ever replayed.
+        let missed = 0;
+        let next: Date | null = dueAt;
+        while (next && next.getTime() <= now.getTime() && missed < MAX_MISSED) {
+          missed++;
+          next = nextOccurrence(row.recurrence, next, timeZone);
+        }
+        await this.insertRun(client, row, dueAt, 'missed', { missedCount: missed });
+        const moved = await this.advance(client, row.id, next);
+        if (moved.status === 'completed') {
+          candidateChanges.push(await this.options.recordState(client, tagScheduleContext(moved, segments), now));
+        }
+        await client.query('COMMIT');
+        return candidateChanges;
+      }
+      if (
+        row.kind !== 'digest' &&
+        row.kind !== 'github_digest' &&
+        row.kind !== 'trello_digest' &&
+        row.kind !== 'notion_digest' &&
+        row.kind !== 'myjira_digest' &&
+        row.kind !== 'telegram_digest' &&
+        row.kind !== 'slack_digest' &&
+        (await this.lastThreeExpired(client, row.id, now))
+      ) {
+        candidateChanges.push(
+          await this.options.recordState(client, tagScheduleContext(await this.pause(client, row.id, UNAPPROVED), segments), now),
+        );
+        await client.query('COMMIT');
+        return candidateChanges;
+      }
+      if (row.kind === 'calendar_digest' && (await this.lastThreeDigestFailed(client, row.id))) {
+        candidateChanges.push(
+          await this.options.recordState(client, tagScheduleContext(await this.pause(client, row.id, DIGEST_FAILED_3X), segments), now),
+        );
+        await client.query('COMMIT');
+        return candidateChanges;
+      }
+      const inserted = await this.insertRun(client, row, dueAt, 'planning');
+      const moved = await this.advance(
+        client,
+        row.id,
+        nextOccurrence(row.recurrence, new Date(Math.max(now.getTime(), dueAt.getTime())), timeZone),
+      );
+      if (moved.status === 'completed') {
+        candidateChanges.push(await this.options.recordState(client, tagScheduleContext(moved, segments), now));
+      }
+      await client.query('COMMIT');
+      if (inserted.rowCount) toPlan.push(inserted.rows[0].id);
+      return candidateChanges;
+    } catch (error) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rbErr) {
+        if (!connectionErr) {
+          connectionErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+        }
+      }
+      if (
+        error instanceof DigestLockLinkageChangedError ||
+        (error instanceof Error && error.message === 'SLACK_SCHEDULE_CHANGED')
+      ) {
+        return [];
+      }
+      throw error;
+    } finally {
+      (client as any).removeListener?.('error', onError);
+      client.release(connectionErr);
+    }
   }
 
   /** Queues a planning run; runs are planned one at a time in this process. */
@@ -386,119 +486,212 @@ export class ScheduleRunner {
 
   private async planOne(runId: string): Promise<void> {
     const { pool, timeZone } = this.options;
-    const started = await inTransaction(pool, async (client) => {
-      const found = (await client.query('SELECT schedule_id FROM schedule_runs WHERE id=$1', [runId])).rows[0];
-      if (!found) return null;
-      const state = await captureScheduleArtifact(client, this.registry, 'schedules', found.schedule_id);
-      const runState = await captureScheduleArtifact(client, this.registry, 'schedule_runs', runId);
-      if (!state || !runState) return null;
-      await prelockScheduleArtifacts(client, this.registry, [state, runState]);
-      const checked = await guardScheduleArtifact(client, this.registry, state, 'planning', 'UPDATE');
-      const runChecked = await guardScheduleArtifact(client, this.registry, runState, 'planning', 'UPDATE');
-      const run = {
-        ...checked.row,
-        ...runChecked.row,
-        user_id: state.owner,
-        name: checked.row.name,
-        request: checked.row.request,
-        schedule_conv_id: checked.row.conv_id,
-        schedule_status: checked.row.status,
-        current_schedule_version: checked.row.version,
-        schedule_created_at: checked.row.created_at,
-        schedule_updated_at: checked.row.updated_at,
-      };
-      if (run.status !== 'planning' || run.delivery_started_at != null) return null;
-      if (!checked.allowed || !runChecked.allowed || run.schedule_version !== checked.row.version || checked.row.status === 'cancelled') {
-        await client.query("UPDATE schedule_runs SET status='discarded',plan_id=NULL,error=$2,updated_at=now() WHERE id=$1", [runId, DISCARDED]);
-        return null;
-      }
-      const segments = checked.segments;
-      const dueAt = new Date(run.due_at);
-      const label = localLabel(dueAt, timeZone);
-      const metadata: ScheduleRunMessageMetadata = { type: 'schedule_run', scheduleId: run.schedule_id, runId: run.id, name: run.name, dueAt: dueAt.toISOString(), trigger: run.trigger };
-      let convId: string;
-      let firstMessageId: string;
-      const existingConvId =
-        typeof runChecked.row.conv_id === 'string' && runChecked.row.conv_id.trim()
-          ? runChecked.row.conv_id
-          : null;
-      if (existingConvId) {
-        convId = existingConvId;
-        const existingFirst = (
+    let started:
+      | {
+          toPlan: RunToPlan;
+          convId: string;
+          messageId: string;
+          scheduleRow: ScheduleRow;
+          kind: ScheduleKind;
+          recurrence: ScheduleRecurrence;
+          digestConfig: CalendarDigestConfig | GithubDigestConfig | TelegramDigestConfig | TrelloDigestConfig | NotionDigestConfig | null;
+          digestConfigHash: string | null;
+        }
+      | null;
+    try {
+      started = await withDigestLockRetry(pool, async (client) => {
+        const found = (await client.query('SELECT schedule_id FROM schedule_runs WHERE id=$1', [runId])).rows[0];
+        if (!found) return null;
+        const state = await captureScheduleArtifact(client, this.registry, 'schedules', found.schedule_id);
+        const runState = await captureScheduleArtifact(client, this.registry, 'schedule_runs', runId);
+        if (!state || !runState) return null;
+        await prelockScheduleArtifacts(client, this.registry, [state, runState]);
+
+        const backendPid = (client as { processID?: number | null }).processID;
+        let cancelTimer: ReturnType<typeof setInterval> | null = null;
+        let closed = false;
+        let lockWaitCanceled = false;
+        const pendingCancels = new Set<Promise<unknown>>();
+        const cancelWait = () => {
+          if (closed) return;
+          lockWaitCanceled = true;
+          const sendCancel = () => {
+            if (closed || typeof backendPid !== 'number' || backendPid <= 0) return;
+            const req = pool
+              .query(
+                `SELECT pg_cancel_backend(pid)
+                   FROM pg_stat_activity
+                  WHERE pid = $1
+                    AND state = 'active'
+                    AND wait_event_type = 'Lock'`,
+                [backendPid],
+              )
+              .catch(() => undefined);
+            pendingCancels.add(req);
+            void req.finally(() => {
+              pendingCancels.delete(req);
+            });
+          };
+          sendCancel();
+          if (!cancelTimer && !closed) {
+            cancelTimer = setInterval(sendCancel, 50);
+            cancelTimer.unref?.();
+          }
+        };
+        this.activeLockWaitCancel = cancelWait;
+        let locked: LockedDigestRunContext | null;
+        try {
+          locked = await lockDigestRunWithContext(client, runId, { nowait: this.stopping });
+        } finally {
+          closed = true;
+          if (cancelTimer) clearInterval(cancelTimer);
+          if (this.activeLockWaitCancel === cancelWait) {
+            this.activeLockWaitCancel = null;
+          }
+          if (pendingCancels.size > 0) {
+            await Promise.allSettled(pendingCancels);
+          }
+        }
+        if (lockWaitCanceled || !locked) return null;
+        if (
+          locked.schedule.id !== state.id ||
+          locked.scheduleConv.id !== state.convId ||
+          locked.run.id !== runState.id ||
+          locked.scheduleConv.id !== runState.convId
+        ) {
+          throw new DigestLockLinkageChangedError('schedule_conversation_changed');
+        }
+        let checked;
+        let runChecked;
+        try {
+          checked = await guardScheduleArtifact(client, this.registry, state, 'planning', 'UPDATE');
+          runChecked = await guardScheduleArtifact(client, this.registry, runState, 'planning', 'UPDATE');
+        } catch (error) {
+          if (error instanceof Error && error.message === 'SLACK_SCHEDULE_CHANGED') {
+            throw new DigestLockLinkageChangedError('schedule_conversation_changed');
+          }
+          throw error;
+        }
+        const scheduleRowLocked = locked.schedule;
+        const runRowLocked = locked.run;
+        const run = {
+          ...checked.row,
+          ...runChecked.row,
+          user_id: scheduleRowLocked.user_id,
+          name: checked.row.name,
+          request: checked.row.request,
+          schedule_conv_id: scheduleRowLocked.conv_id,
+          schedule_status: scheduleRowLocked.status,
+          current_schedule_version: scheduleRowLocked.version,
+          schedule_created_at: scheduleRowLocked.created_at,
+          schedule_updated_at: scheduleRowLocked.updated_at,
+        };
+        if (runRowLocked.status !== 'planning' || runRowLocked.delivery_started_at != null) return null;
+        const eligible = await isScheduleRunStatusEligible(client, scheduleRowLocked, runRowLocked);
+        if (!checked.allowed || !runChecked.allowed || !eligible) {
           await client.query(
-            "SELECT id FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_run' ORDER BY created_at, id LIMIT 1",
-            [convId],
-          )
-        ).rows[0];
-        if (existingFirst?.id) {
-          firstMessageId = existingFirst.id as string;
+            "UPDATE schedule_runs SET status='discarded', plan_id=NULL, error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL",
+            [runId, DISCARDED],
+          );
+          return null;
+        }
+        const segments = checked.segments;
+        const dueAt = new Date(runRowLocked.due_at);
+        const label = localLabel(dueAt, timeZone);
+        const metadata: ScheduleRunMessageMetadata = {
+          type: 'schedule_run',
+          scheduleId: scheduleRowLocked.id,
+          runId: runRowLocked.id,
+          name: run.name,
+          dueAt: dueAt.toISOString(),
+          trigger: runRowLocked.trigger,
+        };
+        let convId: string;
+        let firstMessageId: string;
+        const existingConvId =
+          typeof runRowLocked.conv_id === 'string' && runRowLocked.conv_id.trim()
+            ? runRowLocked.conv_id
+            : null;
+        if (existingConvId) {
+          convId = existingConvId;
+          const existingFirst = (
+            await client.query(
+              "SELECT id FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_run' ORDER BY created_at, id LIMIT 1",
+              [convId],
+            )
+          ).rows[0];
+          if (existingFirst?.id) {
+            firstMessageId = existingFirst.id as string;
+          } else {
+            const content = runMessage({ name: run.name, request: run.request, dueAt }, timeZone);
+            const first = segments.length
+              ? await this.messages.createSlackRunMessage(convId, content, metadata, { segments, selectors: ['content', 'metadata.name'] }, client)
+              : await this.messages.createMessage(convId, 'user', content, metadata, client);
+            firstMessageId = first.id;
+          }
         } else {
+          convId = (await client.query(
+            "INSERT INTO conversations(user_id, status, title, workspace_id, workspace_mode) VALUES($1, 'chatting', $2, $3, $4) RETURNING id",
+            [scheduleRowLocked.user_id, `Lịch: ${run.name} · ${label}`, scheduleRowLocked.workspace_id ?? null, scheduleRowLocked.workspace_mode ?? 'legacy'],
+          )).rows[0].id as string;
+          const attached = await client.query(
+            `UPDATE schedule_runs
+                SET conv_id = $2, updated_at = now()
+              WHERE id = $1
+                AND schedule_id = $3
+                AND status = 'planning'
+                AND delivery_started_at IS NULL
+                AND conv_id IS NULL
+             RETURNING id`,
+            [runId, convId, scheduleRowLocked.id],
+          );
+          if (attached.rowCount !== 1) return null;
+          await registerScheduleFields(client, this.registry, 'conversations', convId, scheduleRowLocked.user_id, segments, ['title']);
           const content = runMessage({ name: run.name, request: run.request, dueAt }, timeZone);
           const first = segments.length
             ? await this.messages.createSlackRunMessage(convId, content, metadata, { segments, selectors: ['content', 'metadata.name'] }, client)
             : await this.messages.createMessage(convId, 'user', content, metadata, client);
           firstMessageId = first.id;
         }
-      } else {
-        convId = (await client.query(
-          "INSERT INTO conversations(user_id, status, title, workspace_id, workspace_mode) VALUES($1, 'chatting', $2, $3, $4) RETURNING id",
-          [run.user_id, `Lịch: ${run.name} · ${label}`, run.workspace_id ?? null, run.workspace_mode ?? 'legacy'],
-        )).rows[0].id as string;
-        await client.query('UPDATE schedule_runs SET conv_id=$2, updated_at=now() WHERE id=$1', [runId, convId]);
-        await registerScheduleFields(client, this.registry, 'conversations', convId, run.user_id, segments, ['title']);
-        const content = runMessage({ name: run.name, request: run.request, dueAt }, timeZone);
-        const first = segments.length
-          ? await this.messages.createSlackRunMessage(convId, content, metadata, { segments, selectors: ['content', 'metadata.name'] }, client)
-          : await this.messages.createMessage(convId, 'user', content, metadata, client);
-        firstMessageId = first.id;
+        const toPlan: RunToPlan = {
+          runId: runRowLocked.id,
+          scheduleId: scheduleRowLocked.id,
+          scheduleVersion: runRowLocked.schedule_version,
+          userId: scheduleRowLocked.user_id,
+          name: run.name,
+          request: run.request,
+          dueAt,
+          trigger: runRowLocked.trigger,
+          services: Array.isArray(scheduleRowLocked.services) ? scheduleRowLocked.services : [],
+          workspaceId: scheduleRowLocked.workspace_id ?? null,
+          workspaceMode: scheduleRowLocked.workspace_mode ?? 'legacy',
+          timeZone,
+        };
+        const scheduleRow: ScheduleRow = {
+          ...scheduleRowLocked,
+          name: run.name,
+          request: run.request,
+          workspace_id: scheduleRowLocked.workspace_id ?? null,
+          workspace_mode: scheduleRowLocked.workspace_mode ?? 'legacy',
+        };
+        return {
+          toPlan: tagScheduleContext(toPlan, segments),
+          convId,
+          messageId: firstMessageId,
+          scheduleRow,
+          kind: (scheduleRowLocked.kind ?? 'plan_approval') as ScheduleKind,
+          recurrence: scheduleRowLocked.recurrence as ScheduleRecurrence,
+          digestConfig: (scheduleRowLocked.digest_config ?? null) as CalendarDigestConfig | GithubDigestConfig | TelegramDigestConfig | TrelloDigestConfig | NotionDigestConfig | null,
+          digestConfigHash: (scheduleRowLocked.digest_config_hash ?? null) as string | null,
+        };
+      });
+    } catch (error) {
+      const pgCode = (error as { code?: string } | null)?.code;
+      if (this.stopping && (pgCode === '57014' || pgCode === '55P03')) {
+        return;
       }
-      const toPlan: RunToPlan = {
-        runId: run.id,
-        scheduleId: run.schedule_id,
-        scheduleVersion: run.schedule_version,
-        userId: run.user_id,
-        name: run.name,
-        request: run.request,
-        dueAt,
-        trigger: run.trigger,
-        services: Array.isArray(run.services) ? run.services : [],
-        workspaceId: run.workspace_id ?? null,
-        workspaceMode: run.workspace_mode ?? 'legacy',
-        timeZone,
-      };
-      const scheduleRow: ScheduleRow = {
-        id: run.schedule_id,
-        user_id: run.user_id,
-        conv_id: run.schedule_conv_id,
-        name: run.name,
-        request: run.request,
-        recurrence: run.recurrence,
-        services: run.services,
-        status: run.schedule_status,
-        pause_reason: run.pause_reason,
-        version: run.current_schedule_version,
-        next_run_at: run.next_run_at,
-        last_proposal_id: run.last_proposal_id,
-        workspace_id: run.workspace_id ?? null,
-        workspace_mode: run.workspace_mode ?? 'legacy',
-        kind: run.kind,
-        digest_config: run.digest_config,
-        digest_config_hash: run.digest_config_hash,
-        digest_approved_at: run.digest_approved_at,
-        created_at: run.schedule_created_at,
-        updated_at: run.schedule_updated_at,
-      };
-      return {
-        toPlan: tagScheduleContext(toPlan, segments),
-        convId,
-        messageId: firstMessageId,
-        scheduleRow,
-        kind: (run.kind ?? 'plan_approval') as ScheduleKind,
-        recurrence: run.recurrence as ScheduleRecurrence,
-        digestConfig: (run.digest_config ?? null) as CalendarDigestConfig | GithubDigestConfig | TelegramDigestConfig | TrelloDigestConfig | NotionDigestConfig | null,
-        digestConfigHash: (run.digest_config_hash ?? null) as string | null,
-      };
-    });
+      throw error;
+    }
     if (!started) return;
 
     const isDigestSchedule =
@@ -544,23 +737,21 @@ export class ScheduleRunner {
           ? JIRA_LLM_EGRESS_DISABLED_IN_G2A + ': Bản tin Jira đang bị tắt bởi cấu hình máy chủ.'
           : liveGuard?.pauseReason ?? BLOCKED;
         const now = this.now();
-        const blockedChanges = await inTransaction(pool, async (client) => {
+        const blockedChanges = await withDigestLockRetry(pool, async (client) => {
           const changes: ScheduleChange[] = [];
-          await client.query('SELECT id FROM conversations WHERE id=$1 FOR UPDATE', [started.scheduleRow.conv_id]);
-          const schedule = (
-            await client.query('SELECT * FROM schedules WHERE id=$1 FOR UPDATE', [started.toPlan.scheduleId])
-          ).rows[0] as ScheduleRow | undefined;
-          const run = (await client.query('SELECT status FROM schedule_runs WHERE id=$1 FOR UPDATE', [runId])).rows[0];
-          if (!schedule || run?.status !== 'planning') return changes;
+          const locked = await lockDigestRunWithContext(client, runId);
+          if (!locked || locked.run.status !== 'planning' || locked.run.delivery_started_at != null) return changes;
+          const schedule = locked.schedule;
+          const targetConvId = locked.run.conv_id ?? started.convId;
           await this.messages.createMessage(
-            started.convId,
+            targetConvId,
             'system',
             `Lỗi: ${blockReason}`,
             { type: 'planning_error', replyToMessageId: started.messageId },
             client,
           );
           await client.query(
-            "UPDATE schedule_runs SET status='blocked', error=$2, updated_at=now() WHERE id=$1",
+            "UPDATE schedule_runs SET status='blocked', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL",
             [runId, blockReason],
           );
           if (schedule.status === 'active' && schedule.version === started.toPlan.scheduleVersion) {
@@ -679,7 +870,7 @@ export class ScheduleRunner {
     }
 
     // 'planned', the text a run ended with when it has no result to announce, or null when another process ended it.
-    const ended = await inTransaction(pool, async (client): Promise<string | null> => {
+    const ended = await withDigestLockRetry(pool, async (client): Promise<string | null> => {
       const snapshot=await captureScheduleArtifact(client,this.registry,'schedules',started.toPlan.scheduleId);
       if(!snapshot)return null;
       // Include the ORIGINAL run sources even if a replacement schedule now uses
@@ -687,28 +878,43 @@ export class ScheduleRunner {
       // from this prelocked union.
       const original=scheduleSourceContext(started.toPlan)?.segments??[];
       await prelockScheduleArtifacts(client,this.registry,[{...snapshot,segments:[...snapshot.segments,...original]}]);
+      const locked = await lockDigestRunWithContext(client, runId);
+      if (!locked) return null;
+      if (locked.schedule.id !== snapshot.id || locked.scheduleConv.id !== snapshot.convId) {
+        throw new DigestLockLinkageChangedError('schedule_conversation_changed');
+      }
       let originalAllowed=true;
       if(original.length)try{await this.registry.prepareConversationWriteInTransaction(client,snapshot.convId,snapshot.owner,original,'planning');}catch(error){if(error&&typeof error==='object'&&'code' in error)throw error;originalAllowed=false;}
-      const checked=await guardScheduleArtifact(client,this.registry,snapshot,'planning','UPDATE');
-      const schedule=checked.row;
-      const run = (await client.query('SELECT status FROM schedule_runs WHERE id=$1 FOR UPDATE', [runId])).rows[0];
-      if (run?.status !== 'planning') return null;
+      let checked;
+      try {
+        checked = await guardScheduleArtifact(client, this.registry, snapshot, 'planning', 'UPDATE');
+      } catch (error) {
+        if (error instanceof Error && error.message === 'SLACK_SCHEDULE_CHANGED') {
+          throw new DigestLockLinkageChangedError('schedule_conversation_changed');
+        }
+        throw error;
+      }
+      const schedule = locked.schedule;
+      const run = locked.run;
+      if (run.status !== 'planning') return null;
+      const targetConvId = run.conv_id ?? started.convId;
       // Both endings answer the run's first message, as the error of a chat turn answers its request.
       const replyTo = { replyToMessageId: started.messageId };
       if(!checked.allowed||!originalAllowed){
-        await this.messages.createMessage(started.convId,'system',DISCARDED,{type:'schedule_discarded',...replyTo},client);
+        await this.messages.createMessage(targetConvId,'system',DISCARDED,{type:'schedule_discarded',...replyTo},client);
         await client.query("UPDATE schedule_runs SET status='discarded',plan_id=NULL,error=$2,updated_at=now() WHERE id=$1",[runId,DISCARDED]);return DISCARDED;
       }
       if (failure || !prepared) {
         const text = failure ?? FAILED;
-        await this.messages.createMessage(started.convId, 'system', `Lỗi: ${text}`, { type: 'planning_error', ...replyTo }, client);
+        await this.messages.createMessage(targetConvId, 'system', `Lỗi: ${text}`, { type: 'planning_error', ...replyTo }, client);
         await client.query("UPDATE schedule_runs SET status = $2, error=$3, updated_at=now() WHERE id=$1",
           [runId, failure === STOPPED ? 'interrupted' : 'planning_failed', text]);
         return text;
       }
       // Every change by the member bumps the version: a result planned for an older version is dropped.
-      if (!checked.allowed || schedule.version !== started.toPlan.scheduleVersion || schedule.status === 'cancelled') {
-        await this.messages.createMessage(started.convId, 'system', DISCARDED, { type: 'schedule_discarded', ...replyTo }, client);
+      const eligible = await isScheduleRunStatusEligible(client, schedule, run);
+      if (!checked.allowed || !eligible) {
+        await this.messages.createMessage(targetConvId, 'system', DISCARDED, { type: 'schedule_discarded', ...replyTo }, client);
         await client.query("UPDATE schedule_runs SET status='discarded', updated_at=now() WHERE id=$1", [runId]);
         return DISCARDED;
       }
@@ -729,7 +935,6 @@ export class ScheduleRunner {
     const { pool } = this.options;
     const controller = new AbortController();
     this.current = controller;
-    if (this.stopping) controller.abort();
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
@@ -739,11 +944,9 @@ export class ScheduleRunner {
     let outcome: Awaited<ReturnType<SheetsDigestRunner['executeDigest']>>;
     let caughtException = false;
     try {
-      const aborted = controller.signal.aborted
-        ? Promise.reject(new Error('aborted'))
-        : new Promise<never>((_, reject) =>
-            controller.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
-          );
+      const aborted = new Promise<never>((_, reject) =>
+        controller.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+      );
       outcome = await Promise.race([
         this.options.sheetsDigestRunner!.executeDigest(
           started.scheduleRow,
@@ -766,25 +969,22 @@ export class ScheduleRunner {
 
     const stoppedError = this.stopping && !timedOut && outcome.status === 'digest_failed';
     const now = this.now();
-    const result = await inTransaction(pool, async (client) => {
+    const result = await withDigestLockRetry(pool, async (client) => {
       const changes: ScheduleChange[] = [];
-      await client.query('SELECT id FROM conversations WHERE id=$1 FOR UPDATE', [started.scheduleRow.conv_id]);
-      const schedule = (
-        await client.query('SELECT * FROM schedules WHERE id=$1 FOR UPDATE', [started.toPlan.scheduleId])
-      ).rows[0] as ScheduleRow | undefined;
-      const run = (
-        await client.query('SELECT status, delivery_started_at FROM schedule_runs WHERE id=$1 FOR UPDATE', [runId])
-      ).rows[0];
-      if (!schedule || run?.status !== 'planning') {
+      const locked = await lockDigestRunWithContext(client, runId);
+      if (!locked || locked.run.status !== 'planning') {
         return { ended: null as string | null, changes, assistantMessageId: undefined as string | undefined, text: undefined as string | undefined };
       }
+      const schedule = locked.schedule;
+      const run = locked.run;
+      const targetConvId = run.conv_id ?? started.convId;
 
       const replyTo = { replyToMessageId: started.messageId };
 
       if (outcome.status === 'delivery_unknown' || (caughtException && Boolean(run.delivery_started_at))) {
         const unknownErr = outcome.status === 'delivery_unknown' ? outcome.error : SHEETS_DELIVERY_UNKNOWN;
         await this.messages.createMessage(
-          started.convId,
+          targetConvId,
           'system',
           `Lỗi: ${unknownErr}`,
           { type: 'planning_error', ...replyTo },
@@ -800,7 +1000,7 @@ export class ScheduleRunner {
       // GAS-04: Preserve admitted run's confirmed send and receipt even if schedule was paused/cancelled/edited after claim.
       if (outcome.status === 'digest_sent') {
         const msg = await this.messages.createMessage(
-          started.convId,
+          targetConvId,
           'assistant',
           outcome.text,
           { type: 'sheets_digest_sent', delivery: outcome.delivery, ...replyTo },
@@ -815,7 +1015,7 @@ export class ScheduleRunner {
 
       if (stoppedError) {
         await this.messages.createMessage(
-          started.convId,
+          targetConvId,
           'system',
           `Lỗi: ${STOPPED}`,
           { type: 'planning_error', ...replyTo },
@@ -834,7 +1034,7 @@ export class ScheduleRunner {
         schedule.status === 'cancelled'
       ) {
         await this.messages.createMessage(
-          started.convId,
+          targetConvId,
           'system',
           DISCARDED,
           { type: 'schedule_discarded', ...replyTo },
@@ -846,7 +1046,7 @@ export class ScheduleRunner {
 
       if (outcome.status === 'blocked') {
         await this.messages.createMessage(
-          started.convId,
+          targetConvId,
           'system',
           `Lỗi: ${outcome.pauseReason}`,
           { type: 'planning_error', ...replyTo },
@@ -862,7 +1062,7 @@ export class ScheduleRunner {
       }
 
       await this.messages.createMessage(
-        started.convId,
+        targetConvId,
         'system',
         `Lỗi: ${outcome.error}`,
         { type: 'planning_error', ...replyTo },
@@ -952,33 +1152,36 @@ export class ScheduleRunner {
       this.current = null;
     }
 
-    const result = await inTransaction(pool, async (client) => {
-      await client.query('SELECT id FROM conversations WHERE id=$1 FOR UPDATE', [started.convId]);
-      const schedule = (await client.query('SELECT * FROM schedules WHERE id=$1 FOR UPDATE', [started.toPlan.scheduleId])).rows[0] as ScheduleRow | undefined;
-      const run = (await client.query('SELECT status, delivery_started_at FROM schedule_runs WHERE id=$1 FOR UPDATE', [runId])).rows[0];
-      if (run?.status !== 'planning' || !schedule) return { ended: null as string | null, changes: [] as ScheduleChange[], assistantMessageId: undefined as string | undefined };
+    const result = await withDigestLockRetry(pool, async (client) => {
+      const locked = await lockDigestRunWithContext(client, runId);
+      if (!locked || locked.run.status !== 'planning') {
+        return { ended: null as string | null, changes: [] as ScheduleChange[], assistantMessageId: undefined as string | undefined };
+      }
+      const schedule = locked.schedule;
+      const run = locked.run;
+      const targetConvId = run.conv_id ?? started.convId;
       const replyTo = { replyToMessageId: started.messageId };
 
       if (outcome.state === 'delivery_unknown' || (run.delivery_started_at && outcome.state !== 'digest_sent')) {
-        await this.messages.createMessage(started.convId, 'system', CALENDAR_DELIVERY_UNKNOWN, { type: 'planning_error', ...replyTo }, client);
+        await this.messages.createMessage(targetConvId, 'system', CALENDAR_DELIVERY_UNKNOWN, { type: 'planning_error', ...replyTo }, client);
         await client.query("UPDATE schedule_runs SET status='needs_attention', error=$2, updated_at=now() WHERE id=$1", [runId, CALENDAR_DELIVERY_UNKNOWN]);
         return { ended: CALENDAR_DELIVERY_UNKNOWN, changes: [] as ScheduleChange[], assistantMessageId: undefined };
       }
 
       if (stoppedError && outcome.state !== 'digest_sent') {
-        await this.messages.createMessage(started.convId, 'system', `Lỗi: ${STOPPED}`, { type: 'planning_error', ...replyTo }, client);
+        await this.messages.createMessage(targetConvId, 'system', `Lỗi: ${STOPPED}`, { type: 'planning_error', ...replyTo }, client);
         await client.query("UPDATE schedule_runs SET status='interrupted', error=$2, updated_at=now() WHERE id=$1", [runId, STOPPED]);
         return { ended: STOPPED, changes: [] as ScheduleChange[], assistantMessageId: undefined };
       }
 
       if (outcome.state === 'discarded' || (outcome.state !== 'digest_sent' && (schedule.version !== started.toPlan.scheduleVersion || schedule.status === 'cancelled'))) {
-        await this.messages.createMessage(started.convId, 'system', DISCARDED, { type: 'schedule_discarded', ...replyTo }, client);
+        await this.messages.createMessage(targetConvId, 'system', DISCARDED, { type: 'schedule_discarded', ...replyTo }, client);
         await client.query("UPDATE schedule_runs SET status='discarded', updated_at=now() WHERE id=$1", [runId]);
         return { ended: DISCARDED, changes: [] as ScheduleChange[], assistantMessageId: undefined };
       }
 
       if (outcome.state === 'blocked') {
-        await this.messages.createMessage(started.convId, 'system', `Lỗi: ${outcome.pauseReason}`, { type: 'planning_error', ...replyTo }, client);
+        await this.messages.createMessage(targetConvId, 'system', `Lỗi: ${outcome.pauseReason}`, { type: 'planning_error', ...replyTo }, client);
         await client.query("UPDATE schedule_runs SET status='blocked', error=$2, updated_at=now() WHERE id=$1", [runId, outcome.pauseReason]);
         const changes: ScheduleChange[] = [];
         if (schedule.status === 'active') {
@@ -989,7 +1192,7 @@ export class ScheduleRunner {
       }
 
       if (outcome.state === 'digest_failed') {
-        await this.messages.createMessage(started.convId, 'system', `Lỗi: ${outcome.error}`, { type: 'planning_error', ...replyTo }, client);
+        await this.messages.createMessage(targetConvId, 'system', `Lỗi: ${outcome.error}`, { type: 'planning_error', ...replyTo }, client);
         await client.query("UPDATE schedule_runs SET status='digest_failed', error=$2, updated_at=now() WHERE id=$1", [runId, outcome.error]);
         const changes: ScheduleChange[] = [];
         if (schedule.status === 'active' && await this.lastThreeDigestFailed(client, schedule.id)) {
@@ -1000,7 +1203,7 @@ export class ScheduleRunner {
       }
 
       const msg = await this.messages.createMessage(
-        started.convId,
+        targetConvId,
         'assistant',
         outcome.messageText,
         { type: 'calendar_digest_sent', delivery: outcome.delivery, ...replyTo },
@@ -1086,15 +1289,12 @@ export class ScheduleRunner {
     }
 
     const now = this.now();
-    const committed = await inTransaction(pool, async (client) => {
-      // Lock schedule's conversation together with schedule to preserve canonical lock order
-      const schedRes = await client.query(
-        'SELECT s.* FROM schedules s JOIN conversations c ON c.id = s.conv_id WHERE s.id = $1 FOR UPDATE OF c, s',
-        [started.toPlan.scheduleId],
-      );
-      const schedule = schedRes.rows[0] as ScheduleRow | undefined;
-      const run = (await client.query('SELECT status, delivery_started_at FROM schedule_runs WHERE id = $1 FOR UPDATE', [runId])).rows[0];
-      if (!schedule || run?.status !== 'planning') return null;
+    const committed = await withDigestLockRetry(pool, async (client) => {
+      const locked = await lockDigestRunWithContext(client, runId);
+      if (!locked || locked.run.status !== 'planning') return null;
+      const schedule = locked.schedule;
+      const run = locked.run;
+      const targetConvId = run.conv_id ?? started.convId;
 
       const replyTo = { replyToMessageId: started.messageId };
       const changes: ScheduleChange[] = [];
@@ -1105,7 +1305,7 @@ export class ScheduleRunner {
         if (run.delivery_started_at != null) {
           return null;
         }
-        await this.messages.createMessage(started.convId, 'system', DISCARDED, { type: 'schedule_discarded', ...replyTo }, client);
+        await this.messages.createMessage(targetConvId, 'system', DISCARDED, { type: 'schedule_discarded', ...replyTo }, client);
         await client.query("UPDATE schedule_runs SET status='discarded', updated_at=now() WHERE id=$1", [runId]);
         return { kind: 'error' as const, error: DISCARDED, changes };
       }
@@ -1120,19 +1320,19 @@ export class ScheduleRunner {
                 ? MYJIRA_DELIVERY_UNKNOWN
                 : GITHUB_DELIVERY_UNKNOWN;
         const unknownErr = outcome?.state === 'delivery_unknown' ? outcome.error : defaultUnknownErr;
-        await this.messages.createMessage(started.convId, 'system', `Lỗi: ${unknownErr}`, { type: 'planning_error', ...replyTo }, client);
+        await this.messages.createMessage(targetConvId, 'system', `Lỗi: ${unknownErr}`, { type: 'planning_error', ...replyTo }, client);
         await client.query("UPDATE schedule_runs SET status='needs_attention', error=$2, updated_at=now() WHERE id=$1", [runId, unknownErr]);
         return { kind: 'error' as const, error: unknownErr, changes };
       }
 
       if (failure && this.stopping) {
-        await this.messages.createMessage(started.convId, 'system', `Lỗi: ${STOPPED}`, { type: 'planning_error', ...replyTo }, client);
+        await this.messages.createMessage(targetConvId, 'system', `Lỗi: ${STOPPED}`, { type: 'planning_error', ...replyTo }, client);
         await client.query("UPDATE schedule_runs SET status='interrupted', error=$2, updated_at=now() WHERE id=$1", [runId, STOPPED]);
         return { kind: 'error' as const, error: STOPPED, changes };
       }
 
       if (outcome?.state === 'blocked') {
-        await this.messages.createMessage(started.convId, 'system', `Lỗi: ${outcome.error}`, { type: 'planning_error', ...replyTo }, client);
+        await this.messages.createMessage(targetConvId, 'system', `Lỗi: ${outcome.error}`, { type: 'planning_error', ...replyTo }, client);
         await client.query("UPDATE schedule_runs SET status='blocked', error=$2, updated_at=now() WHERE id=$1", [runId, outcome.error]);
         if (canPauseSchedule) {
           const paused = await this.pause(client, schedule.id, outcome.pauseReason);
@@ -1143,7 +1343,7 @@ export class ScheduleRunner {
 
       if (outcome?.state === 'digest_sent') {
         await this.messages.createMessage(
-          started.convId,
+          targetConvId,
           'assistant',
           outcome.text,
           { type: 'answer', lookups: [], usedDirectory: [], ...replyTo },
@@ -1167,7 +1367,7 @@ export class ScheduleRunner {
         : retryableTrelloOutage
           ? TRELLO_READ_UNAVAILABLE_PREFIX + errText
           : errText;
-      await this.messages.createMessage(started.convId, 'system', `Lỗi: ${errText}`, { type: 'planning_error', ...replyTo }, client);
+      await this.messages.createMessage(targetConvId, 'system', `Lỗi: ${errText}`, { type: 'planning_error', ...replyTo }, client);
       await client.query("UPDATE schedule_runs SET status='digest_failed', error=$2, updated_at=now() WHERE id=$1", [runId, storedError]);
 
       if (retryableTransientOutage) {
@@ -1238,21 +1438,23 @@ export class ScheduleRunner {
     }, this.planTimeoutMs);
 
     let outcome: DigestRunOutcome | SlackDigestRunOutcome;
+    let stoppedError = false;
     try {
       const aborted = new Promise<never>((_, reject) =>
         controller.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }),
       );
       const beforeSendCheck = async () => {
-        const checkRes = await pool.query('SELECT version, status, recurrence FROM schedules WHERE id = $1', [
-          started.toPlan.scheduleId,
-        ]);
-        const current = checkRes.rows[0];
-        return Boolean(
-          current &&
-            current.version === started.toPlan.scheduleVersion &&
-            (current.status === 'active' ||
-              (current.status === 'completed' && current.recurrence?.type === 'once')),
+        const checkRes = await pool.query<Pick<ScheduleRow, 'id' | 'kind' | 'version' | 'status' | 'recurrence'>>(
+          'SELECT id, kind, version, status, recurrence FROM schedules WHERE id = $1',
+          [started.toPlan.scheduleId],
         );
+        const current = checkRes.rows[0];
+        if (!current) return false;
+        return isScheduleRunStatusEligible(pool, current, {
+          id: runId,
+          schedule_version: started.toPlan.scheduleVersion,
+          trigger: started.toPlan.trigger,
+        });
       };
       const execPromise =
         kind === 'slack_digest'
@@ -1276,10 +1478,15 @@ export class ScheduleRunner {
             );
       outcome = await Promise.race([execPromise, aborted]);
     } catch {
-      outcome = {
-        status: 'digest_failed',
-        error: timedOut ? TIMED_OUT : this.stopping ? STOPPED : 'Không gửi được báo cáo tự động lúc này.',
-      };
+      if (this.stopping && !timedOut) {
+        stoppedError = true;
+        outcome = { status: 'digest_failed', error: STOPPED };
+      } else {
+        outcome = {
+          status: 'digest_failed',
+          error: timedOut ? TIMED_OUT : 'Không gửi được báo cáo tự động lúc này.',
+        };
+      }
     } finally {
       clearTimeout(timer);
       this.current = null;
@@ -1293,24 +1500,19 @@ export class ScheduleRunner {
       | { kind: 'error'; error: string }
       | null = null;
 
-    await inTransaction(pool, async (client) => {
-      const schedule = (
-        await client.query(
-          'SELECT s.* FROM schedules s JOIN conversations c ON c.id = s.conv_id WHERE s.id=$1 FOR UPDATE OF c, s',
-          [started.toPlan.scheduleId],
-        )
-      ).rows[0] as ScheduleRow | undefined;
-      const run = (
-        await client.query('SELECT status, delivery_started_at FROM schedule_runs WHERE id=$1 FOR UPDATE', [runId])
-      ).rows[0];
-      if (!schedule || run?.status !== 'planning') return;
+    await withDigestLockRetry(pool, async (client) => {
+      const locked = await lockDigestRunWithContext(client, runId);
+      if (!locked || locked.run.status !== 'planning') return;
+      const schedule = locked.schedule;
+      const run = locked.run;
+      const targetConvId = run.conv_id ?? started.convId;
 
       if (outcome.status === 'discarded') {
         if (run.delivery_started_at != null) {
           return;
         }
         await this.messages.createMessage(
-          started.convId,
+          targetConvId,
           'system',
           DISCARDED,
           { type: 'schedule_discarded', ...replyTo },
@@ -1323,7 +1525,7 @@ export class ScheduleRunner {
       if (outcome.status === 'delivery_unknown' || (run.delivery_started_at != null && outcome.status !== 'digest_sent')) {
         const unknownErr = outcome.status === 'delivery_unknown' ? outcome.error : unknownFallback;
         await this.messages.createMessage(
-          started.convId,
+          targetConvId,
           'system',
           `Lỗi: ${unknownErr}`,
           { type: 'planning_error', ...replyTo },
@@ -1337,6 +1539,22 @@ export class ScheduleRunner {
         return;
       }
 
+      if (stoppedError && outcome.status !== 'digest_sent') {
+        await this.messages.createMessage(
+          targetConvId,
+          'system',
+          `Lỗi: ${STOPPED}`,
+          { type: 'planning_error', ...replyTo },
+          client,
+        );
+        await client.query(
+          "UPDATE schedule_runs SET status='interrupted', error=$2, updated_at=now() WHERE id=$1",
+          [runId, STOPPED],
+        );
+        sseResult = { kind: 'error', error: STOPPED };
+        return;
+      }
+
       // A confirmed send or unknown delivery remains preserved even if the member changes the schedule
       // after dispatch. Only results that did not claim delivery_started_at may be discarded.
       if (
@@ -1346,7 +1564,7 @@ export class ScheduleRunner {
           schedule.status === 'paused')
       ) {
         await this.messages.createMessage(
-          started.convId,
+          targetConvId,
           'system',
           DISCARDED,
           { type: 'schedule_discarded', ...replyTo },
@@ -1358,7 +1576,7 @@ export class ScheduleRunner {
 
       if (outcome.status === 'digest_sent') {
         await this.messages.createMessage(
-          started.convId,
+          targetConvId,
           'assistant',
           outcome.digestText,
           { type: 'schedule_digest_sent', delivery: outcome.delivery, ...replyTo },
@@ -1374,7 +1592,7 @@ export class ScheduleRunner {
 
       if (outcome.status === 'blocked') {
         await this.messages.createMessage(
-          started.convId,
+          targetConvId,
           'system',
           `Lỗi: ${outcome.error}`,
           { type: 'planning_error', ...replyTo },
@@ -1393,7 +1611,7 @@ export class ScheduleRunner {
       }
 
       await this.messages.createMessage(
-        started.convId,
+        targetConvId,
         'system',
         `Lỗi: ${outcome.error}`,
         { type: 'planning_error', ...replyTo },

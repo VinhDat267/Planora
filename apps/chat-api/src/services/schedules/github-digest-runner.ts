@@ -2,6 +2,12 @@ import type pg from 'pg';
 import type { GithubDigestConfig, GithubDigestDelivery, ScheduleRecurrence } from '@wap/tool-schemas';
 import { isUuid } from '../../db/repositories/uuid.js';
 import { computeDigestConfigHash } from './github-digest-candidate.js';
+import {
+  clearDigestDeliveryMarker,
+  DigestLockLinkageChangedError,
+  isScheduleRunStatusEligible,
+  lockDigestRunWithContext,
+} from './digest-locks.js';
 import type { RunToPlan } from './schedule-runner.js';
 import { buildSlackMarkdownDigestBlocks } from '../slack/slack-digest-blocks.js';
 
@@ -149,14 +155,16 @@ function isDefiniteWriteRejection(err: any): boolean {
   );
 }
 
+class GithubClaimDiscard extends Error {}
+
 async function claimGithubDigestDelivery(
   pool: pg.Pool,
   run: DigestRunInput,
   signal: AbortSignal,
-): Promise<'claimed' | 'discarded'> {
+): Promise<{ status: 'claimed'; deliveryStartedAt?: string } | { status: 'discarded' }> {
   const config = JSON.stringify(run.digestConfig);
   if (typeof pool.connect !== 'function') {
-    const marked = await pool.query(
+    const marked = await pool.query<{ id: string; delivery_started_at?: string }>(
       `UPDATE schedule_runs r
           SET delivery_started_at = now(), updated_at = now(),
               dispatched_config = COALESCE(r.dispatched_config, $4::jsonb),
@@ -171,62 +179,90 @@ async function claimGithubDigestDelivery(
           AND s.version = $3
           AND s.kind = 'github_digest' AND s.user_id = $6
           AND s.digest_config = $4::jsonb AND s.digest_config_hash = $5
-          AND (s.status = 'active' OR (s.status = 'completed' AND s.recurrence->>'type' = 'once'))
+          AND (
+            s.status = 'active'
+            OR (
+              s.status = 'completed'
+              AND s.recurrence->>'type' = 'once'
+              AND (
+                r.trigger IN ('scheduled', 'replan')
+                OR (
+                  r.trigger = 'manual'
+                  AND EXISTS (
+                    SELECT 1
+                      FROM schedule_runs prev
+                     WHERE prev.schedule_id = s.id
+                       AND prev.delivery_followup_run_id = r.id
+                  )
+                )
+              )
+            )
+          )
           AND (r.dispatched_config IS NULL OR r.dispatched_config = $4::jsonb)
           AND (r.dispatched_config_hash IS NULL OR r.dispatched_config_hash = $5)
-        RETURNING r.id`,
+        RETURNING r.id, r.delivery_started_at::text AS delivery_started_at`,
       [run.runId, run.scheduleId, run.scheduleVersion, config, run.digestConfigHash, run.userId],
     );
-    return marked.rowCount ? 'claimed' : 'discarded';
+    return marked.rowCount
+      ? {
+          status: 'claimed',
+          ...(marked.rows[0]?.delivery_started_at ? { deliveryStartedAt: marked.rows[0].delivery_started_at } : {}),
+        }
+      : { status: 'discarded' };
   }
 
   const client = await pool.connect();
   try {
-    const found = await client.query('SELECT conv_id FROM schedules WHERE id = $1', [run.scheduleId]);
-    if (!found.rowCount) {
-      return 'discarded';
-    }
-    const scheduleConvId = found.rows[0].conv_id;
-
+    let linkageRetries = 0;
     for (;;) {
       signal.throwIfAborted();
       await client.query('BEGIN');
       await client.query("SET LOCAL lock_timeout = '10s'");
-      // Follow the exact canonical lock order of ScheduleRepo.ownedSchedule:
-      // 1) schedule's conversation, 2) schedule row, 3) schedule_runs row.
-      await client.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [scheduleConvId]);
-      const schedule = (
-        await client.query(
-          `SELECT s.user_id, s.kind, s.version, s.status, s.recurrence, s.digest_config_hash
-             FROM schedules s
-             JOIN users u ON u.id = s.user_id AND u.status = 'active'
-            WHERE s.id = $1 AND s.digest_config = $2::jsonb
-              FOR UPDATE OF s`,
-          [run.scheduleId, config],
-        )
-      ).rows[0];
-      signal.throwIfAborted();
-      if (
-        !schedule ||
-        schedule.user_id !== run.userId ||
-        schedule.kind !== 'github_digest' ||
-        schedule.version !== run.scheduleVersion ||
-        schedule.digest_config_hash !== run.digestConfigHash ||
-        (schedule.status !== 'active' && !(schedule.status === 'completed' && schedule.recurrence.type === 'once'))
-      ) {
-        await client.query('COMMIT');
-        return 'discarded';
-      }
-
-      let currentRun: { status: string; delivery_started_at: Date | null } | undefined;
+      let locked;
       try {
-        currentRun = (
-          await client.query(
-            'SELECT status, delivery_started_at FROM schedule_runs WHERE id = $1 AND schedule_id = $2 FOR UPDATE NOWAIT',
-            [run.runId, run.scheduleId],
-          )
-        ).rows[0];
+        // Canonical H-13 lock order:
+        // conversations(schedule.conv_id) -> schedules -> users (FOR SHARE) -> schedule_runs (NOWAIT).
+        locked = await lockDigestRunWithContext(client, run.runId, {
+          runNowait: true,
+          lockRunConv: false,
+          afterScheduleLock: async ({ schedule }) => {
+            signal.throwIfAborted();
+            const owner = await client.query<{ status: string }>(
+              'SELECT status FROM users WHERE id = $1 FOR SHARE',
+              [schedule.user_id],
+            );
+            const configMatches = await client.query(
+              'SELECT 1 FROM schedules WHERE id = $1 AND digest_config = $2::jsonb',
+              [schedule.id, config],
+            );
+            if (
+              owner.rows[0]?.status !== 'active' ||
+              !configMatches.rowCount ||
+              schedule.id !== run.scheduleId ||
+              schedule.user_id !== run.userId ||
+              schedule.kind !== 'github_digest' ||
+              schedule.version !== run.scheduleVersion ||
+              schedule.digest_config_hash !== run.digestConfigHash ||
+              schedule.status === 'cancelled' ||
+              schedule.status === 'paused'
+            ) {
+              throw new GithubClaimDiscard();
+            }
+          },
+        });
       } catch (err: any) {
+        if (err instanceof GithubClaimDiscard) {
+          await client.query('COMMIT');
+          return { status: 'discarded' };
+        }
+        if (err instanceof DigestLockLinkageChangedError) {
+          await client.query('ROLLBACK');
+          if (linkageRetries < 3) {
+            linkageRetries += 1;
+            continue;
+          }
+          throw err;
+        }
         if (err?.code === '55P03') {
           // Another transaction holds the run row lock directly without holding c,s.
           // Release c,s before waiting on the run row lock to avoid blocking setStatus,
@@ -242,12 +278,18 @@ async function claimGithubDigestDelivery(
       }
 
       signal.throwIfAborted();
-      if (!currentRun || currentRun.status !== 'planning' || currentRun.delivery_started_at !== null) {
+      if (
+        !locked ||
+        locked.schedule.id !== run.scheduleId ||
+        !(await isScheduleRunStatusEligible(client, locked.schedule, locked.run)) ||
+        locked.run.status !== 'planning' ||
+        locked.run.delivery_started_at !== null
+      ) {
         await client.query('COMMIT');
-        return 'discarded';
+        return { status: 'discarded' };
       }
 
-      const marked = await client.query(
+      const marked = await client.query<{ id: string; delivery_started_at?: string }>(
         `UPDATE schedule_runs
             SET delivery_started_at = now(), updated_at = now(),
                 dispatched_config = COALESCE(dispatched_config, $4::jsonb),
@@ -259,11 +301,16 @@ async function claimGithubDigestDelivery(
             AND delivery_started_at IS NULL
             AND (dispatched_config IS NULL OR dispatched_config = $4::jsonb)
             AND (dispatched_config_hash IS NULL OR dispatched_config_hash = $5)
-        RETURNING id`,
+        RETURNING id, delivery_started_at::text AS delivery_started_at`,
         [run.runId, run.scheduleId, run.scheduleVersion, config, run.digestConfigHash],
       );
       await client.query('COMMIT');
-      return marked.rowCount ? 'claimed' : 'discarded';
+      return marked.rowCount
+        ? {
+            status: 'claimed',
+            ...(marked.rows[0]?.delivery_started_at ? { deliveryStartedAt: marked.rows[0].delivery_started_at } : {}),
+          }
+        : { status: 'discarded' };
     }
   } catch (error) {
     await client.query('ROLLBACK').catch(() => undefined);
@@ -626,12 +673,14 @@ export function createGithubDigestRunner(options: GithubDigestRunnerOptions): Ru
     // 6. Pre-send schedule version and status check + mark delivery_started_at
     signal.throwIfAborted();
     let deliveryStarted = false;
+    let claimedDeliveryStartedAt: string | undefined;
     if (isUuid(run.runId)) {
-      const claimState = await claimGithubDigestDelivery(options.pool, run, signal);
-      if (claimState !== 'claimed') {
+      const claimResult = await claimGithubDigestDelivery(options.pool, run, signal);
+      if (claimResult.status !== 'claimed') {
         return { state: 'discarded' };
       }
       deliveryStarted = true;
+      claimedDeliveryStartedAt = claimResult.deliveryStartedAt;
     } else if (isUuid(run.scheduleId)) {
       const preSendCheck = await options.pool.query(
         'SELECT version, status FROM schedules WHERE id = $1',
@@ -690,9 +739,10 @@ export function createGithubDigestRunner(options: GithubDigestRunnerOptions): Ru
           };
         }
         if (deliveryStarted) {
-          await options.pool.query(
-            "UPDATE schedule_runs SET delivery_started_at = NULL WHERE id = $1 AND status = 'planning'",
-            [run.runId],
+          await clearDigestDeliveryMarker(
+            options.pool,
+            run.runId,
+            claimedDeliveryStartedAt ? { expectedDeliveryStartedAt: claimedDeliveryStartedAt } : undefined,
           );
         }
         return {
@@ -738,9 +788,10 @@ export function createGithubDigestRunner(options: GithubDigestRunnerOptions): Ru
         };
       }
       if (deliveryStarted) {
-        await options.pool.query(
-          "UPDATE schedule_runs SET delivery_started_at = NULL WHERE id = $1 AND status = 'planning'",
-          [run.runId],
+        await clearDigestDeliveryMarker(
+          options.pool,
+          run.runId,
+          claimedDeliveryStartedAt ? { expectedDeliveryStartedAt: claimedDeliveryStartedAt } : undefined,
         );
       }
       return {

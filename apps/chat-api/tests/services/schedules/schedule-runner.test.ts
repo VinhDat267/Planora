@@ -119,15 +119,25 @@ describe('ScheduleRunner on PostgreSQL', () => {
       expect(calls).toHaveLength(1);
     });
 
-    it('never waits for a schedule another process holds', async () => {
-      const s = await schedule('2026-10-25T01:00:00.000Z');
+    it('never waits for a schedule another process holds and still plans the next due schedule', async () => {
+      const s1 = await schedule('2026-10-25T01:00:00.000Z');
+      const s2 = await schedule('2026-10-25T01:00:05.000Z');
       const holder = await (await secondPool()).connect();
       try {
         await holder.query('BEGIN');
-        await holder.query('SELECT id FROM schedules WHERE id=$1 FOR UPDATE', [s.id]);
-        const outcome = await Promise.race([runner().tick().then(() => 'done'), new Promise((r) => setTimeout(() => r('blocked'), 2000))]);
+        await holder.query('SELECT id FROM schedules WHERE id=$1 FOR UPDATE', [s1.id]);
+        let guardTimer: ReturnType<typeof setTimeout> | undefined;
+        const outcome = await Promise.race([
+          runner().tick().then(() => 'done'),
+          new Promise((r) => {
+            guardTimer = setTimeout(() => r('blocked'), 2000);
+          }),
+        ]).finally(() => {
+          if (guardTimer) clearTimeout(guardTimer);
+        });
         expect(outcome).toBe('done');
-        expect(await runs(s.id)).toHaveLength(0);
+        expect(await runs(s1.id)).toHaveLength(0);
+        expect((await runs(s2.id)).map((r) => r.status)).toEqual(['planned']);
       } finally {
         await holder.query('ROLLBACK');
         holder.release();
@@ -258,6 +268,30 @@ describe('ScheduleRunner on PostgreSQL', () => {
       const runId = (await db.pool.query("INSERT INTO schedule_runs(schedule_id,schedule_version,trigger,due_at,status) VALUES($1,1,'manual',$2,'planning') RETURNING id", [s.id, now])).rows[0].id;
       await runner().planNow(runId);
       expect((await runs(s.id))[0]).toMatchObject({ id: runId, status: 'planned' });
+    });
+
+    it('discards an unlinked manual run on a completed once schedule and a scheduled run on a paused schedule', async () => {
+      const once = await schedule('2026-10-25T01:00:00.000Z', { type: 'once', date: '2026-10-25', time: '08:00' });
+      await runner().tick();
+      expect((await scheduleRow(once.id)).status).toBe('completed');
+      expect(calls).toHaveLength(1);
+
+      const unlinkedManual = (await db.pool.query(
+        "INSERT INTO schedule_runs(schedule_id,schedule_version,trigger,due_at,status) VALUES($1,1,'manual',$2,'planning') RETURNING id",
+        [once.id, now],
+      )).rows[0].id as string;
+      await runner().planNow(unlinkedManual);
+      expect((await db.pool.query('SELECT status FROM schedule_runs WHERE id=$1', [unlinkedManual])).rows[0].status).toBe('discarded');
+      expect(calls).toHaveLength(1);
+
+      const paused = await schedule(null);
+      const strayScheduled = (await db.pool.query(
+        "INSERT INTO schedule_runs(schedule_id,schedule_version,trigger,due_at,status) VALUES($1,1,'scheduled',$2,'planning') RETURNING id",
+        [paused.id, now],
+      )).rows[0].id as string;
+      await runner().planNow(strayScheduled);
+      expect((await db.pool.query('SELECT status FROM schedule_runs WHERE id=$1', [strayScheduled])).rows[0].status).toBe('discarded');
+      expect(calls).toHaveLength(1);
     });
   });
 

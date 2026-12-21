@@ -700,5 +700,182 @@ describe('schedule routes over HTTP and PostgreSQL', () => {
         observer.release();
       }
     }, 15_000);
+
+    it('reauthorize-preview forwards live route clock across conversation lock wait and direct service call falls back to live system clock when clock is omitted', async () => {
+      const registry = new PluginRegistry();
+      const trelloPlugin: ServicePlugin = {
+        id: 'trello',
+        kind: 'native',
+        displayName: 'Trello',
+        description: 'Trello source',
+        ui: { category: 'pm', iconKey: 'trello', connectMode: 'oauth2' },
+        resolveRuntime: async () => null,
+        digestSource: {
+          supportedWorkspaceModes: ['personal'],
+          readItems: async () => ({ items: [] }),
+        },
+      };
+      const slackPlugin: ServicePlugin = {
+        id: 'slack',
+        kind: 'native',
+        displayName: 'Slack',
+        description: 'Slack destination',
+        ui: { category: 'chat', iconKey: 'slack', connectMode: 'oauth2' },
+        resolveRuntime: async () => null,
+        digestDestination: {
+          supportedWorkspaceModes: ['personal'],
+          deliver: async () => ({ externalId: 'ts-123' }),
+        },
+      };
+      registry.register(trelloPlugin);
+      registry.register(slackPlugin);
+
+      const bindingResolver: GenericDigestBindingResolver = {
+        resolveSource: async () => ({
+          ok: true,
+          binding: {
+            pluginId: 'trello',
+            bindingKey: 'native:trello',
+            credentialId: 'cred-trello-1',
+            identityVersion: 1,
+            scopeHash: 'scope-trello-1',
+          },
+          params: {},
+        }),
+        resolveDestination: async () => ({
+          ok: true,
+          binding: {
+            pluginId: 'slack',
+            bindingKey: 'native:slack',
+            credentialId: 'cred-slack-1',
+            identityVersion: 1,
+            scopeHash: 'scope-slack-1',
+          },
+          target: { channelId: 'C12345' },
+        }),
+      };
+
+      // Service constructed WITHOUT a fixed clock so route forwarding vs live fallback are both tested genuinely.
+      const v1Service = new ScheduleService({
+        pool: db.pool,
+        timeZone: VN,
+        pluginRegistry: registry,
+        genericDigestCreateEnabled: true,
+        genericDigestBindingResolver: bindingResolver,
+      });
+      const v1App = createApp({
+        jwtSecret: secret,
+        userRepo: db.users,
+        pool: db.pool,
+        schedules: {
+          service: v1Service,
+          pool: db.pool,
+          clock: () => now,
+        },
+      } as any);
+
+      const convId = await conversation(alice);
+      const proposal = create();
+      const candidate = buildGenericDigestCandidate({
+        config: {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [
+            {
+              pluginId: 'trello',
+              binding: {
+                pluginId: 'trello',
+                bindingKey: 'native:trello',
+                credentialId: 'cred-trello-1',
+                identityVersion: 1,
+                scopeHash: 'scope-trello-1',
+              },
+              params: {},
+            },
+          ],
+          destination: {
+            pluginId: 'slack',
+            binding: {
+              pluginId: 'slack',
+              bindingKey: 'native:slack',
+              credentialId: 'cred-slack-1',
+              identityVersion: 1,
+              scopeHash: 'scope-slack-1',
+            },
+            target: { channelId: 'C12345' },
+          },
+          includeAiSummary: false,
+        },
+        recurrence: proposal.recurrence!,
+        plugins: registry.list(),
+        now: new Date(NOW),
+        timeZone: VN,
+      });
+      expect(candidate.canAutoDigest).toBe(true);
+      if (!candidate.canAutoDigest) return;
+
+      const scheduleId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedules(
+             user_id, conv_id, name, request, recurrence, services, status, pause_reason, next_run_at,
+             workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at
+           )
+           VALUES (
+             $1, $2, 'Lịch họp V1', 'Gửi lịch họp', $3::jsonb, ARRAY['trello','slack'],
+             'paused', 'REAUTH_REQUIRED', NULL, 'personal', NULL, 'digest', $4::jsonb, $5, now()
+           )
+           RETURNING id`,
+          [alice.id, convId, JSON.stringify(proposal.recurrence), JSON.stringify(candidate.config), candidate.configHash],
+        )
+      ).rows[0]!.id;
+
+      // 1. Route forwards live `clock` so advancing `now` while waiting behind conversation lock shifts `expiresAt` to post-lock `decisionAt`.
+      const preLockNow = new Date(NOW);
+      const postLockNow = new Date(NOW.getTime() + 10 * 60_000);
+      now = preLockNow;
+
+      const blocker = await db.pool.connect();
+      const observer = await db.pool.connect();
+      let reauthPromise: Promise<request.Response> | undefined;
+      try {
+        await blocker.query('BEGIN');
+        const blockerPid = (await blocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+        await blocker.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [convId]);
+
+        reauthPromise = request(v1App)
+          .post(`/api/schedules/${scheduleId}/reauthorize-preview`)
+          .set('Authorization', bearer(alice))
+          .send({})
+          .then((res) => res);
+
+        await waitForBlockedByPid(observer, blockerPid);
+        now = postLockNow;
+        await blocker.query('COMMIT');
+
+        const res = await reauthPromise;
+        expect(res.status).toBe(200);
+        // Proposal TTL is 15 minutes from post-lock decisionAt, NOT from preLockNow.
+        expect(Date.parse(res.body.expiresAt)).toBe(postLockNow.getTime() + 15 * 60_000);
+      } finally {
+        await blocker.query('ROLLBACK').catch(() => undefined);
+        if (reauthPromise) await reauthPromise.catch(() => undefined);
+        blocker.release();
+        observer.release();
+      }
+
+      // 2. Direct service call omitting `clock` (and service has no `this.clock`) evaluates decisionAt from live Date, NOT stale pre-lock `now`.
+      const stalePast = new Date('2020-01-01T00:00:00.000Z');
+      const beforeLiveMs = Date.now();
+      const directPreview = await v1Service.createReauthorizePreview({
+        userId: alice.id,
+        scheduleId,
+        now: stalePast,
+      });
+      const afterLiveMs = Date.now();
+      const directExpiresMs = Date.parse(directPreview.expiresAt);
+      expect(directExpiresMs).toBeGreaterThanOrEqual(beforeLiveMs + 15 * 60_000 - 1_000);
+      expect(directExpiresMs).toBeLessThanOrEqual(afterLiveMs + 15 * 60_000 + 1_000);
+    }, 15_000);
   });
 });

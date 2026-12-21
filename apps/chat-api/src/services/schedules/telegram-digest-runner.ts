@@ -33,6 +33,12 @@ import {
   buildPinnedTelegramAdapterContext,
 } from './digest-scope-guard.js';
 import {
+  clearDigestDeliveryMarker,
+  DigestLockLinkageChangedError,
+  isScheduleRunStatusEligible,
+  lockDigestRunWithContext,
+} from './digest-locks.js';
+import {
   validateTelegramDigestGmailConfig,
 } from './gmail-digest-binding.js';
 import {
@@ -115,7 +121,6 @@ export interface TelegramDigestRunnerOptions {
 
 interface TelegramEgressOptions {
   delivery?: 'claim' | 'recheck';
-  onBeforeClaimSql?: () => void;
 }
 
 export class TelegramDigestRunner {
@@ -127,7 +132,7 @@ export class TelegramDigestRunner {
     signal: AbortSignal,
     ownerClient?: pg.PoolClient,
   ): Promise<
-    | { allowed: true; claimedInDb: boolean }
+    | { allowed: true; claimedInDb: boolean; deliveryStartedAt?: string }
     | { allowed: false; outcome: DigestRunOutcome }
   > {
     if (!this.options.pool) {
@@ -158,106 +163,120 @@ export class TelegramDigestRunner {
     }
     const client = ownerClient ?? await (this.options.pool as pg.Pool).connect();
     try {
-      await client.query('BEGIN');
-      await client.query("SET LOCAL lock_timeout = '10s'");
-      const schedule = (
-        await client.query(
-          `SELECT s.* FROM schedules s JOIN conversations c ON c.id=s.conv_id
-           JOIN users u ON u.id=s.user_id AND u.status='active'
-           WHERE s.id=$1 FOR UPDATE OF c,s`,
-          [run.scheduleId],
-        )
-      ).rows[0];
-      const currentRun = (
-        await client.query(
-          'SELECT status, delivery_started_at FROM schedule_runs WHERE id=$1 AND schedule_id=$2 FOR UPDATE',
-          [run.runId, run.scheduleId],
-        )
-      ).rows[0];
-      signal.throwIfAborted();
-      if (
-        !schedule ||
-        currentRun?.status !== 'planning' ||
-        currentRun.delivery_started_at !== null ||
-        schedule.user_id !== run.userId ||
-        schedule.kind !== 'telegram_digest' ||
-        schedule.version !== run.scheduleVersion ||
-        schedule.digest_config_hash !== run.digestConfigHash ||
-        schedule.status === 'cancelled' ||
-        schedule.status === 'paused'
-      ) {
-        await client.query('COMMIT');
-        return { allowed: false, outcome: { status: 'discarded' } };
-      }
-
-      if (schedule.workspace_mode === 'organization') {
-        if (!schedule.workspace_id) {
-          await client.query('COMMIT');
-          return {
-            allowed: false,
-            outcome: {
-              status: 'blocked',
-              error: 'Lịch Tổ chức thiếu định danh không gian làm việc hợp lệ.',
-              pauseSchedule: true,
+      const maxAttempts = 3;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          await client.query('BEGIN');
+          await client.query("SET LOCAL lock_timeout = '10s'");
+          let authOutcome: DigestRunOutcome | null = null;
+          const locked = await lockDigestRunWithContext(client, run.runId, {
+            lockRunConv: false,
+            afterScheduleLock: async ({ schedule }) => {
+              const userRow = (
+                await client.query<{ status: string }>('SELECT status FROM users WHERE id = $1 FOR SHARE', [
+                  schedule.user_id,
+                ])
+              ).rows[0];
+              if (!userRow || userRow.status !== 'active') {
+                authOutcome = { status: 'discarded' };
+                return;
+              }
+              if (
+                schedule.id !== run.scheduleId ||
+                schedule.user_id !== run.userId ||
+                schedule.kind !== 'telegram_digest' ||
+                schedule.version !== run.scheduleVersion ||
+                schedule.digest_config_hash !== run.digestConfigHash ||
+                schedule.status === 'cancelled' ||
+                schedule.status === 'paused'
+              ) {
+                authOutcome = { status: 'discarded' };
+                return;
+              }
+              if (schedule.workspace_mode === 'organization') {
+                if (!schedule.workspace_id) {
+                  authOutcome = {
+                    status: 'blocked',
+                    error: 'Lịch Tổ chức thiếu định danh không gian làm việc hợp lệ.',
+                    pauseSchedule: true,
+                  };
+                  return;
+                }
+                const memberRes = await client.query(
+                  'SELECT status FROM workspace_members WHERE workspace_id = $1 AND user_id = $2 FOR SHARE',
+                  [schedule.workspace_id, run.userId],
+                );
+                if (memberRes.rows[0]?.status !== 'active') {
+                  authOutcome = {
+                    status: 'blocked',
+                    error: 'Quyền thành viên trong không gian làm việc tổ chức không còn hiệu lực.',
+                    pauseSchedule: true,
+                  };
+                  return;
+                }
+              }
+              const credRes = await client.query(
+                `SELECT status FROM service_credentials
+                 WHERE id = $1 AND user_id = $2 AND service = 'telegram' FOR SHARE`,
+                [pinnedCredentialId, run.userId],
+              );
+              if (credRes.rows[0]?.status !== 'active') {
+                authOutcome = {
+                  status: 'blocked',
+                  error: 'Kết nối Telegram đã thay đổi hoặc bị ngắt. Hãy kết nối lại.',
+                  pauseSchedule: true,
+                };
+              }
             },
-          };
-        }
-        const memberRes = await client.query(
-          'SELECT status FROM workspace_members WHERE workspace_id = $1 AND user_id = $2',
-          [schedule.workspace_id, run.userId],
-        );
-        if (memberRes.rows[0]?.status !== 'active') {
+          });
+          signal.throwIfAborted();
+          if (authOutcome) {
+            await client.query('COMMIT');
+            return { allowed: false, outcome: authOutcome };
+          }
+          if (
+            !locked ||
+            locked.run.status !== 'planning' ||
+            locked.run.delivery_started_at !== null ||
+            !(await isScheduleRunStatusEligible(client, locked.schedule, locked.run))
+          ) {
+            await client.query('COMMIT');
+            return { allowed: false, outcome: { status: 'discarded' } };
+          }
+          const claimed = await client.query<{ id: string; delivery_started_at?: string }>(
+            `UPDATE schedule_runs
+             SET delivery_started_at = now(), updated_at = now(),
+                 dispatched_config = COALESCE($3::jsonb, dispatched_config),
+                 dispatched_config_hash = COALESCE($4, dispatched_config_hash)
+             WHERE id = $1 AND schedule_id = $2 AND status = 'planning' AND delivery_started_at IS NULL
+             RETURNING id, delivery_started_at::text AS delivery_started_at`,
+            [
+              run.runId,
+              run.scheduleId,
+              ownerClient ? JSON.stringify(locked.schedule.digest_config) : null,
+              ownerClient ? locked.schedule.digest_config_hash : null,
+            ],
+          );
           await client.query('COMMIT');
+          if (claimed.rowCount === 0) {
+            return { allowed: false, outcome: { status: 'discarded' } };
+          }
           return {
-            allowed: false,
-            outcome: {
-              status: 'blocked',
-              error: 'Quyền thành viên trong không gian làm việc tổ chức không còn hiệu lực.',
-              pauseSchedule: true,
-            },
+            allowed: true,
+            claimedInDb: true,
+            ...(claimed.rows[0]?.delivery_started_at
+              ? { deliveryStartedAt: claimed.rows[0].delivery_started_at }
+              : {}),
           };
+        } catch (error) {
+          await client.query('ROLLBACK').catch(() => undefined);
+          if (error instanceof DigestLockLinkageChangedError && attempt < maxAttempts) {
+            continue;
+          }
+          throw error;
         }
       }
-
-      const credRes = await client.query(
-        `SELECT status FROM service_credentials
-         WHERE id = $1 AND user_id = $2 AND service = 'telegram'`,
-        [pinnedCredentialId, run.userId],
-      );
-      if (credRes.rows[0]?.status !== 'active') {
-        await client.query('COMMIT');
-        return {
-          allowed: false,
-          outcome: {
-            status: 'blocked',
-            error: 'Kết nối Telegram đã thay đổi hoặc bị ngắt. Hãy kết nối lại.',
-            pauseSchedule: true,
-          },
-        };
-      }
-
-      const claimed = await client.query(
-        `UPDATE schedule_runs
-         SET delivery_started_at = now(), updated_at = now(),
-             dispatched_config = COALESCE($3::jsonb, dispatched_config),
-             dispatched_config_hash = COALESCE($4, dispatched_config_hash)
-         WHERE id = $1 AND schedule_id = $2 AND status = 'planning' AND delivery_started_at IS NULL
-         RETURNING id`,
-        [
-          run.runId,
-          run.scheduleId,
-          ownerClient ? JSON.stringify(schedule.digest_config) : null,
-          ownerClient ? schedule.digest_config_hash : null,
-        ],
-      );
-      await client.query('COMMIT');
-      if (claimed.rowCount === 0) {
-        return { allowed: false, outcome: { status: 'discarded' } };
-      }
-      return { allowed: true, claimedInDb: true };
-    } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      throw error;
+      return { allowed: false, outcome: { status: 'discarded' } };
     } finally {
       if (!ownerClient) client.release();
     }
@@ -272,7 +291,7 @@ export class TelegramDigestRunner {
     timeoutMs: number,
     action: (callSignal: AbortSignal) => Promise<T>,
     options?: TelegramEgressOptions,
-  ): Promise<{ kind: 'ok'; value: T } | { kind: 'outcome'; outcome: DigestRunOutcome }> {
+  ): Promise<{ kind: 'ok'; value: T; deliveryStartedAt?: string } | { kind: 'outcome'; outcome: DigestRunOutcome }> {
     signal.throwIfAborted();
     if (!this.options.pool) {
       return {
@@ -562,127 +581,125 @@ export class TelegramDigestRunner {
           `SET LOCAL lock_timeout = '${lockTimeoutMs}ms'; SET LOCAL statement_timeout = '${statementTimeoutMs}ms'; DO $$ BEGIN PERFORM set_config('client_connection_check_interval', '1ms', true); EXCEPTION WHEN OTHERS THEN NULL; END $$`,
         );
 
-        // Canonical lock order matching GmailConnectionRepo (users -> service_credentials)
-        // followed by schedule lifecycle rows (conversations -> schedules -> schedule_runs), all NOWAIT.
-        const userRow = (
-          await runBoundedSql<{ id: string; status: string }>(
-            'SELECT id, status FROM users WHERE id = $1 FOR SHARE NOWAIT',
-            [run.userId],
-          )
-        ).rows[0];
-        if (!userRow || userRow.status !== 'active') {
-          await runBoundedSql('COMMIT');
-          txDirty = false;
-          return {
-            kind: 'outcome',
-            outcome: {
-              status: 'blocked',
-              error: 'Tài khoản không còn hoạt động.',
-              pauseSchedule: true,
-            },
-          };
-        }
-
-        if (gmailBinding) {
-          const gmailCheck = await assertGmailDigestBinding(
-            txQueryable,
-            run.userId,
-            gmailBinding,
-            this.options.gmailOAuthClientId,
-            {
-              encryptionKey: this.options.encryptionKey,
-              lock: 'share_nowait',
-            },
-          );
-          if (!gmailCheck.allowed) {
-            await runBoundedSql('COMMIT');
-            txDirty = false;
-            return {
-              kind: 'outcome',
-              outcome: {
-                status: 'blocked',
-                error: gmailCheck.reason,
-                pauseSchedule: true,
-              },
-            };
+        class TelegramEarlyOutcomeAbort extends Error {
+          constructor(readonly outcome: DigestRunOutcome) {
+            super('Telegram digest early outcome');
           }
         }
 
-        const convRow = (
-          await runBoundedSql(
-            'SELECT id, user_id, workspace_id, workspace_mode FROM conversations WHERE id = (SELECT conv_id FROM schedules WHERE id = $1) FOR UPDATE NOWAIT',
-            [run.scheduleId],
-          )
-        ).rows[0];
-        const schedule = (
-          await runBoundedSql('SELECT * FROM schedules WHERE id = $1 FOR UPDATE NOWAIT', [run.scheduleId])
-        ).rows[0];
-        const currentRun = (
-          await runBoundedSql(
-            'SELECT id, status, schedule_version, delivery_started_at FROM schedule_runs WHERE id = $1 AND schedule_id = $2 FOR UPDATE NOWAIT',
-            [run.runId, run.scheduleId],
-          )
-        ).rows[0];
+        // Canonical H-13 lock order: conversations(schedule.conv_id) -> schedules ->
+        // [users -> workspace_members -> service_credentials] -> schedule_runs (all NOWAIT).
+        let locked;
+        try {
+          locked = await lockDigestRunWithContext(txQueryable, run.runId, {
+            nowait: true,
+            lockRunConv: false,
+            afterScheduleLock: async ({ schedule }) => {
+              const userRow = (
+                await runBoundedSql<{ id: string; status: string }>(
+                  'SELECT id, status FROM users WHERE id = $1 FOR SHARE NOWAIT',
+                  [run.userId],
+                )
+              ).rows[0];
+              if (!userRow || userRow.status !== 'active') {
+                throw new TelegramEarlyOutcomeAbort({
+                  status: 'blocked',
+                  error: 'Tài khoản không còn hoạt động.',
+                  pauseSchedule: true,
+                });
+              }
+
+              if (gmailBinding) {
+                const gmailCheck = await assertGmailDigestBinding(
+                  txQueryable,
+                  run.userId,
+                  gmailBinding,
+                  this.options.gmailOAuthClientId,
+                  {
+                    encryptionKey: this.options.encryptionKey,
+                    lock: 'share_nowait',
+                  },
+                );
+                if (!gmailCheck.allowed) {
+                  throw new TelegramEarlyOutcomeAbort({
+                    status: 'blocked',
+                    error: gmailCheck.reason,
+                    pauseSchedule: true,
+                  });
+                }
+              }
+
+              if (
+                schedule.id !== run.scheduleId ||
+                schedule.user_id !== run.userId ||
+                schedule.kind !== 'telegram_digest' ||
+                schedule.version !== run.scheduleVersion ||
+                schedule.digest_config_hash !== run.digestConfigHash ||
+                schedule.status === 'cancelled' ||
+                schedule.status === 'paused'
+              ) {
+                throw new TelegramEarlyOutcomeAbort({ status: 'discarded' });
+              }
+
+              // Re-verify live workspace and source authority using the same transaction client.
+              const lockJiraAuthority = run.digestConfig?.sources.some((source) => source.service === 'myjira');
+              const pinnedCtx = await buildPinnedTelegramAdapterContext({
+                pool: txQueryable,
+                scheduleId: run.scheduleId,
+                encryptionKey: this.options.encryptionKey,
+                gmailOAuthClientId: this.options.gmailOAuthClientId,
+                mycalendarOAuthClientId: this.options.mycalendarOAuthClientId,
+                mysheetsOAuthClientId: this.options.mysheetsOAuthClientId,
+                lockTelegramJiraAuthority: lockJiraAuthority,
+                lockMyCalendarAuthority: 'nowait',
+                lockMySheetsAuthority: 'nowait',
+              });
+              if (
+                !pinnedCtx.allowed ||
+                pinnedCtx.chatId !== targetChatId ||
+                pinnedCtx.credentialId !== expectedTelegram.credentialId ||
+                pinnedCtx.telegramUserId !== expectedTelegram.telegramUserId
+              ) {
+                throw new TelegramEarlyOutcomeAbort({
+                  status: 'blocked',
+                  error: pinnedCtx.pauseReason ??
+                    'Kết nối hoặc phạm vi Telegram của lịch chạy không còn hợp lệ.',
+                  pauseSchedule: true,
+                });
+              }
+            },
+          });
+        } catch (err) {
+          if (err instanceof TelegramEarlyOutcomeAbort) {
+            await runBoundedSql('COMMIT');
+            txDirty = false;
+            return { kind: 'outcome', outcome: err.outcome };
+          }
+          throw err;
+        }
 
         throwIfAbortedOrExpired();
 
         if (
-          !convRow ||
-          !schedule ||
-          currentRun?.status !== 'planning' ||
-          (currentRun.delivery_started_at != null) !== (options?.delivery === 'recheck') ||
-          schedule.user_id !== run.userId ||
-          schedule.kind !== 'telegram_digest' ||
-          schedule.version !== run.scheduleVersion ||
-          schedule.digest_config_hash !== run.digestConfigHash ||
-          schedule.status === 'cancelled' ||
-          schedule.status === 'paused'
+          !locked ||
+          locked.run.status !== 'planning' ||
+          (locked.run.delivery_started_at != null) !== (options?.delivery === 'recheck') ||
+          !(await isScheduleRunStatusEligible(txQueryable, locked.schedule, locked.run))
         ) {
           await runBoundedSql('COMMIT');
           txDirty = false;
           return { kind: 'outcome', outcome: { status: 'discarded' } };
         }
+        const schedule = locked.schedule;
 
-        // Re-verify live workspace and source authority using the same transaction client.
-        const lockJiraAuthority = run.digestConfig?.sources.some((source) => source.service === 'myjira');
-        const pinnedCtx = await buildPinnedTelegramAdapterContext({
-          pool: txQueryable,
-          scheduleId: run.scheduleId,
-          encryptionKey: this.options.encryptionKey,
-          gmailOAuthClientId: this.options.gmailOAuthClientId,
-          mycalendarOAuthClientId: this.options.mycalendarOAuthClientId,
-          mysheetsOAuthClientId: this.options.mysheetsOAuthClientId,
-          lockTelegramJiraAuthority: lockJiraAuthority,
-          lockMyCalendarAuthority: 'nowait',
-          lockMySheetsAuthority: 'nowait',
-        });
-        if (
-          !pinnedCtx.allowed ||
-          pinnedCtx.chatId !== targetChatId ||
-          pinnedCtx.credentialId !== expectedTelegram.credentialId ||
-          pinnedCtx.telegramUserId !== expectedTelegram.telegramUserId
-        ) {
-          await runBoundedSql('COMMIT');
-          txDirty = false;
-          return {
-            kind: 'outcome',
-            outcome: {
-              status: 'blocked',
-              error: pinnedCtx.pauseReason ??
-                'Kết nối hoặc phạm vi Telegram của lịch chạy không còn hợp lệ.',
-              pauseSchedule: true,
-            },
-          };
-        }
-
+        let claimedDeliveryStartedAt: string | undefined;
         if (options?.delivery === 'claim') {
-          options.onBeforeClaimSql?.();
-          const claimed = await runBoundedSql<{ id: string }>(
+          const claimed = await runBoundedSql<{ id: string; delivery_started_at?: string }>(
             `UPDATE schedule_runs
              SET delivery_started_at = now(), updated_at = now(),
                  dispatched_config = $3::jsonb, dispatched_config_hash = $4
              WHERE id = $1 AND schedule_id = $2 AND status = 'planning' AND delivery_started_at IS NULL
-             RETURNING id`,
+             RETURNING id, delivery_started_at::text AS delivery_started_at`,
             [run.runId, run.scheduleId, JSON.stringify(schedule.digest_config), schedule.digest_config_hash],
           );
           if (claimed.rowCount === 0) {
@@ -690,13 +707,18 @@ export class TelegramDigestRunner {
             txDirty = false;
             return { kind: 'outcome', outcome: { status: 'discarded' } };
           }
+          claimedDeliveryStartedAt = claimed.rows[0]?.delivery_started_at;
         }
 
         throwIfAbortedOrExpired();
         const value = await action(callController.signal);
         await runBoundedSql('COMMIT');
         txDirty = false;
-        return { kind: 'ok', value };
+        return {
+          kind: 'ok',
+          value,
+          ...(claimedDeliveryStartedAt ? { deliveryStartedAt: claimedDeliveryStartedAt } : {}),
+        };
       } catch (error: any) {
         if (txDirty && !sessionState.terminated) {
           const rollbackGuardMs = callController.signal.aborted
@@ -740,7 +762,7 @@ export class TelegramDigestRunner {
           }
           throw getAbortOrTimeoutError();
         }
-        if (error?.code === '55P03') {
+        if (error?.code === '55P03' || error instanceof DigestLockLinkageChangedError) {
           return {
             kind: 'outcome',
             outcome: {
@@ -803,9 +825,12 @@ export class TelegramDigestRunner {
     deadlineAt: number,
     action: (callSignal: AbortSignal) => Promise<T>,
     options?: TelegramEgressOptions,
-  ): Promise<{ kind: 'ok'; value: T } | { kind: 'outcome'; outcome: DigestRunOutcome }> {
+  ): Promise<{ kind: 'ok'; value: T; deliveryStartedAt?: string } | { kind: 'outcome'; outcome: DigestRunOutcome }> {
     const backoffStepsMs = [20, 35, 50];
-    let lastResult: { kind: 'ok'; value: T } | { kind: 'outcome'; outcome: DigestRunOutcome } | undefined;
+    let lastResult:
+      | { kind: 'ok'; value: T; deliveryStartedAt?: string }
+      | { kind: 'outcome'; outcome: DigestRunOutcome }
+      | undefined;
     for (let attempt = 0; attempt <= backoffStepsMs.length; attempt++) {
       const remainingMs = Math.max(0, deadlineAt - Date.now());
       lastResult = await this.withBoundedEgressAuthority(
@@ -1219,6 +1244,7 @@ export class TelegramDigestRunner {
     const sendTimeoutMs = this.options.sendTimeoutMs ?? 15_000;
     const sendDeadlineAt = Date.now() + (Number.isFinite(sendTimeoutMs) ? Math.max(0, sendTimeoutMs) : 0);
     let deliveryStarted = false;
+    let claimedDeliveryStartedAt: string | undefined;
     let sendDispatched = false;
     let preventedOutcome: DigestRunOutcome | undefined;
 
@@ -1248,6 +1274,7 @@ export class TelegramDigestRunner {
             const claim = await this.claimTelegramDigestDelivery(run, record.id, signal, ownerClient);
             if (!claim.allowed) return claim;
             deliveryStarted = claim.claimedInDb;
+            claimedDeliveryStartedAt = claim.deliveryStartedAt;
             sendDispatched = true;
             const receipt = await telegramAdapter.execute(
               'telegram.send_message',
@@ -1263,7 +1290,6 @@ export class TelegramDigestRunner {
         const nativeCalendarDelivery = mycalendar.kind === 'bound' && telegramAdapter instanceof TelegramAdapter;
         const claimDelivery = async (claimSignal: AbortSignal) => {
           const recheck = deliveryStarted;
-          let claimSqlIssued = false;
           try {
             const claim = await this.claimOrVerifyAuthorityWithRetry(
               run,
@@ -1273,26 +1299,27 @@ export class TelegramDigestRunner {
               claimSignal,
               sendDeadlineAt,
               async () => typeof (this.options.pool as pg.Pool | undefined)?.connect === 'function',
-              {
-                delivery: recheck ? 'recheck' : 'claim',
-                onBeforeClaimSql: () => { claimSqlIssued = true; },
-              },
+              { delivery: recheck ? 'recheck' : 'claim' },
             );
             if (claim.kind === 'outcome') {
               preventedOutcome = claim.outcome;
               throw new Error('Telegram digest dispatch was not authorized');
             }
-            claimSignal.throwIfAborted();
+            if (!recheck && claim.deliveryStartedAt) {
+              claimedDeliveryStartedAt = claim.deliveryStartedAt;
+            }
             deliveryStarted = claim.value;
+            claimSignal.throwIfAborted();
           } catch (error) {
-            // A retry reaches this callback only after Telegram definitively rejects the previous request.
-            if ((claimSqlIssued || recheck) && this.options.pool) {
-              await this.options.pool.query(
-                `UPDATE schedule_runs
-                 SET delivery_started_at = NULL, dispatched_config = NULL, dispatched_config_hash = NULL, updated_at = now()
-                 WHERE id = $1 AND schedule_id = $2 AND status = 'planning'`,
-                [run.runId, run.scheduleId],
-              ).catch(() => undefined);
+            // Only clear if THIS worker holds a confirmed committed delivery_started_at timestamp
+            // and definitely has not dispatched HTTP yet; never wipe another worker's live marker
+            // when a claim rolled back or failed before commit.
+            if (claimedDeliveryStartedAt && this.options.pool) {
+              await clearDigestDeliveryMarker(this.options.pool, run.runId, {
+                clearDispatchedSnapshot: true,
+                expectedDeliveryStartedAt: claimedDeliveryStartedAt,
+              }).catch(() => undefined);
+              claimedDeliveryStartedAt = undefined;
             }
             deliveryStarted = false;
             throw error;
@@ -1381,14 +1408,10 @@ export class TelegramDigestRunner {
       }
       if (deliveryStarted && sendDispatched) {
         if (isDefiniteWriteRejection(err) && this.options.pool) {
-          await this.options.pool
-            .query(
-              `UPDATE schedule_runs
-               SET delivery_started_at = NULL, dispatched_config = NULL, dispatched_config_hash = NULL, updated_at = now()
-               WHERE id = $1 AND schedule_id = $2 AND status = 'planning'`,
-              [run.runId, run.scheduleId],
-            )
-            .catch(() => undefined);
+          await clearDigestDeliveryMarker(this.options.pool, run.runId, {
+            clearDispatchedSnapshot: true,
+            ...(claimedDeliveryStartedAt ? { expectedDeliveryStartedAt: claimedDeliveryStartedAt } : {}),
+          }).catch(() => undefined);
           return {
             status: 'digest_failed',
             error: 'Không gửi được tin nhắn báo cáo tới Telegram.',

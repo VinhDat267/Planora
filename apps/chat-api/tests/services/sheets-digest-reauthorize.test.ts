@@ -748,6 +748,7 @@ describe('Task 5A (PR-5A): Strict Resume Separation & Two-Phase Server-Side Reau
         userId: personalA.user.id,
         scheduleId: sched.id,
         now: NOW,
+        clock: () => NOW,
       });
       currentNow = new Date(NOW.getTime() + 16 * 60_000);
 
@@ -766,6 +767,7 @@ describe('Task 5A (PR-5A): Strict Resume Separation & Two-Phase Server-Side Reau
         userId: personalA.user.id,
         scheduleId: sched.id,
         now: NOW,
+        clock: () => NOW,
       });
       await db.pool.query('UPDATE schedules SET version = 2 WHERE id = $1', [sched.id]);
 
@@ -784,6 +786,7 @@ describe('Task 5A (PR-5A): Strict Resume Separation & Two-Phase Server-Side Reau
         userId: personalA.user.id,
         scheduleId: sched.id,
         now: NOW,
+        clock: () => NOW,
       });
 
       const confirmRes = await request(app)

@@ -1,13 +1,22 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import pg from 'pg';
 import { randomUUID } from 'node:crypto';
+import { encryptCredentials } from '@wap/tool-adapters';
+import type { CalendarDigestConfig, ScheduleRecurrence, ScheduleResponse } from '@wap/tool-schemas';
 import {
+  clearDigestDeliveryMarker,
   DigestLockLinkageChangedError,
   lockDigestRun,
   lockDigestRunWithContext,
   lockDigestSchedule,
   withDigestLockRetry,
 } from '../../src/services/schedules/digest-locks.js';
+import { CredentialRepo } from '../../src/db/repositories/credential-repo.js';
+import { MessageRepo } from '../../src/db/repositories/message-repo.js';
+import { computeCalendarDigestHash } from '../../src/services/schedules/calendar-digest-candidate.js';
+import { createCalendarDigestExecutor } from '../../src/services/schedules/calendar-digest-runner.js';
+import { ScheduleRunner } from '../../src/services/schedules/schedule-runner.js';
+import { ScheduleConflict, ScheduleService } from '../../src/services/schedules/schedule-service.js';
 import {
   captureScheduleArtifact,
   guardScheduleArtifact,
@@ -972,6 +981,1091 @@ describe('H-13 digest lifecycle lock order on PostgreSQL 16', () => {
         clientA.release();
         clientB.release();
         observer.release();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+});
+
+function createBarrier() {
+  let markReached!: () => void;
+  let release!: () => void;
+  const reached = new Promise<void>((resolve) => {
+    markReached = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return {
+    reached,
+    release,
+    async wait() {
+      markReached();
+      await gate;
+    },
+  };
+}
+
+describe('T2 · Serialized schedule mutations, due run creation, and barrier races on PostgreSQL 16', () => {
+  const TZ = 'Asia/Ho_Chi_Minh';
+  const ENC_KEY = '0123456789abcdef0123456789abcdef';
+  let db: Db;
+  let owner: Person;
+  const runners: ScheduleRunner[] = [];
+  const extraPools: pg.Pool[] = [];
+
+  async function makeScopedPool(applicationName: string): Promise<pg.Pool> {
+    const schema = (await db.pool.query<{ s: string }>('SELECT current_schema() AS s')).rows[0]!.s;
+    const url = new URL(
+      process.env.DATABASE_URL || 'postgresql://ati_v3:ati_v3_local_only@127.0.0.1:55533/ati_v3',
+    );
+    url.searchParams.set('options', `-c search_path=${schema}`);
+    const pool = new pg.Pool({ connectionString: url.href, application_name: applicationName });
+    extraPools.push(pool);
+    return pool;
+  }
+
+  async function waitForAnyBlockedBy(observer: pg.PoolClient, blockerPid: number): Promise<number> {
+    let waiterPid = 0;
+    await vi.waitFor(
+      async () => {
+        const res = await observer.query<{ pid: number }>(
+          `SELECT pid
+             FROM pg_stat_activity
+            WHERE pid <> $1 AND $1 = ANY(pg_blocking_pids(pid))`,
+          [blockerPid],
+        );
+        expect(res.rows.length).toBeGreaterThanOrEqual(1);
+        waiterPid = res.rows[0]!.pid;
+      },
+      { timeout: 5_000, interval: 15 },
+    );
+    return waiterPid;
+  }
+
+  async function seedCalendarCredentials(): Promise<{ calCredId: string }> {
+    const creds = new CredentialRepo(db.pool, ENC_KEY);
+    const cal = await creds.saveCredentials(
+      'mycalendar',
+      encryptCredentials(
+        {
+          refreshToken: 'ref-t2',
+          email: 't2@example.test',
+          selectedCalendars: [{ id: 'work@example.test', summary: 'Work' }],
+          allowedScope: { calendars: ['work@example.test'] },
+        },
+        ENC_KEY,
+      ),
+      owner.id,
+    );
+    await creds.saveCredentials(
+      'slack',
+      encryptCredentials(
+        { botToken: 'xoxb-t2-fixture', allowedScope: { channels: ['C0123456789'] } },
+        ENC_KEY,
+      ),
+      null,
+    );
+    return { calCredId: cal.id };
+  }
+
+  async function seedCalendarDigestSchedule(opts: {
+    calCredId: string;
+    recurrence: ScheduleRecurrence;
+    nextRunAt: Date | null;
+    status?: 'active' | 'paused' | 'completed' | 'cancelled';
+    name?: string;
+  }) {
+    const convId = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO conversations(user_id, workspace_mode, workspace_id)
+         VALUES ($1, 'personal', NULL)
+         RETURNING id`,
+        [owner.id],
+      )
+    ).rows[0]!.id;
+    const config: CalendarDigestConfig = {
+      version: 1,
+      source: 'mycalendar',
+      credentialId: opts.calCredId,
+      email: 't2@example.test',
+      calendars: [{ id: 'work@example.test', summary: 'Work' }],
+      destination: { service: 'slack', channelId: 'C0123456789', channelName: 'general' },
+      windowHours: 24,
+      includeSummary: false,
+    };
+    const configHash = computeCalendarDigestHash(config);
+    const row = (
+      await db.pool.query(
+        `INSERT INTO schedules(
+           user_id, conv_id, name, request, recurrence, services, status, next_run_at,
+           workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at
+         )
+         VALUES (
+           $1, $2, $3, 'Gửi lịch họp hôm nay lên Slack #general', $4::jsonb, ARRAY['mycalendar','slack'],
+           $5, $6, 'personal', NULL, 'calendar_digest', $7::jsonb, $8, now()
+         )
+         RETURNING *`,
+        [
+          owner.id,
+          convId,
+          opts.name ?? 'Lịch họp T2',
+          JSON.stringify(opts.recurrence),
+          opts.status ?? 'active',
+          opts.nextRunAt,
+          JSON.stringify(config),
+          configHash,
+        ],
+      )
+    ).rows[0]!;
+    await certifyScheduleFixture(db.pool, row.id);
+    return { schedule: row, convId, config, configHash };
+  }
+
+  async function seedPlanSchedule(opts: {
+    recurrence: ScheduleRecurrence;
+    nextRunAt: Date | null;
+    status?: 'active' | 'paused' | 'completed' | 'cancelled';
+    name?: string;
+  }) {
+    const convId = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO conversations(user_id, workspace_mode, workspace_id)
+         VALUES ($1, 'personal', NULL)
+         RETURNING id`,
+        [owner.id],
+      )
+    ).rows[0]!.id;
+    const row = (
+      await db.pool.query(
+        `INSERT INTO schedules(
+           user_id, conv_id, name, request, recurrence, services, status, next_run_at,
+           workspace_mode, workspace_id, kind
+         )
+         VALUES (
+           $1, $2, $3, 'Tạo kế hoạch họp', $4::jsonb, ARRAY['calendar','slack'],
+           $5, $6, 'personal', NULL, 'plan'
+         )
+         RETURNING *`,
+        [owner.id, convId, opts.name ?? 'Kế hoạch T2', JSON.stringify(opts.recurrence), opts.status ?? 'active', opts.nextRunAt],
+      )
+    ).rows[0]!;
+    await certifyScheduleFixture(db.pool, row.id);
+    return { schedule: row, convId };
+  }
+
+  beforeAll(async () => {
+    db = await createMigratedSchema('digest_t2_races');
+  }, 30_000);
+
+  beforeEach(async () => {
+    await db.pool.query('DELETE FROM schedule_runs; DELETE FROM schedules; DELETE FROM service_credentials;');
+    owner = await db.person('Chủ lịch T2');
+  });
+
+  afterEach(async () => {
+    for (const r of runners.splice(0)) {
+      await r.stop();
+    }
+  });
+
+  afterAll(async () => {
+    for (const p of extraPools.splice(0)) {
+      await p.end();
+    }
+    await db?.close();
+  });
+
+  it(
+    'T2.1: concurrent tick vs tick for the same due slot creates strictly 1 run, advances next_run_at once, and hits 0 deadlocks',
+    async () => {
+      const dueAt = new Date('2026-11-02T01:00:00.000Z');
+      const now = new Date('2026-11-02T01:00:10.000Z');
+      const { schedule } = await seedPlanSchedule({
+        recurrence: { type: 'daily', time: '08:00' },
+        nextRunAt: dueAt,
+      });
+
+      const poolA = await makeScopedPool('t2-tick-a');
+      const poolB = await makeScopedPool('t2-tick-b');
+      const svcA = new ScheduleService({ pool: poolA, timeZone: TZ });
+      const svcB = new ScheduleService({ pool: poolB, timeZone: TZ });
+      let planCalls = 0;
+      const makeRunner = (pool: pg.Pool, svc: ScheduleService) => {
+        const r = new ScheduleRunner({
+          pool,
+          timeZone: TZ,
+          now: () => now,
+          recordState: (client, row, at) => svc.recordState(client, row, at),
+          planRun: async () => {
+            planCalls++;
+            return {
+              persist: async () => ({ state: 'needs_attention' }),
+              afterCommit() {},
+            };
+          },
+        });
+        runners.push(r);
+        return r;
+      };
+
+      const runnerA = makeRunner(poolA, svcA);
+      const runnerB = makeRunner(poolB, svcB);
+      const results = await Promise.allSettled([runnerA.tick(), runnerB.tick()]);
+      const deadlocks = results.filter(
+        (r) => r.status === 'rejected' && (r.reason as { code?: string })?.code === '40P01',
+      );
+      expect(deadlocks).toHaveLength(0);
+      expect(results.every((r) => r.status === 'fulfilled')).toBe(true);
+
+      const runs = (
+        await db.pool.query('SELECT id, trigger, status, due_at FROM schedule_runs WHERE schedule_id = $1', [
+          schedule.id,
+        ])
+      ).rows;
+      expect(runs).toHaveLength(1);
+      expect(runs[0]).toMatchObject({ trigger: 'scheduled', status: 'needs_attention' });
+      expect(planCalls).toBe(1);
+
+      const updated = (await db.pool.query('SELECT next_run_at, status FROM schedules WHERE id = $1', [schedule.id]))
+        .rows[0]!;
+      expect(updated.status).toBe('active');
+      expect(new Date(updated.next_run_at).toISOString()).toBe('2026-11-03T01:00:00.000Z');
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T2.2: tick skips a locked first due schedule (conv or schedule held) without blocking and still creates the due run for the second schedule',
+    async () => {
+      const now = new Date('2026-11-02T01:00:30.000Z');
+      const s1 = await seedPlanSchedule({
+        name: 'First Due',
+        recurrence: { type: 'daily', time: '08:00' },
+        nextRunAt: new Date('2026-11-02T01:00:00.000Z'),
+      });
+      const s2 = await seedPlanSchedule({
+        name: 'Second Due',
+        recurrence: { type: 'daily', time: '08:00' },
+        nextRunAt: new Date('2026-11-02T01:00:05.000Z'),
+      });
+
+      const svc = new ScheduleService({ pool: db.pool, timeZone: TZ });
+      const plannedIds: string[] = [];
+      const runner = new ScheduleRunner({
+        pool: db.pool,
+        timeZone: TZ,
+        now: () => now,
+        recordState: (client, row, at) => svc.recordState(client, row, at),
+        planRun: async (run) => {
+          plannedIds.push(run.scheduleId);
+          return {
+            persist: async () => ({ state: 'needs_attention' }),
+            afterCommit() {},
+          };
+        },
+      });
+      runners.push(runner);
+
+      const holder = await db.pool.connect();
+      try {
+        // Hold schedules(s1.id) — conversations(s1.convId) is free, proving skipLocked SAVEPOINT rolls back cleanly and advances to s2!
+        await holder.query('BEGIN');
+        await holder.query('SELECT id FROM schedules WHERE id = $1 FOR UPDATE', [s1.schedule.id]);
+
+        let tickGuardTimer: ReturnType<typeof setTimeout> | undefined;
+        const tickOutcome = await Promise.race([
+          runner.tick().then(() => 'done'),
+          new Promise<string>((resolve) => {
+            tickGuardTimer = setTimeout(() => resolve('blocked'), 3_000);
+          }),
+        ]).finally(() => {
+          if (tickGuardTimer) clearTimeout(tickGuardTimer);
+        });
+        expect(tickOutcome).toBe('done');
+
+        // s1 was skipped without blocking and without leaking a lock on s1.convId; s2 ran!
+        await expect(
+          holder.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE NOWAIT', [s1.convId]),
+        ).resolves.toMatchObject({ rowCount: 1 });
+        expect(plannedIds).toEqual([s2.schedule.id]);
+        expect(
+          (await db.pool.query('SELECT id FROM schedule_runs WHERE schedule_id = $1', [s1.schedule.id])).rowCount,
+        ).toBe(0);
+        expect(
+          (await db.pool.query('SELECT status FROM schedule_runs WHERE schedule_id = $1', [s2.schedule.id])).rows,
+        ).toEqual([{ status: 'needs_attention' }]);
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        holder.release();
+      }
+
+      // After holder releases, next tick picks up s1 cleanly.
+      await runner.tick();
+      expect(plannedIds).toEqual([s2.schedule.id, s1.schedule.id]);
+      expect(
+        (await db.pool.query('SELECT status FROM schedule_runs WHERE schedule_id = $1', [s1.schedule.id])).rows,
+      ).toEqual([{ status: 'needs_attention' }]);
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T2.3: claim vs edit in BOTH winning orders has 0 deadlocks and runDigestOne finalizes in strict H-13 order (conversations(schedule.conv_id) -> schedules -> schedule_runs -> conversations(run.conv_id))',
+    async () => {
+      const now = new Date('2026-11-02T01:00:10.000Z');
+      const { calCredId } = await seedCalendarCredentials();
+      const service = new ScheduleService({ pool: db.pool, timeZone: TZ, encryptionKey: ENC_KEY });
+
+      const proposeUpdate = async (convId: string, scheduleId: string, baseVersion: number, name: string) => {
+        const proposal: ScheduleResponse = {
+          kind: 'schedule',
+          action: 'update',
+          name,
+          request: 'Gửi lịch họp hôm nay lên Slack #general',
+          recurrence: { type: 'daily', time: '09:00' },
+          summary: `Đổi tên thành ${name}`,
+        };
+        const msg = await new MessageRepo(db.pool).createMessage(convId, 'assistant', proposal.summary, {
+          type: 'schedule_proposal',
+          proposal,
+          scheduleId,
+          baseVersion,
+          services: ['mycalendar', 'slack'],
+          nextRuns: [],
+          previous: null,
+        });
+        return msg.id;
+      };
+
+      // --- Order A: edit wins BEFORE claim -> 0 deliveries, run discarded, 0 deadlocks ---
+      {
+        const { schedule, convId } = await seedCalendarDigestSchedule({
+          calCredId,
+          recurrence: { type: 'daily', time: '08:00' },
+          nextRunAt: new Date('2026-11-03T01:00:00.000Z'),
+        });
+        const run = await service.startRun({ scheduleId: schedule.id, trigger: 'manual', userId: owner.id, now });
+        const readBarrier = createBarrier();
+        let deliveries = 0;
+
+        const executor = createCalendarDigestExecutor({
+          pool: db.pool,
+          encryptionKey: ENC_KEY,
+          timeZone: TZ,
+          getAdapter: async (name) => {
+            if (name === 'mycalendar') {
+              return {
+                execute: async () => {
+                  await readBarrier.wait();
+                  return { events: [] };
+                },
+              };
+            }
+            return {
+              execute: async () => {
+                deliveries++;
+                return { ts: '1.1' };
+              },
+            };
+          },
+        });
+        const runner = new ScheduleRunner({
+          pool: db.pool,
+          timeZone: TZ,
+          now: () => now,
+          runDigest: executor,
+          planRun: async () => {
+            throw new Error('unexpected planRun');
+          },
+          recordState: (c, r, at) => service.recordState(c, r, at),
+        });
+        runners.push(runner);
+
+        const running = runner.planNow(run.id);
+        await readBarrier.reached;
+
+        const msgId = await proposeUpdate(convId, schedule.id, 1, 'Edited Before Claim');
+        const edited = await service.confirmProposal({
+          userId: owner.id,
+          convId,
+          messageId: msgId,
+          approvalMode: 'manual',
+          now,
+        });
+        expect(edited.schedule.version).toBe(2);
+
+        readBarrier.release();
+        await running;
+
+        expect(deliveries).toBe(0);
+        const runRow = (await db.pool.query('SELECT status, delivery_started_at FROM schedule_runs WHERE id = $1', [run.id]))
+          .rows[0]!;
+        expect(runRow.status).toBe('discarded');
+        expect(runRow.delivery_started_at).toBeNull();
+      }
+
+      // --- Order B: claim wins BEFORE edit -> 1 delivery, edit succeeds, 0 deadlocks + H-13 finalization proof ---
+      {
+        const { schedule, convId: scheduleConvId } = await seedCalendarDigestSchedule({
+          calCredId,
+          recurrence: { type: 'daily', time: '08:00' },
+          nextRunAt: new Date('2026-11-03T01:00:00.000Z'),
+        });
+        const run = await service.startRun({ scheduleId: schedule.id, trigger: 'manual', userId: owner.id, now });
+        const sendBarrier = createBarrier();
+        const finalizeHoldBarrier = createBarrier();
+        let deliveries = 0;
+
+        const executor = createCalendarDigestExecutor({
+          pool: db.pool,
+          encryptionKey: ENC_KEY,
+          timeZone: TZ,
+          getAdapter: async (name) => {
+            if (name === 'mycalendar') {
+              return { execute: async () => ({ events: [] }) };
+            }
+            return {
+              execute: async () => {
+                deliveries++;
+                await sendBarrier.wait();
+                return { ts: '2.2' };
+              },
+            };
+          },
+        });
+        const runner = new ScheduleRunner({
+          pool: db.pool,
+          timeZone: TZ,
+          now: () => now,
+          runDigest: async (input: Parameters<typeof executor>[0], signal: AbortSignal) => {
+            const outcome = await executor(input, signal);
+            await finalizeHoldBarrier.wait();
+            return outcome;
+          },
+          planRun: async () => {
+            throw new Error('unexpected planRun');
+          },
+          recordState: (c, r, at) => service.recordState(c, r, at),
+        });
+        runners.push(runner);
+
+        const running = runner.planNow(run.id);
+        await sendBarrier.reached;
+
+        // Claim has already durably committed delivery_started_at before outbound send!
+        const claimedRow = (
+          await db.pool.query('SELECT conv_id, delivery_started_at FROM schedule_runs WHERE id = $1', [run.id])
+        ).rows[0]!;
+        expect(claimedRow.delivery_started_at).not.toBeNull();
+        const runConvId = claimedRow.conv_id as string;
+        expect(runConvId).not.toBe(scheduleConvId);
+
+        // Edit succeeds concurrently while delivery is in flight (0 deadlocks).
+        const msgId = await proposeUpdate(scheduleConvId, schedule.id, 1, 'Edited After Claim');
+        const edited = await service.confirmProposal({
+          userId: owner.id,
+          convId: scheduleConvId,
+          messageId: msgId,
+          approvalMode: 'manual',
+          now,
+        });
+        expect(edited.schedule.version).toBe(2);
+
+        sendBarrier.release();
+        await finalizeHoldBarrier.reached;
+
+        // Prove runDigestOne finalization obeys H-13:
+        // Hold schedules(schedule.id) with Client A, release finalizeHoldBarrier so runDigestOne enters its finalization TX.
+        // Under H-13, runDigestOne MUST already hold conversations(schedule.conv_id) when blocked on schedules,
+        // and MUST NOT hold conversations(run.conv_id) before schedules!
+        const clientA = await db.pool.connect();
+        const observer = await db.pool.connect();
+        try {
+          const pidA = await getBackendPid(clientA);
+          await clientA.query('BEGIN');
+          await clientA.query('SELECT id FROM schedules WHERE id = $1 FOR UPDATE', [schedule.id]);
+
+          finalizeHoldBarrier.release();
+          await waitForAnyBlockedBy(observer, pidA);
+
+          expect(await isRowLockedNowait(observer, 'conversations', scheduleConvId)).toBe(true);
+          expect(await isRowLockedNowait(observer, 'conversations', runConvId)).toBe(false);
+
+          await clientA.query('COMMIT');
+        } finally {
+          await clientA.query('ROLLBACK').catch(() => undefined);
+          clientA.release();
+          observer.release();
+        }
+
+        await running;
+        expect(deliveries).toBe(1);
+        const finalRun = (await db.pool.query('SELECT status, delivery FROM schedule_runs WHERE id = $1', [run.id]))
+          .rows[0]!;
+        expect(finalRun.status).toBe('digest_sent');
+        expect(finalRun.delivery).toBeTruthy();
+        const finalSched = (await db.pool.query('SELECT version, name FROM schedules WHERE id = $1', [schedule.id]))
+          .rows[0]!;
+        expect(finalSched).toEqual({ version: 2, name: 'Edited After Claim' });
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T2.4: claim vs pause in BOTH winning orders has 0 deadlocks (pause wins -> 0 deliveries; claim wins -> 1 delivery & pause succeeds)',
+    async () => {
+      const now = new Date('2026-11-02T01:00:10.000Z');
+      const { calCredId } = await seedCalendarCredentials();
+      const service = new ScheduleService({ pool: db.pool, timeZone: TZ, encryptionKey: ENC_KEY });
+
+      // --- Order A: pause wins before claim ---
+      {
+        const { schedule } = await seedCalendarDigestSchedule({
+          calCredId,
+          recurrence: { type: 'daily', time: '08:00' },
+          nextRunAt: new Date('2026-11-03T01:00:00.000Z'),
+        });
+        const run = await service.startRun({ scheduleId: schedule.id, trigger: 'manual', userId: owner.id, now });
+        const readBarrier = createBarrier();
+        let deliveries = 0;
+
+        const executor = createCalendarDigestExecutor({
+          pool: db.pool,
+          encryptionKey: ENC_KEY,
+          timeZone: TZ,
+          getAdapter: async (name) =>
+            name === 'mycalendar'
+              ? {
+                  execute: async () => {
+                    await readBarrier.wait();
+                    return { events: [] };
+                  },
+                }
+              : {
+                  execute: async () => {
+                    deliveries++;
+                    return { ts: '1.1' };
+                  },
+                },
+        });
+        const runner = new ScheduleRunner({
+          pool: db.pool,
+          timeZone: TZ,
+          now: () => now,
+          runDigest: executor,
+          planRun: async () => {
+            throw new Error('unexpected planRun');
+          },
+          recordState: (c, r, at) => service.recordState(c, r, at),
+        });
+        runners.push(runner);
+
+        const running = runner.planNow(run.id);
+        await readBarrier.reached;
+
+        const paused = await service.setStatus({
+          userId: owner.id,
+          scheduleId: schedule.id,
+          action: 'pause',
+          version: 1,
+          now,
+        });
+        expect(paused.schedule.status).toBe('paused');
+
+        readBarrier.release();
+        await running;
+
+        expect(deliveries).toBe(0);
+        expect(
+          (await db.pool.query('SELECT status, delivery_started_at FROM schedule_runs WHERE id = $1', [run.id]))
+            .rows[0],
+        ).toEqual({ status: 'discarded', delivery_started_at: null });
+      }
+
+      // --- Order B: claim wins before pause ---
+      {
+        const { schedule } = await seedCalendarDigestSchedule({
+          calCredId,
+          recurrence: { type: 'daily', time: '08:00' },
+          nextRunAt: new Date('2026-11-03T01:00:00.000Z'),
+        });
+        const run = await service.startRun({ scheduleId: schedule.id, trigger: 'manual', userId: owner.id, now });
+        const sendBarrier = createBarrier();
+        let deliveries = 0;
+
+        const executor = createCalendarDigestExecutor({
+          pool: db.pool,
+          encryptionKey: ENC_KEY,
+          timeZone: TZ,
+          getAdapter: async (name) =>
+            name === 'mycalendar'
+              ? { execute: async () => ({ events: [] }) }
+              : {
+                  execute: async () => {
+                    deliveries++;
+                    await sendBarrier.wait();
+                    return { ts: '2.2' };
+                  },
+                },
+        });
+        const runner = new ScheduleRunner({
+          pool: db.pool,
+          timeZone: TZ,
+          now: () => now,
+          runDigest: executor,
+          planRun: async () => {
+            throw new Error('unexpected planRun');
+          },
+          recordState: (c, r, at) => service.recordState(c, r, at),
+        });
+        runners.push(runner);
+
+        const running = runner.planNow(run.id);
+        await sendBarrier.reached;
+
+        const paused = await service.setStatus({
+          userId: owner.id,
+          scheduleId: schedule.id,
+          action: 'pause',
+          version: 1,
+          now,
+        });
+        expect(paused.schedule.status).toBe('paused');
+        expect(paused.schedule.version).toBe(2);
+
+        sendBarrier.release();
+        await running;
+
+        expect(deliveries).toBe(1);
+        expect((await db.pool.query('SELECT status FROM schedule_runs WHERE id = $1', [run.id])).rows[0]).toEqual({
+          status: 'digest_sent',
+        });
+        expect((await db.pool.query('SELECT status, version FROM schedules WHERE id = $1', [schedule.id])).rows[0])
+          .toEqual({ status: 'paused', version: 2 });
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T2.5: stop() cancels cleanly while waiting for a schedule lock (without hanging or executing work) and interrupts active work',
+    async () => {
+      const now = new Date('2026-11-02T01:00:10.000Z');
+      const svc = new ScheduleService({ pool: db.pool, timeZone: TZ });
+
+      // 5a: stop() while planOne is blocked waiting on schedules FOR UPDATE
+      {
+        const { schedule } = await seedPlanSchedule({
+          recurrence: { type: 'daily', time: '08:00' },
+          nextRunAt: new Date('2026-11-03T01:00:00.000Z'),
+        });
+        const run = await svc.startRun({ scheduleId: schedule.id, trigger: 'manual', userId: owner.id, now });
+        let planCalls = 0;
+
+        const runnerPool = await makeScopedPool('t2-stop-lock');
+        const runner = new ScheduleRunner({
+          pool: runnerPool,
+          timeZone: TZ,
+          now: () => now,
+          recordState: (c, r, at) => svc.recordState(c, r, at),
+          planRun: async () => {
+            planCalls++;
+            return { persist: async () => ({ state: 'needs_attention' }), afterCommit() {} };
+          },
+        });
+        runners.push(runner);
+
+        const blocker = await db.pool.connect();
+        const observer = await db.pool.connect();
+        let planPromise: Promise<void> | undefined;
+        try {
+          const blockerPid = await getBackendPid(blocker);
+          await blocker.query('BEGIN');
+          await blocker.query('SELECT id FROM schedules WHERE id = $1 FOR UPDATE', [schedule.id]);
+
+          planPromise = runner.planNow(run.id);
+          const waiterPid = await waitForAnyBlockedBy(observer, blockerPid);
+
+          // Call stop() WHILE blocker STILL holds the schedule lock!
+          let stopGuardTimer: ReturnType<typeof setTimeout> | undefined;
+          const stopResult = await Promise.race([
+            runner.stop().then(() => 'stopped'),
+            new Promise<string>((resolve) => {
+              stopGuardTimer = setTimeout(() => resolve('hung'), 3_000);
+            }),
+          ]).finally(() => {
+            if (stopGuardTimer) clearTimeout(stopGuardTimer);
+          });
+          expect(stopResult).toBe('stopped');
+          expect(planCalls).toBe(0);
+          expect(await getAllActiveLocksForPid(observer, waiterPid)).toEqual([]);
+
+          await blocker.query('ROLLBACK');
+          await planPromise;
+          expect(planCalls).toBe(0);
+          const runAfter = (await db.pool.query('SELECT conv_id, delivery_started_at FROM schedule_runs WHERE id = $1', [run.id]))
+            .rows[0]!;
+          expect(runAfter.conv_id).toBeNull();
+          expect(runAfter.delivery_started_at).toBeNull();
+        } finally {
+          await blocker.query('ROLLBACK').catch(() => undefined);
+          await planPromise?.catch(() => undefined);
+          blocker.release();
+          observer.release();
+        }
+      }
+
+      // 5b: stop() during active planRun work aborts AbortSignal and marks interrupted
+      {
+        const { schedule } = await seedPlanSchedule({
+          recurrence: { type: 'daily', time: '08:00' },
+          nextRunAt: new Date('2026-11-03T01:00:00.000Z'),
+        });
+        const run = await svc.startRun({ scheduleId: schedule.id, trigger: 'manual', userId: owner.id, now });
+        const workBarrier = createBarrier();
+        let aborted = false;
+
+        const runner = new ScheduleRunner({
+          pool: db.pool,
+          timeZone: TZ,
+          now: () => now,
+          recordState: (c, r, at) => svc.recordState(c, r, at),
+          planRun: async (_r, _c, signal) => {
+            signal.addEventListener('abort', () => {
+              aborted = true;
+            });
+            await workBarrier.wait();
+            return { persist: async () => ({ state: 'needs_attention' }), afterCommit() {} };
+          },
+        });
+        runners.push(runner);
+
+        const planPromise = runner.planNow(run.id);
+        await workBarrier.reached;
+        await runner.stop();
+        workBarrier.release();
+        await planPromise;
+
+        expect(aborted).toBe(true);
+        expect((await db.pool.query('SELECT status FROM schedule_runs WHERE id = $1', [run.id])).rows[0]).toEqual({
+          status: 'interrupted',
+        });
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T2.6: confirmProposal expiring at decisionAt === expiresAt and decisionAt > expiresAt while blocked behind schedule lock rejects 409 STALE_PROPOSAL with 0 mutations',
+    async () => {
+      const t0 = new Date('2026-11-02T01:00:00.000Z');
+      let currentNow = new Date(t0);
+      const service = new ScheduleService({
+        pool: db.pool,
+        timeZone: TZ,
+        clock: () => currentNow,
+      });
+
+      const { schedule, convId } = await seedPlanSchedule({
+        name: 'Original Name',
+        recurrence: { type: 'daily', time: '08:00' },
+        nextRunAt: new Date('2026-11-03T01:00:00.000Z'),
+      });
+
+      for (const offsetMs of [0, 250]) {
+        currentNow = new Date(t0);
+        const expiresMs = t0.getTime() + 1_500;
+        const proposal: ScheduleResponse = {
+          kind: 'schedule',
+          action: 'update',
+          name: `Renamed offset=${offsetMs}`,
+          request: 'Updated request',
+          recurrence: { type: 'daily', time: '09:00' },
+          summary: 'Update schedule',
+        };
+        const msg = await new MessageRepo(db.pool).createMessage(convId, 'assistant', proposal.summary, {
+          type: 'schedule_proposal',
+          proposal,
+          scheduleId: schedule.id,
+          baseVersion: 1,
+          services: ['calendar', 'slack'],
+          nextRuns: [],
+          previous: null,
+          expiresAt: new Date(expiresMs).toISOString(),
+        });
+
+        const blocker = await db.pool.connect();
+        const observer = await db.pool.connect();
+        let confirmPromise: Promise<unknown> | undefined;
+        try {
+          const blockerPid = await getBackendPid(blocker);
+          await blocker.query('BEGIN');
+          await blocker.query('SELECT id FROM schedules WHERE id = $1 FOR UPDATE', [schedule.id]);
+
+          confirmPromise = service.confirmProposal({
+            userId: owner.id,
+            convId,
+            messageId: msg.id,
+            now: new Date(t0),
+            clock: () => currentNow,
+          });
+
+          await waitForAnyBlockedBy(observer, blockerPid);
+          // Cross exact boundary (offsetMs = 0 -> decisionAt === expiresAt) or past (offsetMs = 250)
+          currentNow = new Date(expiresMs + offsetMs);
+          await blocker.query('COMMIT');
+
+          await expect(confirmPromise).rejects.toSatisfy(
+            (err: unknown) => err instanceof ScheduleConflict && err.code === 'STALE_PROPOSAL',
+          );
+        } finally {
+          await blocker.query('ROLLBACK').catch(() => undefined);
+          await confirmPromise?.catch(() => undefined);
+          blocker.release();
+          observer.release();
+        }
+
+        const schedAfter = (
+          await db.pool.query('SELECT name, version, status, last_proposal_id FROM schedules WHERE id = $1', [
+            schedule.id,
+          ])
+        ).rows[0]!;
+        expect(schedAfter).toEqual({
+          name: 'Original Name',
+          version: 1,
+          status: 'active',
+          last_proposal_id: null,
+        });
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T2.7: once schedule advanced to completed by tick() runs its due scheduled run once; blocks new manual on completed, unlinked manual on completed, cancelled, and automatic dispatch after pause',
+    async () => {
+      const dueAt = new Date('2026-11-02T01:00:00.000Z');
+      const now = new Date('2026-11-02T01:00:10.000Z');
+      const { calCredId } = await seedCalendarCredentials();
+      const service = new ScheduleService({ pool: db.pool, timeZone: TZ, encryptionKey: ENC_KEY });
+
+      let deliveries = 0;
+      const executor = createCalendarDigestExecutor({
+        pool: db.pool,
+        encryptionKey: ENC_KEY,
+        timeZone: TZ,
+        getAdapter: async (name) =>
+          name === 'mycalendar'
+            ? { execute: async () => ({ events: [] }) }
+            : {
+                execute: async () => {
+                  deliveries++;
+                  return { ts: `ts-${deliveries}` };
+                },
+              },
+      });
+      const runner = new ScheduleRunner({
+        pool: db.pool,
+        timeZone: TZ,
+        now: () => now,
+        runDigest: executor,
+        planRun: async () => ({
+          persist: async () => ({ state: 'needs_attention' }),
+          afterCommit() {},
+        }),
+        recordState: (c, r, at) => service.recordState(c, r, at),
+      });
+      runners.push(runner);
+
+      // 1. Active once digest schedule -> tick() completes it immediately and runs its due scheduled run once
+      const once = await seedCalendarDigestSchedule({
+        calCredId,
+        recurrence: { type: 'once', date: '2026-11-02', time: '08:00' },
+        nextRunAt: dueAt,
+      });
+      await runner.tick();
+
+      const onceAfter = (
+        await db.pool.query('SELECT status, next_run_at, version FROM schedules WHERE id = $1', [once.schedule.id])
+      ).rows[0]!;
+      expect(onceAfter).toEqual({ status: 'completed', next_run_at: null, version: 1 });
+      expect(deliveries).toBe(1);
+      const onceRuns = (
+        await db.pool.query('SELECT trigger, status FROM schedule_runs WHERE schedule_id = $1', [once.schedule.id])
+      ).rows;
+      expect(onceRuns).toEqual([{ trigger: 'scheduled', status: 'digest_sent' }]);
+
+      // 2. New manual run on completed schedule is rejected by ScheduleService.startRun
+      await expect(
+        service.startRun({ scheduleId: once.schedule.id, trigger: 'manual', userId: owner.id, now }),
+      ).rejects.toMatchObject({ code: 'SCHEDULE_CLOSED' });
+
+      // 3. Even an unlinked manual planning row on a completed once schedule MUST be discarded (0 deliveries)
+      const strayManualRunId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedule_runs(schedule_id, schedule_version, trigger, due_at, status)
+           VALUES ($1, 1, 'manual', $2, 'planning')
+           RETURNING id`,
+          [once.schedule.id, now],
+        )
+      ).rows[0]!.id;
+      await runner.planNow(strayManualRunId);
+      expect(deliveries).toBe(1);
+      expect(
+        (await db.pool.query('SELECT status FROM schedule_runs WHERE id = $1', [strayManualRunId])).rows[0]!.status,
+      ).toBe('discarded');
+
+      // 4. Cancelled schedule blocks startRun and discards any pending run
+      const cancelled = await seedCalendarDigestSchedule({
+        calCredId,
+        recurrence: { type: 'daily', time: '08:00' },
+        nextRunAt: null,
+        status: 'cancelled',
+      });
+      await expect(
+        service.startRun({ scheduleId: cancelled.schedule.id, trigger: 'manual', userId: owner.id, now }),
+      ).rejects.toMatchObject({ code: 'SCHEDULE_CLOSED' });
+      const cancelledRunId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedule_runs(schedule_id, schedule_version, trigger, due_at, status)
+           VALUES ($1, 1, 'scheduled', $2, 'planning')
+           RETURNING id`,
+          [cancelled.schedule.id, now],
+        )
+      ).rows[0]!.id;
+      await runner.planNow(cancelledRunId);
+      expect(deliveries).toBe(1);
+      expect(
+        (await db.pool.query('SELECT status FROM schedule_runs WHERE id = $1', [cancelledRunId])).rows[0]!.status,
+      ).toBe('discarded');
+
+      // 5. Paused digest schedule blocks automatic scheduled dispatch (even with matching version!)
+      const pausedDigest = await seedCalendarDigestSchedule({
+        calCredId,
+        recurrence: { type: 'daily', time: '08:00' },
+        nextRunAt: null,
+        status: 'paused',
+      });
+      const pausedRunId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedule_runs(schedule_id, schedule_version, trigger, due_at, status)
+           VALUES ($1, 1, 'scheduled', $2, 'planning')
+           RETURNING id`,
+          [pausedDigest.schedule.id, now],
+        )
+      ).rows[0]!.id;
+      await runner.planNow(pausedRunId);
+      expect(deliveries).toBe(1);
+      expect(
+        (await db.pool.query('SELECT status FROM schedule_runs WHERE id = $1', [pausedRunId])).rows[0]!.status,
+      ).toBe('discarded');
+
+      // 6. Valid manual run on a paused plan schedule still works (preserving existing manual/replan rule)
+      const pausedPlan = await seedPlanSchedule({
+        recurrence: { type: 'daily', time: '08:00' },
+        nextRunAt: null,
+        status: 'paused',
+      });
+      const manualPlanRun = await service.startRun({
+        scheduleId: pausedPlan.schedule.id,
+        trigger: 'manual',
+        userId: owner.id,
+        now,
+      });
+      await runner.planNow(manualPlanRun.id);
+      expect(
+        (await db.pool.query('SELECT status FROM schedule_runs WHERE id = $1', [manualPlanRun.id])).rows[0]!.status,
+      ).toBe('needs_attention');
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T2.8: clearDigestDeliveryMarker refuses to clear a newer worker marker when expectedDeliveryStartedAt mismatches and matchesScheduleScope fails closed on organization without workspaceId',
+    async () => {
+      const now = new Date('2026-11-02T01:00:10.000Z');
+      const { calCredId } = await seedCalendarCredentials();
+      const { schedule } = await seedCalendarDigestSchedule({
+        calCredId,
+        recurrence: { type: 'daily', time: '08:00' },
+        nextRunAt: new Date('2026-11-03T01:00:00.000Z'),
+      });
+      const runId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedule_runs(schedule_id, schedule_version, trigger, due_at, status)
+           VALUES ($1, 1, 'manual', $2, 'planning')
+           RETURNING id`,
+          [schedule.id, now],
+        )
+      ).rows[0]!.id;
+
+      // Simulate Worker A's stale timestamp vs Worker B's live committed marker.
+      const workerATimestamp = '2026-11-02T01:00:11.123456Z';
+      const workerBClaim = (
+        await db.pool.query<{ delivery_started_at: string }>(
+          `UPDATE schedule_runs
+              SET delivery_started_at = clock_timestamp(),
+                  dispatched_config = '{"worker":"B"}'::jsonb,
+                  dispatched_config_hash = 'hash-worker-b'
+            WHERE id = $1
+            RETURNING delivery_started_at::text AS delivery_started_at`,
+          [runId],
+        )
+      ).rows[0]!;
+      expect(workerBClaim.delivery_started_at).not.toBe(workerATimestamp);
+
+      // Worker A calling clearDigestDeliveryMarker with its own older timestamp MUST NOT wipe Worker B's marker!
+      const clearedByA = await clearDigestDeliveryMarker(db.pool, runId, {
+        clearDispatchedSnapshot: true,
+        expectedDeliveryStartedAt: workerATimestamp,
+      });
+      expect(clearedByA).toBe(false);
+
+      const rowAfterA = (
+        await db.pool.query<{
+          delivery_started_at: string | null;
+          dispatched_config_hash: string | null;
+        }>(
+          'SELECT delivery_started_at::text AS delivery_started_at, dispatched_config_hash FROM schedule_runs WHERE id = $1',
+          [runId],
+        )
+      ).rows[0]!;
+      expect(rowAfterA.delivery_started_at).toBe(workerBClaim.delivery_started_at);
+      expect(rowAfterA.dispatched_config_hash).toBe('hash-worker-b');
+
+      // Worker B calling clearDigestDeliveryMarker with its exact committed microsecond timestamp succeeds.
+      const clearedByB = await clearDigestDeliveryMarker(db.pool, runId, {
+        clearDispatchedSnapshot: true,
+        expectedDeliveryStartedAt: workerBClaim.delivery_started_at,
+      });
+      expect(clearedByB).toBe(true);
+
+      const rowAfterB = (
+        await db.pool.query<{
+          delivery_started_at: string | null;
+          dispatched_config_hash: string | null;
+        }>(
+          'SELECT delivery_started_at::text AS delivery_started_at, dispatched_config_hash FROM schedule_runs WHERE id = $1',
+          [runId],
+        )
+      ).rows[0]!;
+      expect(rowAfterB.delivery_started_at).toBeNull();
+      expect(rowAfterB.dispatched_config_hash).toBeNull();
+
+      // Organization scope without workspaceId MUST fail closed in lockDigestSchedule.
+      const client = await db.pool.connect();
+      try {
+        await client.query('BEGIN');
+        const missingWsLock = await lockDigestSchedule(client, schedule.id, {
+          userId: owner.id,
+          scope: { workspaceMode: 'organization', workspaceId: null },
+        });
+        expect(missingWsLock).toBeNull();
+        await client.query('ROLLBACK');
+      } finally {
+        client.release();
       }
     },
     TEST_TIMEOUT,

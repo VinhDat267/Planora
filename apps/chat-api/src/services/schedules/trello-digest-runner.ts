@@ -12,6 +12,12 @@ import {
   isTrelloDigestTelegramDestination,
 } from './trello-digest-candidate.js';
 import { escapeSlackMrkdwn } from './github-digest-runner.js';
+import {
+  clearDigestDeliveryMarker,
+  DigestLockLinkageChangedError,
+  isScheduleRunStatusEligible,
+  lockDigestRunWithContext,
+} from './digest-locks.js';
 import type { RunToPlan } from './schedule-runner.js';
 import { slackMrkdwnToTelegramPlain } from './telegram-plain-text.js';
 import { buildSlackMarkdownDigestBlocks } from '../slack/slack-digest-blocks.js';
@@ -302,15 +308,21 @@ function isValidTelegramMessageId(messageId: unknown): messageId is number {
   return typeof messageId === 'number' && Number.isInteger(messageId) && messageId > 0;
 }
 
+class TrelloClaimEarlyExit extends Error {
+  constructor(readonly outcome: 'discarded' | 'blocked_auth') {
+    super(outcome);
+  }
+}
+
 async function claimTrelloDigestDelivery(
   pool: pg.Pool,
   run: TrelloDigestRunInput,
   config: TrelloDigestConfig,
   scopeId: string | undefined,
   signal: AbortSignal,
-): Promise<'claimed' | 'discarded' | 'blocked_auth'> {
+): Promise<{ status: 'claimed'; deliveryStartedAt?: string } | { status: 'discarded' | 'blocked_auth' }> {
   if (typeof pool.connect !== 'function') {
-    const marked = await pool.query(
+    const marked = await pool.query<{ id: string; delivery_started_at?: string }>(
       `UPDATE schedule_runs r
           SET delivery_started_at = now(), updated_at = now()
          FROM schedules s
@@ -320,120 +332,168 @@ async function claimTrelloDigestDelivery(
           AND r.status = 'planning'
           AND r.delivery_started_at IS NULL
           AND s.version = $3
-          AND s.status IN ('active', 'completed')
-        RETURNING r.id`,
+          AND (
+            s.status = 'active'
+            OR (
+              s.status = 'completed'
+              AND s.recurrence->>'type' = 'once'
+              AND (
+                r.trigger IN ('scheduled', 'replan')
+                OR (
+                  r.trigger = 'manual'
+                  AND EXISTS (
+                    SELECT 1
+                      FROM schedule_runs prev
+                     WHERE prev.schedule_id = s.id
+                       AND prev.delivery_followup_run_id = r.id
+                  )
+                )
+              )
+            )
+          )
+        RETURNING r.id, r.delivery_started_at::text AS delivery_started_at`,
       [run.runId, run.scheduleId, run.scheduleVersion],
     );
-    return marked.rowCount ? 'claimed' : 'discarded';
+    return marked.rowCount
+      ? {
+          status: 'claimed',
+          ...(marked.rows[0]?.delivery_started_at ? { deliveryStartedAt: marked.rows[0].delivery_started_at } : {}),
+        }
+      : { status: 'discarded' };
   }
 
   const client = await pool.connect();
   try {
-    const found = await client.query('SELECT conv_id FROM schedules WHERE id = $1', [run.scheduleId]);
-    if (!found.rowCount) {
-      return 'discarded';
-    }
-    const scheduleConvId = found.rows[0].conv_id;
-
+    let linkageRetries = 0;
     for (;;) {
       signal.throwIfAborted();
       await client.query('BEGIN');
       await client.query("SET LOCAL lock_timeout = '10s'");
-      await client.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [scheduleConvId]);
-      const schedule = (
-        await client.query(
-          `SELECT s.id, s.user_id, s.kind, s.version, s.status, s.digest_config_hash, s.workspace_mode, s.workspace_id,
-                  u.status AS user_status
-             FROM schedules s
-             JOIN users u ON u.id = s.user_id
-            WHERE s.id = $1
-              FOR UPDATE OF s`,
-          [run.scheduleId],
-        )
-      ).rows[0];
-      signal.throwIfAborted();
-      if (!schedule || schedule.user_id !== run.userId || schedule.kind !== 'trello_digest') {
-        await client.query('COMMIT');
-        return 'discarded';
-      }
-      if (schedule.user_status !== 'active') {
-        await client.query('COMMIT');
-        return 'blocked_auth';
-      }
-      if (schedule.workspace_mode === 'organization') {
-        if (!schedule.workspace_id) {
-          await client.query('COMMIT');
-          return 'blocked_auth';
-        }
-        const wmRes = await client.query(
-          'SELECT status FROM workspace_members WHERE workspace_id = $1 AND user_id = $2',
-          [schedule.workspace_id, schedule.user_id],
-        );
-        if (wmRes.rows[0]?.status !== 'active') {
-          await client.query('COMMIT');
-          return 'blocked_auth';
-        }
-      }
-      if (isUuid(config.credentialId)) {
-        const credRes = await client.query(
-          "SELECT status, user_id, workspace_id FROM service_credentials WHERE id = $1 AND service = 'trello'",
-          [config.credentialId],
-        );
-        const cred = credRes.rows[0];
-        if (!cred || cred.status !== 'active' || cred.user_id !== schedule.user_id || cred.workspace_id !== null) {
-          await client.query('COMMIT');
-          return 'blocked_auth';
-        }
-      }
-      if (config.telegramCredentialId && isUuid(config.telegramCredentialId)) {
-        const tgCredRes = await client.query(
-          "SELECT status, user_id, workspace_id FROM service_credentials WHERE id = $1 AND service = 'telegram'",
-          [config.telegramCredentialId],
-        );
-        const tgCred = tgCredRes.rows[0];
-        if (!tgCred || tgCred.status !== 'active' || tgCred.user_id !== schedule.user_id || tgCred.workspace_id !== null) {
-          await client.query('COMMIT');
-          return 'blocked_auth';
-        }
-      }
-      const dbScopeId =
-        scopeId ??
-        (schedule.workspace_mode === 'organization' && schedule.workspace_id
-          ? schedule.workspace_id
-          : schedule.workspace_mode === 'personal'
-            ? `personal:${schedule.user_id}`
-            : 'default');
-      const teamScopeRes = await client.query('SELECT 1 FROM trello_team_scope WHERE id = $1', [dbScopeId]);
-      if (teamScopeRes.rowCount) {
-        const boardRes = await client.query<{ board_id: string }>(
-          'SELECT board_id FROM trello_team_boards WHERE scope_id = $1',
-          [dbScopeId],
-        );
-        const dbBoards = new Set(boardRes.rows.map((r) => String(r.board_id)));
-        if (!config.boards.every((b) => dbBoards.has(b.id))) {
-          await client.query('COMMIT');
-          return 'blocked_auth';
-        }
-      }
 
-      if (
-        schedule.version !== run.scheduleVersion ||
-        schedule.digest_config_hash !== run.digestConfigHash ||
-        (schedule.status !== 'active' && schedule.status !== 'completed')
-      ) {
-        await client.query('COMMIT');
-        return 'discarded';
-      }
-
-      let currentRun: { status: string; delivery_started_at: Date | null } | undefined;
+      let locked;
       try {
-        currentRun = (
-          await client.query(
-            'SELECT status, delivery_started_at FROM schedule_runs WHERE id = $1 AND schedule_id = $2 FOR UPDATE NOWAIT',
-            [run.runId, run.scheduleId],
-          )
-        ).rows[0];
+        locked = await lockDigestRunWithContext(client, run.runId, {
+          runNowait: true,
+          lockRunConv: false,
+          afterScheduleLock: async ({ schedule }) => {
+            signal.throwIfAborted();
+            if (
+              schedule.id !== run.scheduleId ||
+              schedule.user_id !== run.userId ||
+              schedule.kind !== 'trello_digest'
+            ) {
+              throw new TrelloClaimEarlyExit('discarded');
+            }
+            const userRes = await client.query<{ status: string }>(
+              'SELECT status FROM users WHERE id = $1 FOR SHARE',
+              [schedule.user_id],
+            );
+            if (userRes.rows[0]?.status !== 'active') {
+              throw new TrelloClaimEarlyExit('blocked_auth');
+            }
+            if (schedule.workspace_mode === 'organization') {
+              if (!schedule.workspace_id) {
+                throw new TrelloClaimEarlyExit('blocked_auth');
+              }
+              const wmRes = await client.query<{ status: string }>(
+                'SELECT status FROM workspace_members WHERE workspace_id = $1 AND user_id = $2 FOR SHARE',
+                [schedule.workspace_id, schedule.user_id],
+              );
+              if (wmRes.rows[0]?.status !== 'active') {
+                throw new TrelloClaimEarlyExit('blocked_auth');
+              }
+            }
+
+            const trelloCredId = isUuid(config.credentialId) ? config.credentialId : null;
+            const tgCredId =
+              config.telegramCredentialId && isUuid(config.telegramCredentialId)
+                ? config.telegramCredentialId
+                : null;
+            const pinnedCredIds = [...new Set([trelloCredId, tgCredId].filter((id): id is string => id !== null))].sort();
+            if (pinnedCredIds.length > 0) {
+              const credRes = await client.query<{
+                id: string;
+                service: string;
+                status: string;
+                user_id: string | null;
+                workspace_id: string | null;
+              }>(
+                `SELECT id, service, status, user_id, workspace_id
+                   FROM service_credentials
+                  WHERE id = ANY($1::uuid[])
+                  ORDER BY id ASC
+                    FOR SHARE`,
+                [pinnedCredIds],
+              );
+              const byId = new Map(credRes.rows.map((row) => [row.id, row]));
+              if (trelloCredId) {
+                const cred = byId.get(trelloCredId);
+                if (
+                  !cred ||
+                  cred.service !== 'trello' ||
+                  cred.status !== 'active' ||
+                  cred.user_id !== schedule.user_id ||
+                  cred.workspace_id !== null
+                ) {
+                  throw new TrelloClaimEarlyExit('blocked_auth');
+                }
+              }
+              if (tgCredId) {
+                const tgCred = byId.get(tgCredId);
+                if (
+                  !tgCred ||
+                  tgCred.service !== 'telegram' ||
+                  tgCred.status !== 'active' ||
+                  tgCred.user_id !== schedule.user_id ||
+                  tgCred.workspace_id !== null
+                ) {
+                  throw new TrelloClaimEarlyExit('blocked_auth');
+                }
+              }
+            }
+
+            const dbScopeId =
+              scopeId ??
+              (schedule.workspace_mode === 'organization' && schedule.workspace_id
+                ? schedule.workspace_id
+                : schedule.workspace_mode === 'personal'
+                  ? `personal:${schedule.user_id}`
+                  : 'default');
+            const teamScopeRes = await client.query('SELECT 1 FROM trello_team_scope WHERE id = $1', [dbScopeId]);
+            if (teamScopeRes.rowCount) {
+              const boardRes = await client.query<{ board_id: string }>(
+                'SELECT board_id FROM trello_team_boards WHERE scope_id = $1',
+                [dbScopeId],
+              );
+              const dbBoards = new Set(boardRes.rows.map((r) => String(r.board_id)));
+              if (!config.boards.every((b) => dbBoards.has(b.id))) {
+                throw new TrelloClaimEarlyExit('blocked_auth');
+              }
+            }
+
+            if (
+              schedule.version !== run.scheduleVersion ||
+              schedule.digest_config_hash !== run.digestConfigHash ||
+              schedule.status === 'cancelled' ||
+              schedule.status === 'paused'
+            ) {
+              throw new TrelloClaimEarlyExit('discarded');
+            }
+          },
+        });
       } catch (err: any) {
+        if (err instanceof TrelloClaimEarlyExit) {
+          await client.query('COMMIT');
+          return { status: err.outcome };
+        }
+        if (err instanceof DigestLockLinkageChangedError) {
+          await client.query('ROLLBACK');
+          if (linkageRetries < 3) {
+            linkageRetries += 1;
+            continue;
+          }
+          throw err;
+        }
         if (err?.code === '55P03') {
           await client.query('ROLLBACK');
           await client.query(
@@ -446,12 +506,18 @@ async function claimTrelloDigestDelivery(
       }
 
       signal.throwIfAborted();
-      if (!currentRun || currentRun.status !== 'planning' || currentRun.delivery_started_at !== null) {
+      if (
+        !locked ||
+        locked.schedule.id !== run.scheduleId ||
+        !(await isScheduleRunStatusEligible(client, locked.schedule, locked.run)) ||
+        locked.run.status !== 'planning' ||
+        locked.run.delivery_started_at !== null
+      ) {
         await client.query('COMMIT');
-        return 'discarded';
+        return { status: 'discarded' };
       }
 
-      const marked = await client.query(
+      const marked = await client.query<{ id: string; delivery_started_at?: string }>(
         `UPDATE schedule_runs
             SET delivery_started_at = now(),
                 updated_at = now(),
@@ -461,7 +527,7 @@ async function claimTrelloDigestDelivery(
             AND schedule_id = $2
             AND status = 'planning'
             AND delivery_started_at IS NULL
-        RETURNING id`,
+        RETURNING id, delivery_started_at::text AS delivery_started_at`,
         [
           run.runId,
           run.scheduleId,
@@ -470,7 +536,12 @@ async function claimTrelloDigestDelivery(
         ],
       );
       await client.query('COMMIT');
-      return marked.rowCount ? 'claimed' : 'discarded';
+      return marked.rowCount
+        ? {
+            status: 'claimed',
+            ...(marked.rows[0]?.delivery_started_at ? { deliveryStartedAt: marked.rows[0].delivery_started_at } : {}),
+          }
+        : { status: 'discarded' };
     }
   } catch (error) {
     await client.query('ROLLBACK').catch(() => undefined);
@@ -1183,19 +1254,21 @@ export function createTrelloDigestRunner(options: TrelloDigestRunnerOptions): Ru
     }
 
     let deliveryStarted = false;
+    let claimedDeliveryStartedAt: string | undefined;
     if (isUuid(run.runId)) {
-      const claimState = await claimTrelloDigestDelivery(options.pool, run, config, scopeId, signal);
-      if (claimState === 'blocked_auth') {
+      const claimResult = await claimTrelloDigestDelivery(options.pool, run, config, scopeId, signal);
+      if (claimResult.status === 'blocked_auth') {
         return {
           state: 'blocked',
           error: 'Kết nối hoặc phạm vi quyền Trello của lịch đã bị thu hồi trước khi gửi.',
           pauseReason: 'Kết nối hoặc phạm vi quyền Trello của lịch đã bị thu hồi trước khi gửi.',
         };
       }
-      if (claimState !== 'claimed') {
+      if (claimResult.status !== 'claimed') {
         return { state: 'discarded' };
       }
       deliveryStarted = true;
+      claimedDeliveryStartedAt = claimResult.deliveryStartedAt;
     } else {
       const preSendCheck = await options.pool.query(
         'SELECT version, status FROM schedules WHERE id = $1',
@@ -1245,9 +1318,10 @@ export function createTrelloDigestRunner(options: TrelloDigestRunnerOptions): Ru
           };
         }
         if (deliveryStarted) {
-          await options.pool.query(
-            "UPDATE schedule_runs SET delivery_started_at = NULL WHERE id = $1 AND status = 'planning'",
-            [run.runId],
+          await clearDigestDeliveryMarker(
+            options.pool,
+            run.runId,
+            claimedDeliveryStartedAt ? { expectedDeliveryStartedAt: claimedDeliveryStartedAt } : undefined,
           );
         }
         return {
@@ -1289,9 +1363,10 @@ export function createTrelloDigestRunner(options: TrelloDigestRunnerOptions): Ru
         };
       }
       if (deliveryStarted) {
-        await options.pool.query(
-          "UPDATE schedule_runs SET delivery_started_at = NULL WHERE id = $1 AND status = 'planning'",
-          [run.runId],
+        await clearDigestDeliveryMarker(
+          options.pool,
+          run.runId,
+          claimedDeliveryStartedAt ? { expectedDeliveryStartedAt: claimedDeliveryStartedAt } : undefined,
         );
       }
       return {

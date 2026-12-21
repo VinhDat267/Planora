@@ -5,6 +5,12 @@ import { escapeSlackMrkdwn } from './github-digest-runner.js';
 import { isSlackMessageTimestamp } from './slack-message-timestamp.js';
 import { buildSlackMarkdownDigestBlocks } from '../slack/slack-digest-blocks.js';
 import { NOTION_DIGEST_REAPPROVAL, isNotionSourceDenied, type NotionDigestSourceAuthority } from '../notion/digest-source-authority.js';
+import {
+  clearDigestDeliveryMarker,
+  DigestLockLinkageChangedError,
+  isScheduleRunStatusEligible,
+  lockDigestRunWithContext,
+} from './digest-locks.js';
 import type { RunToPlan } from './schedule-runner.js';
 
 export const NOTION_DELIVERY_UNKNOWN =
@@ -305,80 +311,100 @@ function isDefiniteWriteRejection(err: any): boolean {
   );
 }
 
+class NotionClaimDiscard extends Error {}
+
 async function claimNotionDigestDelivery(
   client: pg.PoolClient,
   run: NotionDigestRunInput,
   signal: AbortSignal,
-): Promise<'claimed' | 'discarded' | 'busy'> {
+): Promise<{ status: 'claimed'; deliveryStartedAt?: string } | { status: 'discarded' } | { status: 'busy' }> {
   try {
-    const found = await client.query('SELECT conv_id FROM schedules WHERE id = $1', [run.scheduleId]);
-    if (!found.rowCount) {
-      return 'discarded';
-    }
-    const scheduleConvId = found.rows[0].conv_id;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      signal.throwIfAborted();
+      await client.query('BEGIN');
+      await client.query("SET LOCAL lock_timeout = '10s'");
 
-    signal.throwIfAborted();
-    await client.query('BEGIN');
-    await client.query("SET LOCAL lock_timeout = '10s'");
-    await client.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [scheduleConvId]);
-    const schedule = (
-      await client.query(
-        `SELECT s.id, s.user_id, s.kind, s.version, s.status, s.digest_config, s.digest_config_hash
-           FROM schedules s
-           JOIN users u ON u.id = s.user_id AND u.status = 'active'
-          WHERE s.id = $1
-            FOR UPDATE OF s`,
-        [run.scheduleId],
-      )
-    ).rows[0];
-    signal.throwIfAborted();
-    if (
-      !schedule ||
-      schedule.user_id !== run.userId ||
-      schedule.kind !== 'notion_digest' ||
-      schedule.version !== run.scheduleVersion ||
-      schedule.digest_config_hash !== run.digestConfigHash ||
-      (schedule.status !== 'active' && schedule.status !== 'completed')
-    ) {
-      await client.query('COMMIT');
-      return 'discarded';
-    }
-
-    let currentRun: { status: string; delivery_started_at: Date | null } | undefined;
-    try {
-      currentRun = (
-        await client.query(
-          'SELECT status, delivery_started_at FROM schedule_runs WHERE id = $1 AND schedule_id = $2 FOR UPDATE NOWAIT',
-          [run.runId, run.scheduleId],
-        )
-      ).rows[0];
-    } catch (err: any) {
-      if (err?.code === '55P03') {
-        await client.query('ROLLBACK');
-        return 'busy';
+      let locked;
+      try {
+        locked = await lockDigestRunWithContext(client, run.runId, {
+          runNowait: true,
+          lockRunConv: false,
+          afterScheduleLock: async ({ schedule }) => {
+            signal.throwIfAborted();
+            const owner = await client.query<{ status: string }>(
+              'SELECT status FROM users WHERE id = $1 FOR SHARE',
+              [schedule.user_id],
+            );
+            if (
+              owner.rows[0]?.status !== 'active' ||
+              schedule.id !== run.scheduleId ||
+              schedule.user_id !== run.userId ||
+              schedule.kind !== 'notion_digest' ||
+              schedule.version !== run.scheduleVersion ||
+              schedule.digest_config_hash !== run.digestConfigHash ||
+              schedule.status === 'cancelled' ||
+              schedule.status === 'paused'
+            ) {
+              throw new NotionClaimDiscard();
+            }
+          },
+        });
+      } catch (err: any) {
+        if (err instanceof NotionClaimDiscard) {
+          await client.query('COMMIT');
+          return { status: 'discarded' };
+        }
+        if (err instanceof DigestLockLinkageChangedError) {
+          await client.query('ROLLBACK');
+          if (attempt < 2) {
+            continue;
+          }
+          throw err;
+        }
+        if (err?.code === '55P03') {
+          await client.query('ROLLBACK');
+          return { status: 'busy' };
+        }
+        throw err;
       }
-      throw err;
-    }
 
-    signal.throwIfAborted();
-    if (!currentRun || currentRun.status !== 'planning' || currentRun.delivery_started_at !== null) {
+      signal.throwIfAborted();
+      if (
+        !locked ||
+        locked.schedule.id !== run.scheduleId ||
+        !(await isScheduleRunStatusEligible(client, locked.schedule, locked.run)) ||
+        locked.run.status !== 'planning' ||
+        locked.run.delivery_started_at !== null
+      ) {
+        await client.query('COMMIT');
+        return { status: 'discarded' };
+      }
+
+      const marked = await client.query<{ id: string; delivery_started_at?: string }>(
+        `UPDATE schedule_runs
+            SET delivery_started_at = now(), updated_at = now(),
+                dispatched_config = $3::jsonb, dispatched_config_hash = $4
+          WHERE id = $1
+            AND schedule_id = $2
+            AND status = 'planning'
+            AND delivery_started_at IS NULL
+        RETURNING id, delivery_started_at::text AS delivery_started_at`,
+        [
+          run.runId,
+          run.scheduleId,
+          JSON.stringify(locked.schedule.digest_config),
+          locked.schedule.digest_config_hash,
+        ],
+      );
       await client.query('COMMIT');
-      return 'discarded';
+      return marked.rowCount
+        ? {
+            status: 'claimed',
+            ...(marked.rows[0]?.delivery_started_at ? { deliveryStartedAt: marked.rows[0].delivery_started_at } : {}),
+          }
+        : { status: 'discarded' };
     }
-
-    const marked = await client.query(
-      `UPDATE schedule_runs
-          SET delivery_started_at = now(), updated_at = now(),
-              dispatched_config = $3::jsonb, dispatched_config_hash = $4
-        WHERE id = $1
-          AND schedule_id = $2
-          AND status = 'planning'
-          AND delivery_started_at IS NULL
-      RETURNING id`,
-      [run.runId, run.scheduleId, JSON.stringify(schedule.digest_config), schedule.digest_config_hash],
-    );
-    await client.query('COMMIT');
-    return marked.rowCount ? 'claimed' : 'discarded';
+    return { status: 'discarded' };
   } catch (error) {
     await client.query('ROLLBACK').catch(() => undefined);
     throw error;
@@ -468,14 +494,16 @@ export function createNotionDigestRunner(options: NotionDigestRunnerOptions): Ru
     const text = `${joinedBody.length > maxBodyLen ? joinedBody.slice(0, maxBodyLen) : joinedBody}${truncFooter}`;
 
     let deliveryStarted = false;
+    let claimedDeliveryStartedAt: string | undefined;
     try {
       return await sources.withSource(run.userId, binding, signal, async (client) => {
         const claim = await claimNotionDigestDelivery(client, run, signal);
-        if (claim === 'busy') {
+        if (claim.status === 'busy') {
           return { state: 'digest_failed', error: 'Lượt gửi Notion đang được xử lý. Chưa có bản tin nào được gửi từ lượt thử này.' };
         }
-        if (claim === 'discarded') return { state: 'discarded' };
+        if (claim.status === 'discarded') return { state: 'discarded' };
         deliveryStarted = true;
+        claimedDeliveryStartedAt = claim.deliveryStartedAt;
         const blocks = buildSlackMarkdownDigestBlocks({
           headerTitle: 'Bản tin Notion tự động của Planora',
           messageText: text,
@@ -504,9 +532,10 @@ export function createNotionDigestRunner(options: NotionDigestRunnerOptions): Ru
         return { state: 'delivery_unknown', error: NOTION_DELIVERY_UNKNOWN };
       }
       if (deliveryStarted) {
-        await options.pool.query(
-          "UPDATE schedule_runs SET delivery_started_at = NULL WHERE id = $1 AND status = 'planning'",
-          [run.runId],
+        await clearDigestDeliveryMarker(
+          options.pool,
+          run.runId,
+          claimedDeliveryStartedAt ? { expectedDeliveryStartedAt: claimedDeliveryStartedAt } : undefined,
         );
       }
       return { state: 'digest_failed', error: 'Không gửi được bản tin Notion lên Slack. Hãy thử lại.' };
