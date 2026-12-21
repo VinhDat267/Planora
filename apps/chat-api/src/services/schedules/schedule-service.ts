@@ -219,6 +219,7 @@ export interface ScheduleServiceOptions {
   emitV2?: boolean;
   /** Feature gate for V1 generic digest creation/reauthorization (kept false until Phase 5C runner lands). */
   genericDigestCreateEnabled?: boolean;
+  clock?: () => Date;
   pluginRegistry?: Pick<PluginRegistry, 'get' | 'list'>;
   genericDigestBindingResolver?: GenericDigestBindingResolver;
   verifyGenericDigestLocalInTx?: (
@@ -266,17 +267,43 @@ function matchesSchedulerTimeZone(proposalTimeZone: unknown, schedulerTimeZone: 
   return trimmed === schedulerTimeZone;
 }
 
+const DEFAULT_DIGEST_EXPIRY_MESSAGE =
+  'Đề xuất lịch tổng hợp v1 đã hết hạn hoặc thiếu thời hạn hợp lệ. Vui lòng tạo lại bản xem trước.';
+
+/**
+ * Validates V1 proposal expiry at decision/write time using a single `clock()`
+ * read. Proposals are valid only when `decisionAt < expiresAt` (`>=` rejects).
+ */
+export function checkDigestExpiryAtWrite(
+  expiresAt: string | undefined,
+  clock: () => Date,
+  customMessage?: string,
+): Date {
+  const decisionAt = clock();
+  const expiresMs =
+    typeof expiresAt === 'string' && expiresAt.trim().length > 0
+      ? Date.parse(expiresAt)
+      : Number.NaN;
+  const decisionMs = decisionAt.getTime();
+  if (!Number.isFinite(expiresMs) || Number.isNaN(decisionMs) || decisionMs >= expiresMs) {
+    throw new ScheduleConflict('STALE_PROPOSAL', customMessage ?? DEFAULT_DIGEST_EXPIRY_MESSAGE);
+  }
+  return decisionAt;
+}
+
 export class ScheduleService {
   readonly repo: ScheduleRepo;
   private messages: MessageRepo;
   private maxSchedules: number;
   private registry;
+  private clock?: () => Date;
 
   constructor(private options: ScheduleServiceOptions) {
     this.repo = new ScheduleRepo(options.pool, options.timeZone);
     this.messages = new MessageRepo(options.pool);
     this.registry = scheduleRegistry(options.pool);
     this.maxSchedules = options.maxSchedules ?? 10;
+    this.clock = options.clock;
   }
 
   private async transaction<T>(work: (client: pg.PoolClient) => Promise<T>, staleCode:'STALE_VERSION'|'STALE_PROPOSAL'='STALE_VERSION'): Promise<T> {
@@ -302,7 +329,7 @@ export class ScheduleService {
   }
 
   /** The fields after `action`, or null when the schedule already is that way. */
-  private transition(row: ScheduleRow, action: Action, proposal: ScheduleResponse | null, services: string[] | null, now: Date): Fields | null {
+  private transition(row: ScheduleRow, action: Action, proposal: ScheduleResponse | null, services: string[] | null, now: Date, computeNextRun = true): Fields | null {
     const closed = row.status === 'cancelled' || row.status === 'completed';
     switch (action) {
       case 'update': {
@@ -310,7 +337,7 @@ export class ScheduleService {
         const fields = { name: proposal!.name!, request: proposal!.request!, recurrence: proposal!.recurrence!, services: services ?? row.services };
         // Changing a one-off schedule that already ran turns it back on.
         const status = row.status === 'paused' ? 'paused' : 'active';
-        return { ...fields, status, pause_reason: status === 'paused' ? row.pause_reason : null, next_run_at: status === 'active' ? this.next(fields, now) : null };
+        return { ...fields, status, pause_reason: status === 'paused' ? row.pause_reason : null, next_run_at: status === 'active' && computeNextRun ? this.next(fields, now) : null };
       }
       case 'pause':
         if (closed) throw new ScheduleConflict('SCHEDULE_CLOSED');
@@ -318,7 +345,7 @@ export class ScheduleService {
       case 'resume':
         if (closed) throw new ScheduleConflict('SCHEDULE_CLOSED');
         // Times missed while paused are not recorded: the next run counts from now.
-        return row.status === 'active' ? null : { ...row, status: 'active', pause_reason: null, next_run_at: this.next(row, now) };
+        return row.status === 'active' ? null : { ...row, status: 'active', pause_reason: null, next_run_at: computeNextRun ? this.next(row, now) : null };
       case 'cancel':
         return row.status === 'cancelled' ? null : { ...row, status: 'cancelled', next_run_at: null };
       case 'create':
@@ -450,12 +477,14 @@ export class ScheduleService {
     convId: string;
     messageId: string;
     now: Date;
+    clock?: () => Date;
     scope?: ScheduleScope;
     approvalMode?: ScheduleApprovalMode;
     includeAiSummary?: boolean;
     expectedConfigHash?: string;
   }): Promise<ScheduleChange> {
     const { userId, convId, messageId, now, scope, approvalMode, includeAiSummary, expectedConfigHash } = input;
+    const decisionClock = input.clock ?? this.clock ?? (() => input.now);
     if (!isUuid(convId) || !isUuid(messageId)) throw new ScheduleNotFound();
     // Check provider metadata before acquiring scheduler transaction locks.
     const verifyNotionSource = this.options.verifyNotionSource;
@@ -522,9 +551,10 @@ export class ScheduleService {
         : undefined;
       const alreadyApplied = genericPreviewRow.existing_last_proposal_id === messageId;
       const hasValidFutureExpiry =
-        Boolean(preview.expiresAt) &&
-        !Number.isNaN(Date.parse(preview.expiresAt!)) &&
-        Date.parse(preview.expiresAt!) >= now.getTime();
+        typeof preview.expiresAt === 'string' &&
+        preview.expiresAt.trim().length > 0 &&
+        Number.isFinite(Date.parse(preview.expiresAt)) &&
+        Date.parse(preview.expiresAt) > now.getTime();
       const isExpiredPreview = genericPreviewCandidate
         ? !hasValidFutureExpiry
         : Boolean(preview.expiresAt) &&
@@ -699,6 +729,8 @@ export class ScheduleService {
       if (checked && !checked.allowed) throw new ScheduleConflict('SCHEDULE_SOURCE_PURGED');
       const existing: ScheduleRow | undefined = checked?.row;
       const segments = [...guarded.segments, ...(checked?.segments ?? [])];
+      const genericReauthExpiryMessage =
+        'Đề xuất cấp quyền lại đã hết hạn (quá 15 phút). Vui lòng tạo lại bản xem trước.';
       if (metadata.reauthorize) {
         if (!existing || metadata.scheduleId !== existing.id) {
           throw new ScheduleConflict('STALE_PROPOSAL');
@@ -715,26 +747,21 @@ export class ScheduleService {
         if (existing.last_proposal_id === messageId) {
           throw new ScheduleConflict('STALE_PROPOSAL', 'Đề xuất cấp quyền lại này đã được sử dụng.');
         }
-        if (
+        if (isGenericDigestProposal) {
+          checkDigestExpiryAtWrite(metadata.expiresAt, () => now, genericReauthExpiryMessage);
+        } else if (
           !metadata.expiresAt ||
           Number.isNaN(Date.parse(metadata.expiresAt)) ||
           Date.parse(metadata.expiresAt) < now.getTime()
         ) {
           throw new ScheduleConflict(
             'STALE_PROPOSAL',
-            'Đề xuất cấp quyền lại đã hết hạn (quá 15 phút). Vui lòng tạo lại bản xem trước.',
+            genericReauthExpiryMessage,
           );
         }
       } else if (isGenericDigestProposal) {
-        if (
-          !metadata.expiresAt ||
-          Number.isNaN(Date.parse(metadata.expiresAt)) ||
-          Date.parse(metadata.expiresAt) < now.getTime()
-        ) {
-          throw new ScheduleConflict(
-            'STALE_PROPOSAL',
-            'Đề xuất lịch tổng hợp v1 đã hết hạn hoặc thiếu thời hạn hợp lệ. Vui lòng tạo lại bản xem trước.',
-          );
+        if (existing?.last_proposal_id !== messageId) {
+          checkDigestExpiryAtWrite(metadata.expiresAt, () => now);
         }
       } else if (
         metadata.expiresAt &&
@@ -1069,7 +1096,7 @@ export class ScheduleService {
             kind: 'digest',
             digestConfig: JSON.stringify(genericDigestConfig),
             digestConfigHash: genericDigestHash,
-            digestApprovedAt: now,
+            digestApprovedAt: null,
           };
         } else if (isTelegramSchedule) {
           const candidate = metadata.digestCandidate as TelegramDigestCandidate | undefined;
@@ -1421,7 +1448,13 @@ export class ScheduleService {
           return this.recordState(client, tagScheduleContext(created.rows[0], segments), now);
         }
         await this.ensureRoom(client, userId, { workspaceMode: wsMode, workspaceId: wsId });
-        const next = this.next({ recurrence: proposal.recurrence! }, now);
+        const decisionAt = isGenericDigestProposal
+          ? checkDigestExpiryAtWrite(metadata.expiresAt, decisionClock)
+          : now;
+        if (digestFields.kind === 'digest') {
+          digestFields.digestApprovedAt = decisionAt;
+        }
+        const next = this.next({ recurrence: proposal.recurrence! }, decisionAt);
         const created = await client.query(
           `INSERT INTO schedules(user_id, conv_id, name, request, recurrence, services, status, next_run_at, last_proposal_id, workspace_id, workspace_mode, kind, digest_config, digest_config_hash, digest_approved_at)
            VALUES($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12::jsonb, $13, $14) RETURNING *`,
@@ -1443,7 +1476,7 @@ export class ScheduleService {
           ],
         );
         await registerScheduleFields(client,this.registry,'schedules',created.rows[0].id,userId,segments,['name','request','recurrence']);
-        return this.recordState(client, tagScheduleContext(created.rows[0],segments), now);
+        return this.recordState(client, tagScheduleContext(created.rows[0],segments), decisionAt);
       }
       if (!existing || metadata.baseVersion !== existing.version) throw new ScheduleConflict('STALE_PROPOSAL');
       if (proposal.action === 'resume' && existing.kind === 'digest') {
@@ -1483,18 +1516,48 @@ export class ScheduleService {
         }
         await this.assertCalendarDigestCanResumeInTx(client, existing);
       }
-      const fields = this.transition(existing, proposal.action, proposal, persistedServices, now);
+      const fields = this.transition(
+        existing,
+        proposal.action,
+        proposal,
+        persistedServices,
+        now,
+        !isGenericDigestProposal,
+      );
       if (!fields) {
+        const decisionAt = isGenericDigestProposal
+          ? checkDigestExpiryAtWrite(
+              metadata.expiresAt,
+              decisionClock,
+              metadata.reauthorize ? genericReauthExpiryMessage : undefined,
+            )
+          : now;
         await client.query('UPDATE schedules SET last_proposal_id=$2 WHERE id=$1', [existing.id, messageId]);
-        return this.unchanged(client, existing, now);
+        return this.unchanged(client, existing, decisionAt);
       }
       if (metadata.reauthorize) {
         fields.status = 'active';
         fields.pause_reason = null;
-        fields.next_run_at = this.next(fields, now);
+        if (!isGenericDigestProposal) {
+          fields.next_run_at = this.next(fields, now);
+        }
       }
       // Turning a finished schedule back on takes a place again.
       if (!OPEN.has(existing.status) && OPEN.has(fields.status)) await this.ensureRoom(client, userId, { workspaceMode: wsMode, workspaceId: wsId });
+      const decisionAt = isGenericDigestProposal
+        ? checkDigestExpiryAtWrite(
+            metadata.expiresAt,
+            decisionClock,
+            metadata.reauthorize ? genericReauthExpiryMessage : undefined,
+          )
+        : now;
+      if (isGenericDigestProposal) {
+        if (fields.status === 'active') {
+          fields.next_run_at = this.next(fields, decisionAt);
+        } else if (fields.status === 'paused') {
+          fields.next_run_at = null;
+        }
+      }
       if (proposal.action === 'update' && isTelegramSchedule) {
         if (wantAutoDigest && telegramDigestConfig && telegramDigestHash) {
           fields.kind = 'telegram_digest';
@@ -1858,7 +1921,7 @@ export class ScheduleService {
           fields.kind = 'digest';
           fields.digest_config = genericDigestConfig;
           fields.digest_config_hash = genericDigestHash;
-          fields.digest_approved_at = now;
+          fields.digest_approved_at = decisionAt;
         } else if (approvalMode === 'manual') {
           fields.kind = 'plan';
           fields.digest_config = null;
@@ -1879,7 +1942,7 @@ export class ScheduleService {
             throw new ScheduleConflict('REAUTHORIZATION_REQUIRED');
           }
         }
-        return this.recordState(client, await this.saveFields(client, existing.id, fields, messageId, segments), now);
+        return this.recordState(client, await this.saveFields(client, existing.id, fields, messageId, segments), decisionAt);
       }
       let savedRow = await this.saveFields(client, existing.id, fields, messageId, segments);
       if (proposal.action === 'update') {
@@ -1903,7 +1966,7 @@ export class ScheduleService {
         );
         savedRow = tagScheduleContext(updatedDigest.rows[0]!, segments);
       }
-      return this.recordState(client, savedRow, now);
+      return this.recordState(client, savedRow, decisionAt);
     }, 'STALE_PROPOSAL');
   }
 

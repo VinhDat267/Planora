@@ -1,6 +1,7 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type pg from 'pg';
 import request from 'supertest';
-import type { ScheduleResponse } from '@wap/tool-schemas';
+import type { ScheduleProposalMetadata, ScheduleResponse } from '@wap/tool-schemas';
 import { createApp } from '../../src/app.js';
 import { generateAccessToken } from '../../src/auth/jwt.js';
 import { ScheduleService } from '../../src/services/schedules/schedule-service.js';
@@ -193,6 +194,75 @@ describe('schedule routes over HTTP and PostgreSQL', () => {
       r = await confirm(alice, convId, await propose(convId, later, schedule.id, 1));
       expect(r.body.schedule).toMatchObject({ status: 'active', version: 2 });
     });
+
+    it('expiresWhileWaitingForConversationLock (confirm): forwards live route clock to confirmProposal and rejects 409 STALE_PROPOSAL', async () => {
+      const convId = await conversation(alice);
+      const proposal = create();
+      const expiresMs = NOW.getTime() + 1_500;
+      const msg = await new MessageRepo(db.pool).createMessage(convId, 'assistant', proposal.summary, {
+        type: 'schedule_proposal',
+        proposal,
+        scheduleId: null,
+        baseVersion: null,
+        services: ['trello', 'slack'],
+        nextRuns: [],
+        timeZone: VN,
+        previous: null,
+        expiresAt: new Date(expiresMs).toISOString(),
+        digestCandidate: {
+          kind: 'digest',
+          canAutoDigest: false,
+          disabledReason: 'Chọn chế độ duyệt thủ công.',
+        },
+      } as ScheduleProposalMetadata);
+
+      const blocker = await db.pool.connect();
+      const observer = await db.pool.connect();
+      let confirmPromise: Promise<request.Response> | undefined;
+      try {
+        await blocker.query('BEGIN');
+        const blockerPid = (await blocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+        await blocker.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [convId]);
+
+        events.length = 0;
+        confirmPromise = api(alice)
+          .post(`/api/conversations/${convId}/schedule-proposals/${msg.id}/confirm`, {
+            approvalMode: 'manual',
+          })
+          .then((res) => res);
+
+        await vi.waitFor(
+          async () => {
+            const blocked = await observer.query<{ blocked: boolean }>(
+              `SELECT EXISTS (
+                 SELECT 1
+                   FROM pg_stat_activity
+                  WHERE pid <> $1
+                    AND $1 = ANY(pg_blocking_pids(pid))
+               ) AS blocked`,
+              [blockerPid],
+            );
+            expect(blocked.rows[0]?.blocked).toBe(true);
+          },
+          { timeout: 3_000, interval: 10 },
+        );
+
+        now = new Date(expiresMs);
+        await blocker.query('COMMIT');
+
+        const res = await confirmPromise;
+        expect(res.status).toBe(409);
+        expect(res.body.error?.code).toBe('STALE_PROPOSAL');
+        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convId])).rows[0].n).toBe(0);
+        expect(await stateMessages(convId)).toHaveLength(0);
+        expect(events).toHaveLength(0);
+      } finally {
+        await blocker.query('ROLLBACK').catch(() => undefined);
+        if (confirmPromise) await confirmPromise.catch(() => undefined);
+        blocker.release();
+        observer.release();
+      }
+    }, 15_000);
   });
 
   describe('buttons', () => {

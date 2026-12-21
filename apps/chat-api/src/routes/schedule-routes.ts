@@ -154,6 +154,7 @@ export function createScheduleRoutes(options: ScheduleRoutesOptions): Router {
       convId,
       messageId: String(req.params.messageId),
       now: now(),
+      clock: now,
       scope,
       ...(rawMode ? { approvalMode: rawMode } : {}),
       ...(typeof rawIncludeAiSummary === 'boolean' ? { includeAiSummary: rawIncludeAiSummary } : {}),

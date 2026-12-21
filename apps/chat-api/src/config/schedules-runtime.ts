@@ -81,6 +81,7 @@ export function createScheduleRuntime(options: ScheduleRuntimeOptions) {
     mysheetsEnabled: options.mysheetsEnabled,
     emitV2: options.emitV2,
     genericDigestCreateEnabled: options.genericDigestCreateEnabled ?? false,
+    ...(options.now ? { clock: options.now } : {}),
     fetchOrgSheetsMetadata: options.fetchOrgSheetsMetadata,
     getAdapter: options.getAdapter,
   });

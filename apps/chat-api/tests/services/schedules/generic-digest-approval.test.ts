@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import type {
@@ -1949,6 +1950,762 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
     expect(reauthRes.status).toBe(409);
     expect(reauthRes.body.error?.code).toBe('DIGEST_PREVIEW_CHANGED');
     expect((await db.pool.query('SELECT version FROM schedules WHERE id=$1', [schedId])).rows[0].version).toBe(1);
+  });
+
+  describe('confirm decision-time expiry after locks (Task 4A/4B P2-06)', () => {
+    const waitForBlockedByPid = async (observer: pg.PoolClient, blockerPid: number) => {
+      await vi.waitFor(
+        async () => {
+          const blocked = await observer.query<{ blocked: boolean }>(
+            `SELECT EXISTS (
+               SELECT 1
+                 FROM pg_stat_activity
+                WHERE pid <> $1
+                  AND $1 = ANY(pg_blocking_pids(pid))
+             ) AS blocked`,
+            [blockerPid],
+          );
+          expect(blocked.rows[0]?.blocked).toBe(true);
+        },
+        { timeout: 3_000, interval: 10 },
+      );
+    };
+
+    const snapshotSchedule = async (scheduleId: string) =>
+      (
+        await db.pool.query<{
+          kind: string;
+          version: number;
+          status: string;
+          pause_reason: string | null;
+          next_run_at: Date | null;
+          last_proposal_id: string | null;
+          digest_config_hash: string | null;
+          digest_approved_at: Date | null;
+          digest_config: unknown;
+        }>(
+          `SELECT kind, version, status, pause_reason, next_run_at, last_proposal_id,
+                  digest_config_hash, digest_approved_at, digest_config
+             FROM schedules
+            WHERE id = $1`,
+          [scheduleId],
+        )
+      ).rows[0]!;
+
+    it('expiresDuringAuthorityCheck (confirm): rejects 409 STALE_PROPOSAL when clock hits or passes expiresAt during authority check, while accepting 1ms before and checking once timing', async () => {
+      const app = buildApp(makeService());
+      const aliceApi = apiFor(app, alice);
+      const origResolveDestination = bindingResolver.resolveDestination;
+
+      try {
+        // 1. Expires 200ms after deadline while destination resolver runs -> 409 STALE_PROPOSAL, 0 rows
+        const t0 = new Date(NOW);
+        now = new Date(t0);
+        const convExpired = await makeConversation(alice);
+        const expMs1 = t0.getTime() + 1_500;
+        const prop1 = await proposeV1(convExpired, { expiresAt: new Date(expMs1).toISOString() });
+
+        bindingResolver.resolveDestination = async (ctx) => {
+          now = new Date(expMs1 + 200);
+          return origResolveDestination(ctx);
+        };
+        events.length = 0;
+        const resAfter = await aliceApi.post(
+          `/api/conversations/${convExpired}/schedule-proposals/${prop1.messageId}/confirm`,
+          { approvalMode: 'auto_digest', expectedConfigHash: prop1.candidate.configHash },
+        );
+        expect(resAfter.status).toBe(409);
+        expect(resAfter.body.error?.code).toBe('STALE_PROPOSAL');
+        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convExpired])).rows[0].n).toBe(0);
+        expect(
+          (await db.pool.query("SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state'", [convExpired])).rows[0].n,
+        ).toBe(0);
+        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedule_runs')).rows[0].n).toBe(0);
+        expect(events).toHaveLength(0);
+
+        // 2. Exact equality boundary (decisionAt === expiresAt) -> 409 STALE_PROPOSAL, 0 rows
+        now = new Date(t0);
+        const convExact = await makeConversation(alice);
+        const expMs2 = t0.getTime() + 1_500;
+        const prop2 = await proposeV1(convExact, { expiresAt: new Date(expMs2).toISOString() });
+        bindingResolver.resolveDestination = async (ctx) => {
+          now = new Date(expMs2);
+          return origResolveDestination(ctx);
+        };
+        events.length = 0;
+        const resExact = await aliceApi.post(
+          `/api/conversations/${convExact}/schedule-proposals/${prop2.messageId}/confirm`,
+          { approvalMode: 'auto_digest', expectedConfigHash: prop2.candidate.configHash },
+        );
+        expect(resExact.status).toBe(409);
+        expect(resExact.body.error?.code).toBe('STALE_PROPOSAL');
+        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convExact])).rows[0].n).toBe(0);
+        expect(events).toHaveLength(0);
+
+        // 3. 1ms before expiresAt -> 200 and digest_approved_at uses decisionAt (not stale t0)
+        now = new Date(t0);
+        const convValid = await makeConversation(alice);
+        const expMs3 = t0.getTime() + 1_500;
+        const prop3 = await proposeV1(convValid, { expiresAt: new Date(expMs3).toISOString() });
+        bindingResolver.resolveDestination = async (ctx) => {
+          now = new Date(expMs3 - 1);
+          return origResolveDestination(ctx);
+        };
+        const resValid = await aliceApi.post(
+          `/api/conversations/${convValid}/schedule-proposals/${prop3.messageId}/confirm`,
+          { approvalMode: 'auto_digest', expectedConfigHash: prop3.candidate.configHash },
+        );
+        expect(resValid.status, JSON.stringify(resValid.body)).toBe(200);
+        expect(resValid.body.schedule.digest.approvedAt).toBe(new Date(expMs3 - 1).toISOString());
+        const savedValid = await snapshotSchedule(resValid.body.schedule.id);
+        expect(savedValid.digest_approved_at?.toISOString()).toBe(new Date(expMs3 - 1).toISOString());
+
+        // 4. One-off (once) due time passes during authority check:
+        //    - still within proposal TTL -> 409 SCHEDULE_IN_PAST
+        //    - past proposal TTL as well -> 409 STALE_PROPOSAL
+        now = new Date(t0);
+        const convOncePast = await makeConversation(alice);
+        // NOW is 08:00 Asia/Ho_Chi_Minh; 08:02 has 120s lead time (>= 60s)
+        const propOnce1 = await proposeV1(convOncePast, {
+          recurrence: { type: 'once', date: '2026-12-20', time: '08:02' },
+          expiresAt: new Date(t0.getTime() + 15 * 60_000).toISOString(),
+        });
+        bindingResolver.resolveDestination = async (ctx) => {
+          now = new Date(t0.getTime() + 3 * 60_000); // 08:03 (> 08:02 once, < 08:15 expiry)
+          return origResolveDestination(ctx);
+        };
+        const resOncePast = await aliceApi.post(
+          `/api/conversations/${convOncePast}/schedule-proposals/${propOnce1.messageId}/confirm`,
+          { approvalMode: 'auto_digest', expectedConfigHash: propOnce1.candidate.configHash },
+        );
+        expect(resOncePast.status).toBe(409);
+        expect(resOncePast.body.error?.code).toBe('SCHEDULE_IN_PAST');
+        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convOncePast])).rows[0].n).toBe(0);
+
+        now = new Date(t0);
+        const convOnceExpired = await makeConversation(alice);
+        const propOnce2 = await proposeV1(convOnceExpired, {
+          recurrence: { type: 'once', date: '2026-12-20', time: '08:02' },
+          expiresAt: new Date(t0.getTime() + 15 * 60_000).toISOString(),
+        });
+        bindingResolver.resolveDestination = async (ctx) => {
+          now = new Date(t0.getTime() + 15 * 60_000); // 08:15 (both once & expiry elapsed)
+          return origResolveDestination(ctx);
+        };
+        const resOnceExpired = await aliceApi.post(
+          `/api/conversations/${convOnceExpired}/schedule-proposals/${propOnce2.messageId}/confirm`,
+          { approvalMode: 'auto_digest', expectedConfigHash: propOnce2.candidate.configHash },
+        );
+        expect(resOnceExpired.status).toBe(409);
+        expect(resOnceExpired.body.error?.code).toBe('STALE_PROPOSAL');
+        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convOnceExpired])).rows[0].n).toBe(0);
+      } finally {
+        bindingResolver.resolveDestination = origResolveDestination;
+      }
+    }, 15_000);
+
+    it('expiresWhileWaitingForConversationLock (confirm): rejects 409 STALE_PROPOSAL after conversation lock and service_credentials lock waits cross expiry', async () => {
+      const app = buildApp(makeService());
+      const aliceApi = apiFor(app, alice);
+
+      // Part A: Wait on conversations FOR UPDATE lock until clock crosses expiry
+      const t0 = new Date(NOW);
+      now = new Date(t0);
+      const convId = await makeConversation(alice);
+      const convExpMs = t0.getTime() + 1_500;
+      const prop = await proposeV1(convId, { expiresAt: new Date(convExpMs).toISOString() });
+
+      const blocker = await db.pool.connect();
+      const observer = await db.pool.connect();
+      let convReqPromise: Promise<request.Response> | undefined;
+      try {
+        await blocker.query('BEGIN');
+        const blockerPid = (await blocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+        await blocker.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [convId]);
+
+        events.length = 0;
+        convReqPromise = aliceApi
+          .post(`/api/conversations/${convId}/schedule-proposals/${prop.messageId}/confirm`, {
+            approvalMode: 'auto_digest',
+            expectedConfigHash: prop.candidate.configHash,
+          })
+          .then((res) => res);
+
+        await waitForBlockedByPid(observer, blockerPid);
+        now = new Date(convExpMs + 200);
+        await blocker.query('COMMIT');
+
+        const res = await convReqPromise;
+        expect(res.status).toBe(409);
+        expect(res.body.error?.code).toBe('STALE_PROPOSAL');
+        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convId])).rows[0].n).toBe(0);
+        expect(
+          (await db.pool.query("SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state'", [convId])).rows[0].n,
+        ).toBe(0);
+        expect(events).toHaveLength(0);
+      } finally {
+        await blocker.query('ROLLBACK').catch(() => undefined);
+        if (convReqPromise) await convReqPromise.catch(() => undefined);
+        blocker.release();
+        observer.release();
+      }
+
+      // Part B: Wait specifically on service_credentials FOR SHARE inside assertGenericDigestLocalInTx
+      // (after conversations FOR UPDATE has already been acquired!)
+      now = new Date(t0);
+      const credId = randomUUID();
+      await db.pool.query(
+        `INSERT INTO service_credentials (id, service, user_id, config, status)
+         VALUES ($1, 'trello', $2, 'v1:enc', 'active')`,
+        [credId, alice.id],
+      );
+      liveState.bindings.trello = { ...liveState.bindings.trello!, credentialId: credId };
+
+      const convCred = await makeConversation(alice);
+      const credExpMs = t0.getTime() + 1_500;
+      const propCred = await proposeV1(convCred, { expiresAt: new Date(credExpMs).toISOString() });
+
+      const credBlocker = await db.pool.connect();
+      const credObserver = await db.pool.connect();
+      let credReqPromise: Promise<request.Response> | undefined;
+      try {
+        await credBlocker.query('BEGIN');
+        const credBlockerPid = (await credBlocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+        await credBlocker.query('SELECT id FROM service_credentials WHERE id = $1 FOR UPDATE', [credId]);
+
+        events.length = 0;
+        credReqPromise = aliceApi
+          .post(`/api/conversations/${convCred}/schedule-proposals/${propCred.messageId}/confirm`, {
+            approvalMode: 'auto_digest',
+            expectedConfigHash: propCred.candidate.configHash,
+          })
+          .then((res) => res);
+
+        await waitForBlockedByPid(credObserver, credBlockerPid);
+        // Exact equality boundary after passing conversation lock and waiting on credential lock
+        now = new Date(credExpMs);
+        await credBlocker.query('COMMIT');
+
+        const credRes = await credReqPromise;
+        expect(credRes.status).toBe(409);
+        expect(credRes.body.error?.code).toBe('STALE_PROPOSAL');
+        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convCred])).rows[0].n).toBe(0);
+        expect(
+          (await db.pool.query("SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state'", [convCred])).rows[0].n,
+        ).toBe(0);
+        expect(events).toHaveLength(0);
+      } finally {
+        await credBlocker.query('ROLLBACK').catch(() => undefined);
+        if (credReqPromise) await credReqPromise.catch(() => undefined);
+        credBlocker.release();
+        credObserver.release();
+      }
+    }, 15_000);
+
+    it('expiredUpdateDoesNotMutateSchedule: preserves version, status, next_run_at, last_proposal_id, digest_config_hash, and digest_approved_at across active, paused, and manual-downgrade confirm updates', async () => {
+      const readTrelloSpy = vi.fn(async () => ({ items: [] }));
+      const readGithubSpy = vi.fn(async () => ({ items: [] }));
+      const deliverSlackSpy = vi.fn(async () => ({ externalId: 'ts-never' }));
+      const planNowSpy = vi.fn(async () => undefined);
+
+      const spyPlugins = makePlugins();
+      spyPlugins.get('trello')!.digestSource!.readItems = readTrelloSpy;
+      spyPlugins.get('github')!.digestSource!.readItems = readGithubSpy;
+      spyPlugins.get('slack')!.digestDestination!.deliver = deliverSlackSpy;
+      registry = new PluginRegistry();
+      for (const plugin of spyPlugins.values()) registry.register(plugin);
+
+      const app = buildApp(makeService({ runner: { planNow: planNowSpy } }));
+      const aliceApi = apiFor(app, alice);
+      const origResolveDestination = bindingResolver.resolveDestination;
+
+      try {
+        const t0 = new Date(NOW);
+        now = new Date(t0);
+        const convId = await makeConversation(alice);
+        const pCreate = await proposeV1(convId, { focus: 'Initial focus' });
+        const createRes = await aliceApi.post(
+          `/api/conversations/${convId}/schedule-proposals/${pCreate.messageId}/confirm`,
+          { approvalMode: 'auto_digest', expectedConfigHash: pCreate.candidate.configHash },
+        );
+        expect(createRes.status).toBe(200);
+        const scheduleId = createRes.body.schedule.id as string;
+
+        // 1. Active schedule update expiring during destination authority check -> 409, zero mutations
+        const activeExpMs = t0.getTime() + 1_500;
+        const pActiveUpdate = await proposeV1(convId, {
+          action: 'update',
+          scheduleId,
+          baseVersion: 1,
+          focus: 'Should not apply',
+          recurrence: { type: 'daily', time: '09:30' },
+          expiresAt: new Date(activeExpMs).toISOString(),
+        });
+        const beforeActive = await snapshotSchedule(scheduleId);
+        const stateCountBeforeActive = (
+          await db.pool.query<{ n: number }>(
+            "SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state'",
+            [convId],
+          )
+        ).rows[0]!.n;
+
+        bindingResolver.resolveDestination = async (ctx) => {
+          now = new Date(activeExpMs + 200);
+          return origResolveDestination(ctx);
+        };
+        events.length = 0;
+        const resActive = await aliceApi.post(
+          `/api/conversations/${convId}/schedule-proposals/${pActiveUpdate.messageId}/confirm`,
+          { approvalMode: 'auto_digest', expectedConfigHash: pActiveUpdate.candidate.configHash },
+        );
+        expect(resActive.status).toBe(409);
+        expect(resActive.body.error?.code).toBe('STALE_PROPOSAL');
+        expect(await snapshotSchedule(scheduleId)).toEqual(beforeActive);
+        expect(
+          (
+            await db.pool.query<{ n: number }>(
+              "SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state'",
+              [convId],
+            )
+          ).rows[0]!.n,
+        ).toBe(stateCountBeforeActive);
+        expect(events).toHaveLength(0);
+
+        // 2. Paused schedule update (non-reauthorize):
+        //    - valid update preserves paused + next_run_at = NULL (never reactivates)
+        //    - expired update mutates nothing
+        bindingResolver.resolveDestination = origResolveDestination;
+        now = new Date(t0);
+        const pauseRes = await aliceApi.post(`/api/schedules/${scheduleId}/pause`, { version: 1 });
+        expect(pauseRes.status).toBe(200);
+
+        const tPausedValid = new Date(t0.getTime() + 2_000);
+        const pPausedValid = await proposeV1(convId, {
+          action: 'update',
+          scheduleId,
+          baseVersion: 2,
+          focus: 'Paused valid focus',
+          expiresAt: new Date(t0.getTime() + 5_000).toISOString(),
+        });
+        now = new Date(tPausedValid);
+        const resPausedValid = await aliceApi.post(
+          `/api/conversations/${convId}/schedule-proposals/${pPausedValid.messageId}/confirm`,
+          { approvalMode: 'auto_digest', expectedConfigHash: pPausedValid.candidate.configHash },
+        );
+        expect(resPausedValid.status, JSON.stringify(resPausedValid.body)).toBe(200);
+        expect(resPausedValid.body.schedule).toMatchObject({
+          version: 3,
+          status: 'paused',
+          nextRuns: [],
+        });
+        const snapPausedValid = await snapshotSchedule(scheduleId);
+        expect(snapPausedValid.status).toBe('paused');
+        expect(snapPausedValid.next_run_at).toBeNull();
+        expect(snapPausedValid.digest_approved_at?.toISOString()).toBe(tPausedValid.toISOString());
+
+        const pausedExpMs = tPausedValid.getTime() + 1_500;
+        const pPausedExpired = await proposeV1(convId, {
+          action: 'update',
+          scheduleId,
+          baseVersion: 3,
+          focus: 'Paused expired focus',
+          expiresAt: new Date(pausedExpMs).toISOString(),
+        });
+        const beforePausedExpired = await snapshotSchedule(scheduleId);
+        const stateCountBeforePaused = (
+          await db.pool.query<{ n: number }>(
+            "SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state'",
+            [convId],
+          )
+        ).rows[0]!.n;
+
+        bindingResolver.resolveDestination = async (ctx) => {
+          now = new Date(pausedExpMs + 200);
+          return origResolveDestination(ctx);
+        };
+        events.length = 0;
+        const resPausedExpired = await aliceApi.post(
+          `/api/conversations/${convId}/schedule-proposals/${pPausedExpired.messageId}/confirm`,
+          { approvalMode: 'auto_digest', expectedConfigHash: pPausedExpired.candidate.configHash },
+        );
+        expect(resPausedExpired.status).toBe(409);
+        expect(resPausedExpired.body.error?.code).toBe('STALE_PROPOSAL');
+        expect(await snapshotSchedule(scheduleId)).toEqual(beforePausedExpired);
+        expect(
+          (
+            await db.pool.query<{ n: number }>(
+              "SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state'",
+              [convId],
+            )
+          ).rows[0]!.n,
+        ).toBe(stateCountBeforePaused);
+        expect(events).toHaveLength(0);
+
+        // 3. V1-to-manual downgrade expiring on conversation lock -> 409 STALE_PROPOSAL, keeps kind='digest'
+        //    followed by valid manual downgrade -> 200 kind='plan'
+        bindingResolver.resolveDestination = origResolveDestination;
+        now = new Date(tPausedValid);
+        const resumeRes = await aliceApi.post(`/api/schedules/${scheduleId}/resume`, { version: 3 });
+        expect(resumeRes.status).toBe(200);
+
+        const manualExpMs = tPausedValid.getTime() + 1_500;
+        const pManualExpired = await proposeV1(convId, {
+          action: 'update',
+          scheduleId,
+          baseVersion: 4,
+          focus: 'Manual downgrade attempt',
+          expiresAt: new Date(manualExpMs).toISOString(),
+        });
+        const beforeManual = await snapshotSchedule(scheduleId);
+        const stateCountBeforeManual = (
+          await db.pool.query<{ n: number }>(
+            "SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state'",
+            [convId],
+          )
+        ).rows[0]!.n;
+
+        const blocker = await db.pool.connect();
+        const observer = await db.pool.connect();
+        let manualReqPromise: Promise<request.Response> | undefined;
+        try {
+          await blocker.query('BEGIN');
+          const blockerPid = (await blocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+          await blocker.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [convId]);
+
+          events.length = 0;
+          manualReqPromise = aliceApi
+            .post(`/api/conversations/${convId}/schedule-proposals/${pManualExpired.messageId}/confirm`, {
+              approvalMode: 'manual',
+            })
+            .then((res) => res);
+
+          await waitForBlockedByPid(observer, blockerPid);
+          now = new Date(manualExpMs);
+          await blocker.query('COMMIT');
+
+          const resManualExpired = await manualReqPromise;
+          expect(resManualExpired.status).toBe(409);
+          expect(resManualExpired.body.error?.code).toBe('STALE_PROPOSAL');
+          expect(await snapshotSchedule(scheduleId)).toEqual(beforeManual);
+          expect(
+            (
+              await db.pool.query<{ n: number }>(
+                "SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state'",
+                [convId],
+              )
+            ).rows[0]!.n,
+          ).toBe(stateCountBeforeManual);
+          expect(events).toHaveLength(0);
+        } finally {
+          await blocker.query('ROLLBACK').catch(() => undefined);
+          if (manualReqPromise) await manualReqPromise.catch(() => undefined);
+          blocker.release();
+          observer.release();
+        }
+
+        // Valid non-expired V1-to-manual downgrade still succeeds
+        now = new Date(tPausedValid);
+        const pManualValid = await proposeV1(convId, {
+          action: 'update',
+          scheduleId,
+          baseVersion: 4,
+          focus: 'Intentional manual downgrade',
+          expiresAt: new Date(tPausedValid.getTime() + 10_000).toISOString(),
+        });
+        const resManualValid = await aliceApi.post(
+          `/api/conversations/${convId}/schedule-proposals/${pManualValid.messageId}/confirm`,
+          { approvalMode: 'manual' },
+        );
+        expect(resManualValid.status, JSON.stringify(resManualValid.body)).toBe(200);
+        expect(resManualValid.body.schedule).toMatchObject({
+          kind: 'plan',
+          approvalMode: 'manual',
+          digestConfig: null,
+          version: 5,
+        });
+        expect(await snapshotSchedule(scheduleId)).toMatchObject({
+          kind: 'plan',
+          version: 5,
+          digest_config: null,
+          digest_config_hash: null,
+          digest_approved_at: null,
+        });
+
+        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedule_runs')).rows[0].n).toBe(0);
+        expect(readTrelloSpy).not.toHaveBeenCalled();
+        expect(readGithubSpy).not.toHaveBeenCalled();
+        expect(deliverSlackSpy).not.toHaveBeenCalled();
+        expect(planNowSpy).not.toHaveBeenCalled();
+      } finally {
+        bindingResolver.resolveDestination = origResolveDestination;
+      }
+    }, 15_000);
+
+    it('expiredReauthDoesNotResume: keeps paused schedule paused with unchanged columns and zero runs/AI/deliveries when reauthorize confirm expires after locks', async () => {
+      const readTrelloSpy = vi.fn(async () => ({ items: [] }));
+      const readGithubSpy = vi.fn(async () => ({ items: [] }));
+      const deliverSlackSpy = vi.fn(async () => ({ externalId: 'ts-never' }));
+      const planNowSpy = vi.fn(async () => undefined);
+
+      const spyPlugins = makePlugins();
+      spyPlugins.get('trello')!.digestSource!.readItems = readTrelloSpy;
+      spyPlugins.get('github')!.digestSource!.readItems = readGithubSpy;
+      spyPlugins.get('slack')!.digestDestination!.deliver = deliverSlackSpy;
+      registry = new PluginRegistry();
+      for (const plugin of spyPlugins.values()) registry.register(plugin);
+
+      const app = buildApp(makeService({ runner: { planNow: planNowSpy } }));
+      const aliceApi = apiFor(app, alice);
+      const origResolveDestination = bindingResolver.resolveDestination;
+
+      try {
+        const t0 = new Date(NOW);
+        now = new Date(t0);
+        const convId = await makeConversation(alice);
+        const pCreate = await proposeV1(convId);
+        const created = await aliceApi.post(
+          `/api/conversations/${convId}/schedule-proposals/${pCreate.messageId}/confirm`,
+          { approvalMode: 'auto_digest', expectedConfigHash: pCreate.candidate.configHash },
+        );
+        expect(created.status).toBe(200);
+        const scheduleId = created.body.schedule.id as string;
+
+        const paused = await aliceApi.post(`/api/schedules/${scheduleId}/pause`, { version: 1 });
+        expect(paused.status).toBe(200);
+
+        liveState.bindings.trello = {
+          ...liveState.bindings.trello!,
+          scopeHash: 'scope-trello-reauth-expired',
+          identityVersion: 2,
+        };
+        const reauthPreview = await aliceApi.post(`/api/schedules/${scheduleId}/reauthorize-preview`, {
+          includeAiSummary: true,
+          focus: 'Reauth focus',
+        });
+        expect(reauthPreview.status, JSON.stringify(reauthPreview.body)).toBe(200);
+        const reauthMsgId = reauthPreview.body.proposalMessageId as string;
+        const reauthHash = reauthPreview.body.candidate.configHash as string;
+        const reauthExpMs = Date.parse(reauthPreview.body.expiresAt as string);
+
+        const beforeReauth = await snapshotSchedule(scheduleId);
+        const stateCountBefore = (
+          await db.pool.query<{ n: number }>(
+            "SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state'",
+            [convId],
+          )
+        ).rows[0]!.n;
+
+        // 1. Reauthorize confirm expires while waiting on conversations FOR UPDATE lock (exact boundary)
+        const blocker = await db.pool.connect();
+        const observer = await db.pool.connect();
+        let reauthReqPromise: Promise<request.Response> | undefined;
+        try {
+          await blocker.query('BEGIN');
+          const blockerPid = (await blocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+          await blocker.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [convId]);
+
+          events.length = 0;
+          reauthReqPromise = aliceApi
+            .post(`/api/conversations/${convId}/schedule-proposals/${reauthMsgId}/confirm`, {
+              approvalMode: 'auto_digest',
+              expectedConfigHash: reauthHash,
+            })
+            .then((res) => res);
+
+          await waitForBlockedByPid(observer, blockerPid);
+          now = new Date(reauthExpMs);
+          await blocker.query('COMMIT');
+
+          const resLockExpired = await reauthReqPromise;
+          expect(resLockExpired.status).toBe(409);
+          expect(resLockExpired.body.error?.code).toBe('STALE_PROPOSAL');
+          expect(await snapshotSchedule(scheduleId)).toEqual(beforeReauth);
+          expect(
+            (
+              await db.pool.query<{ n: number }>(
+                "SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state'",
+                [convId],
+              )
+            ).rows[0]!.n,
+          ).toBe(stateCountBefore);
+          expect(events).toHaveLength(0);
+        } finally {
+          await blocker.query('ROLLBACK').catch(() => undefined);
+          if (reauthReqPromise) await reauthReqPromise.catch(() => undefined);
+          blocker.release();
+          observer.release();
+        }
+
+        // 2. Reauthorize confirm expires during authority check -> 409 STALE_PROPOSAL, still paused & unchanged
+        now = new Date(t0);
+        bindingResolver.resolveDestination = async (ctx) => {
+          now = new Date(reauthExpMs + 200);
+          return origResolveDestination(ctx);
+        };
+        events.length = 0;
+        const resAuthExpired = await aliceApi.post(
+          `/api/conversations/${convId}/schedule-proposals/${reauthMsgId}/confirm`,
+          { approvalMode: 'auto_digest', expectedConfigHash: reauthHash },
+        );
+        expect(resAuthExpired.status).toBe(409);
+        expect(resAuthExpired.body.error?.code).toBe('STALE_PROPOSAL');
+        expect(await snapshotSchedule(scheduleId)).toEqual(beforeReauth);
+        expect(
+          (
+            await db.pool.query<{ n: number }>(
+              "SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state'",
+              [convId],
+            )
+          ).rows[0]!.n,
+        ).toBe(stateCountBefore);
+        expect(events).toHaveLength(0);
+
+        // Zero runs, zero reads, zero deliveries, zero runner calls
+        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedule_runs')).rows[0].n).toBe(0);
+        expect(readTrelloSpy).not.toHaveBeenCalled();
+        expect(readGithubSpy).not.toHaveBeenCalled();
+        expect(deliverSlackSpy).not.toHaveBeenCalled();
+        expect(planNowSpy).not.toHaveBeenCalled();
+
+        // 3. Reauthorize confirm while still valid -> resumes and stamps digest.approvedAt from decisionAt
+        bindingResolver.resolveDestination = origResolveDestination;
+        const tValidConfirm = new Date(t0.getTime() + 1_000);
+        now = new Date(tValidConfirm);
+        const resValid = await aliceApi.post(
+          `/api/conversations/${convId}/schedule-proposals/${reauthMsgId}/confirm`,
+          { approvalMode: 'auto_digest', expectedConfigHash: reauthHash },
+        );
+        expect(resValid.status, JSON.stringify(resValid.body)).toBe(200);
+        expect(resValid.body.schedule).toMatchObject({
+          kind: 'digest',
+          version: 3,
+          status: 'active',
+        });
+        expect(resValid.body.schedule.digest.approvedAt).toBe(tValidConfirm.toISOString());
+      } finally {
+        bindingResolver.resolveDestination = origResolveDestination;
+      }
+    }, 15_000);
+
+    it('replaying an already-applied non-reauthorize V1 proposal at or after expiry stays idempotent while rejecting mismatched hash or mode', async () => {
+      const app = buildApp(makeService());
+      const aliceApi = apiFor(app, alice);
+      const t0 = new Date(NOW);
+      now = new Date(t0);
+
+      // 1. Auto-digest create + update proposals replayed at === expiresAt and > expiresAt
+      const convId = await makeConversation(alice);
+      const expMs1 = t0.getTime() + 1_500;
+      const pCreate = await proposeV1(convId, { expiresAt: new Date(expMs1).toISOString() });
+      const created = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${pCreate.messageId}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: pCreate.candidate.configHash },
+      );
+      expect(created.status).toBe(200);
+      const scheduleId = created.body.schedule.id as string;
+      const stateCountAfterCreate = (
+        await db.pool.query<{ n: number }>(
+          "SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state'",
+          [convId],
+        )
+      ).rows[0]!.n;
+
+      // Exact boundary replay
+      now = new Date(expMs1);
+      events.length = 0;
+      const replayAtEq = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${pCreate.messageId}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: pCreate.candidate.configHash },
+      );
+      expect(replayAtEq.status).toBe(200);
+      expect(replayAtEq.body.schedule).toMatchObject({ id: scheduleId, kind: 'digest', version: 1 });
+      expect(events).toHaveLength(0);
+
+      // Past expiry replay (valid hash -> 200 idempotent; wrong hash -> 409 DIGEST_PREVIEW_CHANGED)
+      now = new Date(expMs1 + 60_000);
+      const replayAfter = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${pCreate.messageId}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: pCreate.candidate.configHash },
+      );
+      expect(replayAfter.status).toBe(200);
+      expect(replayAfter.body.schedule).toMatchObject({ id: scheduleId, kind: 'digest', version: 1 });
+      expect(
+        (
+          await db.pool.query<{ n: number }>(
+            "SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state'",
+            [convId],
+          )
+        ).rows[0]!.n,
+      ).toBe(stateCountAfterCreate);
+
+      const replayWrongHash = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${pCreate.messageId}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: '0'.repeat(64) },
+      );
+      expect(replayWrongHash.status).toBe(409);
+      expect(replayWrongHash.body.error?.code).toBe('DIGEST_PREVIEW_CHANGED');
+
+      // Update proposal replayed past expiry
+      const tUpdate = new Date(expMs1 + 60_000);
+      const expMs2 = tUpdate.getTime() + 1_500;
+      now = new Date(tUpdate);
+      const pUpdate = await proposeV1(convId, {
+        action: 'update',
+        scheduleId,
+        baseVersion: 1,
+        focus: 'Applied update',
+        expiresAt: new Date(expMs2).toISOString(),
+      });
+      const updated = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${pUpdate.messageId}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: pUpdate.candidate.configHash },
+      );
+      expect(updated.status).toBe(200);
+      expect(updated.body.schedule.version).toBe(2);
+
+      now = new Date(expMs2 + 60_000);
+      const replayUpdate = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${pUpdate.messageId}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: pUpdate.candidate.configHash },
+      );
+      expect(replayUpdate.status).toBe(200);
+      expect(replayUpdate.body.schedule).toMatchObject({ id: scheduleId, kind: 'digest', version: 2 });
+
+      const replayUpdateWrongHash = await aliceApi.post(
+        `/api/conversations/${convId}/schedule-proposals/${pUpdate.messageId}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: pCreate.candidate.configHash },
+      );
+      expect(replayUpdateWrongHash.status).toBe(409);
+      expect(replayUpdateWrongHash.body.error?.code).toBe('DIGEST_PREVIEW_CHANGED');
+
+      // 2. Manual-confirmed V1 proposal replayed past expiry (manual -> 200 idempotent; auto_digest -> 409 DIGEST_PREVIEW_CHANGED)
+      now = new Date(t0);
+      const manualConv = await makeConversation(alice);
+      const expManualMs = t0.getTime() + 1_500;
+      const pManual = await proposeV1(manualConv, { expiresAt: new Date(expManualMs).toISOString() });
+      const manualCreated = await aliceApi.post(
+        `/api/conversations/${manualConv}/schedule-proposals/${pManual.messageId}/confirm`,
+        { approvalMode: 'manual' },
+      );
+      expect(manualCreated.status).toBe(200);
+      const manualSchedId = manualCreated.body.schedule.id as string;
+
+      now = new Date(expManualMs + 60_000);
+      const replayManual = await aliceApi.post(
+        `/api/conversations/${manualConv}/schedule-proposals/${pManual.messageId}/confirm`,
+        { approvalMode: 'manual' },
+      );
+      expect(replayManual.status).toBe(200);
+      expect(replayManual.body.schedule).toMatchObject({ id: manualSchedId, kind: 'plan', version: 1 });
+
+      const replayManualAsAuto = await aliceApi.post(
+        `/api/conversations/${manualConv}/schedule-proposals/${pManual.messageId}/confirm`,
+        { approvalMode: 'auto_digest', expectedConfigHash: pManual.candidate.configHash },
+      );
+      expect(replayManualAsAuto.status).toBe(409);
+      expect(replayManualAsAuto.body.error?.code).toBe('DIGEST_PREVIEW_CHANGED');
+      expect((await snapshotSchedule(manualSchedId)).version).toBe(1);
+    }, 15_000);
   });
 
   describe('refresh-preview before explicit confirm (P2-03)', () => {
