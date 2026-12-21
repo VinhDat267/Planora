@@ -71,6 +71,11 @@ import type { NotionDigestSourceAuthority } from './notion/digest-source-authori
 import { evaluateNotionDigestCandidate } from './schedules/notion-digest-candidate.js';
 import { evaluateJiraDigestCandidate, type EvaluateJiraDigestInput } from './schedules/jira-digest-candidate.js';
 import {
+  isGenericDigestCandidate,
+  type GenericDigestBindingResolver,
+} from './schedules/generic-digest-candidate.js';
+import { selectScheduleDigestCandidate } from './schedules/multi-source-digest-candidate.js';
+import {
   analyzeSheetsDigestCandidate,
   resolveTrustedScheduleScope,
   type FetchOrgSheetsMetadataFn,
@@ -276,6 +281,8 @@ export interface ChatServiceOptions {
     mysheetsOAuthClientId?: string;
     mysheetsEnabled?: boolean;
     emitV2?: boolean;
+    genericDigestCreateEnabled?: boolean;
+    genericDigestBindingResolver?: GenericDigestBindingResolver;
     fetchOrgSheetsMetadata?: FetchOrgSheetsMetadataFn;
     evaluateDigestCandidate?: (input: {
       userId: string;
@@ -1845,383 +1852,422 @@ export class ChatService {
             : 'Dịch vụ Jira dùng chung (jira) đã ngừng hoạt động; lịch tự động không thể sử dụng Jira.',
       };
     }
+    const timeZone = this.schedules.timeZone;
+    const now = this.schedules.now?.() ?? new Date();
     const recurrence = proposal.action === 'resume' ? schedule!.recurrence : proposal.recurrence;
     const runs = recurrence && proposal.action !== 'pause' && proposal.action !== 'cancel'
-      ? nextRuns(recurrence, this.schedules.now?.() ?? new Date(), this.schedules.timeZone).map((date) => date.toISOString()) : [];
+      ? nextRuns(recurrence, now, timeZone).map((date) => date.toISOString()) : [];
     const current = proposal.action === 'create' ? null : schedule;
-    let digestCandidate: ScheduleProposalMetadata['digestCandidate'] | undefined;
-    if (canEvaluateMyJiraDigest && (proposal.action === 'create' || proposal.action === 'update') && recurrence) {
-      const evaluatedJiraDigest = await evaluateJiraDigestCandidate({
-        userId: actor.userId,
-        workspaceId: actor.workspaceId,
-        request: proposal.request,
-        services,
-        recurrence,
-        jiraConnection: this.myjiraDigestConnection,
-        includeAiSummary: current?.kind === 'myjira_digest'
-          ? (current.digestConfig as { includeAiSummary?: boolean } | null)?.includeAiSummary === true
-          : undefined,
-        telegramConnection: this.telegramConnection,
-        getAdapter: this.getAdapter,
-      });
-      digestCandidate = evaluatedJiraDigest as unknown as ScheduleProposalMetadata['digestCandidate'];
+    const evaluateLegacyCandidate = async (): Promise<{
+      services: string[];
+      digestCandidate?: ScheduleProposalMetadata['digestCandidate'];
+      earlyReturn?: boolean;
+    }> => {
+      let legacyServices = services;
+      let legacyCandidate: ScheduleProposalMetadata['digestCandidate'] | undefined;
+      if (canEvaluateMyJiraDigest && (proposal.action === 'create' || proposal.action === 'update') && recurrence) {
+        const evaluatedJiraDigest = await evaluateJiraDigestCandidate({
+          userId: actor.userId,
+          workspaceId: actor.workspaceId,
+          request: proposal.request,
+          services: legacyServices,
+          recurrence,
+          jiraConnection: this.myjiraDigestConnection,
+          includeAiSummary: current?.kind === 'myjira_digest'
+            ? (current.digestConfig as { includeAiSummary?: boolean } | null)?.includeAiSummary === true
+            : undefined,
+          telegramConnection: this.telegramConnection,
+          getAdapter: this.getAdapter,
+        });
+        legacyCandidate = evaluatedJiraDigest as unknown as ScheduleProposalMetadata['digestCandidate'];
+        return { services: legacyServices, digestCandidate: legacyCandidate, earlyReturn: true };
+      }
+      const isCalendarDigestProposal =
+        (uniqueServices.includes('mycalendar') || uniqueServices.includes('calendar')) &&
+        uniqueServices.length === 2 &&
+        Boolean(this.schedules!.evaluateDigestCandidate);
+      const isGithubThreeSectionOverTelegram =
+        legacyServices.length === 2 &&
+        legacyServices.includes('github') &&
+        legacyServices.includes('telegram') &&
+        Boolean(this.githubConnection) &&
+        Boolean(this.telegramConnection) &&
+        Boolean(proposal.request) &&
+        Boolean(recurrence) &&
+        current?.kind !== 'telegram_digest' &&
+        (current?.kind === 'github_digest' ||
+          /\b(bản\s+tin\s+github|github\s+digest|pull\s+request|pr\b|chờ\s+review|chưa\s+ai\s+nhận|unassigned|issue\s+mới|(?:quá|trên|hơn)\s*\d{1,2}\s*ngày|repo(?:sitory)?\s+[a-z0-9_.-]+|[a-z0-9_.-]+\/[a-z0-9_.-]+)\b/i.test(
+            proposal.request!,
+          ));
+      const isTrelloDigestOverTelegram =
+        uniqueServices.length === 2 &&
+        uniqueServices.includes('trello') &&
+        uniqueServices.includes('telegram') &&
+        Boolean(this.trelloConnection) &&
+        Boolean(this.telegramConnection) &&
+        Boolean(proposal.request) &&
+        Boolean(recurrence) &&
+        current?.kind !== 'telegram_digest';
+      if (
+        (proposal.action === 'create' || proposal.action === 'update') &&
+        proposal.request &&
+        isCalendarDigestProposal &&
+        this.schedules!.evaluateDigestCandidate
+      ) {
+        legacyCandidate = await this.schedules!.evaluateDigestCandidate({
+          userId: actor.userId,
+          services: legacyServices,
+          request: proposal.request,
+          workspaceMode: trustedScope.workspaceMode,
+          workspaceId: trustedScope.workspaceId,
+        });
+      } else if ((proposal.action === 'create' || proposal.action === 'update') && isGithubThreeSectionOverTelegram) {
+        const githubScopeId =
+          trustedScope.workspaceMode === 'organization' && trustedScope.workspaceId
+            ? trustedScope.workspaceId
+            : `personal:${actor.userId}`;
+        legacyCandidate = await evaluateGithubDigestCandidate({
+          userId: actor.userId,
+          scopeId: githubScopeId,
+          workspaceMode: trustedScope.workspaceMode,
+          workspaceId: trustedScope.workspaceId,
+          request: proposal.request,
+          services: legacyServices,
+          recurrence,
+          githubConnection: this.githubConnection,
+          telegramConnection: this.telegramConnection,
+          getAdapter: this.getAdapter,
+        });
+      } else if ((proposal.action === 'create' || proposal.action === 'update') && isTrelloDigestOverTelegram) {
+        legacyCandidate = await evaluateTrelloDigestCandidate({
+          userId: actor.userId,
+          workspaceMode: trustedScope.workspaceMode,
+          workspaceId: trustedScope.workspaceId,
+          request: proposal.request!,
+          services: legacyServices,
+          recurrence: recurrence!,
+          trelloConnection: this.trelloConnection,
+          telegramConnection: this.telegramConnection,
+          getAdapter: this.getAdapter,
+        });
+      } else if (
+        (proposal.action === 'create' || proposal.action === 'update') &&
+        proposal.request &&
+        (legacyServices.includes('mysheets') || legacyServices.includes('sheets')) &&
+        current?.kind !== 'slack_digest' &&
+        current?.kind !== 'telegram_digest' &&
+        (current?.kind === 'sheets_digest' || uniqueServices.filter((s) => s !== 'sheets' && s !== 'mysheets').length <= 1) &&
+        this.schedules!.credentialRepo &&
+        this.schedules!.encryptionKey
+      ) {
+        legacyCandidate = await analyzeSheetsDigestCandidate({
+          userId: actor.userId,
+          workspaceMode: trustedScope.workspaceMode,
+          workspaceId: trustedScope.workspaceId,
+          request: proposal.request,
+          recurrence,
+          services: legacyServices,
+          credentialRepo: this.schedules!.credentialRepo,
+          encryptionKey: this.schedules!.encryptionKey,
+          gmailOAuthClientId: this.schedules!.gmailOAuthClientId,
+          mysheetsOAuthClientId: this.schedules!.mysheetsOAuthClientId,
+          mysheetsEnabled: this.schedules!.mysheetsEnabled,
+          fetchOrgSheetsMetadata: this.schedules!.fetchOrgSheetsMetadata,
+          emitV2: isSheetsDigestEmitV2Enabled(this.schedules!),
+        });
+        if (legacyCandidate.canAutoDigest && legacyCandidate.config) {
+          legacyServices = [
+            legacyCandidate.config.source.service,
+            legacyCandidate.config.destination.service,
+          ];
+        }
+      } else if ((proposal.action === 'create' || proposal.action === 'update') && legacyServices.includes('telegram') && this.telegramConnection) {
+        const githubScopeId =
+          trustedScope.workspaceMode === 'organization' && trustedScope.workspaceId
+            ? trustedScope.workspaceId
+            : `personal:${actor.userId}`;
+        const tgLookup = await this.telegramConnection(actor.userId).catch(() => null);
+        const ghLookup = legacyServices.includes('github') && this.githubConnection
+          ? await this.githubConnection(actor.userId, githubScopeId).catch(() => null)
+          : null;
+        const scheduleQueryable = this.schedules!.pool ?? (this.schedules!.repo as any)?.pool ?? null;
+        const gmailBinding =
+          legacyServices.includes('gmail') && scheduleQueryable
+            ? await loadGmailDigestBinding(
+                scheduleQueryable,
+                actor.userId,
+                this.schedules!.gmailOAuthClientId,
+                this.schedules!.encryptionKey,
+              ).catch(() => null)
+            : null;
+        const notionBinding = legacyServices.includes('notion') && new Set(legacyServices).size === 2 &&
+            trustedScope.workspaceMode !== 'organization' && proposal.request && tgLookup?.status === 'connected'
+          ? await this.notionDigestSources?.prepare(actor.userId, proposal.request, AbortSignal.timeout(10_000)).catch(() => undefined)
+          : undefined;
+        const myjiraLookup =
+          legacyServices.includes('myjira') &&
+          trustedScope.workspaceMode === 'organization' &&
+          trustedScope.workspaceId &&
+          this.myjiraDigestConnection
+            ? await this.myjiraDigestConnection(actor.userId, trustedScope.workspaceId).catch(() => null)
+            : null;
+        const mycalLookup = legacyServices.includes('mycalendar')
+          ? this.mycalendarConnection
+            ? await this.mycalendarConnection(actor.userId).catch(() => null)
+            : this.schedules!.credentialRepo && this.schedules!.encryptionKey
+              ? await createMyCalendarConnectionLookup(
+                  this.schedules!.credentialRepo,
+                  this.schedules!.encryptionKey,
+                  this.schedules!.mycalendarOAuthClientId,
+                )(actor.userId).catch(() => null)
+              : undefined
+          : undefined;
+        const mysheetsLookup = legacyServices.includes('mysheets')
+          ? this.mysheetsConnection
+            ? await this.mysheetsConnection(actor.userId).catch(() => null)
+            : this.schedules!.credentialRepo && this.schedules!.encryptionKey
+              ? await createMySheetsConnectionLookup(
+                  this.schedules!.credentialRepo,
+                  this.schedules!.encryptionKey,
+                  undefined,
+                  this.schedules!.mysheetsOAuthClientId,
+                )(actor.userId).catch(() => null)
+              : undefined
+          : undefined;
+        legacyCandidate = evaluateTelegramDigestCandidate({
+          proposal,
+          services: legacyServices,
+          timeZone: this.schedules!.timeZone,
+          telegramLookup: tgLookup,
+          notionBinding,
+          githubLookup: ghLookup,
+          jiraLookup: myjiraLookup,
+          ...(mycalLookup !== undefined ? { mycalendarLookup: mycalLookup } : {}),
+          ...(mysheetsLookup !== undefined ? { mysheetsLookup } : {}),
+          workspaceMode: trustedScope.workspaceMode,
+          workspaceId: trustedScope.workspaceId,
+          gmailBinding,
+          gmailUserTexts: userTexts,
+          existingDigest: current?.kind === 'telegram_digest' ? current.digestConfig as TelegramDigestConfig : null,
+        });
+      } else if (
+        (proposal.action === 'create' || proposal.action === 'update') &&
+        Boolean(proposal.request) &&
+        Boolean(recurrence) &&
+        legacyServices.includes('slack') &&
+        !legacyServices.includes('telegram') &&
+        (current?.kind === 'slack_digest' ||
+          uniqueServices.filter((s) => s !== 'slack').length >= 2 ||
+          (uniqueServices.filter((s) => s !== 'slack').length === 1 && uniqueServices.includes('gmail')))
+      ) {
+        const githubScopeId =
+          trustedScope.workspaceMode === 'organization' && trustedScope.workspaceId
+            ? trustedScope.workspaceId
+            : `personal:${actor.userId}`;
+        const ghLookup = legacyServices.includes('github') && this.githubConnection
+          ? await this.githubConnection(actor.userId, githubScopeId).catch(() => null)
+          : null;
+        const scheduleQueryable = this.schedules!.pool ?? (this.schedules!.repo as any)?.pool ?? null;
+        const gmailBinding =
+          legacyServices.includes('gmail') && scheduleQueryable
+            ? await loadGmailDigestBinding(
+                scheduleQueryable,
+                actor.userId,
+                this.schedules!.gmailOAuthClientId,
+                this.schedules!.encryptionKey,
+              ).catch(() => null)
+            : null;
+        const myjiraLookup =
+          legacyServices.includes('myjira') &&
+          trustedScope.workspaceMode === 'organization' &&
+          trustedScope.workspaceId &&
+          this.myjiraDigestConnection
+            ? await this.myjiraDigestConnection(actor.userId, trustedScope.workspaceId).catch(() => null)
+            : null;
+        const mycalLookup = legacyServices.includes('mycalendar')
+          ? this.mycalendarConnection
+            ? await this.mycalendarConnection(actor.userId).catch(() => null)
+            : this.schedules!.credentialRepo && this.schedules!.encryptionKey
+              ? await createMyCalendarConnectionLookup(
+                  this.schedules!.credentialRepo,
+                  this.schedules!.encryptionKey,
+                  this.schedules!.mycalendarOAuthClientId,
+                )(actor.userId).catch(() => null)
+              : undefined
+          : undefined;
+        const mysheetsLookup = legacyServices.includes('mysheets')
+          ? this.mysheetsConnection
+            ? await this.mysheetsConnection(actor.userId).catch(() => null)
+            : this.schedules!.credentialRepo && this.schedules!.encryptionKey
+              ? await createMySheetsConnectionLookup(
+                  this.schedules!.credentialRepo,
+                  this.schedules!.encryptionKey,
+                  undefined,
+                  this.schedules!.mysheetsOAuthClientId,
+                )(actor.userId).catch(() => null)
+              : undefined
+          : undefined;
+        const slackCandidate = await evaluateSlackDigestCandidate({
+          proposal,
+          services: legacyServices,
+          timeZone: this.schedules!.timeZone,
+          userId: actor.userId,
+          pool: scheduleQueryable,
+          getAdapter: this.getAdapter,
+          githubLookup: ghLookup,
+          jiraLookup: myjiraLookup,
+          ...(mycalLookup !== undefined ? { mycalendarLookup: mycalLookup } : {}),
+          ...(mysheetsLookup !== undefined ? { mysheetsLookup } : {}),
+          workspaceMode: trustedScope.workspaceMode,
+          workspaceId: trustedScope.workspaceId,
+          gmailBinding,
+          gmailUserTexts: userTexts,
+          sheetsRequestText: userTexts.join('\n'),
+          existingDigest: current?.kind === 'slack_digest' ? current.digestConfig as SlackDigestConfig : null,
+        });
+        if (
+          !slackCandidate.canAutoDigest &&
+          current?.kind !== 'slack_digest' &&
+          legacyServices.includes('github') &&
+          Boolean(this.githubConnection) &&
+          !legacyServices.includes('mycalendar') &&
+          !legacyServices.includes('mysheets') &&
+          !legacyServices.includes('gmail') &&
+          !legacyServices.includes('myjira') &&
+          Boolean(slackCandidate.disabledReason?.includes('thao tác ghi'))
+        ) {
+          legacyCandidate = await evaluateGithubDigestCandidate({
+            userId: actor.userId,
+            scopeId: githubScopeId,
+            workspaceMode: trustedScope.workspaceMode,
+            workspaceId: trustedScope.workspaceId,
+            request: proposal.request!,
+            services: legacyServices,
+            recurrence: recurrence!,
+            githubConnection: this.githubConnection,
+            telegramConnection: this.telegramConnection,
+            getAdapter: this.getAdapter,
+          });
+        } else {
+          legacyCandidate = slackCandidate as unknown as ScheduleProposalMetadata['digestCandidate'];
+        }
+      } else if (
+        (proposal.action === 'create' || proposal.action === 'update') &&
+        proposal.request &&
+        recurrence &&
+        (legacyServices.includes('github') || (!this.schedules!.evaluateDigestCandidate && Boolean(this.githubConnection)))
+      ) {
+        const githubScopeId =
+          trustedScope.workspaceMode === 'organization' && trustedScope.workspaceId
+            ? trustedScope.workspaceId
+            : `personal:${actor.userId}`;
+        legacyCandidate = await evaluateGithubDigestCandidate({
+          userId: actor.userId,
+          scopeId: githubScopeId,
+          workspaceMode: trustedScope.workspaceMode,
+          workspaceId: trustedScope.workspaceId,
+          request: proposal.request,
+          services: legacyServices,
+          recurrence,
+          githubConnection: this.githubConnection,
+          telegramConnection: this.telegramConnection,
+          getAdapter: this.getAdapter,
+        });
+      } else if (
+        (proposal.action === 'create' || proposal.action === 'update') &&
+        proposal.request &&
+        recurrence &&
+        legacyServices.includes('trello') &&
+        this.trelloConnection
+      ) {
+        legacyCandidate = await evaluateTrelloDigestCandidate({
+          userId: actor.userId,
+          workspaceMode: trustedScope.workspaceMode,
+          workspaceId: trustedScope.workspaceId,
+          request: proposal.request,
+          services: legacyServices,
+          recurrence,
+          trelloConnection: this.trelloConnection,
+          telegramConnection: this.telegramConnection,
+          getAdapter: this.getAdapter,
+        });
+      } else if (
+        (proposal.action === 'create' || proposal.action === 'update') &&
+        proposal.request &&
+        recurrence &&
+        legacyServices.includes('notion') &&
+        this.notionDigestSources
+      ) {
+        legacyCandidate = await evaluateNotionDigestCandidate({
+          userId: actor.userId,
+          request: proposal.request,
+          services: legacyServices,
+          recurrence,
+          workspaceMode: trustedScope.workspaceMode,
+          notionSources: this.notionDigestSources,
+          getAdapter: this.getAdapter,
+        });
+      } else if (
+        (proposal.action === 'create' || proposal.action === 'update') &&
+        proposal.request &&
+        this.schedules!.evaluateDigestCandidate
+      ) {
+        legacyCandidate = await this.schedules!.evaluateDigestCandidate({
+          userId: actor.userId,
+          services: legacyServices,
+          request: proposal.request,
+          workspaceMode: trustedScope.workspaceMode,
+          workspaceId: trustedScope.workspaceId,
+        });
+      } else if ((proposal.action === 'create' || proposal.action === 'update') && legacyServices.includes('telegram')) {
+        legacyCandidate = evaluateTelegramDigestCandidate({
+          proposal,
+          services: legacyServices,
+          timeZone: this.schedules!.timeZone,
+          telegramLookup: null,
+        });
+      }
+      return { services: legacyServices, digestCandidate: legacyCandidate };
+    };
+
+    const selection = await selectScheduleDigestCandidate({
+      genericDigestCreateEnabled: this.schedules.genericDigestCreateEnabled,
+      pluginRegistry: this.pluginRegistry,
+      genericDigestBindingResolver: this.schedules.genericDigestBindingResolver,
+      proposal,
+      services,
+      uniqueServices,
+      recurrence,
+      actor,
+      trustedScope,
+      current,
+      timeZone,
+      now,
+      legacyFallback: evaluateLegacyCandidate,
+    });
+    services = selection.services;
+    let digestCandidate = selection.digestCandidate;
+    if (selection.earlyReturn) {
       return {
         type: 'schedule_proposal',
         proposal,
         services,
         nextRuns: runs,
+        timeZone,
         scheduleId: current?.id ?? null,
         baseVersion: current?.version ?? null,
         previous: current ? { name: current.name, request: current.request, recurrence: current.recurrence, status: current.status } : null,
         digestCandidate,
       };
     }
-    const isCalendarDigestProposal =
-      (uniqueServices.includes('mycalendar') || uniqueServices.includes('calendar')) &&
-      uniqueServices.length === 2 &&
-      Boolean(this.schedules.evaluateDigestCandidate);
-    const isGithubThreeSectionOverTelegram =
-      services.length === 2 &&
-      services.includes('github') &&
-      services.includes('telegram') &&
-      Boolean(this.githubConnection) &&
-      Boolean(this.telegramConnection) &&
-      Boolean(proposal.request) &&
-      Boolean(recurrence) &&
-      current?.kind !== 'telegram_digest' &&
-      (current?.kind === 'github_digest' ||
-        /\b(bản\s+tin\s+github|github\s+digest|pull\s+request|pr\b|chờ\s+review|chưa\s+ai\s+nhận|unassigned|issue\s+mới|(?:quá|trên|hơn)\s*\d{1,2}\s*ngày|repo(?:sitory)?\s+[a-z0-9_.-]+|[a-z0-9_.-]+\/[a-z0-9_.-]+)\b/i.test(
-          proposal.request!,
-        ));
-    const isTrelloDigestOverTelegram =
-      uniqueServices.length === 2 &&
-      uniqueServices.includes('trello') &&
-      uniqueServices.includes('telegram') &&
-      Boolean(this.trelloConnection) &&
-      Boolean(this.telegramConnection) &&
-      Boolean(proposal.request) &&
-      Boolean(recurrence) &&
-      current?.kind !== 'telegram_digest';
     if (
       (proposal.action === 'create' || proposal.action === 'update') &&
-      proposal.request &&
-      isCalendarDigestProposal &&
-      this.schedules.evaluateDigestCandidate
+      digestCandidate?.canAutoDigest &&
+      digestCandidate.config &&
+      'sources' in digestCandidate.config &&
+      !('configHash' in digestCandidate.config) &&
+      !('kind' in digestCandidate && digestCandidate.kind === 'digest')
     ) {
-      digestCandidate = await this.schedules.evaluateDigestCandidate({
-        userId: actor.userId,
-        services,
-        request: proposal.request,
-        workspaceMode: trustedScope.workspaceMode,
-        workspaceId: trustedScope.workspaceId,
-      });
-    } else if ((proposal.action === 'create' || proposal.action === 'update') && isGithubThreeSectionOverTelegram) {
-      const githubScopeId =
-        trustedScope.workspaceMode === 'organization' && trustedScope.workspaceId
-          ? trustedScope.workspaceId
-          : `personal:${actor.userId}`;
-      digestCandidate = await evaluateGithubDigestCandidate({
-        userId: actor.userId,
-        scopeId: githubScopeId,
-        workspaceMode: trustedScope.workspaceMode,
-        workspaceId: trustedScope.workspaceId,
-        request: proposal.request,
-        services,
-        recurrence,
-        githubConnection: this.githubConnection,
-        telegramConnection: this.telegramConnection,
-        getAdapter: this.getAdapter,
-      });
-    } else if ((proposal.action === 'create' || proposal.action === 'update') && isTrelloDigestOverTelegram) {
-      digestCandidate = await evaluateTrelloDigestCandidate({
-        userId: actor.userId,
-        workspaceMode: trustedScope.workspaceMode,
-        workspaceId: trustedScope.workspaceId,
-        request: proposal.request!,
-        services,
-        recurrence: recurrence!,
-        trelloConnection: this.trelloConnection,
-        telegramConnection: this.telegramConnection,
-        getAdapter: this.getAdapter,
-      });
-    } else if (
-      (proposal.action === 'create' || proposal.action === 'update') &&
-      proposal.request &&
-      (services.includes('mysheets') || services.includes('sheets')) &&
-      current?.kind !== 'slack_digest' &&
-      current?.kind !== 'telegram_digest' &&
-      (current?.kind === 'sheets_digest' || uniqueServices.filter((s) => s !== 'sheets' && s !== 'mysheets').length <= 1) &&
-      this.schedules.credentialRepo &&
-      this.schedules.encryptionKey
-    ) {
-      digestCandidate = await analyzeSheetsDigestCandidate({
-        userId: actor.userId,
-        workspaceMode: trustedScope.workspaceMode,
-        workspaceId: trustedScope.workspaceId,
-        request: proposal.request,
-        recurrence,
-        services,
-        credentialRepo: this.schedules.credentialRepo,
-        encryptionKey: this.schedules.encryptionKey,
-        gmailOAuthClientId: this.schedules.gmailOAuthClientId,
-        mysheetsOAuthClientId: this.schedules.mysheetsOAuthClientId,
-        mysheetsEnabled: this.schedules.mysheetsEnabled,
-        fetchOrgSheetsMetadata: this.schedules.fetchOrgSheetsMetadata,
-        emitV2: isSheetsDigestEmitV2Enabled(this.schedules),
-      });
-      if (digestCandidate.canAutoDigest && digestCandidate.config) {
-        services = [
-          digestCandidate.config.source.service,
-          digestCandidate.config.destination.service,
-        ];
-      }
-    } else if ((proposal.action === 'create' || proposal.action === 'update') && services.includes('telegram') && this.telegramConnection) {
-      const githubScopeId =
-        trustedScope.workspaceMode === 'organization' && trustedScope.workspaceId
-          ? trustedScope.workspaceId
-          : `personal:${actor.userId}`;
-      const tgLookup = await this.telegramConnection(actor.userId).catch(() => null);
-      const ghLookup = services.includes('github') && this.githubConnection
-        ? await this.githubConnection(actor.userId, githubScopeId).catch(() => null)
-        : null;
-      const scheduleQueryable = this.schedules.pool ?? (this.schedules.repo as any)?.pool ?? null;
-      const gmailBinding =
-        services.includes('gmail') && scheduleQueryable
-          ? await loadGmailDigestBinding(
-              scheduleQueryable,
-              actor.userId,
-              this.schedules.gmailOAuthClientId,
-              this.schedules.encryptionKey,
-            ).catch(() => null)
-          : null;
-      const notionBinding = services.includes('notion') && new Set(services).size === 2 &&
-          trustedScope.workspaceMode !== 'organization' && proposal.request && tgLookup?.status === 'connected'
-        ? await this.notionDigestSources?.prepare(actor.userId, proposal.request, AbortSignal.timeout(10_000)).catch(() => undefined)
-        : undefined;
-      const myjiraLookup =
-        services.includes('myjira') &&
-        trustedScope.workspaceMode === 'organization' &&
-        trustedScope.workspaceId &&
-        this.myjiraDigestConnection
-          ? await this.myjiraDigestConnection(actor.userId, trustedScope.workspaceId).catch(() => null)
-          : null;
-      const mycalLookup = services.includes('mycalendar')
-        ? this.mycalendarConnection
-          ? await this.mycalendarConnection(actor.userId).catch(() => null)
-          : this.schedules.credentialRepo && this.schedules.encryptionKey
-            ? await createMyCalendarConnectionLookup(
-                this.schedules.credentialRepo,
-                this.schedules.encryptionKey,
-                this.schedules.mycalendarOAuthClientId,
-              )(actor.userId).catch(() => null)
-            : undefined
-        : undefined;
-      const mysheetsLookup = services.includes('mysheets')
-        ? this.mysheetsConnection
-          ? await this.mysheetsConnection(actor.userId).catch(() => null)
-          : this.schedules.credentialRepo && this.schedules.encryptionKey
-            ? await createMySheetsConnectionLookup(
-                this.schedules.credentialRepo,
-                this.schedules.encryptionKey,
-                undefined,
-                this.schedules.mysheetsOAuthClientId,
-              )(actor.userId).catch(() => null)
-            : undefined
-        : undefined;
-      digestCandidate = evaluateTelegramDigestCandidate({
-        proposal,
-        services,
-        timeZone: this.schedules.timeZone,
-        telegramLookup: tgLookup,
-        notionBinding,
-        githubLookup: ghLookup,
-        jiraLookup: myjiraLookup,
-        ...(mycalLookup !== undefined ? { mycalendarLookup: mycalLookup } : {}),
-        ...(mysheetsLookup !== undefined ? { mysheetsLookup } : {}),
-        workspaceMode: trustedScope.workspaceMode,
-        workspaceId: trustedScope.workspaceId,
-        gmailBinding,
-        gmailUserTexts: userTexts,
-        existingDigest: current?.kind === 'telegram_digest' ? current.digestConfig as TelegramDigestConfig : null,
-      });
-    } else if (
-      (proposal.action === 'create' || proposal.action === 'update') &&
-      Boolean(proposal.request) &&
-      Boolean(recurrence) &&
-      services.includes('slack') &&
-      !services.includes('telegram') &&
-      (current?.kind === 'slack_digest' ||
-        uniqueServices.filter((s) => s !== 'slack').length >= 2 ||
-        (uniqueServices.filter((s) => s !== 'slack').length === 1 && uniqueServices.includes('gmail')))
-    ) {
-      const githubScopeId =
-        trustedScope.workspaceMode === 'organization' && trustedScope.workspaceId
-          ? trustedScope.workspaceId
-          : `personal:${actor.userId}`;
-      const ghLookup = services.includes('github') && this.githubConnection
-        ? await this.githubConnection(actor.userId, githubScopeId).catch(() => null)
-        : null;
-      const scheduleQueryable = this.schedules.pool ?? (this.schedules.repo as any)?.pool ?? null;
-      const gmailBinding =
-        services.includes('gmail') && scheduleQueryable
-          ? await loadGmailDigestBinding(
-              scheduleQueryable,
-              actor.userId,
-              this.schedules.gmailOAuthClientId,
-              this.schedules.encryptionKey,
-            ).catch(() => null)
-          : null;
-      const myjiraLookup =
-        services.includes('myjira') &&
-        trustedScope.workspaceMode === 'organization' &&
-        trustedScope.workspaceId &&
-        this.myjiraDigestConnection
-          ? await this.myjiraDigestConnection(actor.userId, trustedScope.workspaceId).catch(() => null)
-          : null;
-      const mycalLookup = services.includes('mycalendar')
-        ? this.mycalendarConnection
-          ? await this.mycalendarConnection(actor.userId).catch(() => null)
-          : this.schedules.credentialRepo && this.schedules.encryptionKey
-            ? await createMyCalendarConnectionLookup(
-                this.schedules.credentialRepo,
-                this.schedules.encryptionKey,
-                this.schedules.mycalendarOAuthClientId,
-              )(actor.userId).catch(() => null)
-            : undefined
-        : undefined;
-      const mysheetsLookup = services.includes('mysheets')
-        ? this.mysheetsConnection
-          ? await this.mysheetsConnection(actor.userId).catch(() => null)
-          : this.schedules.credentialRepo && this.schedules.encryptionKey
-            ? await createMySheetsConnectionLookup(
-                this.schedules.credentialRepo,
-                this.schedules.encryptionKey,
-                undefined,
-                this.schedules.mysheetsOAuthClientId,
-              )(actor.userId).catch(() => null)
-            : undefined
-        : undefined;
-      const slackCandidate = await evaluateSlackDigestCandidate({
-        proposal,
-        services,
-        timeZone: this.schedules.timeZone,
-        userId: actor.userId,
-        pool: scheduleQueryable,
-        getAdapter: this.getAdapter,
-        githubLookup: ghLookup,
-        jiraLookup: myjiraLookup,
-        ...(mycalLookup !== undefined ? { mycalendarLookup: mycalLookup } : {}),
-        ...(mysheetsLookup !== undefined ? { mysheetsLookup } : {}),
-        workspaceMode: trustedScope.workspaceMode,
-        workspaceId: trustedScope.workspaceId,
-        gmailBinding,
-        gmailUserTexts: userTexts,
-        sheetsRequestText: userTexts.join('\n'),
-        existingDigest: current?.kind === 'slack_digest' ? current.digestConfig as SlackDigestConfig : null,
-      });
-      if (
-        !slackCandidate.canAutoDigest &&
-        current?.kind !== 'slack_digest' &&
-        services.includes('github') &&
-        Boolean(this.githubConnection) &&
-        !services.includes('mycalendar') &&
-        !services.includes('mysheets') &&
-        !services.includes('gmail') &&
-        !services.includes('myjira') &&
-        Boolean(slackCandidate.disabledReason?.includes('thao tác ghi'))
-      ) {
-        digestCandidate = await evaluateGithubDigestCandidate({
-          userId: actor.userId,
-          scopeId: githubScopeId,
-          workspaceMode: trustedScope.workspaceMode,
-          workspaceId: trustedScope.workspaceId,
-          request: proposal.request!,
-          services,
-          recurrence: recurrence!,
-          githubConnection: this.githubConnection,
-          telegramConnection: this.telegramConnection,
-          getAdapter: this.getAdapter,
-        });
-      } else {
-        digestCandidate = slackCandidate as unknown as ScheduleProposalMetadata['digestCandidate'];
-      }
-    } else if (
-      (proposal.action === 'create' || proposal.action === 'update') &&
-      proposal.request &&
-      recurrence &&
-      (services.includes('github') || (!this.schedules.evaluateDigestCandidate && Boolean(this.githubConnection)))
-    ) {
-      const githubScopeId =
-        trustedScope.workspaceMode === 'organization' && trustedScope.workspaceId
-          ? trustedScope.workspaceId
-          : `personal:${actor.userId}`;
-      digestCandidate = await evaluateGithubDigestCandidate({
-        userId: actor.userId,
-        scopeId: githubScopeId,
-        workspaceMode: trustedScope.workspaceMode,
-        workspaceId: trustedScope.workspaceId,
-        request: proposal.request,
-        services,
-        recurrence,
-        githubConnection: this.githubConnection,
-        telegramConnection: this.telegramConnection,
-        getAdapter: this.getAdapter,
-      });
-    } else if (
-      (proposal.action === 'create' || proposal.action === 'update') &&
-      proposal.request &&
-      recurrence &&
-      services.includes('trello') &&
-      this.trelloConnection
-    ) {
-      digestCandidate = await evaluateTrelloDigestCandidate({
-        userId: actor.userId,
-        workspaceMode: trustedScope.workspaceMode,
-        workspaceId: trustedScope.workspaceId,
-        request: proposal.request,
-        services,
-        recurrence,
-        trelloConnection: this.trelloConnection,
-        telegramConnection: this.telegramConnection,
-        getAdapter: this.getAdapter,
-      });
-    } else if (
-      (proposal.action === 'create' || proposal.action === 'update') &&
-      proposal.request &&
-      recurrence &&
-      services.includes('notion') &&
-      this.notionDigestSources
-    ) {
-      digestCandidate = await evaluateNotionDigestCandidate({
-        userId: actor.userId,
-        request: proposal.request,
-        services,
-        recurrence,
-        workspaceMode: trustedScope.workspaceMode,
-        notionSources: this.notionDigestSources,
-        getAdapter: this.getAdapter,
-      });
-    } else if (
-      (proposal.action === 'create' || proposal.action === 'update') &&
-      proposal.request &&
-      this.schedules.evaluateDigestCandidate
-    ) {
-      digestCandidate = await this.schedules.evaluateDigestCandidate({
-        userId: actor.userId,
-        services,
-        request: proposal.request,
-        workspaceMode: trustedScope.workspaceMode,
-        workspaceId: trustedScope.workspaceId,
-      });
-    } else if ((proposal.action === 'create' || proposal.action === 'update') && services.includes('telegram')) {
-      digestCandidate = evaluateTelegramDigestCandidate({
-        proposal,
-        services,
-        timeZone: this.schedules.timeZone,
-        telegramLookup: null,
-      });
-    }
-    if ((proposal.action === 'create' || proposal.action === 'update') && digestCandidate?.canAutoDigest && digestCandidate.config && 'sources' in digestCandidate.config) {
       const disabledReason = await verifyMySheetsDigestPreview(
         digestCandidate.config,
         { userId: actor.userId, workspaceMode: trustedScope.workspaceMode, workspaceId: trustedScope.workspaceId },
@@ -2234,10 +2280,14 @@ export class ChatService {
       proposal,
       services,
       nextRuns: runs,
+      timeZone,
       scheduleId: current?.id ?? null,
       baseVersion: current?.version ?? null,
       previous: current ? { name: current.name, request: current.request, recurrence: current.recurrence, status: current.status } : null,
       ...(digestCandidate ? { digestCandidate } : {}),
+      ...(isGenericDigestCandidate(digestCandidate)
+        ? { expiresAt: new Date(now.getTime() + 15 * 60_000).toISOString() }
+        : {}),
     };
   }
 

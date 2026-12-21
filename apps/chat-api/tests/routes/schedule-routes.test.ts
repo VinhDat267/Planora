@@ -1,8 +1,12 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type pg from 'pg';
 import request from 'supertest';
-import type { ScheduleResponse } from '@wap/tool-schemas';
+import type { ScheduleProposalMetadata, ScheduleResponse, ServicePlugin } from '@wap/tool-schemas';
 import { createApp } from '../../src/app.js';
 import { generateAccessToken } from '../../src/auth/jwt.js';
+import { PluginRegistry } from '../../src/services/plugins/registry.js';
+import { buildGenericDigestCandidate, type GenericDigestBindingResolver } from '../../src/services/schedules/generic-digest-candidate.js';
 import { ScheduleService } from '../../src/services/schedules/schedule-service.js';
 import { createMigratedSchema } from '../helpers/gmail-test-db.js';
 import {MessageRepo} from '../../src/db/repositories/message-repo.js';
@@ -39,6 +43,23 @@ describe('schedule routes over HTTP and PostgreSQL', () => {
   };
   const stateMessages = async (convId: string) => (await db.pool.query(
     "SELECT metadata FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state' ORDER BY created_at, id", [convId])).rows.map((r) => r.metadata);
+  const waitForBlockedByPid = async (observer: pg.PoolClient, blockerPid: number) => {
+    await vi.waitFor(
+      async () => {
+        const blocked = await observer.query<{ blocked: boolean }>(
+          `SELECT EXISTS (
+             SELECT 1
+               FROM pg_stat_activity
+              WHERE pid <> $1
+                AND $1 = ANY(pg_blocking_pids(pid))
+           ) AS blocked`,
+          [blockerPid],
+        );
+        expect(blocked.rows[0]?.blocked).toBe(true);
+      },
+      { timeout: 3_000, interval: 10 },
+    );
+  };
   const run = async (scheduleId: string, status: string, plan?: { status: string; expiresAt: Date }) => {
     const owner = (await db.pool.query('SELECT user_id FROM schedules WHERE id=$1', [scheduleId])).rows[0].user_id;
     const convId = (await db.pool.query('INSERT INTO conversations(user_id) VALUES($1) RETURNING id', [owner])).rows[0].id;
@@ -193,6 +214,61 @@ describe('schedule routes over HTTP and PostgreSQL', () => {
       r = await confirm(alice, convId, await propose(convId, later, schedule.id, 1));
       expect(r.body.schedule).toMatchObject({ status: 'active', version: 2 });
     });
+
+    it('expiresWhileWaitingForConversationLock (confirm): forwards live route clock to confirmProposal and rejects 409 STALE_PROPOSAL', async () => {
+      const convId = await conversation(alice);
+      const proposal = create();
+      const expiresMs = NOW.getTime() + 1_500;
+      const msg = await new MessageRepo(db.pool).createMessage(convId, 'assistant', proposal.summary, {
+        type: 'schedule_proposal',
+        proposal,
+        scheduleId: null,
+        baseVersion: null,
+        services: ['trello', 'slack'],
+        nextRuns: [],
+        timeZone: VN,
+        previous: null,
+        expiresAt: new Date(expiresMs).toISOString(),
+        digestCandidate: {
+          kind: 'digest',
+          canAutoDigest: false,
+          disabledReason: 'Chọn chế độ duyệt thủ công.',
+        },
+      } as ScheduleProposalMetadata);
+
+      const blocker = await db.pool.connect();
+      const observer = await db.pool.connect();
+      let confirmPromise: Promise<request.Response> | undefined;
+      try {
+        await blocker.query('BEGIN');
+        const blockerPid = (await blocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+        await blocker.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [convId]);
+
+        events.length = 0;
+        confirmPromise = api(alice)
+          .post(`/api/conversations/${convId}/schedule-proposals/${msg.id}/confirm`, {
+            approvalMode: 'manual',
+          })
+          .then((res) => res);
+
+        await waitForBlockedByPid(observer, blockerPid);
+
+        now = new Date(expiresMs);
+        await blocker.query('COMMIT');
+
+        const res = await confirmPromise;
+        expect(res.status).toBe(409);
+        expect(res.body.error?.code).toBe('STALE_PROPOSAL');
+        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convId])).rows[0].n).toBe(0);
+        expect(await stateMessages(convId)).toHaveLength(0);
+        expect(events).toHaveLength(0);
+      } finally {
+        await blocker.query('ROLLBACK').catch(() => undefined);
+        if (confirmPromise) await confirmPromise.catch(() => undefined);
+        blocker.release();
+        observer.release();
+      }
+    }, 15_000);
   });
 
   describe('buttons', () => {
@@ -306,5 +382,323 @@ describe('schedule routes over HTTP and PostgreSQL', () => {
       expect((await request(counted).get('/api/schedules').set('Authorization', bearer(alice))).status).toBe(200);
       expect(checks).toBe(1);
     });
+  });
+
+  describe('generic digest confirm request validation', () => {
+    it.each([
+      ['uppercase hex', 'A'.repeat(64)],
+      ['too short', 'a'.repeat(63)],
+      ['too long', 'a'.repeat(65)],
+      ['non-hex', 'z'.repeat(64)],
+      ['empty string', ''],
+      ['number', 12345],
+    ])('returns 400 INVALID_CONFIG_HASH when expectedConfigHash is %s', async (_label, expectedConfigHash) => {
+      const convId = await conversation(alice);
+      const messageId = await propose(convId, create());
+      const r = await api(alice).post(`/api/conversations/${convId}/schedule-proposals/${messageId}/confirm`, {
+        approvalMode: 'auto_digest',
+        expectedConfigHash,
+      });
+      expect(r.status).toBe(400);
+      expect(r.body.error?.code).toBe('INVALID_CONFIG_HASH');
+    });
+
+    it.each([
+      ['config', { config: { version: 1 } }],
+      ['digestConfig', { digestConfig: { version: 1 } }],
+      ['digest_config', { digest_config: { version: 1 } }],
+      ['sources', { sources: [] }],
+      ['destination', { destination: { pluginId: 'slack' } }],
+      ['configHash', { configHash: 'a'.repeat(64) }],
+    ])('returns 400 BAD_REQUEST when client injects %s into confirm body', async (_label, body) => {
+      const convId = await conversation(alice);
+      const messageId = await propose(convId, create());
+      const r = await api(alice).post(`/api/conversations/${convId}/schedule-proposals/${messageId}/confirm`, body);
+      expect(r.status).toBe(400);
+      expect(r.body.error?.code).toBe('BAD_REQUEST');
+    });
+
+    it('returns 400 BAD_REQUEST when reauthorize-preview focus is not a string', async () => {
+      const { schedule } = await scheduled(alice);
+      const r = await api(alice).post(`/api/schedules/${schedule.id}/reauthorize-preview`, { focus: 42 });
+      expect(r.status).toBe(400);
+      expect(r.body.error?.code).toBe('BAD_REQUEST');
+    });
+  });
+
+  describe('generic digest refresh-preview request validation', () => {
+    const validHash = 'a'.repeat(64);
+
+    it.each([
+      ['missing', { includeAiSummary: true }],
+      ['uppercase hex', { expectedConfigHash: 'A'.repeat(64), includeAiSummary: true }],
+      ['too short', { expectedConfigHash: 'a'.repeat(63), includeAiSummary: true }],
+      ['too long', { expectedConfigHash: 'a'.repeat(65), includeAiSummary: true }],
+      ['non-hex', { expectedConfigHash: 'z'.repeat(64), includeAiSummary: true }],
+      ['empty string', { expectedConfigHash: '', includeAiSummary: true }],
+      ['number', { expectedConfigHash: 12345, includeAiSummary: true }],
+      ['null', { expectedConfigHash: null, includeAiSummary: true }],
+    ])('returns 400 INVALID_CONFIG_HASH when expectedConfigHash is %s', async (_label, body) => {
+      const convId = await conversation(alice);
+      const messageId = await propose(convId, create());
+      const r = await api(alice).post(
+        `/api/conversations/${convId}/schedule-proposals/${messageId}/refresh-preview`,
+        body,
+      );
+      expect(r.status).toBe(400);
+      expect(r.body.error?.code).toBe('INVALID_CONFIG_HASH');
+    });
+
+    it.each([
+      ['missing', { expectedConfigHash: validHash }],
+      ['string', { expectedConfigHash: validHash, includeAiSummary: 'true' }],
+      ['number', { expectedConfigHash: validHash, includeAiSummary: 1 }],
+      ['null', { expectedConfigHash: validHash, includeAiSummary: null }],
+      ['object', { expectedConfigHash: validHash, includeAiSummary: {} }],
+    ])('returns 400 BAD_REQUEST when includeAiSummary is %s', async (_label, body) => {
+      const convId = await conversation(alice);
+      const messageId = await propose(convId, create());
+      const r = await api(alice).post(
+        `/api/conversations/${convId}/schedule-proposals/${messageId}/refresh-preview`,
+        body,
+      );
+      expect(r.status).toBe(400);
+      expect(r.body.error?.code).toBe('BAD_REQUEST');
+    });
+
+    it.each([
+      ['number', 42],
+      ['null', null],
+      ['boolean', true],
+      ['object', { text: 'focus' }],
+      ['array', ['focus']],
+      ['NUL byte', 'blockers\u0000test'],
+      ['C0 BEL control char', 'alert\u0007bell'],
+      ['C0 ESC control char', 'esc\u001bseq'],
+      ['DEL control char', 'del\u007fchar'],
+      ['over 500 trimmed chars', 'a'.repeat(501)],
+      ['over 2000 raw whitespace chars', ' '.repeat(2001)],
+    ])('returns 400 BAD_REQUEST when focus is %s', async (_label, focus) => {
+      const convId = await conversation(alice);
+      const messageId = await propose(convId, create());
+      const r = await api(alice).post(
+        `/api/conversations/${convId}/schedule-proposals/${messageId}/refresh-preview`,
+        { expectedConfigHash: validHash, includeAiSummary: true, focus },
+      );
+      expect(r.status).toBe(400);
+      expect(r.body.error?.code).toBe('BAD_REQUEST');
+    });
+
+    it.each([
+      ['config', { config: { version: 1 } }],
+      ['digestConfig', { digestConfig: { version: 1 } }],
+      ['digest_config', { digest_config: { version: 1 } }],
+      ['recurrence', { recurrence: { type: 'daily', time: '09:00' } }],
+      ['sources', { sources: [] }],
+      ['destination', { destination: { pluginId: 'slack' } }],
+      ['scheduleId', { scheduleId: '00000000-0000-4000-8000-000000000001' }],
+      ['baseVersion', { baseVersion: 1 }],
+      ['reauthorize', { reauthorize: true }],
+      ['timeZone', { timeZone: 'UTC' }],
+      ['approvalMode', { approvalMode: 'auto_digest' }],
+      ['configHash', { configHash: validHash }],
+      ['unknown extra key', { extraField: 'nope' }],
+    ])('returns 400 BAD_REQUEST when client sends disallowed key %s', async (_label, extra) => {
+      const convId = await conversation(alice);
+      const messageId = await propose(convId, create());
+      const r = await api(alice).post(
+        `/api/conversations/${convId}/schedule-proposals/${messageId}/refresh-preview`,
+        { expectedConfigHash: validHash, includeAiSummary: true, ...extra },
+      );
+      expect(r.status).toBe(400);
+      expect(r.body.error?.code).toBe('BAD_REQUEST');
+    });
+
+    it('returns 404 for non-owner and malformed ids on refresh-preview', async () => {
+      const convId = await conversation(alice);
+      const messageId = await propose(convId, create());
+      const body = { expectedConfigHash: validHash, includeAiSummary: true };
+      const [otherUser, badConv, badMsg] = await Promise.all([
+        api(bob).post(`/api/conversations/${convId}/schedule-proposals/${messageId}/refresh-preview`, body),
+        api(alice).post(`/api/conversations/not-a-uuid/schedule-proposals/${messageId}/refresh-preview`, body),
+        api(alice).post(`/api/conversations/${convId}/schedule-proposals/not-a-uuid/refresh-preview`, body),
+      ]);
+      expect(otherUser.status).toBe(404);
+      expect(badConv.status).toBe(404);
+      expect(badMsg.status).toBe(404);
+    });
+
+    it('expiresWhileWaitingForConversationLock (refresh): forwards live route clock to refreshGenericDigestPreview and rejects 409 STALE_PROPOSAL without writing proposal B', async () => {
+      const registry = new PluginRegistry();
+      const trelloPlugin: ServicePlugin = {
+        id: 'trello',
+        kind: 'native',
+        displayName: 'Trello',
+        description: 'Trello source',
+        ui: { category: 'pm', iconKey: 'trello', connectMode: 'oauth2' },
+        resolveRuntime: async () => null,
+        digestSource: {
+          supportedWorkspaceModes: ['personal'],
+          readItems: async () => ({ items: [] }),
+        },
+      };
+      const slackPlugin: ServicePlugin = {
+        id: 'slack',
+        kind: 'native',
+        displayName: 'Slack',
+        description: 'Slack destination',
+        ui: { category: 'chat', iconKey: 'slack', connectMode: 'oauth2' },
+        resolveRuntime: async () => null,
+        digestDestination: {
+          supportedWorkspaceModes: ['personal'],
+          deliver: async () => ({ externalId: 'ts-123' }),
+        },
+      };
+      registry.register(trelloPlugin);
+      registry.register(slackPlugin);
+
+      const bindingResolver: GenericDigestBindingResolver = {
+        resolveSource: async () => ({
+          ok: true,
+          binding: {
+            pluginId: 'trello',
+            bindingKey: 'native:trello',
+            credentialId: 'cred-trello-1',
+            identityVersion: 1,
+            scopeHash: 'scope-trello-1',
+          },
+          params: {},
+        }),
+        resolveDestination: async () => ({
+          ok: true,
+          binding: {
+            pluginId: 'slack',
+            bindingKey: 'native:slack',
+            credentialId: 'cred-slack-1',
+            identityVersion: 1,
+            scopeHash: 'scope-slack-1',
+          },
+          target: { channelId: 'C12345' },
+        }),
+      };
+
+      const v1Service = new ScheduleService({
+        pool: db.pool,
+        timeZone: VN,
+        pluginRegistry: registry,
+        genericDigestCreateEnabled: true,
+        genericDigestBindingResolver: bindingResolver,
+      });
+      const v1App = createApp({
+        jwtSecret: secret,
+        userRepo: db.users,
+        pool: db.pool,
+        schedules: {
+          service: v1Service,
+          pool: db.pool,
+          clock: () => now,
+          emit: async (convId: string, event: string, payload: any) => {
+            events.push({ convId, event, payload, committed: true });
+          },
+        },
+      } as any);
+
+      const convId = await conversation(alice);
+      const proposal = create();
+      const candidate = buildGenericDigestCandidate({
+        config: {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [
+            {
+              pluginId: 'trello',
+              binding: {
+                pluginId: 'trello',
+                bindingKey: 'native:trello',
+                credentialId: 'cred-trello-1',
+                identityVersion: 1,
+                scopeHash: 'scope-trello-1',
+              },
+              params: {},
+            },
+          ],
+          destination: {
+            pluginId: 'slack',
+            binding: {
+              pluginId: 'slack',
+              bindingKey: 'native:slack',
+              credentialId: 'cred-slack-1',
+              identityVersion: 1,
+              scopeHash: 'scope-slack-1',
+            },
+            target: { channelId: 'C12345' },
+          },
+          includeAiSummary: false,
+        },
+        recurrence: proposal.recurrence!,
+        plugins: registry.list(),
+        now: new Date(NOW),
+        timeZone: VN,
+      });
+      expect(candidate.canAutoDigest).toBe(true);
+      if (!candidate.canAutoDigest) return;
+
+      const expiresMs = NOW.getTime() + 1_500;
+      const msg = await new MessageRepo(db.pool).createMessage(convId, 'assistant', proposal.summary, {
+        type: 'schedule_proposal',
+        proposal,
+        scheduleId: null,
+        baseVersion: null,
+        services: ['trello', 'slack'],
+        nextRuns: [],
+        timeZone: VN,
+        previous: null,
+        expiresAt: new Date(expiresMs).toISOString(),
+        digestCandidate: candidate,
+      } as ScheduleProposalMetadata);
+
+      const blocker = await db.pool.connect();
+      const observer = await db.pool.connect();
+      let refreshPromise: Promise<request.Response> | undefined;
+      try {
+        await blocker.query('BEGIN');
+        const blockerPid = (await blocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+        await blocker.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [convId]);
+
+        events.length = 0;
+        refreshPromise = request(v1App)
+          .post(`/api/conversations/${convId}/schedule-proposals/${msg.id}/refresh-preview`)
+          .set('Authorization', bearer(alice))
+          .send({
+            expectedConfigHash: candidate.configHash,
+            includeAiSummary: true,
+            focus: `Focus-${randomUUID().slice(0, 6)}`,
+          })
+          .then((res) => res);
+
+        await waitForBlockedByPid(observer, blockerPid);
+        now = new Date(expiresMs);
+        await blocker.query('COMMIT');
+
+        const res = await refreshPromise;
+        expect(res.status).toBe(409);
+        expect(res.body.error?.code).toBe('STALE_PROPOSAL');
+        expect(
+          (
+            await db.pool.query<{ n: number }>(
+              `SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_proposal'`,
+              [convId],
+            )
+          ).rows[0]!.n,
+        ).toBe(1);
+        expect(events).toHaveLength(0);
+      } finally {
+        await blocker.query('ROLLBACK').catch(() => undefined);
+        if (refreshPromise) await refreshPromise.catch(() => undefined);
+        blocker.release();
+        observer.release();
+      }
+    }, 15_000);
   });
 });

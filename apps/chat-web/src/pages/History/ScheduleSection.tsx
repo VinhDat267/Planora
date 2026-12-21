@@ -2,7 +2,18 @@ import { useEffect, useState } from 'react';
 import type { ScheduleRunView, ScheduleView } from '@wap/tool-schemas';
 import type { User } from '../../types';
 import { apiClient } from '../../services/api-client';
-import { schedulesChanged, useSchedulesEnabled } from '../../hooks/use-schedules';
+import {
+  GENERIC_DIGEST_UNTRUSTED_RELOAD_MESSAGE,
+  extractGenericDigestDestinationDisplay,
+  extractGenericDigestSourceDisplay,
+  formatGenericDigestWorkspace,
+  getDigestScheduleFlow,
+  getGenericDigestEgressWarnings,
+  resolveTrustedGenericDigestConfig,
+  sanitizeDigestPermalink,
+  schedulesChanged,
+  useSchedulesEnabled,
+} from '../../hooks/use-schedules';
 import { describeRecurrence, formatRunTime, runLabel, scheduleLabel } from '../../services/schedule-text';
 import { getActiveWorkspaceId, subscribeWorkspace } from '../../services/workspace-storage';
 import { ScheduleActions } from '../Cockpit/ScheduleActions';
@@ -13,6 +24,7 @@ import {
 } from '../Cockpit/ScheduleRunRecovery';
 import { WorkflowFlowCanvas } from '../../components/WorkflowFlowCanvas';
 import { ServiceLogo } from '../../components/ServiceLogo';
+import { serviceName } from '../Cockpit/presentation';
 
 import { SCHEDULE_EVENT_TEMPLATES, type ScheduleEventTemplate } from '../../services/job-readiness';
 
@@ -27,7 +39,7 @@ function triggerScheduleTemplate(prompt: string, navigate: (path: string) => voi
   navigate('/');
 }
 
-function RunLink({ run, navigate }: { run: ScheduleRunView; navigate: (path: string) => void }) {
+function RunLink({ run, timeZone, navigate }: { run: ScheduleRunView; timeZone?: string; navigate: (path: string) => void }) {
   const sheetsDelivery = run.delivery && 'spreadsheetTitle' in run.delivery ? run.delivery : null;
   const githubDest = run.delivery && 'counts' in run.delivery
     ? (run.delivery.telegramChatTitle || run.delivery.telegramChatId
@@ -59,7 +71,25 @@ function RunLink({ run, navigate }: { run: ScheduleRunView; navigate: (path: str
             : ''
         }`
       : null;
-  return <><span>{formatRunTime(run.dueAt)} · </span>{run.convId ? <a className="underline text-[#B43E00]" href={`/c/${run.convId}`} onClick={event => { if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return; event.preventDefault(); navigate(`/c/${run.convId}`); }}>{runLabel(run)}</a> : <span>{runLabel(run)}</span>}{sheetsDelivery && <span className="text-xs text-[#6A5F56]"> ({sheetsDelivery.spreadsheetTitle} → {sheetsDelivery.targetLabel ?? sheetsDelivery.targetId})</span>}{githubDest && <span className="text-xs text-[#6A5F56]"> ({githubDest})</span>}{telegramDest && <span className="text-xs text-[#6A5F56]"> ({telegramDest})</span>}{slackMultiDest && <span className="text-xs text-[#6A5F56]"> ({slackMultiDest})</span>}{run.error && <span className="block text-xs text-[#6A5F56]">{run.error}</span>}</>;
+  const deliveryReceipt =
+    run.delivery &&
+    'externalId' in run.delivery &&
+    typeof run.delivery.externalId === 'string'
+      ? run.delivery
+      : null;
+  const safeReceiptPermalink = deliveryReceipt ? sanitizeDigestPermalink(deliveryReceipt.permalink) : undefined;
+  const manualResolutionLabel =
+    run.deliveryResolution === 'confirmed_sent'
+      ? 'Xác nhận thủ công: đã gửi'
+      : run.deliveryResolution === 'retried_new_run'
+        ? 'Xác nhận thủ công: đã tạo lượt gửi lại'
+        : run.delivery &&
+            typeof run.delivery === 'object' &&
+            'manualResolution' in run.delivery &&
+            run.delivery.manualResolution?.status === 'confirmed_sent'
+          ? 'Xác nhận thủ công: đã gửi'
+          : null;
+  return <><span>{formatRunTime(run.dueAt, timeZone)} · </span>{run.convId ? <a className="underline text-[#B43E00]" href={`/c/${run.convId}`} onClick={event => { if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return; event.preventDefault(); navigate(`/c/${run.convId}`); }}>{runLabel(run)}</a> : <span>{runLabel(run)}</span>}{sheetsDelivery && <span className="text-xs text-[#6A5F56]"> ({sheetsDelivery.spreadsheetTitle} → {sheetsDelivery.targetLabel ?? sheetsDelivery.targetId})</span>}{githubDest && <span className="text-xs text-[#6A5F56]"> ({githubDest})</span>}{telegramDest && <span className="text-xs text-[#6A5F56]"> ({telegramDest})</span>}{slackMultiDest && <span className="text-xs text-[#6A5F56]"> ({slackMultiDest})</span>}{deliveryReceipt && <span data-testid="delivery-receipt" className="text-xs text-[#51463E]"> · Biên nhận: <span className="font-mono tabular-nums [overflow-wrap:anywhere]">{deliveryReceipt.externalId}</span>{safeReceiptPermalink && <> · <a className="underline text-[#B43E00]" href={safeReceiptPermalink} target="_blank" rel="noopener noreferrer">Xem bản tin</a></>}</span>}{manualResolutionLabel && <span data-testid="delivery-manual-resolution" className="text-xs text-[#6A5F56]"> · {manualResolutionLabel}{run.deliveryResolvedAt ? ` (${formatRunTime(run.deliveryResolvedAt, timeZone)})` : ''}</span>}{run.error && <span className="block text-xs text-[#6A5F56]">{run.error}</span>}</>;
 }
 function ScheduleRow({ schedule, navigate, reload, onChanged }: { schedule: ScheduleView; navigate: (path: string) => void; reload: () => Promise<void>; onChanged: (schedule: ScheduleView) => void }) {
   const [open, setOpen] = useState(false), [runs, setRuns] = useState<ScheduleRunView[]>([]), [error, setError] = useState('');
@@ -80,6 +110,15 @@ function ScheduleRow({ schedule, navigate, reload, onChanged }: { schedule: Sche
       isUncertainSheetsDeliveryRun(effectiveLastRun))
       ? effectiveLastRun
       : latestResolvedRun;
+  const resolvedGenericV1 = resolveTrustedGenericDigestConfig(schedule);
+  const trustedGenericConfig =
+    resolvedGenericV1.status === 'valid' ? resolvedGenericV1.config : null;
+  const genericScheduleFlow = trustedGenericConfig
+    ? getDigestScheduleFlow(trustedGenericConfig)
+    : null;
+  const isUntrustedV1 =
+    resolvedGenericV1.status === 'untrusted' ||
+    (schedule.kind === 'digest' && trustedGenericConfig !== null && genericScheduleFlow === null);
   return <article className="ps-panel p-4 sm:p-5 v3-space-y-3 min-w-0">
     <h3 className="font-sans text-base font-semibold text-[#1a0e08] [overflow-wrap:anywhere] flex flex-wrap items-center gap-2">
       <span>{schedule.name}</span>
@@ -103,12 +142,69 @@ function ScheduleRow({ schedule, navigate, reload, onChanged }: { schedule: Sche
         Tự gửi Slack{schedule.digest && 'channelName' in schedule.digest && schedule.digest.channelName ? ` · #${schedule.digest.channelName.replace(/^#/, '')}` : ''}
       </p>
     )}
-    {schedule.kind !== 'plan' && schedule.kind !== 'telegram_digest' && schedule.kind !== 'slack_digest' && (
+    {schedule.kind === 'digest' && (() => {
+      if (!trustedGenericConfig) {
+        return <p className="text-xs font-semibold text-emerald-700">Gửi định kỳ theo phạm vi đã xác nhận</p>;
+      }
+      const cfg = trustedGenericConfig;
+      const ws = formatGenericDigestWorkspace(cfg);
+      const dest = extractGenericDigestDestinationDisplay(cfg.destination);
+      const sources = cfg.sources.map(extractGenericDigestSourceDisplay);
+      const egressWarnings = getGenericDigestEgressWarnings(cfg);
+      return (
+        <div
+          data-testid="generic-digest-history-summary"
+          className="rounded-xl border border-[#E3DACE] bg-[#F8F4EE] divide-y divide-[#EAEAE4] text-xs text-[#1a0e08] overflow-hidden min-w-0"
+        >
+          <div className="p-3 v3-space-y-1.5 min-w-0">
+            <p className="font-semibold text-[#6A5F56]">Nguồn đọc (theo thứ tự)</p>
+            <ol className="v3-space-y-1">
+              {sources.map((src, idx) => (
+                <li key={`${src.pluginId}-${idx}`} className="text-[#51463E] [overflow-wrap:anywhere]">
+                  <span className="font-semibold text-[#1a0e08] tabular-nums">{idx + 1}. {serviceName(src.pluginId, [])}</span>
+                  {' · '}
+                  <span>{src.account.identity}</span>
+                  {src.scopes.length > 0 && <> · {src.scopes.map((s) => `${s.label}: ${s.value}`).join(' · ')}</>}
+                  {src.filters.length > 0 && <> · {src.filters.map((f) => `${f.key}: ${f.value}`).join(', ')}</>}
+                </li>
+              ))}
+            </ol>
+          </div>
+          <div className="p-3 flex flex-wrap gap-x-4 gap-y-1.5 min-w-0">
+            <span className="[overflow-wrap:anywhere]">
+              <span className="font-semibold text-[#6A5F56]">Không gian:</span> {ws.label}
+              {ws.id ? <span className="ml-1 font-mono text-[11px] text-[#51463E] tabular-nums">{ws.id}</span> : null}
+            </span>
+            <span className="[overflow-wrap:anywhere]">
+              <span className="font-semibold text-[#6A5F56]">Đích ghim:</span> {serviceName(dest.pluginId, [])} · {dest.label}{' '}
+              <span className="font-mono text-[11px] text-[#1a0e08] tabular-nums">(ID: {dest.id})</span>
+            </span>
+            {cfg.focus && (
+              <span className="[overflow-wrap:anywhere]">
+                <span className="font-semibold text-[#6A5F56]">Trọng tâm:</span> {cfg.focus}
+              </span>
+            )}
+            <span>
+              <span className="font-semibold text-[#6A5F56]">Tóm tắt AI:</span>{' '}
+              {cfg.includeAiSummary ? 'Có gửi dữ liệu tới AI bên thứ ba' : 'Không gửi dữ liệu cho AI'}
+            </span>
+          </div>
+          {egressWarnings.length > 0 && (
+            <div role="note" className="p-3 bg-amber-50 text-amber-950 v3-space-y-0.5 min-w-0">
+              {egressWarnings.map((w) => (
+                <p key={w} className="[overflow-wrap:anywhere]">{w}</p>
+              ))}
+            </div>
+          )}
+        </div>
+      );
+    })()}
+    {schedule.kind !== 'plan' && schedule.kind !== 'digest' && schedule.kind !== 'telegram_digest' && schedule.kind !== 'slack_digest' && (
       <p className="text-xs font-semibold text-emerald-700">
         Gửi định kỳ theo phạm vi đã xác nhận
       </p>
     )}
-    <p className="text-sm text-[#51463E]">{describeRecurrence(schedule.recurrence)}</p><p className="text-xs text-[#6A5F56]">{scheduleLabel(schedule)}</p>
+    <p className="text-sm text-[#51463E]">{describeRecurrence(schedule.recurrence, schedule.timeZone)}</p><p className="text-xs text-[#6A5F56]">{scheduleLabel(schedule)}</p>
     {schedule.lastRun?.state === 'needs_attention' && (
       <div role="alert" className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 v3-space-y-1">
         <p className="font-semibold">Lượt chạy cần bạn xem:</p>
@@ -134,18 +230,39 @@ function ScheduleRow({ schedule, navigate, reload, onChanged }: { schedule: Sche
         <p>Kế hoạch đã sẵn sàng, cần bạn xem và xác nhận trước khi gửi.</p>
       </div>
     )}
-    {schedule.services && schedule.services.length >= 2 && (
-      <WorkflowFlowCanvas
-        services={schedule.services}
-        isAutoDigest={schedule.kind !== 'plan'}
-        mode="schedule"
-        compact
-      />
+    {schedule.kind === 'digest' ? (
+      genericScheduleFlow ? (
+        <WorkflowFlowCanvas
+          services={schedule.services}
+          scheduleFlow={genericScheduleFlow}
+          isAutoDigest={true}
+          mode="schedule"
+          compact
+        />
+      ) : isUntrustedV1 ? (
+        <div
+          role="alert"
+          data-testid="generic-digest-untrusted-notice"
+          className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900"
+        >
+          {GENERIC_DIGEST_UNTRUSTED_RELOAD_MESSAGE}
+        </div>
+      ) : null
+    ) : (
+      schedule.services &&
+      schedule.services.length >= 2 && (
+        <WorkflowFlowCanvas
+          services={schedule.services}
+          isAutoDigest={schedule.kind !== 'plan'}
+          mode="schedule"
+          compact
+        />
+      )
     )}
-    {schedule.lastRun && <p className="text-xs text-[#51463E]">Lần trước: <RunLink run={schedule.lastRun} navigate={navigate} /></p>}
+    {schedule.lastRun && <p className="text-xs text-[#51463E]">Lần trước: <RunLink run={schedule.lastRun} timeZone={schedule.timeZone} navigate={navigate} /></p>}
     <ScheduleActions schedule={schedule} navigate={navigate} onChanged={onChanged} onConflict={reload} />
     <button type="button" className="text-xs font-semibold underline text-[#51463E]" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? 'Ẩn các lượt gần nhất' : 'Xem 10 lượt gần nhất'}</button>
-    {open && <div className="text-sm text-[#51463E] v3-space-y-2">{error && <p role="alert">{error}</p>}{!error && !runs.length && <p>Chưa có lượt chạy.</p>}{runs.map(run => <div key={run.id} className="v3-space-y-1.5"><RunLink run={run} navigate={navigate} />{run.id !== primaryRecoveryRun?.id && <SheetsDeliveryRecoveryControl run={run} isSheetsSchedule={schedule.kind === 'sheets_digest'} scheduleStatus={schedule.status} onResolved={res => { setLatestResolvedRun(res.run); setRuns(prev => prev.map(row => (row.id === res.run.id ? res.run : row))); onChanged(res.schedule); schedulesChanged(); }} />}</div>)}</div>}
+    {open && <div className="text-sm text-[#51463E] v3-space-y-2">{error && <p role="alert">{error}</p>}{!error && !runs.length && <p>Chưa có lượt chạy.</p>}{runs.map(run => <div key={run.id} className="v3-space-y-1.5"><RunLink run={run} timeZone={schedule.timeZone} navigate={navigate} />{run.id !== primaryRecoveryRun?.id && <SheetsDeliveryRecoveryControl run={run} isSheetsSchedule={schedule.kind === 'sheets_digest'} scheduleStatus={schedule.status} onResolved={res => { setLatestResolvedRun(res.run); setRuns(prev => prev.map(row => (row.id === res.run.id ? res.run : row))); onChanged(res.schedule); schedulesChanged(); }} />}</div>)}</div>}
   </article>;
 }
 // PBI-05: chỉ mô tả đúng luồng có thật — lịch được lưu khi người dùng bấm "Xác nhận" trên đề xuất

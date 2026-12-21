@@ -1,11 +1,22 @@
 import type pg from 'pg';
 import { JIRA_CAPABILITY_DISABLED_IN_G2A } from '@wap/tool-schemas';
 import type {
+  GenericDigestConfigV1,
   GmailDigestBinding,
   JiraDigestSourceBinding,
   NotionDigestSourceBinding,
+  ScheduleProposalMetadata,
+  ScheduleRecurrence,
+  ScheduleResponse,
+  ScheduleView,
+  ServicePlugin,
   TelegramDigestSource,
 } from '@wap/tool-schemas';
+import type { PluginRegistry } from '../plugins/registry.js';
+import {
+  resolveGenericDigestCandidate,
+  type GenericDigestBindingResolver,
+} from './generic-digest-candidate.js';
 import type { GitHubConnectionLookupResult } from '../github/connection-reference.js';
 import type { JiraConnectionLookupResult } from './jira-digest-candidate.js';
 import { isUuid } from '../../db/repositories/uuid.js';
@@ -583,4 +594,208 @@ export async function findSlackDigestCredential(
      ORDER BY created_at DESC LIMIT 1`,
   );
   return res.rows[0] ?? null;
+}
+
+export interface SelectScheduleDigestCandidateInput {
+  genericDigestCreateEnabled?: boolean;
+  pluginRegistry?: Pick<PluginRegistry, 'get' | 'list'>;
+  genericDigestBindingResolver?: GenericDigestBindingResolver;
+  includeAiSummary?: boolean;
+  focus?: string;
+  proposal: ScheduleResponse;
+  services: string[];
+  uniqueServices: string[];
+  recurrence?: ScheduleRecurrence;
+  actor: {
+    userId: string;
+    workspaceMode?: 'legacy' | 'personal' | 'organization';
+    workspaceId?: string | null;
+  };
+  trustedScope: {
+    workspaceMode: 'legacy' | 'personal' | 'organization';
+    workspaceId: string | null;
+  };
+  current: ScheduleView | null;
+  timeZone: string;
+  now: Date;
+  signal?: AbortSignal;
+  legacyFallback: () => Promise<{
+    services: string[];
+    digestCandidate?: ScheduleProposalMetadata['digestCandidate'];
+    earlyReturn?: boolean;
+  }>;
+}
+
+function hasDigestSourceCapability(plugin: ServicePlugin | undefined): boolean {
+  return Boolean(
+    plugin &&
+      plugin.kind !== 'external' &&
+      plugin.digestSource &&
+      typeof plugin.digestSource.readItems === 'function',
+  );
+}
+
+function hasDigestDestinationCapability(plugin: ServicePlugin | undefined): boolean {
+  return Boolean(
+    plugin &&
+      plugin.kind !== 'external' &&
+      plugin.digestDestination &&
+      typeof plugin.digestDestination.deliver === 'function',
+  );
+}
+
+/**
+ * Selects between the generic V1 plugin-capability digest path and the legacy
+ * digest candidate chain. V1 is selected only when `genericDigestCreateEnabled`
+ * is explicitly true and every requested source/destination is migrated; mixed
+ * migrated/unmigrated requests fail closed with a Vietnamese `disabledReason`
+ * while still allowing manual mode. Unmigrated requests preserve legacy behavior.
+ */
+export async function selectScheduleDigestCandidate(
+  input: SelectScheduleDigestCandidateInput,
+): Promise<{
+  services: string[];
+  digestCandidate?: ScheduleProposalMetadata['digestCandidate'];
+  earlyReturn?: boolean;
+}> {
+  const {
+    genericDigestCreateEnabled,
+    pluginRegistry,
+    proposal,
+    services,
+    uniqueServices,
+    recurrence,
+    trustedScope,
+    current,
+  } = input;
+
+  if (
+    genericDigestCreateEnabled !== true ||
+    !pluginRegistry ||
+    (proposal.action !== 'create' && proposal.action !== 'update') ||
+    !recurrence ||
+    !proposal.request ||
+    (current && current.kind && current.kind !== 'plan' && current.kind !== 'digest')
+  ) {
+    return input.legacyFallback();
+  }
+
+  if (uniqueServices.length < 2) {
+    return input.legacyFallback();
+  }
+
+  const plugins = pluginRegistry.list();
+  const entries = uniqueServices.map((id) => ({ id, plugin: pluginRegistry.get(id) }));
+  const hasAnyMigrated = entries.some(
+    ({ plugin }) => hasDigestSourceCapability(plugin) || hasDigestDestinationCapability(plugin),
+  );
+  if (!hasAnyMigrated && current?.kind !== 'digest') {
+    return input.legacyFallback();
+  }
+
+  const externalEntries = entries.filter(({ plugin }) => plugin?.kind === 'external');
+  if (externalEntries.length > 0) {
+    const names = externalEntries.map(({ id }) => id).join(', ');
+    return {
+      services,
+      digestCandidate: {
+        kind: 'digest',
+        canAutoDigest: false,
+        disabledReason: `Dịch vụ ngoài (${names}) không được phép dùng trong lịch tổng hợp tự động. Bạn vẫn có thể chọn chế độ duyệt thủ công từng lượt.`,
+      },
+    };
+  }
+
+  const destOnly = entries.filter(
+    ({ plugin }) => hasDigestDestinationCapability(plugin) && !hasDigestSourceCapability(plugin),
+  );
+  const destCapable =
+    destOnly.length > 0
+      ? destOnly
+      : entries.filter(({ plugin }) => hasDigestDestinationCapability(plugin));
+
+  if (destCapable.length > 1) {
+    return {
+      services,
+      digestCandidate: {
+        kind: 'digest',
+        canAutoDigest: false,
+        disabledReason:
+          'Chế độ tự gửi chỉ hỗ trợ 1 dịch vụ đích trong mỗi lịch. Bạn vẫn có thể chọn chế độ duyệt thủ công từng lượt.',
+      },
+    };
+  }
+  if (destCapable.length === 0) {
+    const missingDestNames = entries
+      .filter(({ plugin }) => !hasDigestSourceCapability(plugin))
+      .map(({ id }) => id);
+    const reasonTarget =
+      missingDestNames.length > 0 ? missingDestNames.join(', ') : uniqueServices.join(', ');
+    return {
+      services,
+      digestCandidate: {
+        kind: 'digest',
+        canAutoDigest: false,
+        disabledReason: `Dịch vụ đích '${reasonTarget}' chưa hỗ trợ nhận lịch tổng hợp tự động (digestDestination). Bạn vẫn có thể chọn chế độ duyệt thủ công từng lượt.`,
+      },
+    };
+  }
+
+  const destinationId = destCapable[0]!.id;
+  const sourceEntries = entries.filter(({ id }) => id !== destinationId);
+  const ineligibleSources = sourceEntries.filter(({ plugin }) => !hasDigestSourceCapability(plugin));
+  if (ineligibleSources.length > 0) {
+    const names = ineligibleSources.map(({ id }) => id).join(', ');
+    return {
+      services,
+      digestCandidate: {
+        kind: 'digest',
+        canAutoDigest: false,
+        disabledReason: `Nguồn '${names}' chưa hỗ trợ lịch tổng hợp tự động (digestSource). Bạn vẫn có thể chọn chế độ duyệt thủ công từng lượt.`,
+      },
+    };
+  }
+
+  const existingConfig =
+    current?.kind === 'digest' &&
+    current.digestConfig &&
+    'version' in current.digestConfig &&
+    current.digestConfig.version === 1 &&
+    'sources' in current.digestConfig
+      ? (current.digestConfig as GenericDigestConfigV1)
+      : null;
+
+  const includeAiSummary =
+    typeof input.includeAiSummary === 'boolean'
+      ? input.includeAiSummary
+      : existingConfig?.includeAiSummary ?? false;
+  const focus =
+    input.focus !== undefined
+      ? input.focus
+      : existingConfig?.focus;
+
+  const candidate = await resolveGenericDigestCandidate({
+    userId: input.actor.userId,
+    workspaceMode: trustedScope.workspaceMode,
+    workspaceId: trustedScope.workspaceId,
+    sourcePluginIds: sourceEntries.map(({ id }) => id),
+    destinationPluginId: destinationId,
+    request: proposal.request,
+    services,
+    recurrence,
+    plugins,
+    bindingResolver: input.genericDigestBindingResolver,
+    includeAiSummary,
+    ...(focus !== undefined ? { focus } : {}),
+    existingConfig,
+    preserveParamsAndTarget: false,
+    now: input.now,
+    timeZone: input.timeZone,
+    signal: input.signal,
+  });
+
+  return {
+    services,
+    digestCandidate: candidate,
+  };
 }

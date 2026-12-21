@@ -108,4 +108,28 @@ describe('validateSchedule', () => {
     expect(check(create(), { enabled: false })).toMatchObject({ valid: false, layer: 'semantic' });
     expect(check({ kind: 'schedule', action: 'cancel', summary: 'Hủy.' }, { enabled: false, hasSchedule: true })).toMatchObject({ valid: false, layer: 'semantic' });
   });
+
+  it('keeps ScheduleResponse intent-only by stripping model-injected digest fields', () => {
+    const injected = create({
+      config: { version: 1, sources: [{ pluginId: 'trello' }] },
+      digestConfig: { version: 1 },
+      configHash: 'a'.repeat(64),
+      expectedConfigHash: 'b'.repeat(64),
+      sources: [{ pluginId: 'trello' }],
+      destination: { pluginId: 'slack' },
+      includeAiSummary: true,
+      focus: 'override focus',
+    });
+    const res = check(injected);
+    expect(res.valid).toBe(true);
+    if (!res.valid) return;
+    expect(res.parsed).toEqual({
+      kind: 'schedule',
+      action: 'create',
+      name: 'Lịch họp hằng ngày',
+      request: 'Gửi lịch họp hôm nay lên Slack #ati-test',
+      recurrence: { type: 'daily', time: '08:00' },
+      summary: 'Mỗi sáng 8 giờ gửi lịch họp.',
+    });
+  });
 });

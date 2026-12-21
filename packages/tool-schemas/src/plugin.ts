@@ -203,6 +203,7 @@ export interface DigestSourceReadResult {
 
 export interface DigestSourceCapability {
   readonly supportedWorkspaceModes?: ReadonlyArray<'personal' | 'organization'>;
+  normalizeParams?(params: Record<string, unknown>): Record<string, unknown>;
   validateParams?(params: Record<string, unknown>): string | null;
   readItems(ctx: DigestSourceReadContext): Promise<DigestSourceReadResult>;
 }
@@ -219,6 +220,7 @@ export interface DigestDeliverContext {
 
 export interface DigestDestinationCapability {
   readonly supportedWorkspaceModes?: ReadonlyArray<'personal' | 'organization'>;
+  normalizeTarget?(target: Record<string, unknown>): Record<string, unknown>;
   validateTarget?(target: Record<string, unknown>): string | null;
   deliver(ctx: DigestDeliverContext): Promise<DeliveryReceipt>;
 }
