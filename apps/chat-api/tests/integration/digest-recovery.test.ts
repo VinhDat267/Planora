@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
+import request from 'supertest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   DigestInput,
@@ -8,8 +9,12 @@ import type {
   ScheduleResponse,
   ServicePlugin,
 } from '@wap/tool-schemas';
+import { createApp } from '../../src/app.js';
+import { generateAccessToken } from '../../src/auth/jwt.js';
 import { MessageRepo } from '../../src/db/repositories/message-repo.js';
 import { ScheduleRepo } from '../../src/db/repositories/schedule-repo.js';
+import { WorkspaceRepo } from '../../src/db/repositories/workspace-repo.js';
+import { PluginRegistry } from '../../src/services/plugins/registry.js';
 import {
   claimGenericDigestDispatch,
   completeGenericDigestDelivery,
@@ -30,6 +35,7 @@ import { CALENDAR_DELIVERY_UNKNOWN } from '../../src/services/schedules/calendar
 import {
   buildGenericDigestCandidate,
   digestHash,
+  type GenericDigestBindingResolver,
 } from '../../src/services/schedules/generic-digest-candidate.js';
 import { ScheduleService } from '../../src/services/schedules/schedule-service.js';
 import { certifyScheduleFixture } from '../../src/services/slack/slack-schedule-origin.js';
@@ -2616,6 +2622,959 @@ describe('T4 · Generic digest completion and startup reconciliation on PostgreS
         expect(view.state).toBe('needs_attention');
         expect(view.canRetryDelivery).toBe(false);
       }
+    },
+    TEST_TIMEOUT,
+  );
+});
+
+describe('T5 · Unified V1 digest delivery resolution (mark_sent & retry_new_run) on PostgreSQL 16', () => {
+  const JWT_SECRET = 't5_digest_delivery_resolution_secret_at_least_32_chars';
+  let db: Db;
+  let alice: Person;
+  let bob: Person;
+  let now: Date;
+  let planned: string[];
+  let deliverCalls: number;
+  let liveAuthorityAllowed: boolean;
+  let registry: PluginRegistry;
+  let service: ScheduleService;
+  let app: ReturnType<typeof createApp>;
+
+  const bearer = (who: Person) =>
+    `Bearer ${generateAccessToken(who, JWT_SECRET, who.sid).accessToken}`;
+
+  const api = (who: Person, workspaceId?: string) => ({
+    get: (path: string) => {
+      const req = request(app).get(path).set('Authorization', bearer(who));
+      return workspaceId ? req.set('X-Workspace-Id', workspaceId) : req;
+    },
+    post: (path: string, body: object = {}) => {
+      const req = request(app).post(path).set('Authorization', bearer(who)).send(body);
+      return workspaceId ? req.set('X-Workspace-Id', workspaceId) : req;
+    },
+  });
+
+  async function seedOrgWorkspace(userId: string, name = 'Org T5'): Promise<string> {
+    const wsRes = await db.pool.query<{ id: string }>(
+      `INSERT INTO workspaces(name, invite_code, created_by)
+       VALUES ($1, $2, $3)
+       RETURNING id`,
+      [name, `T5-${randomUUID().slice(0, 8)}`, userId],
+    );
+    const workspaceId = wsRes.rows[0]!.id;
+    await db.pool.query(
+      `INSERT INTO workspace_members(workspace_id, user_id, role, status)
+       VALUES ($1, $2, 'admin', 'active')`,
+      [workspaceId, userId],
+    );
+    return workspaceId;
+  }
+
+  async function seedCredential(opts: {
+    service: string;
+    userId: string | null;
+    workspaceId: string | null;
+    status?: 'active' | 'reconnect_required';
+  }): Promise<string> {
+    const existing = await db.pool.query<{ id: string }>(
+      `SELECT id
+         FROM service_credentials
+        WHERE service = $1
+          AND user_id IS NOT DISTINCT FROM $2
+          AND workspace_id IS NOT DISTINCT FROM $3
+        LIMIT 1`,
+      [opts.service, opts.userId, opts.workspaceId],
+    );
+    if (existing.rows[0]) {
+      await db.pool.query(
+        `UPDATE service_credentials SET status = $2 WHERE id = $1`,
+        [existing.rows[0].id, opts.status ?? 'active'],
+      );
+      return existing.rows[0].id;
+    }
+    const res = await db.pool.query<{ id: string }>(
+      `INSERT INTO service_credentials(service, user_id, workspace_id, config, status)
+       VALUES ($1, $2, $3, 'v1:t5:cipher', $4)
+       RETURNING id`,
+      [opts.service, opts.userId, opts.workspaceId, opts.status ?? 'active'],
+    );
+    return res.rows[0]!.id;
+  }
+
+  async function seedV1NeedsAttentionRun(opts?: {
+    ownerUser?: Person;
+    workspaceMode?: 'personal' | 'organization';
+    recurrence?: ScheduleRecurrence;
+    scheduleStatus?: 'active' | 'paused' | 'completed' | 'cancelled';
+    channelId?: string;
+    dispatched?: boolean;
+    runStatus?: 'planning' | 'needs_attention';
+  }) {
+    const who = opts?.ownerUser ?? alice;
+    const workspaceMode = opts?.workspaceMode ?? 'personal';
+    const workspaceId = workspaceMode === 'organization' ? await seedOrgWorkspace(who.id) : null;
+    const recurrence: ScheduleRecurrence = opts?.recurrence ?? { type: 'daily', time: '08:00' };
+    const channelId = opts?.channelId ?? 'C112233';
+
+    const alphaCredId = await seedCredential({
+      service: 'source_alpha',
+      userId: who.id,
+      workspaceId,
+    });
+    const destCredId = await seedCredential({
+      service: 'dest_chat',
+      userId: who.id,
+      workspaceId,
+    });
+
+    const candidate = buildGenericDigestCandidate({
+      config: {
+        version: 1,
+        workspaceMode,
+        workspaceId,
+        sources: [
+          {
+            pluginId: 'source_alpha',
+            binding: {
+              pluginId: 'source_alpha',
+              bindingKey: `native:source_alpha:${alphaCredId}`,
+              credentialId: alphaCredId,
+              identityVersion: 1,
+              scopeHash: 'scope-alpha-v1',
+            },
+            params: { scopeId: 'BOARD_1' },
+          },
+        ],
+        destination: {
+          pluginId: 'dest_chat',
+          binding: {
+            pluginId: 'dest_chat',
+            bindingKey: `native:dest_chat:${destCredId}`,
+            credentialId: destCredId,
+            identityVersion: 1,
+            scopeHash: 'scope-dest-v1',
+          },
+          target: { channelId },
+        },
+        includeAiSummary: false,
+      } as DigestInput,
+      recurrence,
+      plugins: registry.list(),
+      now: new Date('2026-12-20T01:00:00.000Z'),
+      timeZone: APP_TIME_ZONE,
+    });
+    expect(candidate.canAutoDigest).toBe(true);
+    if (!candidate.canAutoDigest) throw new Error('Expected valid V1 candidate');
+
+    const scheduleConvId = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO conversations(user_id, workspace_mode, workspace_id)
+         VALUES ($1, $2, $3)
+         RETURNING id`,
+        [who.id, workspaceMode, workspaceId],
+      )
+    ).rows[0]!.id;
+
+    const scheduleStatus = opts?.scheduleStatus ?? 'active';
+    const scheduleId = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO schedules(
+           user_id, conv_id, name, request, recurrence, services, status, next_run_at,
+           workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at
+         )
+         VALUES (
+           $1, $2, 'T5 V1 Digest', 'Tong hop bao cao T5', $3::jsonb, ARRAY['source_alpha','dest_chat'],
+           $4, $5, $6, $7, 'digest', $8::jsonb, $9, $10
+         )
+         RETURNING id`,
+        [
+          who.id,
+          scheduleConvId,
+          JSON.stringify(recurrence),
+          scheduleStatus,
+          scheduleStatus === 'active' ? new Date('2026-12-22T01:00:00.000Z') : null,
+          workspaceMode,
+          workspaceId,
+          JSON.stringify(candidate.config),
+          candidate.configHash,
+          new Date('2026-12-20T01:00:00.000Z'),
+        ],
+      )
+    ).rows[0]!.id;
+
+    const runConvId = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO conversations(user_id, workspace_mode, workspace_id)
+         VALUES ($1, $2, $3)
+         RETURNING id`,
+        [who.id, workspaceMode, workspaceId],
+      )
+    ).rows[0]!.id;
+
+    const dispatched = opts?.dispatched ?? true;
+    const runStatus = opts?.runStatus ?? (dispatched ? 'needs_attention' : 'planning');
+    const runId = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO schedule_runs(
+           schedule_id, schedule_version, trigger, due_at, status, conv_id,
+           delivery_started_at, dispatched_config, dispatched_config_hash, error
+         )
+         VALUES ($1, 1, 'scheduled', $2, $3, $4, $5, $6::jsonb, $7, $8)
+         RETURNING id`,
+        [
+          scheduleId,
+          new Date('2026-12-21T01:00:00.000Z'),
+          runStatus,
+          runConvId,
+          dispatched ? new Date('2026-12-21T01:00:05.000Z') : null,
+          dispatched ? JSON.stringify(candidate.config) : null,
+          dispatched ? candidate.configHash : null,
+          runStatus === 'needs_attention' ? DIGEST_DELIVERY_UNKNOWN_MESSAGE : null,
+        ],
+      )
+    ).rows[0]!.id;
+
+    return {
+      workspaceId,
+      scheduleConvId,
+      scheduleId,
+      runConvId,
+      runId,
+      alphaCredId,
+      destCredId,
+      config: candidate.config,
+      configHash: candidate.configHash,
+      recurrence,
+    };
+  }
+
+  beforeAll(async () => {
+    db = await createMigratedSchema('digest_recovery_t5');
+  }, TEST_TIMEOUT);
+
+  beforeEach(async () => {
+    now = new Date('2026-12-21T02:00:00.000Z');
+    planned = [];
+    deliverCalls = 0;
+    liveAuthorityAllowed = true;
+    alice = await db.person('Alice T5');
+    bob = await db.person('Bob T5');
+
+    const pluginMap = makeNativePlugins();
+    const destPlugin = pluginMap.get('dest_chat')!;
+    destPlugin.digestDestination = {
+      ...destPlugin.digestDestination!,
+      deliver: async () => {
+        deliverCalls++;
+        return { externalId: `unexpected-deliver-${deliverCalls}` };
+      },
+    };
+    registry = new PluginRegistry();
+    for (const p of pluginMap.values()) {
+      registry.register(p);
+    }
+
+    const bindingResolver: GenericDigestBindingResolver = {
+      resolveSource: async ({ plugin, existingEntry }) => {
+        if (!liveAuthorityAllowed) {
+          return { ok: false, reason: 'Live source authority revoked.' };
+        }
+        const credId = existingEntry?.binding.credentialId;
+        const cred = credId
+          ? (
+              await db.pool.query<{ id: string }>(
+                `SELECT id FROM service_credentials WHERE id = $1 AND service = $2 AND status = 'active'`,
+                [credId, plugin.id],
+              )
+            ).rows[0]
+          : (
+              await db.pool.query<{ id: string }>(
+                `SELECT id FROM service_credentials WHERE service = $1 AND status = 'active' ORDER BY created_at DESC LIMIT 1`,
+                [plugin.id],
+              )
+            ).rows[0];
+        if (!cred) {
+          return { ok: false, reason: 'No active credential for source.' };
+        }
+        return {
+          ok: true,
+          binding: {
+            pluginId: plugin.id,
+            bindingKey: `native:${plugin.id}:${cred.id}`,
+            credentialId: cred.id,
+            identityVersion: 1,
+            scopeHash: 'scope-alpha-v1',
+          },
+          params: existingEntry?.params ?? { scopeId: 'BOARD_1' },
+        };
+      },
+      resolveDestination: async ({ plugin, existingDestination }) => {
+        if (!liveAuthorityAllowed) {
+          return { ok: false, reason: 'Live destination authority revoked.' };
+        }
+        const credId = existingDestination?.binding.credentialId;
+        const cred = credId
+          ? (
+              await db.pool.query<{ id: string }>(
+                `SELECT id FROM service_credentials WHERE id = $1 AND service = $2 AND status = 'active'`,
+                [credId, plugin.id],
+              )
+            ).rows[0]
+          : (
+              await db.pool.query<{ id: string }>(
+                `SELECT id FROM service_credentials WHERE service = $1 AND status = 'active' ORDER BY created_at DESC LIMIT 1`,
+                [plugin.id],
+              )
+            ).rows[0];
+        if (!cred) {
+          return { ok: false, reason: 'No active credential for destination.' };
+        }
+        return {
+          ok: true,
+          binding: {
+            pluginId: plugin.id,
+            bindingKey: `native:${plugin.id}:${cred.id}`,
+            credentialId: cred.id,
+            identityVersion: 1,
+            scopeHash: 'scope-dest-v1',
+          },
+          target: existingDestination?.target ?? { channelId: 'C112233' },
+        };
+      },
+    };
+
+    service = new ScheduleService({
+      pool: db.pool,
+      timeZone: APP_TIME_ZONE,
+      pluginRegistry: registry,
+      genericDigestCreateEnabled: true,
+      genericDigestBindingResolver: bindingResolver,
+      runner: {
+        planNow: async (id: string) => {
+          planned.push(id);
+        },
+      },
+    });
+    app = createApp({
+      jwtSecret: JWT_SECRET,
+      userRepo: db.users,
+      pool: db.pool,
+      workspaceRepo: new WorkspaceRepo(db.pool),
+      schedules: {
+        service,
+        pool: db.pool,
+        clock: () => now,
+      },
+    } as any);
+  });
+
+  afterAll(async () => {
+    await db?.close();
+  });
+
+  it(
+    'T5.1: rejects wrong owner (404), wrong workspace (404), undispatched run (409 RUN_NOT_AWAITING_DELIVERY_RESOLUTION), and missing confirmDuplicateRisk (400 DUPLICATE_RISK_CONFIRMATION_REQUIRED) with 0 mutations',
+    async () => {
+      const orgFx = await seedV1NeedsAttentionRun({ workspaceMode: 'organization' });
+      const otherWsId = await seedOrgWorkspace(alice.id, 'Other Org T5');
+
+      // Wrong owner -> 404
+      const wrongOwner = await api(bob).post(`/api/schedule-runs/${orgFx.runId}/resolve-delivery`, {
+        resolution: 'mark_sent',
+      });
+      expect(wrongOwner.status).toBe(404);
+
+      // Wrong workspace -> 404
+      const wrongWorkspace = await api(alice, otherWsId).post(
+        `/api/schedule-runs/${orgFx.runId}/resolve-delivery`,
+        { resolution: 'mark_sent' },
+      );
+      expect(wrongWorkspace.status).toBe(404);
+
+      // Missing confirmDuplicateRisk -> 400 DUPLICATE_RISK_CONFIRMATION_REQUIRED
+      const missingConfirm = await api(alice, orgFx.workspaceId!).post(
+        `/api/schedule-runs/${orgFx.runId}/resolve-delivery`,
+        { resolution: 'retry_new_run' },
+      );
+      expect(missingConfirm.status).toBe(400);
+      expect(missingConfirm.body.error.code).toBe('DUPLICATE_RISK_CONFIRMATION_REQUIRED');
+
+      // Undispatched run (delivery_started_at IS NULL) -> 409 RUN_NOT_AWAITING_DELIVERY_RESOLUTION
+      const undispatched = await seedV1NeedsAttentionRun({ dispatched: false, runStatus: 'planning' });
+      const notAwaiting = await api(alice).post(`/api/schedule-runs/${undispatched.runId}/resolve-delivery`, {
+        resolution: 'mark_sent',
+      });
+      expect(notAwaiting.status).toBe(409);
+      expect(notAwaiting.body.error.code).toBe('RUN_NOT_AWAITING_DELIVERY_RESOLUTION');
+
+      // Zero mutations on orgFx run
+      const row = (await db.pool.query('SELECT status, delivery_resolution FROM schedule_runs WHERE id = $1', [orgFx.runId])).rows[0]!;
+      expect(row).toEqual({ status: 'needs_attention', delivery_resolution: null });
+      expect(planned).toEqual([]);
+      expect(deliverCalls).toBe(0);
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T5.2: V1 mark_sent succeeds even after schedule destination was edited or cancelled, preserves original snapshot target with NO fake externalId, 0 provider calls, and syncs list/runs views',
+    async () => {
+      // (a) Edited destination on schedule AFTER dispatch
+      const fx = await seedV1NeedsAttentionRun({ channelId: 'CORIGINAL1' });
+      const editedConfig = {
+        ...fx.config,
+        destination: {
+          ...fx.config.destination,
+          target: { channelId: 'CNEWEDITED2' },
+        },
+      };
+      await db.pool.query(
+        `UPDATE schedules SET version = 2, digest_config = $2::jsonb WHERE id = $1`,
+        [fx.scheduleId, JSON.stringify(editedConfig)],
+      );
+
+      const res = await api(alice).post(`/api/schedule-runs/${fx.runId}/resolve-delivery`, {
+        resolution: 'mark_sent',
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.followUpRun).toBeNull();
+      expect(res.body.run).toMatchObject({
+        id: fx.runId,
+        state: 'digest_sent',
+        error: null,
+        deliveryResolution: 'confirmed_sent',
+        deliveryResolvedBy: alice.id,
+        deliveryResolvedAt: now.toISOString(),
+        deliveryFollowupRunId: null,
+        delivery: {
+          kind: 'digest',
+          destinationPluginId: 'dest_chat',
+          target: { channelId: 'CORIGINAL1' },
+          scheduleVersion: 1,
+          configHash: fx.configHash,
+          manualConfirmedAt: now.toISOString(),
+          manualResolution: {
+            status: 'confirmed_sent',
+            resolvedAt: now.toISOString(),
+            manualConfirmedAt: now.toISOString(),
+            resolvedBy: alice.id,
+          },
+        },
+      });
+      // NO fake externalId!
+      expect('externalId' in res.body.run.delivery).toBe(false);
+      expect(deliverCalls).toBe(0);
+      expect(planned).toEqual([]);
+
+      // Verify GET /api/schedules (lastRun) and GET /api/schedules/:id/runs stay consistent
+      const listRes = await api(alice).get('/api/schedules');
+      expect(listRes.status).toBe(200);
+      const schedView = listRes.body.schedules.find((s: any) => s.id === fx.scheduleId);
+      expect(schedView.lastRun).toMatchObject({
+        id: fx.runId,
+        state: 'digest_sent',
+        deliveryResolution: 'confirmed_sent',
+        deliveryResolvedBy: alice.id,
+        deliveryResolvedAt: now.toISOString(),
+      });
+      expect('externalId' in schedView.lastRun.delivery).toBe(false);
+
+      const runsRes = await api(alice).get(`/api/schedules/${fx.scheduleId}/runs`);
+      expect(runsRes.status).toBe(200);
+      expect(runsRes.body.runs[0]).toMatchObject({
+        id: fx.runId,
+        state: 'digest_sent',
+        deliveryResolution: 'confirmed_sent',
+        deliveryResolvedBy: alice.id,
+      });
+
+      // (b) Cancelled schedule after dispatch -> mark_sent still allowed for owner with history access
+      const cancelledFx = await seedV1NeedsAttentionRun({
+        scheduleStatus: 'cancelled',
+        channelId: 'CCANCELLED1',
+      });
+      const cancelledRes = await api(alice).post(
+        `/api/schedule-runs/${cancelledFx.runId}/resolve-delivery`,
+        { resolution: 'mark_sent' },
+      );
+      expect(cancelledRes.status, JSON.stringify(cancelledRes.body)).toBe(200);
+      expect(cancelledRes.body.run.state).toBe('digest_sent');
+      expect(cancelledRes.body.run.delivery.target).toEqual({ channelId: 'CCANCELLED1' });
+      expect('externalId' in cancelledRes.body.run.delivery).toBe(false);
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T5.3: V1 retry_new_run (including on completed once schedule) creates 1 manual run with NULL marker/snapshot/delivery, links delivery_followup_run_id, enqueues planNow once AFTER commit, and passes claimGenericDigestDispatch while unlinked manual is blocked',
+    async () => {
+      const fx = await seedV1NeedsAttentionRun({
+        scheduleStatus: 'completed',
+        recurrence: { type: 'once', date: '2026-12-21', time: '08:00' },
+      });
+
+      const res = await api(alice).post(`/api/schedule-runs/${fx.runId}/resolve-delivery`, {
+        resolution: 'retry_new_run',
+        confirmDuplicateRisk: true,
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.followUpRun).toBeTruthy();
+      const followUpId: string = res.body.followUpRun.id;
+      expect(res.body.run).toMatchObject({
+        id: fx.runId,
+        state: 'needs_attention',
+        deliveryResolution: 'retried_new_run',
+        deliveryResolvedBy: alice.id,
+        deliveryResolvedAt: now.toISOString(),
+        deliveryFollowupRunId: followUpId,
+      });
+      expect(res.body.followUpRun).toMatchObject({
+        id: followUpId,
+        trigger: 'manual',
+        state: 'planning',
+        delivery: null,
+        deliveryStartedAt: null,
+      });
+      expect(planned).toEqual([followUpId]);
+      expect(deliverCalls).toBe(0);
+
+      // Verify raw DB columns of follow-up run: NULL marker, snapshot, hash, delivery
+      const dbFollowUp = (
+        await db.pool.query(
+          `SELECT status, trigger, schedule_version, delivery_started_at, dispatched_config, dispatched_config_hash, delivery
+             FROM schedule_runs WHERE id = $1`,
+          [followUpId],
+        )
+      ).rows[0]!;
+      expect(dbFollowUp).toEqual({
+        status: 'planning',
+        trigger: 'manual',
+        schedule_version: 1,
+        delivery_started_at: null,
+        dispatched_config: null,
+        dispatched_config_hash: null,
+        delivery: null,
+      });
+
+      // Linked manual follow-up passes claimGenericDigestDispatch on completed once schedule!
+      const claim = await claimGenericDigestDispatch({
+        pool: db.pool,
+        runId: followUpId,
+        expectedScheduleId: fx.scheduleId,
+        expectedScheduleVersion: 1,
+        expectedConfigHash: fx.configHash,
+        plugins: registry.list(),
+        now,
+      });
+      expect(claim.status).toBe('claimed');
+
+      // Complete the claimed follow-up run so schedule_runs_one_planning allows testing an unlinked manual run
+      await db.pool.query(
+        `UPDATE schedule_runs SET status = 'digest_sent', delivery = $2::jsonb WHERE id = $1`,
+        [
+          followUpId,
+          JSON.stringify({
+            kind: 'digest',
+            externalId: 'ext-followup-done',
+            destinationPluginId: 'dest_chat',
+            target: { channelId: 'C112233' },
+            scheduleVersion: 1,
+            configHash: fx.configHash,
+            sentAt: now.toISOString(),
+          }),
+        ],
+      );
+
+      // An unlinked manual run on the same completed once schedule is STILL blocked!
+      const unlinkedRunId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedule_runs(schedule_id, schedule_version, trigger, due_at, status)
+           VALUES ($1, 1, 'manual', $2, 'planning') RETURNING id`,
+          [fx.scheduleId, now],
+        )
+      ).rows[0]!.id;
+      const unlinkedClaim = await claimGenericDigestDispatch({
+        pool: db.pool,
+        runId: unlinkedRunId,
+        expectedScheduleId: fx.scheduleId,
+        expectedScheduleVersion: 1,
+        expectedConfigHash: fx.configHash,
+        plugins: registry.list(),
+        now,
+      });
+      expect(unlinkedClaim.status).toBe('not_eligible');
+
+      // Verify GET /api/schedules and GET /api/schedules/:id/runs stay consistent
+      const runsRes = await api(alice).get(`/api/schedules/${fx.scheduleId}/runs`);
+      expect(runsRes.status).toBe(200);
+      const origView = runsRes.body.runs.find((r: any) => r.id === fx.runId);
+      expect(origView).toMatchObject({
+        deliveryResolution: 'retried_new_run',
+        deliveryResolvedBy: alice.id,
+        deliveryFollowupRunId: followUpId,
+      });
+      expect(origView.canRetryDelivery).toBeFalsy();
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T5.4: concurrency races — double-click retry_new_run, mark_sent vs retry_new_run, and retry_new_run vs reconcileScheduleRuns yield strictly 1 winner, 409 DELIVERY_ALREADY_RESOLVED loser, <=1 follow-up run and <=1 planNow',
+    async () => {
+      // (a) Double-click retry_new_run
+      {
+        planned = [];
+        const fx = await seedV1NeedsAttentionRun();
+        const [r1, r2] = await Promise.all([
+          api(alice).post(`/api/schedule-runs/${fx.runId}/resolve-delivery`, {
+            resolution: 'retry_new_run',
+            confirmDuplicateRisk: true,
+          }),
+          api(alice).post(`/api/schedule-runs/${fx.runId}/resolve-delivery`, {
+            resolution: 'retry_new_run',
+            confirmDuplicateRisk: true,
+          }),
+        ]);
+        const statuses = [r1.status, r2.status].sort();
+        expect(statuses).toEqual([200, 409]);
+        const loser = r1.status === 409 ? r1 : r2;
+        expect(loser.body.error.code).toBe('DELIVERY_ALREADY_RESOLVED');
+        expect(planned).toHaveLength(1);
+        const countRes = await db.pool.query<{ n: number }>(
+          'SELECT count(*)::int AS n FROM schedule_runs WHERE schedule_id = $1',
+          [fx.scheduleId],
+        );
+        expect(countRes.rows[0]!.n).toBe(2); // original + strictly 1 follow-up
+      }
+
+      // (b) mark_sent racing retry_new_run
+      {
+        planned = [];
+        const fx = await seedV1NeedsAttentionRun();
+        const [rMark, rRetry] = await Promise.all([
+          api(alice).post(`/api/schedule-runs/${fx.runId}/resolve-delivery`, {
+            resolution: 'mark_sent',
+          }),
+          api(alice).post(`/api/schedule-runs/${fx.runId}/resolve-delivery`, {
+            resolution: 'retry_new_run',
+            confirmDuplicateRisk: true,
+          }),
+        ]);
+        const statuses = [rMark.status, rRetry.status].sort();
+        expect(statuses).toEqual([200, 409]);
+        const loser = rMark.status === 409 ? rMark : rRetry;
+        expect(loser.body.error.code).toBe('DELIVERY_ALREADY_RESOLVED');
+        expect(planned.length).toBeLessThanOrEqual(1);
+      }
+
+      // (c) retry_new_run racing reconcileScheduleRuns on a planning + delivery_started_at != NULL run
+      {
+        planned = [];
+        const fx = await seedV1NeedsAttentionRun({ dispatched: true, runStatus: 'planning' });
+        const [rRetry] = await Promise.all([
+          api(alice).post(`/api/schedule-runs/${fx.runId}/resolve-delivery`, {
+            resolution: 'retry_new_run',
+            confirmDuplicateRisk: true,
+          }),
+          reconcileScheduleRuns(db.pool),
+        ]);
+        const origRow = (
+          await db.pool.query<{ status: string; error: string | null; delivery_resolution: string | null; delivery_followup_run_id: string | null }>(
+            'SELECT status, error, delivery_resolution, delivery_followup_run_id FROM schedule_runs WHERE id = $1',
+            [fx.runId],
+          )
+        ).rows[0]!;
+        expect(origRow.status).toBe('needs_attention');
+        expect(origRow.error).toContain(DIGEST_DELIVERY_UNKNOWN);
+        expect([200, 409]).toContain(rRetry.status);
+        if (rRetry.status === 409) {
+          expect(rRetry.body.error.code).toBe('RUN_NOT_AWAITING_DELIVERY_RESOLUTION');
+          expect(origRow.delivery_resolution).toBeNull();
+          expect(origRow.delivery_followup_run_id).toBeNull();
+          expect(planned).toEqual([]);
+        } else {
+          expect(origRow.delivery_resolution).toBe('retried_new_run');
+          expect(origRow.delivery_followup_run_id).toBe(rRetry.body.followUpRun.id);
+          expect(planned).toEqual([rRetry.body.followUpRun.id]);
+        }
+        const totalRuns = (
+          await db.pool.query<{ n: number }>(
+            'SELECT count(*)::int AS n FROM schedule_runs WHERE schedule_id = $1',
+            [fx.scheduleId],
+          )
+        ).rows[0]!.n;
+        expect(totalRuns).toBe(rRetry.status === 200 ? 2 : 1);
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T5.5: retry_new_run rejects config/version change (CONFIG_CHANGED_SINCE_RUN), revoked authority (REAUTHORIZATION_REQUIRED), paused (SCHEDULE_PAUSED), cancelled (SCHEDULE_CLOSED), and corrupted snapshot (MISSING_DISPATCH_SNAPSHOT)',
+    async () => {
+      // (a) Schedule version changed -> CONFIG_CHANGED_SINCE_RUN
+      {
+        const fx = await seedV1NeedsAttentionRun();
+        await db.pool.query('UPDATE schedules SET version = 2 WHERE id = $1', [fx.scheduleId]);
+        const res = await api(alice).post(`/api/schedule-runs/${fx.runId}/resolve-delivery`, {
+          resolution: 'retry_new_run',
+          confirmDuplicateRisk: true,
+        });
+        expect(res.status).toBe(409);
+        expect(res.body.error.code).toBe('CONFIG_CHANGED_SINCE_RUN');
+      }
+
+      // (b) Revoked permission / live authority -> REAUTHORIZATION_REQUIRED
+      {
+        const fx = await seedV1NeedsAttentionRun();
+        liveAuthorityAllowed = false;
+        const res = await api(alice).post(`/api/schedule-runs/${fx.runId}/resolve-delivery`, {
+          resolution: 'retry_new_run',
+          confirmDuplicateRisk: true,
+        });
+        liveAuthorityAllowed = true;
+        expect(res.status).toBe(409);
+        expect(res.body.error.code).toBe('REAUTHORIZATION_REQUIRED');
+      }
+
+      // (c) Paused schedule -> SCHEDULE_PAUSED
+      {
+        const fx = await seedV1NeedsAttentionRun({ scheduleStatus: 'paused' });
+        const res = await api(alice).post(`/api/schedule-runs/${fx.runId}/resolve-delivery`, {
+          resolution: 'retry_new_run',
+          confirmDuplicateRisk: true,
+        });
+        expect(res.status).toBe(409);
+        expect(res.body.error.code).toBe('SCHEDULE_PAUSED');
+      }
+
+      // (d) Cancelled schedule -> SCHEDULE_CLOSED
+      {
+        const fx = await seedV1NeedsAttentionRun({ scheduleStatus: 'cancelled' });
+        const res = await api(alice).post(`/api/schedule-runs/${fx.runId}/resolve-delivery`, {
+          resolution: 'retry_new_run',
+          confirmDuplicateRisk: true,
+        });
+        expect(res.status).toBe(409);
+        expect(res.body.error.code).toBe('SCHEDULE_CLOSED');
+      }
+
+      // (e) Corrupted snapshot -> MISSING_DISPATCH_SNAPSHOT
+      {
+        const fx = await seedV1NeedsAttentionRun();
+        await db.pool.query(
+          `UPDATE schedule_runs SET dispatched_config = '{"broken":true}'::jsonb WHERE id = $1`,
+          [fx.runId],
+        );
+        const res = await api(alice).post(`/api/schedule-runs/${fx.runId}/resolve-delivery`, {
+          resolution: 'retry_new_run',
+          confirmDuplicateRisk: true,
+        });
+        expect(res.status).toBe(409);
+        expect(res.body.error.code).toBe('MISSING_DISPATCH_SNAPSHOT');
+      }
+
+      expect(planned).toEqual([]);
+      expect(deliverCalls).toBe(0);
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T5.6: rollback atomicity — if linking delivery_followup_run_id fails, TX rolls back with 0 orphan follow-up runs and 0 planNow calls',
+    async () => {
+      const fx = await seedV1NeedsAttentionRun();
+      await db.pool.query(`
+        CREATE OR REPLACE FUNCTION fail_followup_link_t5() RETURNS trigger AS $$
+        BEGIN
+          IF NEW.id = '${fx.runId}'::uuid AND NEW.delivery_followup_run_id IS NOT NULL THEN
+            RAISE EXCEPTION 'simulated_followup_link_failure';
+          END IF;
+          RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+      `);
+      await db.pool.query(`
+        CREATE TRIGGER trg_fail_followup_link_t5
+        BEFORE UPDATE ON schedule_runs
+        FOR EACH ROW EXECUTE FUNCTION fail_followup_link_t5();
+      `);
+
+      try {
+        const res = await api(alice).post(`/api/schedule-runs/${fx.runId}/resolve-delivery`, {
+          resolution: 'retry_new_run',
+          confirmDuplicateRisk: true,
+        });
+        expect(res.status).toBe(500);
+
+        const runs = (
+          await db.pool.query(
+            'SELECT id, status, delivery_resolution, delivery_followup_run_id FROM schedule_runs WHERE schedule_id = $1',
+            [fx.scheduleId],
+          )
+        ).rows;
+        expect(runs).toEqual([
+          {
+            id: fx.runId,
+            status: 'needs_attention',
+            delivery_resolution: null,
+            delivery_followup_run_id: null,
+          },
+        ]);
+        expect(planned).toEqual([]);
+      } finally {
+        await db.pool.query('DROP TRIGGER IF EXISTS trg_fail_followup_link_t5 ON schedule_runs');
+        await db.pool.query('DROP FUNCTION IF EXISTS fail_followup_link_t5()');
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T5.7: regular POST /api/schedule-runs/:id/replan on V1 needs_attention run is rejected with 409 RUN_NOT_REPLANNABLE, 0 new runs, 0 planNow calls',
+    async () => {
+      const fx = await seedV1NeedsAttentionRun();
+      const res = await api(alice).post(`/api/schedule-runs/${fx.runId}/replan`);
+      expect(res.status).toBe(409);
+      expect(res.body.error.code).toBe('RUN_NOT_REPLANNABLE');
+
+      const countRes = await db.pool.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM schedule_runs WHERE schedule_id = $1',
+        [fx.scheduleId],
+      );
+      expect(countRes.rows[0]!.n).toBe(1);
+      expect(planned).toEqual([]);
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T5.8: rejects tampered dispatched_config (mismatched recomputed hash), revoked DB credential/user/org-member, classifies corrupted V1 snapshot across kind changes on mark_sent, and aligns runView.canRetryDelivery with digest_approved_at & valid schedule config',
+    async () => {
+      // (a) Tampered dispatched_config (different target while keeping old configHash string) -> 409 MISSING_DISPATCH_SNAPSHOT
+      {
+        const fx = await seedV1NeedsAttentionRun({ channelId: 'C112233' });
+        const tampered = {
+          ...fx.config,
+          destination: {
+            ...fx.config.destination,
+            target: { channelId: 'CTAMPERED9' },
+          },
+          configHash: fx.configHash,
+        };
+        await db.pool.query(
+          `UPDATE schedule_runs SET dispatched_config = $2::jsonb WHERE id = $1`,
+          [fx.runId, JSON.stringify(tampered)],
+        );
+        const res = await api(alice).post(`/api/schedule-runs/${fx.runId}/resolve-delivery`, {
+          resolution: 'retry_new_run',
+          confirmDuplicateRisk: true,
+        });
+        expect(res.status).toBe(409);
+        expect(res.body.error.code).toBe('MISSING_DISPATCH_SNAPSHOT');
+        expect(
+          (await db.pool.query<{ n: number }>('SELECT count(*)::int AS n FROM schedule_runs WHERE schedule_id = $1', [fx.scheduleId])).rows[0]!.n,
+        ).toBe(1);
+      }
+
+      // (b) Revoked DB credential (reconnect_required) -> 409 REAUTHORIZATION_REQUIRED
+      {
+        const fx = await seedV1NeedsAttentionRun();
+        await db.pool.query(
+          `UPDATE service_credentials SET status = 'reconnect_required' WHERE id = $1`,
+          [fx.destCredId],
+        );
+        const res = await api(alice).post(`/api/schedule-runs/${fx.runId}/resolve-delivery`, {
+          resolution: 'retry_new_run',
+          confirmDuplicateRisk: true,
+        });
+        expect(res.status).toBe(409);
+        expect(res.body.error.code).toBe('REAUTHORIZATION_REQUIRED');
+        await db.pool.query(`UPDATE service_credentials SET status = 'active' WHERE id = $1`, [fx.destCredId]);
+      }
+
+      // (c) Disabled org member -> 409 REAUTHORIZATION_REQUIRED (even when called via service directly)
+      {
+        const orgFx = await seedV1NeedsAttentionRun({ workspaceMode: 'organization' });
+        await db.pool.query(
+          `UPDATE workspace_members SET status = 'disabled' WHERE workspace_id = $1 AND user_id = $2`,
+          [orgFx.workspaceId, alice.id],
+        );
+        await expect(
+          service.resolveRunDelivery({
+            userId: alice.id,
+            runId: orgFx.runId,
+            resolution: 'retry_new_run',
+            confirmDuplicateRisk: true,
+            now,
+            scope: { workspaceMode: 'organization', workspaceId: orgFx.workspaceId! },
+          }),
+        ).rejects.toMatchObject({ code: 'REAUTHORIZATION_REQUIRED' });
+      }
+
+      // (d) Inactive user -> 409 REAUTHORIZATION_REQUIRED
+      {
+        const carol = await db.person('Carol T5');
+        const carolFx = await seedV1NeedsAttentionRun({ ownerUser: carol });
+        await db.pool.query(`UPDATE users SET status = 'disabled' WHERE id = $1`, [carol.id]);
+        await expect(
+          service.resolveRunDelivery({
+            userId: carol.id,
+            runId: carolFx.runId,
+            resolution: 'retry_new_run',
+            confirmDuplicateRisk: true,
+            now,
+            scope: { workspaceMode: 'personal', workspaceId: null },
+          }),
+        ).rejects.toMatchObject({ code: 'REAUTHORIZATION_REQUIRED' });
+      }
+
+      // (e) Corrupted V1 snapshot (dispatched_config = NULL, error = DIGEST_DELIVERY_UNKNOWN_MESSAGE)
+      // after schedule.kind changed to 'plan' AND to 'telegram_digest' -> mark_sent writes GenericDigestDelivery (never telegram_digest), NO fake externalId
+      for (const nextKind of ['plan', 'telegram_digest'] as const) {
+        const fx = await seedV1NeedsAttentionRun();
+        await db.pool.query(
+          `UPDATE schedule_runs SET dispatched_config = NULL, dispatched_config_hash = NULL, error = $2 WHERE id = $1`,
+          [fx.runId, DIGEST_DELIVERY_UNKNOWN_MESSAGE],
+        );
+        if (nextKind === 'plan') {
+          await db.pool.query(
+            `UPDATE schedules SET kind = 'plan', version = 2, digest_config = NULL, digest_config_hash = NULL, digest_approved_at = NULL WHERE id = $1`,
+            [fx.scheduleId],
+          );
+        } else {
+          await db.pool.query(
+            `UPDATE schedules SET kind = 'telegram_digest', version = 2, digest_config = '{"chatId":"-100999","sources":[]}'::jsonb, digest_config_hash = $2, digest_approved_at = now() WHERE id = $1`,
+            [fx.scheduleId, 'a'.repeat(64)],
+          );
+        }
+        const res = await api(alice).post(`/api/schedule-runs/${fx.runId}/resolve-delivery`, {
+          resolution: 'mark_sent',
+        });
+        expect(res.status, `mark_sent with kind=${nextKind}: ${JSON.stringify(res.body)}`).toBe(200);
+        expect(res.body.run.state).toBe('digest_sent');
+        expect(res.body.run.delivery).toMatchObject({
+          kind: 'digest',
+          destinationPluginId: 'unknown',
+          target: {},
+        });
+        expect('externalId' in res.body.run.delivery).toBe(false);
+        expect('chatId' in res.body.run.delivery).toBe(false);
+      }
+
+      // (f) runView.canRetryDelivery === false when digest_approved_at is NULL or schedule.digest_config is invalid
+      {
+        const fx = await seedV1NeedsAttentionRun();
+        const runRow = (await db.pool.query<RunRow>('SELECT * FROM schedule_runs WHERE id = $1', [fx.runId])).rows[0]!;
+        const schedRow = (await db.pool.query('SELECT * FROM schedules WHERE id = $1', [fx.scheduleId])).rows[0]!;
+
+        expect(runView(runRow, now, schedRow).canRetryDelivery).toBe(true);
+        expect(runView(runRow, now, { ...schedRow, digest_approved_at: null }).canRetryDelivery).toBe(false);
+        expect(runView(runRow, now, { ...schedRow, digest_config: { broken: true } }).canRetryDelivery).toBe(false);
+      }
+
+      expect(planned).toEqual([]);
+      expect(deliverCalls).toBe(0);
     },
     TEST_TIMEOUT,
   );

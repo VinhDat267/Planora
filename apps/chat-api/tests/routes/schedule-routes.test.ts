@@ -877,5 +877,154 @@ describe('schedule routes over HTTP and PostgreSQL', () => {
       expect(directExpiresMs).toBeGreaterThanOrEqual(beforeLiveMs + 15 * 60_000 - 1_000);
       expect(directExpiresMs).toBeLessThanOrEqual(afterLiveMs + 15 * 60_000 + 1_000);
     }, 15_000);
+
+    it('resolves V1 generic digest needs_attention via mark_sent and blocks regular replan over HTTP routes', async () => {
+      const registry = new PluginRegistry();
+      const trelloPlugin: ServicePlugin = {
+        id: 'trello',
+        kind: 'native',
+        displayName: 'Trello',
+        description: 'Trello source',
+        ui: { category: 'pm', iconKey: 'trello', connectMode: 'oauth2' },
+        resolveRuntime: async () => null,
+        digestSource: {
+          supportedWorkspaceModes: ['personal', 'organization'],
+          normalizeParams: (p) => p,
+          validateParams: () => null,
+          readItems: async () => ({ items: [] }),
+        },
+      };
+      const slackPlugin: ServicePlugin = {
+        id: 'slack',
+        kind: 'native',
+        displayName: 'Slack',
+        description: 'Slack destination',
+        ui: { category: 'chat', iconKey: 'slack', connectMode: 'oauth2' },
+        resolveRuntime: async () => null,
+        digestDestination: {
+          supportedWorkspaceModes: ['personal', 'organization'],
+          normalizeTarget: (t) => t,
+          validateTarget: () => null,
+          deliver: async () => ({ externalId: 'should-not-be-called' }),
+        },
+      };
+      registry.register(trelloPlugin);
+      registry.register(slackPlugin);
+
+      const v1Service = new ScheduleService({
+        pool: db.pool,
+        timeZone: VN,
+        pluginRegistry: registry,
+        genericDigestCreateEnabled: true,
+        runner: { planNow: async (id: string) => { planned.push(id); } },
+      });
+      const v1App = createApp({
+        jwtSecret: secret,
+        userRepo: db.users,
+        pool: db.pool,
+        schedules: {
+          service: v1Service,
+          pool: db.pool,
+          clock: () => now,
+        },
+      } as any);
+
+      const convId = await conversation(alice);
+      const proposal = create();
+      const candidate = buildGenericDigestCandidate({
+        config: {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [
+            {
+              pluginId: 'trello',
+              binding: {
+                pluginId: 'trello',
+                bindingKey: 'native:trello',
+                credentialId: 'cred-trello-1',
+                identityVersion: 1,
+                scopeHash: 'scope-trello-1',
+              },
+              params: {},
+            },
+          ],
+          destination: {
+            pluginId: 'slack',
+            binding: {
+              pluginId: 'slack',
+              bindingKey: 'native:slack',
+              credentialId: 'cred-slack-1',
+              identityVersion: 1,
+              scopeHash: 'scope-slack-1',
+            },
+            target: { channelId: 'C_ROUTE_1' },
+          },
+          includeAiSummary: false,
+        },
+        recurrence: proposal.recurrence!,
+        plugins: registry.list(),
+        now: new Date(NOW),
+        timeZone: VN,
+      });
+      expect(candidate.canAutoDigest).toBe(true);
+      if (!candidate.canAutoDigest) return;
+
+      const scheduleId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedules(
+             user_id, conv_id, name, request, recurrence, services, status, next_run_at,
+             workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at
+           )
+           VALUES (
+             $1, $2, 'Lịch V1 Route', 'Gửi báo cáo V1', $3::jsonb, ARRAY['trello','slack'],
+             'active', $4, 'personal', NULL, 'digest', $5::jsonb, $6, now()
+           )
+           RETURNING id`,
+          [alice.id, convId, JSON.stringify(proposal.recurrence), new Date(NOW.getTime() + 86_400_000), JSON.stringify(candidate.config), candidate.configHash],
+        )
+      ).rows[0]!.id;
+
+      const runConvId = await conversation(alice);
+      const runId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedule_runs(
+             schedule_id, schedule_version, trigger, due_at, status, conv_id,
+             delivery_started_at, dispatched_config, dispatched_config_hash, error
+           )
+           VALUES ($1, 1, 'scheduled', $2, 'needs_attention', $3, $2, $4::jsonb, $5, 'DIGEST_DELIVERY_UNKNOWN: uncertain')
+           RETURNING id`,
+          [scheduleId, NOW, runConvId, JSON.stringify(candidate.config), candidate.configHash],
+        )
+      ).rows[0]!.id;
+
+      // Regular replan MUST be blocked with 409 RUN_NOT_REPLANNABLE
+      const replanRes = await request(v1App)
+        .post(`/api/schedule-runs/${runId}/replan`)
+        .set('Authorization', bearer(alice))
+        .send({});
+      expect(replanRes.status).toBe(409);
+      expect(replanRes.body.error.code).toBe('RUN_NOT_REPLANNABLE');
+
+      // mark_sent succeeds over HTTP route
+      const markRes = await request(v1App)
+        .post(`/api/schedule-runs/${runId}/resolve-delivery`)
+        .set('Authorization', bearer(alice))
+        .send({ resolution: 'mark_sent' });
+      expect(markRes.status, JSON.stringify(markRes.body)).toBe(200);
+      expect(markRes.body.run).toMatchObject({
+        id: runId,
+        state: 'digest_sent',
+        deliveryResolution: 'confirmed_sent',
+        deliveryResolvedBy: alice.id,
+        delivery: {
+          kind: 'digest',
+          destinationPluginId: 'slack',
+          target: { channelId: 'C_ROUTE_1' },
+        },
+      });
+      expect('externalId' in markRes.body.run.delivery).toBe(false);
+      expect(planned).toEqual([]);
+    }, 15_000);
   });
 });

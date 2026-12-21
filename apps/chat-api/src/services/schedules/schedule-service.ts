@@ -49,7 +49,27 @@ import {
 } from './digest-locks.js';
 import { isUuid } from '../../db/repositories/uuid.js';
 import { calendarDigestCandidateMatches, computeCalendarDigestHash, evaluateCalendarDigestCandidate } from './calendar-digest-candidate.js';
-import { calendarOrGithubDeliveryUnknownKind, getJiraDeliveryUnknown, getSheetsDeliveryUnknown, getSlackDeliveryUnknown, getTrelloDeliveryUnknown, hasUnknownTelegramDispatch, isNotionDeliveryUnknown, matchesDispatchedDigestConfig, matchesDispatchedSheetsConfig, runState, runView } from './run-state.js';
+import {
+  calendarOrGithubDeliveryUnknownKind,
+  DIGEST_DELIVERY_UNKNOWN,
+  getJiraDeliveryUnknown,
+  getSheetsDeliveryUnknown,
+  getSlackDeliveryUnknown,
+  getTrelloDeliveryUnknown,
+  hasUnknownTelegramDispatch,
+  isGenericDigestDispatchedSnapshot,
+  isNotionDeliveryUnknown,
+  isValidGenericDigestSnapshotForRetry,
+  matchesDispatchedDigestConfig,
+  matchesDispatchedSheetsConfig,
+  runState,
+  runView,
+  type RunRow,
+} from './run-state.js';
+import {
+  resolveDigestDeliveryInTx,
+  snapshotGenericDigestCredentialIds as snapshotGenericDigestCredentialIdsShared,
+} from './delivery-recovery.js';
 import { nextOccurrence, nextRuns } from './next-occurrence.js';
 import { captureScheduleArtifact, guardScheduleArtifact, prelockScheduleArtifacts, registerScheduleFields, scheduleRegistry, scheduleSourceContext, tagScheduleContext } from '../slack/slack-schedule-lineage.js';
 import { messageOutputSelectors } from '../slack/slack-message-selectors.js';
@@ -4304,13 +4324,17 @@ export class ScheduleService {
         const previous = await this.repo.run(input.runId, client);
         if (!previous || previous.schedule_id !== schedule.id) throw new ScheduleNotFound();
         const prevState = runState(previous, now);
+        const isV1DispatchedRun =
+          schedule.kind === 'digest' || isGenericDigestDispatchedSnapshot(previous.dispatched_config);
         if (
           prevState === 'needs_attention' ||
           previous.status === 'needs_attention' ||
           previous.delivery_resolution != null ||
-          (previous.delivery_started_at != null && previous.status !== 'digest_failed') ||
+          (previous.delivery_started_at != null &&
+            (isV1DispatchedRun || previous.status !== 'digest_failed')) ||
           (typeof previous.error === 'string' &&
-            (previous.error.includes('SHEETS_DELIVERY_UNKNOWN') ||
+            (previous.error.includes(DIGEST_DELIVERY_UNKNOWN) ||
+              previous.error.includes('SHEETS_DELIVERY_UNKNOWN') ||
               previous.error.includes('TELEGRAM_DELIVERY_UNKNOWN') ||
               previous.error.includes('SLACK_DELIVERY_UNKNOWN') ||
               previous.error.includes('TRELLO_DELIVERY_UNKNOWN') ||
@@ -4355,118 +4379,210 @@ export class ScheduleService {
     const now = input.now ?? new Date();
     if (!isUuid(userId) || !isUuid(runId)) throw new ScheduleNotFound();
 
-    const committed = await this.transaction(async (client) => {
-      const lookup = await client.query<{
-        run_id: string;
-        schedule_id: string;
-        user_id: string;
-        workspace_id: string | null;
-        workspace_mode: string | null;
-      }>(
-        `SELECT r.id AS run_id, s.id AS schedule_id, s.user_id, s.workspace_id, s.workspace_mode
+    // Unlocked pre-read for owner + workspace scope check (404 before 400)
+    // and Phase A outside-TX live authority verification for V1 retry_new_run.
+    const preRead = await this.options.pool.query<{
+      run_id: string;
+      schedule_id: string;
+      user_id: string;
+      workspace_id: string | null;
+      workspace_mode: string | null;
+      schedule_kind: ScheduleKind | null;
+      schedule_status: ScheduleRow['status'];
+      schedule_version: number;
+      recurrence: ScheduleRow['recurrence'];
+      request: string;
+      services: string[];
+      digest_config: ScheduleRow['digest_config'];
+      digest_config_hash: string | null;
+      digest_approved_at: Date | string | null;
+      run_status: string;
+      run_schedule_version: number;
+      delivery_started_at: Date | string | null;
+      delivery_resolution: RunRow['delivery_resolution'];
+      dispatched_config: RunRow['dispatched_config'];
+      dispatched_config_hash: string | null;
+    }>(
+      `SELECT r.id AS run_id,
+              s.id AS schedule_id,
+              s.user_id,
+              s.workspace_id,
+              s.workspace_mode,
+              s.kind AS schedule_kind,
+              s.status AS schedule_status,
+              s.version AS schedule_version,
+              s.recurrence,
+              s.request,
+              s.services,
+              s.digest_config,
+              s.digest_config_hash,
+              s.digest_approved_at,
+              r.status AS run_status,
+              r.schedule_version AS run_schedule_version,
+              r.delivery_started_at,
+              r.delivery_resolution,
+              r.dispatched_config,
+              r.dispatched_config_hash
          FROM schedule_runs r
          JOIN schedules s ON s.id = r.schedule_id
-         WHERE r.id = $1`,
-        [runId],
+        WHERE r.id = $1`,
+      [runId],
+    );
+    const meta = preRead.rows[0];
+    if (!meta || meta.user_id !== userId) throw new ScheduleNotFound();
+    if (scope) {
+      if (
+        scope.workspaceMode === 'personal' &&
+        (meta.workspace_id != null || !['personal', 'legacy', undefined, null].includes(meta.workspace_mode))
+      ) {
+        throw new ScheduleNotFound();
+      }
+      if (
+        scope.workspaceMode === 'organization' &&
+        (!scope.workspaceId || meta.workspace_mode !== 'organization' || meta.workspace_id !== scope.workspaceId)
+      ) {
+        throw new ScheduleNotFound();
+      }
+      if (scope.workspaceMode === 'legacy' && meta.workspace_id != null) {
+        throw new ScheduleNotFound();
+      }
+    }
+
+    if (resolution !== 'mark_sent' && resolution !== 'retry_new_run') {
+      throw new ScheduleBadRequest('INVALID_DELIVERY_RESOLUTION');
+    }
+    if (resolution === 'retry_new_run' && confirmDuplicateRisk !== true) {
+      throw new ScheduleBadRequest(
+        'DUPLICATE_RISK_CONFIRMATION_REQUIRED',
+        'Vui lòng xác nhận rủi ro gửi trùng trước khi tạo lượt gửi bù.',
       );
-      const meta = lookup.rows[0];
-      if (!meta || meta.user_id !== userId) throw new ScheduleNotFound();
-      if (scope) {
-        if (
-          scope.workspaceMode === 'personal' &&
-          (meta.workspace_id != null || !['personal', 'legacy', undefined, null].includes(meta.workspace_mode))
-        ) {
+    }
+
+    // Phase A (strictly OUTSIDE DB transaction): for eligible V1 retry_new_run,
+    // snapshot active credentials and verify live provider authority without holding any row locks.
+    let v1LiveCheck:
+      | { ok: true; verifiedHash: string; expectedCredentialIds: Set<string> }
+      | { ok: false; code: 'DIGEST_PREVIEW_CHANGED' | 'REAUTHORIZATION_REQUIRED'; reason: string }
+      | undefined;
+
+    if (
+      resolution === 'retry_new_run' &&
+      meta.schedule_kind === 'digest' &&
+      meta.digest_approved_at != null &&
+      meta.run_status === 'needs_attention' &&
+      meta.delivery_started_at != null &&
+      meta.delivery_resolution == null &&
+      (meta.schedule_status === 'active' ||
+        (meta.schedule_status === 'completed' && meta.recurrence?.type === 'once')) &&
+      isValidGenericDigestSnapshotForRetry(meta.dispatched_config, meta.dispatched_config_hash) &&
+      matchesDispatchedDigestConfig(
+        {
+          schedule_version: meta.run_schedule_version,
+          dispatched_config_hash: meta.dispatched_config_hash,
+        } as RunRow,
+        {
+          kind: meta.schedule_kind,
+          version: meta.schedule_version,
+          status: meta.schedule_status,
+          recurrence: meta.recurrence,
+          digest_config: meta.digest_config,
+          digest_config_hash: meta.digest_config_hash,
+        },
+      )
+    ) {
+      const trustedScope = resolveTrustedScheduleScope({
+        workspace_mode: meta.workspace_mode as ScheduleRow['workspace_mode'],
+        workspace_id: meta.workspace_id,
+      });
+      if (!this.options.pluginRegistry) {
+        v1LiveCheck = {
+          ok: false,
+          code: 'REAUTHORIZATION_REQUIRED',
+          reason: GENERIC_DIGEST_DISABLED_ON_SERVER,
+        };
+      } else {
+        const expectedCredentialIds = await snapshotGenericDigestCredentialIdsShared(
+          this.options.pool,
+          meta.digest_config,
+        );
+        const live = await verifyGenericDigestLiveAuthority({
+          userId,
+          workspaceMode: trustedScope.workspaceMode,
+          workspaceId: trustedScope.workspaceId,
+          config: meta.digest_config,
+          recurrence: meta.recurrence,
+          request: meta.request,
+          services: meta.services,
+          plugins: this.options.pluginRegistry.list(),
+          bindingResolver: this.options.genericDigestBindingResolver,
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!live.ok) {
+          v1LiveCheck = { ok: false, code: 'REAUTHORIZATION_REQUIRED', reason: live.reason };
+        } else if (live.configHash !== meta.digest_config_hash) {
+          v1LiveCheck = {
+            ok: false,
+            code: 'REAUTHORIZATION_REQUIRED',
+            reason: SCHEDULE_CONFLICTS.REAUTHORIZATION_REQUIRED,
+          };
+        } else {
+          v1LiveCheck = {
+            ok: true,
+            verifiedHash: live.configHash,
+            expectedCredentialIds,
+          };
+        }
+      }
+    }
+
+    type LegacyUnknownKind = Exclude<ScheduleKind, 'plan' | 'digest'>;
+
+    // Phase B: Single unified H-13 locked resolution flow via delivery-recovery.ts
+    const committed = await this.transaction(async (client) => {
+      const result = await resolveDigestDeliveryInTx<LegacyUnknownKind>(client, {
+        userId,
+        runId,
+        resolution,
+        now,
+        scope,
+        plugins: this.options.pluginRegistry?.list(),
+        v1LiveCheck,
+        verifyV1LocalInTx: this.options.verifyGenericDigestLocalInTx,
+        isReauthPauseReason: (schedule) => this.isReauthPauseReason(schedule),
+        reloadLockedRun: (lockedRunId, txClient) => this.repo.runForUpdate(lockedRunId, txClient),
+        messages: this.messages,
+        onNotFound: () => {
           throw new ScheduleNotFound();
-        }
-        if (
-          scope.workspaceMode === 'organization' &&
-          (!scope.workspaceId || meta.workspace_mode !== 'organization' || meta.workspace_id !== scope.workspaceId)
-        ) {
-          throw new ScheduleNotFound();
-        }
-        if (scope.workspaceMode === 'legacy' && meta.workspace_id != null) {
-          throw new ScheduleNotFound();
-        }
-      }
-
-      if (resolution !== 'mark_sent' && resolution !== 'retry_new_run') {
-        throw new ScheduleBadRequest('INVALID_DELIVERY_RESOLUTION');
-      }
-      if (resolution === 'retry_new_run' && confirmDuplicateRisk !== true) {
-        throw new ScheduleBadRequest(
-          'DUPLICATE_RISK_CONFIRMATION_REQUIRED',
-          'Vui lòng xác nhận rủi ro gửi trùng trước khi tạo lượt gửi bù.',
-        );
-      }
-
-      // Canonical lock order: c -> s -> u/wm -> r -> r.conv_id
-      const schedule = await this.lockSchedule(client, meta.schedule_id, userId, scope);
-      if (!schedule) throw new ScheduleNotFound();
-      if (schedule.status === 'cancelled') {
-        throw new ScheduleConflict('SCHEDULE_CLOSED');
-      }
-
-      const trustedScope = resolveTrustedScheduleScope(schedule);
-      const userRes = await client.query<{ status: string }>(
-        'SELECT status FROM users WHERE id = $1 FOR SHARE',
-        [userId],
-      );
-      if (userRes.rows[0]?.status !== 'active') {
-        throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', 'Tài khoản người dùng không còn hoạt động.');
-      }
-      if (trustedScope.workspaceMode === 'organization') {
-        if (!trustedScope.workspaceId || !isUuid(trustedScope.workspaceId)) {
-          throw new ScheduleConflict('REAUTHORIZATION_REQUIRED');
-        }
-        const memberRes = await client.query<{ status: string }>(
-          'SELECT status FROM workspace_members WHERE workspace_id = $1 AND user_id = $2 FOR SHARE',
-          [trustedScope.workspaceId, userId],
-        );
-        if (memberRes.rows[0]?.status !== 'active') {
-          throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', 'Quyền thành viên trong Tổ chức không còn hiệu lực.');
-        }
-      }
-
-      const run = await this.repo.runForUpdate(runId, client);
-      if (!run || run.schedule_id !== schedule.id) throw new ScheduleNotFound();
-
-      if (run.delivery_resolution != null) {
-        throw new ScheduleConflict(
-          'DELIVERY_ALREADY_RESOLVED',
-          'Lượt chạy này đã được xử lý trạng thái gửi trước đó.',
-        );
-      }
-      const isSheetsUnknown = getSheetsDeliveryUnknown(run, schedule);
-      const isTrelloUnknown = getTrelloDeliveryUnknown(run, schedule);
-      const isTelegramTextFallback =
-        schedule.kind === 'telegram_digest' &&
-        run.status === 'needs_attention' &&
-        run.delivery_started_at != null &&
-        typeof run.error === 'string' &&
-        run.error.trim().length > 0;
-      const isNotionUnknown = isNotionDeliveryUnknown(run, schedule);
-      const jiraUnknown = getJiraDeliveryUnknown(run);
-      const slackUnknown = getSlackDeliveryUnknown(run);
-      const unknownDigestKind: ScheduleKind | null = jiraUnknown ? 'myjira_digest'
-        : slackUnknown ? 'slack_digest'
-        : hasUnknownTelegramDispatch(run) ? 'telegram_digest'
-        : isTrelloUnknown ? 'trello_digest'
-        : isNotionUnknown ? 'notion_digest'
-        : isSheetsUnknown ? 'sheets_digest'
-        : calendarOrGithubDeliveryUnknownKind(run, schedule);
-      if (!isTelegramTextFallback && !unknownDigestKind) {
-        throw new ScheduleConflict(
-          'RUN_NOT_AWAITING_DELIVERY_RESOLUTION',
-          'Lượt chạy này không ở trạng thái chờ xác nhận kết quả gửi.',
-        );
-      }
-
-      const resolvedAtIso = now.toISOString();
-      const targetConvId = run.conv_id ?? schedule.conv_id;
-
-      if (resolution === 'mark_sent') {
-        const deliveryKind = unknownDigestKind ?? schedule.kind;
-        let deliveryPayload: Record<string, unknown>;
+        },
+        onConflict: (code, message) => {
+          throw new ScheduleConflict(code as keyof typeof SCHEDULE_CONFLICTS, message);
+        },
+        legacy: {
+          classifyUnknown: (run, schedule) => {
+            const jiraUnknown = getJiraDeliveryUnknown(run);
+            if (jiraUnknown) return 'myjira_digest';
+            const slackUnknown = getSlackDeliveryUnknown(run);
+            if (slackUnknown) return 'slack_digest';
+            if (hasUnknownTelegramDispatch(run)) return 'telegram_digest';
+            if (getTrelloDeliveryUnknown(run, schedule)) return 'trello_digest';
+            if (isNotionDeliveryUnknown(run, schedule)) return 'notion_digest';
+            if (getSheetsDeliveryUnknown(run, schedule)) return 'sheets_digest';
+            const calOrGh = calendarOrGithubDeliveryUnknownKind(run, schedule);
+            if (calOrGh) return calOrGh;
+            const isTelegramTextFallback =
+              schedule.kind === 'telegram_digest' &&
+              run.status === 'needs_attention' &&
+              run.delivery_started_at != null &&
+              typeof run.error === 'string' &&
+              run.error.trim().length > 0 &&
+              !run.error.includes(DIGEST_DELIVERY_UNKNOWN);
+            return isTelegramTextFallback ? 'telegram_digest' : null;
+          },
+          buildConfirmedDelivery: (run, schedule, deliveryKind, resolvedAtIso, resolvedBy) => {
+            const jiraUnknown = getJiraDeliveryUnknown(run);
+            const slackUnknown = getSlackDeliveryUnknown(run);
+            const userId = resolvedBy;
+            let deliveryPayload: Record<string, unknown>;
         if (deliveryKind === 'sheets_digest') {
           const prevDelivery =
             run.delivery && typeof run.delivery === 'object'
@@ -4759,57 +4875,13 @@ export class ScheduleService {
           };
         }
 
-        const updatedRes = await client.query(
-          `UPDATE schedule_runs
-           SET status = 'digest_sent',
-               error = NULL,
-               delivery = $2::jsonb,
-               delivery_resolution = 'confirmed_sent',
-               delivery_resolved_at = $3,
-               delivery_resolved_by = $4,
-               updated_at = now()
-           WHERE id = $1 AND delivery_resolution IS NULL
-           RETURNING *`,
-          [run.id, JSON.stringify(deliveryPayload), now, userId],
-        );
-        if (!updatedRes.rowCount) {
-          throw new ScheduleConflict(
-            'DELIVERY_ALREADY_RESOLVED',
-            'Lượt chạy này đã được xử lý trạng thái gửi trước đó.',
-          );
-        }
-        const updatedRunRow = updatedRes.rows[0]!;
-
-        const auditText =
-          'Người dùng đã xác nhận thủ công rằng báo cáo của lượt chạy này đã được gửi tới đích.';
-        await this.messages.createMessage(
-          targetConvId,
-          'system',
-          auditText,
-          {
-            type: 'schedule_delivery_resolved',
-            scheduleId: schedule.id,
-            runId: run.id,
-            resolution: 'mark_sent',
-            deliveryResolution: 'confirmed_sent',
-            resolvedAt: resolvedAtIso,
-            resolvedBy: userId,
+          return deliveryPayload;
           },
-          client,
-        );
-
-        const scheduleView = this.repo.view(schedule, await this.repo.lastRun(schedule.id, client), now);
-        return {
-          run: runView(updatedRunRow, now),
-          followUpRun: null as ScheduleRunView | null,
-          schedule: scheduleView,
-        };
-      }
-
-      // Branch B: resolution === 'retry_new_run' with confirmDuplicateRisk === true
-      if (unknownDigestKind && schedule.kind !== unknownDigestKind) {
-        throw new ScheduleConflict('CONFIG_CHANGED_SINCE_RUN');
-      }
+          validateRetryInTx: async (client, run, schedule, unknownDigestKind) => {
+            const jiraUnknown = getJiraDeliveryUnknown(run);
+            if (unknownDigestKind && schedule.kind !== unknownDigestKind) {
+              throw new ScheduleConflict('CONFIG_CHANGED_SINCE_RUN');
+            }
       if (schedule.kind === 'sheets_digest') {
         await this.assertSheetsDigestCanResumeInTx(client, schedule);
         if (schedule.status !== 'active') {
@@ -4949,73 +5021,18 @@ export class ScheduleService {
           }
         }
       }
-      const busy = await client.query(
-        "SELECT 1 FROM schedule_runs WHERE schedule_id = $1 AND status = 'planning'",
-        [schedule.id],
-      );
-      if (busy.rowCount) {
-        throw new ScheduleConflict('RUN_IN_PROGRESS');
-      }
-
-      const newRunRes = await client.query(
-        `INSERT INTO schedule_runs (
-           schedule_id, schedule_version, trigger, due_at, status,
-           dispatched_config, dispatched_config_hash
-         )
-         VALUES ($1, $2, 'manual', $3, 'planning', $4::jsonb, $5)
-         RETURNING *`,
-        [
-          schedule.id,
-          schedule.version,
-          now,
-          schedule.digest_config ? JSON.stringify(schedule.digest_config) : null,
-          schedule.digest_config_hash ?? null,
-        ],
-      );
-      const newRunRow = newRunRes.rows[0]!;
-
-      const updatedOldRes = await client.query(
-        `UPDATE schedule_runs
-         SET delivery_resolution = 'retried_new_run',
-             delivery_resolved_at = $2,
-             delivery_resolved_by = $3,
-             delivery_followup_run_id = $4,
-             updated_at = now()
-         WHERE id = $1 AND delivery_resolution IS NULL
-         RETURNING *`,
-        [run.id, now, userId, newRunRow.id],
-      );
-      if (!updatedOldRes.rowCount) {
-        throw new ScheduleConflict(
-          'DELIVERY_ALREADY_RESOLVED',
-          'Lượt chạy này đã được xử lý trạng thái gửi trước đó.',
-        );
-      }
-      const updatedOldRow = updatedOldRes.rows[0]!;
-
-      const auditText = `Người dùng đã xác nhận rủi ro gửi trùng và yêu cầu tạo lượt chạy bù mới (${newRunRow.id}).`;
-      await this.messages.createMessage(
-        targetConvId,
-        'system',
-        auditText,
-        {
-          type: 'schedule_delivery_resolved',
-          scheduleId: schedule.id,
-          runId: run.id,
-          resolution: 'retry_new_run',
-          deliveryResolution: 'retried_new_run',
-          followUpRunId: newRunRow.id,
-          confirmDuplicateRisk: true,
-          resolvedAt: resolvedAtIso,
-          resolvedBy: userId,
+          },
         },
-        client,
-      );
+      });
 
-      const scheduleView = this.repo.view(schedule, await this.repo.lastRun(schedule.id, client), now);
+      const scheduleView = this.repo.view(
+        result.schedule,
+        await this.repo.lastRun(result.schedule.id, client),
+        now,
+      );
       return {
-        run: runView(updatedOldRow, now),
-        followUpRun: runView(newRunRow, now),
+        run: runView(result.updatedRunRow, now, result.schedule),
+        followUpRun: result.followUpRunRow ? runView(result.followUpRunRow, now, result.schedule) : null,
         schedule: scheduleView,
       };
     });

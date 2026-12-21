@@ -1,12 +1,13 @@
 import type pg from 'pg';
 import {
+  canonicalizeJsonValue,
   validateGenericDigestConfigV1,
   type DeliveryReceipt,
   type DigestPluginLookup,
   type GenericDigestConfigV1,
 } from '@wap/tool-schemas';
 import { MessageRepo } from '../../db/repositories/message-repo.js';
-import type { Queryable, ScheduleRow } from '../../db/repositories/schedule-repo.js';
+import type { Queryable, ScheduleRow, ScheduleScope } from '../../db/repositories/schedule-repo.js';
 import { isUuid } from '../../db/repositories/uuid.js';
 import {
   DigestLockLinkageChangedError,
@@ -20,7 +21,10 @@ import {
   DIGEST_DELIVERY_UNKNOWN,
   DIGEST_DELIVERY_UNKNOWN_MESSAGE,
   isGenericDigestDispatchedSnapshot,
+  isValidGenericDigestSnapshotForRetry,
+  matchesDispatchedDigestConfig,
   type GenericDigestDelivery,
+  type RunRow,
 } from './run-state.js';
 
 export {
@@ -1490,5 +1494,533 @@ export async function markGenericDigestNeedsAttention(
     currentStatus: null,
     deliveryResolution: null,
     reason: 'Exceeded H-13 linkage retry limit while marking needs_attention.',
+  };
+}
+
+/**
+ * Builds the persisted `delivery` JSONB payload for manual `mark_sent`
+ * confirmation of a V1 generic digest run strictly from its immutable
+ * `dispatched_config` snapshot (NEVER from the mutable `schedules` row).
+ * Deliberately omits `externalId` so manual confirmations never fabricate a
+ * provider receipt ID.
+ */
+export function buildConfirmedGenericDigestDelivery(input: {
+  dispatchedConfig: unknown;
+  dispatchedConfigHash: string | null | undefined;
+  scheduleVersion: number;
+  resolvedAtIso: string;
+  resolvedBy: string;
+}): GenericDigestDelivery {
+  const snapshot = isGenericDigestDispatchedSnapshot(input.dispatchedConfig)
+    ? input.dispatchedConfig
+    : null;
+  const destinationPluginId = snapshot ? snapshot.destination.pluginId : 'unknown';
+  const target = snapshot ? { ...snapshot.destination.target } : {};
+  const configHash =
+    typeof input.dispatchedConfigHash === 'string' && input.dispatchedConfigHash.length > 0
+      ? input.dispatchedConfigHash
+      : snapshot && typeof snapshot.configHash === 'string'
+        ? snapshot.configHash
+        : '';
+
+  return {
+    kind: 'digest',
+    destinationPluginId,
+    target,
+    scheduleVersion: Number(input.scheduleVersion),
+    configHash,
+    manualConfirmedAt: input.resolvedAtIso,
+    manualResolution: {
+      status: 'confirmed_sent',
+      resolvedAt: input.resolvedAtIso,
+      manualConfirmedAt: input.resolvedAtIso,
+      resolvedBy: input.resolvedBy,
+    },
+  };
+}
+
+function verifyLockedCredentialsForConfig(input: {
+  config: GenericDigestConfigV1;
+  ownerUserId: string;
+  workspaceMode: 'personal' | 'organization';
+  workspaceId: string | null;
+  credById: ReadonlyMap<string, LockedCredentialRow>;
+  expectedCredSet: ReadonlySet<string>;
+}): { ok: true } | { ok: false; reason: string } {
+  const bindings = [
+    ...input.config.sources.map((s) => s.binding),
+    input.config.destination.binding,
+  ];
+  const expectedPluginIdsByCredId = new Map<string, Set<string>>();
+  for (const binding of bindings) {
+    if (!isUuid(binding.credentialId)) continue;
+    const idLower = binding.credentialId.toLowerCase();
+    let set = expectedPluginIdsByCredId.get(idLower);
+    if (!set) {
+      set = new Set<string>();
+      expectedPluginIdsByCredId.set(idLower, set);
+    }
+    set.add(binding.pluginId);
+  }
+
+  try {
+    for (const binding of bindings) {
+      if (!isUuid(binding.credentialId)) continue;
+      const idLower = binding.credentialId.toLowerCase();
+      const credRow = input.credById.get(idLower);
+      if (!credRow) {
+        if (input.expectedCredSet.has(idLower)) {
+          return { ok: false, reason: `Credential for '${binding.pluginId}' was removed before retry.` };
+        }
+        continue;
+      }
+      assertCredentialRowAuthorized(
+        credRow,
+        input.ownerUserId,
+        input.workspaceMode,
+        input.workspaceId,
+        binding.pluginId,
+        expectedPluginIdsByCredId.get(idLower),
+      );
+    }
+
+    for (const expectedId of input.expectedCredSet) {
+      const credRow = input.credById.get(expectedId);
+      if (!credRow) {
+        return { ok: false, reason: 'Snapshotted credential was removed before retry.' };
+      }
+      assertCredentialRowAuthorized(
+        credRow,
+        input.ownerUserId,
+        input.workspaceMode,
+        input.workspaceId,
+        expectedId,
+        expectedPluginIdsByCredId.get(expectedId),
+      );
+    }
+    return { ok: true };
+  } catch (err) {
+    if (err instanceof ClaimEarlyRejectError) {
+      return { ok: false, reason: err.reason };
+    }
+    throw err;
+  }
+}
+
+export interface V1RetryLiveCheckResult {
+  ok: boolean;
+  verifiedHash?: string;
+  expectedCredentialIds?: ReadonlySet<string>;
+  reason?: string;
+}
+
+export interface LegacyDeliveryResolutionHooks<TLegacyKind extends string> {
+  /** Classifies a non-V1 run awaiting delivery resolution (or returns null). */
+  classifyUnknown: (run: RunRow, schedule: ScheduleRow) => TLegacyKind | null;
+  /** Builds the legacy `mark_sent` delivery payload for the classified kind. */
+  buildConfirmedDelivery: (
+    run: RunRow,
+    schedule: ScheduleRow,
+    legacyKind: TLegacyKind,
+    resolvedAtIso: string,
+    userId: string,
+  ) => Record<string, unknown>;
+  /** Runs the legacy `retry_new_run` validation in TX for the classified kind. */
+  validateRetryInTx: (
+    client: pg.PoolClient,
+    run: RunRow,
+    schedule: ScheduleRow,
+    legacyKind: TLegacyKind,
+  ) => Promise<void>;
+}
+
+export interface ResolveDigestDeliveryInTxInput<TLegacyKind extends string> {
+  userId: string;
+  runId: string;
+  resolution: 'mark_sent' | 'retry_new_run';
+  now: Date;
+  scope?: ScheduleScope;
+  plugins?: DigestPluginLookup;
+  v1LiveCheck?: V1RetryLiveCheckResult;
+  verifyV1LocalInTx?: VerifyGenericDigestLocalInTxFn;
+  isReauthPauseReason: (schedule: ScheduleRow) => boolean;
+  /** Optional hook to re-read the already-locked `schedule_runs` row via `ScheduleRepo.runForUpdate`. */
+  reloadLockedRun?: (runId: string, client: pg.PoolClient) => Promise<RunRow | null>;
+  messages: Pick<MessageRepo, 'createMessage'>;
+  legacy: LegacyDeliveryResolutionHooks<TLegacyKind>;
+  onNotFound: () => never;
+  onConflict: (code: string, message?: string) => never;
+}
+
+export interface ResolveDigestDeliveryInTxResult {
+  updatedRunRow: RunRow;
+  followUpRunRow: RunRow | null;
+  schedule: ScheduleRow;
+}
+
+/**
+ * Unified H-13 locked delivery resolution handler for both V1 generic digests
+ * (`kind = 'digest'` / V1 dispatched snapshot) and all 8 legacy digest kinds.
+ *
+ * Acquires PostgreSQL locks strictly in canonical H-13 + 5A order:
+ *   conversations(schedule.conv_id) -> schedules ->
+ *   users (FOR SHARE) -> workspace_members (FOR SHARE, org) ->
+ *   service_credentials ORDER BY id ASC (FOR SHARE, V1 retry) ->
+ *   schedule_runs -> conversations(run.conv_id)
+ */
+export async function resolveDigestDeliveryInTx<TLegacyKind extends string>(
+  client: pg.PoolClient,
+  input: ResolveDigestDeliveryInTxInput<TLegacyKind>,
+): Promise<ResolveDigestDeliveryInTxResult> {
+  const { userId, runId, resolution, now, scope } = input;
+  const expectedCredSet = new Set<string>();
+  if (input.v1LiveCheck?.expectedCredentialIds) {
+    for (const id of input.v1LiveCheck.expectedCredentialIds) {
+      if (typeof id === 'string' && isUuid(id)) {
+        expectedCredSet.add(id.toLowerCase());
+      }
+    }
+  }
+
+  let userActive = false;
+  let orgMemberChecked = false;
+  let orgMemberActive = true;
+  const lockedCredById = new Map<string, LockedCredentialRow>();
+
+  const locked = await lockDigestRunWithContext(client, runId, {
+    userId,
+    scope,
+    lockRunConv: true,
+    afterScheduleLock: async ({ schedule }) => {
+      const userRes = await client.query<{ status: string }>(
+        'SELECT status FROM users WHERE id = $1 FOR SHARE',
+        [userId],
+      );
+      userActive = userRes.rows[0]?.status === 'active';
+
+      const isOrg = schedule.workspace_mode === 'organization';
+      if (isOrg) {
+        orgMemberChecked = true;
+        if (!schedule.workspace_id || !isUuid(schedule.workspace_id)) {
+          orgMemberActive = false;
+        } else {
+          const memberRes = await client.query<{ status: string }>(
+            'SELECT status FROM workspace_members WHERE workspace_id = $1 AND user_id = $2 FOR SHARE',
+            [schedule.workspace_id, userId],
+          );
+          orgMemberActive = memberRes.rows[0]?.status === 'active';
+        }
+      }
+
+      if (resolution === 'retry_new_run' && schedule.kind === 'digest') {
+        const credIds = extractGenericDigestCredentialIds(schedule.digest_config, expectedCredSet);
+        if (credIds.length > 0) {
+          const credRes = await client.query<LockedCredentialRow>(
+            `SELECT id, service, user_id, workspace_id, status
+               FROM service_credentials
+              WHERE id = ANY($1::uuid[])
+              ORDER BY id ASC
+              FOR SHARE`,
+            [credIds],
+          );
+          for (const row of credRes.rows) {
+            lockedCredById.set(row.id.toLowerCase(), row);
+          }
+        }
+      }
+    },
+  });
+
+  if (!locked) {
+    return input.onNotFound();
+  }
+
+  const { scheduleConv, schedule } = locked;
+  const preliminaryV1Snapshot = isGenericDigestDispatchedSnapshot(locked.run.dispatched_config);
+  const run =
+    !preliminaryV1Snapshot && schedule.kind !== 'digest' && input.reloadLockedRun
+      ? ((await input.reloadLockedRun(locked.run.id, client)) ?? locked.run)
+      : locked.run;
+  if (run.schedule_id !== schedule.id) {
+    return input.onNotFound();
+  }
+
+  if (run.delivery_resolution != null) {
+    return input.onConflict(
+      'DELIVERY_ALREADY_RESOLVED',
+      'Lượt chạy này đã được xử lý trạng thái gửi trước đó.',
+    );
+  }
+
+  const hasV1Snapshot = isGenericDigestDispatchedSnapshot(run.dispatched_config);
+  const legacyKind = hasV1Snapshot ? null : input.legacy.classifyUnknown(run, schedule);
+  const isV1Run =
+    run.status === 'needs_attention' &&
+    run.delivery_started_at != null &&
+    (hasV1Snapshot ||
+      (legacyKind === null &&
+        (schedule.kind === 'digest' ||
+          (typeof run.error === 'string' && run.error.includes(DIGEST_DELIVERY_UNKNOWN)))));
+
+  if (!isV1Run && legacyKind === null) {
+    return input.onConflict(
+      'RUN_NOT_AWAITING_DELIVERY_RESOLUTION',
+      'Lượt chạy này không ở trạng thái chờ xác nhận kết quả gửi.',
+    );
+  }
+
+  // Legacy digest kinds reject both mark_sent and retry_new_run on cancelled schedules.
+  // V1 runs allow mark_sent even if the schedule was later edited, paused, or cancelled.
+  if (!isV1Run && schedule.status === 'cancelled') {
+    return input.onConflict('SCHEDULE_CLOSED');
+  }
+
+  if (!userActive) {
+    return input.onConflict('REAUTHORIZATION_REQUIRED', 'Tài khoản người dùng không còn hoạt động.');
+  }
+  if (orgMemberChecked && !orgMemberActive) {
+    return input.onConflict(
+      'REAUTHORIZATION_REQUIRED',
+      'Quyền thành viên trong Tổ chức không còn hiệu lực.',
+    );
+  }
+
+  const resolvedAtIso = now.toISOString();
+  const targetConvId = run.conv_id ?? schedule.conv_id;
+
+  if (resolution === 'mark_sent') {
+    const deliveryPayload: Record<string, unknown> = isV1Run
+      ? (buildConfirmedGenericDigestDelivery({
+          dispatchedConfig: run.dispatched_config,
+          dispatchedConfigHash: run.dispatched_config_hash,
+          scheduleVersion: run.schedule_version,
+          resolvedAtIso,
+          resolvedBy: userId,
+        }) as unknown as Record<string, unknown>)
+      : input.legacy.buildConfirmedDelivery(run, schedule, legacyKind!, resolvedAtIso, userId);
+
+    const updatedRes = await client.query<RunRow>(
+      `UPDATE schedule_runs
+          SET status = 'digest_sent',
+              error = NULL,
+              delivery = $2::jsonb,
+              delivery_resolution = 'confirmed_sent',
+              delivery_resolved_at = $3,
+              delivery_resolved_by = $4,
+              updated_at = $3
+        WHERE id = $1
+          AND status = 'needs_attention'
+          AND delivery_started_at IS NOT NULL
+          AND delivery_resolution IS NULL
+       RETURNING *`,
+      [run.id, JSON.stringify(deliveryPayload), now, userId],
+    );
+    if (updatedRes.rowCount !== 1 || !updatedRes.rows[0]) {
+      return input.onConflict(
+        'DELIVERY_ALREADY_RESOLVED',
+        'Lượt chạy này đã được xử lý trạng thái gửi trước đó.',
+      );
+    }
+
+    const auditText =
+      'Người dùng đã xác nhận thủ công rằng báo cáo của lượt chạy này đã được gửi tới đích.';
+    await input.messages.createMessage(
+      targetConvId,
+      'system',
+      auditText,
+      {
+        type: 'schedule_delivery_resolved',
+        scheduleId: schedule.id,
+        runId: run.id,
+        resolution: 'mark_sent',
+        deliveryResolution: 'confirmed_sent',
+        resolvedAt: resolvedAtIso,
+        resolvedBy: userId,
+      },
+      client,
+    );
+
+    return {
+      updatedRunRow: updatedRes.rows[0],
+      followUpRunRow: null,
+      schedule,
+    };
+  }
+
+  // Branch B: resolution === 'retry_new_run'
+  if (isV1Run) {
+    if (schedule.status === 'cancelled') {
+      return input.onConflict('SCHEDULE_CLOSED');
+    }
+    if (schedule.status === 'paused') {
+      return input.onConflict(
+        input.isReauthPauseReason(schedule) ? 'REAUTHORIZATION_REQUIRED' : 'SCHEDULE_PAUSED',
+      );
+    }
+    const isCompletedOnce =
+      schedule.status === 'completed' && schedule.recurrence?.type === 'once';
+    if (schedule.status !== 'active' && !isCompletedOnce) {
+      return input.onConflict('SCHEDULE_CLOSED');
+    }
+    if (schedule.kind !== 'digest') {
+      return input.onConflict('CONFIG_CHANGED_SINCE_RUN');
+    }
+    if (!isValidGenericDigestSnapshotForRetry(run.dispatched_config, run.dispatched_config_hash)) {
+      return input.onConflict('MISSING_DISPATCH_SNAPSHOT');
+    }
+    const snapshotValidated = validateGenericDigestConfigV1(run.dispatched_config);
+    if (!snapshotValidated.ok || snapshotValidated.value.configHash !== run.dispatched_config_hash) {
+      return input.onConflict('MISSING_DISPATCH_SNAPSHOT');
+    }
+    let snapshotHash: string;
+    try {
+      snapshotHash = digestHash(snapshotValidated.value, schedule.recurrence);
+    } catch {
+      return input.onConflict('MISSING_DISPATCH_SNAPSHOT');
+    }
+    if (snapshotHash !== run.dispatched_config_hash) {
+      return input.onConflict('MISSING_DISPATCH_SNAPSHOT');
+    }
+    if (
+      run.schedule_version !== schedule.version ||
+      !matchesDispatchedDigestConfig(run, schedule)
+    ) {
+      return input.onConflict('CONFIG_CHANGED_SINCE_RUN');
+    }
+    if (schedule.digest_approved_at == null) {
+      return input.onConflict('REAUTHORIZATION_REQUIRED');
+    }
+
+    const validated = validateGenericDigestConfigV1(schedule.digest_config, {
+      ...(input.plugins ? { plugins: input.plugins } : {}),
+    });
+    if (!validated.ok) {
+      return input.onConflict('CONFIG_CHANGED_SINCE_RUN', validated.error);
+    }
+    let expectedHash: string;
+    try {
+      expectedHash = digestHash(validated.value, schedule.recurrence);
+    } catch {
+      return input.onConflict('CONFIG_CHANGED_SINCE_RUN');
+    }
+    if (
+      expectedHash !== schedule.digest_config_hash ||
+      validated.value.configHash !== schedule.digest_config_hash ||
+      snapshotHash !== expectedHash ||
+      JSON.stringify(canonicalizeJsonValue(snapshotValidated.value)) !==
+        JSON.stringify(canonicalizeJsonValue(validated.value))
+    ) {
+      return input.onConflict('CONFIG_CHANGED_SINCE_RUN');
+    }
+    if (!matchesLockedWorkspaceScope(validated.value, schedule, scheduleConv)) {
+      return input.onConflict('REAUTHORIZATION_REQUIRED');
+    }
+    if (
+      !input.v1LiveCheck ||
+      !input.v1LiveCheck.ok ||
+      input.v1LiveCheck.verifiedHash !== expectedHash
+    ) {
+      return input.onConflict(
+        'REAUTHORIZATION_REQUIRED',
+        input.v1LiveCheck && !input.v1LiveCheck.ok ? input.v1LiveCheck.reason : undefined,
+      );
+    }
+
+    const credCheck = verifyLockedCredentialsForConfig({
+      config: validated.value,
+      ownerUserId: schedule.user_id,
+      workspaceMode: validated.value.workspaceMode,
+      workspaceId: validated.value.workspaceId,
+      credById: lockedCredById,
+      expectedCredSet,
+    });
+    if (!credCheck.ok) {
+      return input.onConflict('REAUTHORIZATION_REQUIRED', credCheck.reason);
+    }
+
+    if (input.verifyV1LocalInTx) {
+      const localRes = await input.verifyV1LocalInTx(client, {
+        userId: schedule.user_id,
+        workspaceMode: validated.value.workspaceMode,
+        workspaceId: validated.value.workspaceId,
+        config: validated.value,
+      });
+      if (!localRes.ok) {
+        return input.onConflict(localRes.code ?? 'REAUTHORIZATION_REQUIRED', localRes.reason);
+      }
+    }
+  } else {
+    await input.legacy.validateRetryInTx(client, run, schedule, legacyKind!);
+  }
+
+  const busy = await client.query(
+    "SELECT 1 FROM schedule_runs WHERE schedule_id = $1 AND status = 'planning'",
+    [schedule.id],
+  );
+  if (busy.rowCount) {
+    return input.onConflict('RUN_IN_PROGRESS');
+  }
+
+  const newRunRes = await client.query<RunRow>(
+    `INSERT INTO schedule_runs (
+       schedule_id, schedule_version, trigger, due_at, status,
+       dispatched_config, dispatched_config_hash
+     )
+     VALUES ($1, $2, 'manual', $3, 'planning', $4::jsonb, $5)
+     RETURNING *`,
+    [
+      schedule.id,
+      schedule.version,
+      now,
+      isV1Run ? null : schedule.digest_config ? JSON.stringify(schedule.digest_config) : null,
+      isV1Run ? null : schedule.digest_config_hash ?? null,
+    ],
+  );
+  const newRunRow = newRunRes.rows[0]!;
+
+  const updatedOldRes = await client.query<RunRow>(
+    `UPDATE schedule_runs
+        SET delivery_resolution = 'retried_new_run',
+            delivery_resolved_at = $2,
+            delivery_resolved_by = $3,
+            delivery_followup_run_id = $4,
+            updated_at = $2
+      WHERE id = $1
+        AND status = 'needs_attention'
+        AND delivery_started_at IS NOT NULL
+        AND delivery_resolution IS NULL
+     RETURNING *`,
+    [run.id, now, userId, newRunRow.id],
+  );
+  if (updatedOldRes.rowCount !== 1 || !updatedOldRes.rows[0]) {
+    return input.onConflict(
+      'DELIVERY_ALREADY_RESOLVED',
+      'Lượt chạy này đã được xử lý trạng thái gửi trước đó.',
+    );
+  }
+
+  const auditText = `Người dùng đã xác nhận rủi ro gửi trùng và yêu cầu tạo lượt chạy bù mới (${newRunRow.id}).`;
+  await input.messages.createMessage(
+    targetConvId,
+    'system',
+    auditText,
+    {
+      type: 'schedule_delivery_resolved',
+      scheduleId: schedule.id,
+      runId: run.id,
+      resolution: 'retry_new_run',
+      deliveryResolution: 'retried_new_run',
+      followUpRunId: newRunRow.id,
+      confirmDuplicateRisk: true,
+      resolvedAt: resolvedAtIso,
+      resolvedBy: userId,
+    },
+    client,
+  );
+
+  return {
+    updatedRunRow: updatedOldRes.rows[0],
+    followUpRunRow: newRunRow,
+    schedule,
   };
 }

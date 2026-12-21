@@ -1,7 +1,9 @@
 import {
+  canonicalizeJsonValue,
   validateGenericDigestConfigV1,
   type CalendarDigestDelivery,
   type GenericDigestConfigV1,
+  type GenericDigestDelivery,
   type GithubDigestDelivery,
   type MyJiraDigestDelivery,
   type NotionDigestDelivery,
@@ -16,6 +18,7 @@ import {
 } from '@wap/tool-schemas';
 import type { ScheduleRow } from '../../db/repositories/schedule-repo.js';
 import { CALENDAR_DELIVERY_UNKNOWN } from './calendar-digest-runner.js';
+import { digestHash } from './generic-digest-candidate.js';
 import { GITHUB_DELIVERY_UNKNOWN } from './github-digest-runner.js';
 import type { JiraDigestConfig } from './jira-digest-candidate.js';
 import { isValidJiraDigestConfig, JIRA_READ_UNAVAILABLE_PREFIX, MYJIRA_DELIVERY_UNKNOWN } from './jira-digest-runner.js';
@@ -27,21 +30,7 @@ export const DIGEST_DELIVERY_UNKNOWN = 'DIGEST_DELIVERY_UNKNOWN';
 export const DIGEST_DELIVERY_UNKNOWN_MESSAGE =
   `${DIGEST_DELIVERY_UNKNOWN}: Đã bắt đầu gửi bản tin nhưng chưa nhận được xác nhận hoàn tất. Hệ thống tạm dừng tự động gửi lại để tránh trùng lặp.`;
 
-export interface GenericDigestDelivery {
-  kind: 'digest';
-  externalId: string;
-  permalink?: string;
-  destinationPluginId: string;
-  target: Record<string, unknown>;
-  scheduleVersion: number;
-  configHash: string;
-  sentAt: string;
-  manualResolution?: {
-    status: 'confirmed_sent';
-    resolvedAt: string;
-    resolvedBy: string;
-  };
-}
+export type { GenericDigestDelivery };
 
 export interface GenericDigestDeliveryUnknown {
   snapshot: GenericDigestConfigV1 | null;
@@ -167,7 +156,10 @@ export function runState(row: RunRow, now: Date): ScheduleRunState {
 
 const iso = (value: Date | string) => new Date(value).toISOString();
 
-type DeliverySchedule = Pick<ScheduleRow, 'kind' | 'version' | 'status' | 'recurrence' | 'digest_config' | 'digest_config_hash'>;
+type DeliverySchedule = Pick<
+  ScheduleRow,
+  'kind' | 'version' | 'status' | 'recurrence' | 'digest_config' | 'digest_config_hash' | 'digest_approved_at'
+>;
 
 type CalendarOrGithubDigestKind = 'calendar_digest' | 'github_digest';
 
@@ -441,6 +433,7 @@ export function runView(row: RunRow, now: Date, schedule?: DeliverySchedule): Sc
     deliveryStartedAt: row.delivery_started_at ? iso(row.delivery_started_at) : null,
     deliveryResolution: row.delivery_resolution ?? null,
     deliveryResolvedAt: row.delivery_resolved_at ? iso(row.delivery_resolved_at) : null,
+    deliveryResolvedBy: row.delivery_resolved_by ?? null,
     deliveryFollowupRunId: row.delivery_followup_run_id ?? null,
   };
   const unknownKind = slackUnknown ? 'slack_digest'
@@ -449,17 +442,41 @@ export function runView(row: RunRow, now: Date, schedule?: DeliverySchedule): Sc
     : notionUnknown ? 'notion_digest'
     : calendarOrGithubUnknown;
   if (schedule && isV1Unknown) {
-    view.canRetryDelivery =
+    let canRetry = false;
+    if (
       row.status === 'needs_attention' &&
       row.delivery_resolution == null &&
       schedule.kind === 'digest' &&
       schedule.status !== 'cancelled' &&
       (schedule.status === 'active' ||
         (schedule.status === 'completed' && schedule.recurrence.type === 'once')) &&
+      schedule.digest_approved_at != null &&
       row.schedule_version === schedule.version &&
       Boolean(row.dispatched_config_hash) &&
-      isValidGenericDigestSnapshotForRetry(row.dispatched_config, row.dispatched_config_hash) &&
-      matchesDispatchedDigestConfig(row, schedule);
+      matchesDispatchedDigestConfig(row, schedule)
+    ) {
+      const snapshotParsed = validateGenericDigestConfigV1(row.dispatched_config);
+      const scheduleParsed = validateGenericDigestConfigV1(schedule.digest_config);
+      if (
+        snapshotParsed.ok &&
+        scheduleParsed.ok &&
+        snapshotParsed.value.configHash === row.dispatched_config_hash &&
+        scheduleParsed.value.configHash === schedule.digest_config_hash
+      ) {
+        try {
+          const snapHash = digestHash(snapshotParsed.value, schedule.recurrence);
+          const schedHash = digestHash(scheduleParsed.value, schedule.recurrence);
+          canRetry =
+            snapHash === row.dispatched_config_hash &&
+            schedHash === schedule.digest_config_hash &&
+            JSON.stringify(canonicalizeJsonValue(snapshotParsed.value)) ===
+              JSON.stringify(canonicalizeJsonValue(scheduleParsed.value));
+        } catch {
+          canRetry = false;
+        }
+      }
+    }
+    view.canRetryDelivery = canRetry;
   } else if (schedule && jiraUnknown) {
     view.canRetryDelivery = schedule.kind === 'myjira_digest' && schedule.status === 'active' &&
       matchesDispatchedDigestConfig(row, schedule);

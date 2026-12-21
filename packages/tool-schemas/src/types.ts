@@ -916,6 +916,24 @@ export type ScheduleRunState =
 
 export type ScheduleRunDeliveryResolution = 'confirmed_sent' | 'retried_new_run';
 
+export interface GenericDigestDelivery {
+  kind: 'digest';
+  externalId?: string;
+  permalink?: string;
+  destinationPluginId: string;
+  target: Record<string, unknown>;
+  scheduleVersion: number;
+  configHash: string;
+  sentAt?: string | null;
+  manualConfirmedAt?: string;
+  manualResolution?: {
+    status: 'confirmed_sent';
+    resolvedAt: string;
+    manualConfirmedAt?: string;
+    resolvedBy: string;
+  };
+}
+
 export interface ScheduleRunView {
   id: string; scheduleId: string;
   trigger: 'scheduled' | 'manual' | 'replan';
@@ -928,12 +946,13 @@ export interface ScheduleRunView {
   planStatus: string | null;
   /** A Vietnamese sentence for the user. */
   error: string | null;
-  delivery?: DeliveryReceipt | SheetsDigestDelivery | CalendarDigestDelivery | GithubDigestDelivery | TelegramDigestDelivery | SlackDigestDelivery | TrelloDigestDelivery | NotionDigestDelivery | MyJiraDigestDelivery | null;
+  delivery?: GenericDigestDelivery | DeliveryReceipt | SheetsDigestDelivery | CalendarDigestDelivery | GithubDigestDelivery | TelegramDigestDelivery | SlackDigestDelivery | TrelloDigestDelivery | NotionDigestDelivery | MyJiraDigestDelivery | null;
   deliveryStartedAt?: string | null;
   deliveryResolution?: ScheduleRunDeliveryResolution | null;
   /** The current schedule and dispatched configuration permit a confirmed resend for this run. */
   canRetryDelivery?: boolean;
   deliveryResolvedAt?: string | null;
+  deliveryResolvedBy?: string | null;
   deliveryFollowupRunId?: string | null;
 }
 
