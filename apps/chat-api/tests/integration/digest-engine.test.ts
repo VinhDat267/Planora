@@ -40,6 +40,13 @@ import { createSlackDigestDestinationCapability } from '../../src/services/sched
 import { createTelegramDigestDestinationCapability } from '../../src/services/schedules/telegram-digest-runner.js';
 import { selectScheduleDigestCandidate } from '../../src/services/schedules/multi-source-digest-candidate.js';
 import { ScheduleService } from '../../src/services/schedules/schedule-service.js';
+import {
+  ScheduleRunner,
+  type PlanRun,
+  type RunToPlan,
+  type StartedScheduleRun,
+} from '../../src/services/schedules/schedule-runner.js';
+import { certifyScheduleFixture } from '../../src/services/slack/slack-schedule-origin.js';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
 import { registerServices } from '../../src/services/plugins/register.js';
 import { MessageRepo } from '../../src/db/repositories/message-repo.js';
@@ -3151,6 +3158,774 @@ describe('Phase 5.2 T8: Slack and Telegram digest destinations via loopback HTTP
       expect(tgPosts).toBe(0);
     } finally {
       await srv.close();
+    }
+  });
+});
+
+describe('Phase 5.2 T9: persisted schedule kind routing & legacy bridge', () => {
+  type Db = Awaited<ReturnType<typeof createMigratedSchema>>;
+  type Person = Awaited<ReturnType<Db['person']>>;
+
+  let db: Db;
+  let alice: Person;
+  const runners: ScheduleRunner[] = [];
+
+  beforeAll(async () => {
+    // Keep ALL DB CHECK constraints intact (schedules_kind_check, schedules_kind_digest_check).
+    db = await createMigratedSchema('digest_engine_t9');
+  });
+
+  afterAll(async () => {
+    for (const r of runners.splice(0)) {
+      await r.stop();
+    }
+    await db?.close();
+  });
+
+  beforeEach(async () => {
+    for (const r of runners.splice(0)) {
+      await r.stop();
+    }
+    await db.pool.query('DELETE FROM schedule_runs; DELETE FROM schedules;');
+    alice = await db.person('Alice T9');
+  });
+
+  async function createConv(workspaceId: string | null = null): Promise<string> {
+    const id = randomUUID();
+    await db.pool.query(
+      `INSERT INTO conversations(id, user_id, workspace_mode, workspace_id, title)
+       VALUES($1, $2, $3, $4, 'T9 conv')`,
+      [id, alice.id, workspaceId ? 'organization' : 'personal', workspaceId],
+    );
+    return id;
+  }
+
+  async function createPersonalCred(service: string): Promise<string> {
+    const id = randomUUID();
+    await db.pool.query(
+      `INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status)
+       VALUES($1, $2, $3, NULL, '{}', 'active')`,
+      [id, service, alice.id],
+    );
+    return id;
+  }
+
+  async function seedScheduleRow(input: {
+    name: string;
+    kind: string;
+    services: string[];
+    dueAtIso: string;
+    workspaceMode?: 'personal' | 'organization';
+    workspaceId?: string | null;
+    digestConfig?: Record<string, unknown> | null;
+    digestConfigHash?: string | null;
+  }): Promise<ScheduleRow> {
+    const convId = await createConv(input.workspaceId ?? null);
+    const isPlan = input.kind === 'plan';
+    const row = (
+      await db.pool.query<ScheduleRow>(
+        `INSERT INTO schedules(
+           user_id, conv_id, name, request, recurrence, services, status, next_run_at,
+           workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at
+         )
+         VALUES($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13)
+         RETURNING *`,
+        [
+          alice.id,
+          convId,
+          input.name,
+          `Yêu cầu ${input.name}`,
+          JSON.stringify(BASE_RECURRENCE),
+          input.services,
+          input.dueAtIso,
+          input.workspaceMode ?? 'personal',
+          input.workspaceId ?? null,
+          input.kind,
+          isPlan ? null : JSON.stringify(input.digestConfig ?? {}),
+          isPlan ? null : (input.digestConfigHash ?? 'a'.repeat(64)),
+          isPlan ? null : NOW,
+        ],
+      )
+    ).rows[0]!;
+    await certifyScheduleFixture(db.pool, row.id);
+    return row;
+  }
+
+  async function seedOrgJiraFixtures(): Promise<{
+    workspaceId: string;
+    grantId: string;
+    siteId: string;
+    atlassianAccountId: string;
+  }> {
+    const workspaceId = randomUUID();
+    const accountId = randomUUID();
+    const grantId = randomUUID();
+    const siteId = randomUUID();
+    const cloudId = `cloud-${randomUUID().slice(0, 8)}`;
+    const atlassianAccountId = `atl-${randomUUID().slice(0, 8)}`;
+
+    await db.pool.query(
+      `INSERT INTO workspaces(id, name, invite_code, created_by)
+       VALUES($1, 'T9 Org', $2, $3)`,
+      [workspaceId, `t9-${workspaceId.slice(0, 8)}`, alice.id],
+    );
+    await db.pool.query(
+      `INSERT INTO ati_workspaces(id, slug, status, version, created_by)
+       VALUES($1, $2, 'active', 1, $3)`,
+      [workspaceId, `t9-${workspaceId.slice(0, 8)}`, alice.id],
+    );
+    await db.pool.query(
+      `INSERT INTO workspace_members(workspace_id, user_id, role, status)
+       VALUES($1, $2, 'admin', 'active')`,
+      [workspaceId, alice.id],
+    );
+    await db.pool.query(
+      `INSERT INTO ati_workspace_memberships(workspace_id, user_id, role, status)
+       VALUES($1, $2, 'admin', 'active')`,
+      [workspaceId, alice.id],
+    );
+    await db.pool.query(
+      `INSERT INTO jira_accounts(id, user_id, atlassian_account_id, display_name, status)
+       VALUES($1, $2, $3, 'Alice Jira', 'connected')`,
+      [accountId, alice.id, atlassianAccountId],
+    );
+    await db.pool.query(
+      `INSERT INTO jira_oauth_grants(id, account_id, scopes, status)
+       VALUES($1, $2, '{read:jira-work}', 'active')`,
+      [grantId, accountId],
+    );
+    await db.pool.query(
+      `INSERT INTO jira_grant_sites(grant_id, cloud_id, site_url, site_name, product_type)
+       VALUES($1, $2, 'https://t9.atlassian.net', 'T9 Jira', 'jira')`,
+      [grantId, cloudId],
+    );
+    await db.pool.query(
+      `INSERT INTO ati_workspace_jira_sites(id, workspace_id, cloud_id, site_url, site_name, active, linked_by)
+       VALUES($1, $2, $3, 'https://t9.atlassian.net', 'T9 Jira', true, $4)`,
+      [siteId, workspaceId, cloudId, alice.id],
+    );
+    await db.pool.query(
+      `INSERT INTO ati_workspace_jira_projects(workspace_id, site_id, cloud_id, numeric_project_id, project_key, project_name, selected)
+       VALUES($1, $2, $3, '10001', 'ATI', 'ATI Project', true)`,
+      [workspaceId, siteId, cloudId],
+    );
+    return { workspaceId, grantId, siteId, atlassianAccountId };
+  }
+
+  function makeV1Harness(options: {
+    onRead?: (signal: AbortSignal) => Promise<{ items: Array<Record<string, unknown>> }>;
+    onDeliver?: (signal: AbortSignal) => Promise<{ externalId: string }>;
+  } = {}) {
+    let readCount = 0;
+    let deliverCount = 0;
+
+    const sourcePlugin: ServicePlugin = {
+      id: 'trello',
+      kind: 'native',
+      displayName: 'Trello',
+      description: 'Trello V1 source',
+      ui: { category: 'pm', iconKey: 'trello', connectMode: 'oauth2' },
+      resolveRuntime: async () => null,
+      digestSource: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        normalizeParams: (params) => params,
+        validateParams: (params) => (typeof params.boardId === 'string' ? null : 'Invalid boardId'),
+        readItems: async (ctx) => {
+          readCount += 1;
+          if (options.onRead) return options.onRead(ctx.signal);
+          return { items: [{ id: 'card-t9', title: 'T9 Card' }] };
+        },
+      },
+    };
+
+    const destPlugin: ServicePlugin = {
+      id: 'slack',
+      kind: 'native',
+      displayName: 'Slack',
+      description: 'Slack V1 destination',
+      ui: { category: 'chat', iconKey: 'slack', connectMode: 'oauth2' },
+      resolveRuntime: async () => null,
+      digestDestination: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        normalizeTarget: (target) => target,
+        validateTarget: (target) => (typeof target.channelId === 'string' ? null : 'Invalid channelId'),
+        deliver: async (ctx) => {
+          deliverCount += 1;
+          if (options.onDeliver) return options.onDeliver(ctx.signal);
+          return { externalId: '1734656400.000900' };
+        },
+      },
+    };
+
+    const registry = new PluginRegistry();
+    registry.register(sourcePlugin);
+    registry.register(destPlugin);
+
+    return {
+      registry,
+      get readCount() {
+        return readCount;
+      },
+      get deliverCount() {
+        return deliverCount;
+      },
+    };
+  }
+
+  it('T9-1: routes all 8 legacy digest kinds, 1 V1 digest, and 1 plan cleanly; planner receives ONLY the 1 plan; routes === [legacy, legacy, generic]', async () => {
+    const calCredId = await createPersonalCred('mycalendar');
+    const ghCredId = await createPersonalCred('github');
+    const trCredId = await createPersonalCred('trello');
+    const tgCredId = await createPersonalCred('telegram');
+    const slackCredId = await createPersonalCred('slack');
+    const jiraFx = await seedOrgJiraFixtures();
+
+    // Seed all 8 legacy kinds + 1 V1 digest + 1 plan (10 schedules total)
+    const sheetsSched = await seedScheduleRow({
+      name: 'Legacy Sheets',
+      kind: 'sheets_digest',
+      services: ['sheets', 'slack'],
+      dueAtIso: '2026-12-21T01:00:00.000Z',
+      digestConfig: { spreadsheetId: 'sp-1', sheetName: 'Sheet1', range: 'A1:B5' },
+    });
+    const calendarSched = await seedScheduleRow({
+      name: 'Legacy Calendar',
+      kind: 'calendar_digest',
+      services: ['calendar', 'slack'],
+      dueAtIso: '2026-12-21T01:00:01.000Z',
+      digestConfig: { credentialId: calCredId, source: 'mycalendar', version: 1, calendars: [] },
+    });
+    const githubSched = await seedScheduleRow({
+      name: 'Legacy GitHub',
+      kind: 'github_digest',
+      services: ['github', 'slack'],
+      dueAtIso: '2026-12-21T01:00:02.000Z',
+      digestConfig: { credentialId: ghCredId, githubUserId: 'gh-1', repos: ['acme/api'] },
+    });
+    const trelloSched = await seedScheduleRow({
+      name: 'Legacy Trello',
+      kind: 'trello_digest',
+      services: ['trello', 'slack'],
+      dueAtIso: '2026-12-21T01:00:03.000Z',
+      digestConfig: { credentialId: trCredId, trelloMemberId: 'tm-1', boards: ['BOARD1'] },
+    });
+    const notionSched = await seedScheduleRow({
+      name: 'Legacy Notion',
+      kind: 'notion_digest',
+      services: ['notion', 'slack'],
+      dueAtIso: '2026-12-21T01:00:04.000Z',
+      digestConfig: { workspaceId: 'notion-ws-1', databases: [] },
+    });
+    const myjiraSched = await seedScheduleRow({
+      name: 'Legacy MyJira',
+      kind: 'myjira_digest',
+      services: ['myjira', 'slack'],
+      dueAtIso: '2026-12-21T01:00:05.000Z',
+      workspaceMode: 'organization',
+      workspaceId: jiraFx.workspaceId,
+      digestConfig: {
+        workspaceId: jiraFx.workspaceId,
+        grantId: jiraFx.grantId,
+        atlassianAccountId: jiraFx.atlassianAccountId,
+        projects: [{ siteId: jiraFx.siteId, projectKey: 'ATI' }],
+      },
+    });
+    const telegramSched = await seedScheduleRow({
+      name: 'Legacy Telegram',
+      kind: 'telegram_digest',
+      services: ['trello', 'telegram'],
+      dueAtIso: '2026-12-21T01:00:06.000Z',
+      digestConfig: {
+        credentialId: tgCredId,
+        telegramUserId: '123456',
+        chatId: '123456',
+        sources: [{ service: 'trello', tool: 'trello.search_cards', args: {} }],
+      },
+    });
+    const slackSched = await seedScheduleRow({
+      name: 'Legacy Slack',
+      kind: 'slack_digest',
+      services: ['trello', 'slack'],
+      dueAtIso: '2026-12-21T01:00:07.000Z',
+      digestConfig: {
+        destination: 'slack',
+        slackCredentialId: slackCredId,
+        channelId: 'C12345',
+        sources: [{ service: 'trello', tool: 'trello.search_cards', args: {} }],
+      },
+    });
+
+    // V1 generic digest schedule (backed by real T7 runGenericDigest)
+    const v1Base: Omit<GenericDigestConfigV1, 'configHash'> = {
+      version: 1,
+      workspaceMode: 'personal',
+      workspaceId: null,
+      sources: [
+        {
+          pluginId: 'trello',
+          binding: {
+            pluginId: 'trello',
+            bindingKey: 'native:trello',
+            credentialId: trCredId,
+            identityVersion: 1,
+          },
+          params: { boardId: 'BOARD1' },
+        },
+      ],
+      destination: {
+        pluginId: 'slack',
+        binding: {
+          pluginId: 'slack',
+          bindingKey: 'native:slack',
+          credentialId: slackCredId,
+          identityVersion: 1,
+        },
+        target: { channelId: 'C12345' },
+      },
+      includeAiSummary: false,
+    };
+    const v1Hash = digestHash(v1Base, BASE_RECURRENCE);
+    const v1Config: GenericDigestConfigV1 = { ...v1Base, configHash: v1Hash };
+    const v1Sched = await seedScheduleRow({
+      name: 'V1 Generic Digest',
+      kind: 'digest',
+      services: ['trello', 'slack'],
+      dueAtIso: '2026-12-21T01:00:08.000Z',
+      digestConfig: v1Config as unknown as Record<string, unknown>,
+      digestConfigHash: v1Hash,
+    });
+
+    const planSched = await seedScheduleRow({
+      name: 'Normal Plan',
+      kind: 'plan',
+      services: ['calendar', 'slack'],
+      dueAtIso: '2026-12-21T01:00:09.000Z',
+    });
+
+    const harness = makeV1Harness();
+    const bindingResolver: GenericDigestBindingResolver = {
+      async resolveSource() {
+        return {
+          ok: true,
+          binding: { pluginId: 'trello', bindingKey: 'native:trello', credentialId: trCredId, identityVersion: 1 },
+          params: { boardId: 'BOARD1' },
+        };
+      },
+      async resolveDestination() {
+        return {
+          ok: true,
+          binding: { pluginId: 'slack', bindingKey: 'native:slack', credentialId: slackCredId, identityVersion: 1 },
+          target: { channelId: 'C12345' },
+        };
+      },
+    };
+    const genericRunner = createGenericDigestRunner({
+      pool: db.pool,
+      pluginRegistry: harness.registry,
+      bindingResolver,
+      now: NOW,
+    });
+
+    const plannerCalls: RunToPlan[] = [];
+    const legacyHits = {
+      sheets_digest: 0,
+      calendar_digest: 0,
+      github_digest: 0,
+      trello_digest: 0,
+      notion_digest: 0,
+      myjira_digest: 0,
+      telegram_digest: 0,
+      slack_digest: 0,
+    };
+    const routes: Array<'legacy' | 'generic'> = [];
+
+    const scheduleSvc = new ScheduleService({ pool: db.pool, timeZone: APP_TIME_ZONE });
+    const planRunSpy: PlanRun = async (run, convId) => {
+      plannerCalls.push(run);
+      return {
+        async persist(client) {
+          const planId = (
+            await client.query(
+              "INSERT INTO plans(conv_id,plan_json,plan_hash,expires_at) VALUES($1,'{}','h',now()+interval '30 minutes') RETURNING id",
+              [convId],
+            )
+          ).rows[0].id as string;
+          return { state: 'planned', planId };
+        },
+        afterCommit() {},
+      };
+    };
+
+    const runner = new ScheduleRunner({
+      pool: db.pool,
+      timeZone: APP_TIME_ZONE,
+      now: () => new Date('2026-12-21T01:00:30.000Z'),
+      planRun: planRunSpy,
+      jiraLlmEgressEnabled: true,
+      recordState: (client, row, at) => scheduleSvc.recordState(client, row, at),
+      sheetsDigestRunner: {
+        executeDigest: async () => {
+          legacyHits.sheets_digest += 1;
+          return { status: 'digest_sent', text: 'sheets ok', delivery: { destination: 'slack' } as any };
+        },
+      } as any,
+      runDigest: async () => {
+        legacyHits.calendar_digest += 1;
+        return { state: 'digest_sent' as const, messageText: 'cal ok', delivery: { destination: 'slack' } as any };
+      },
+      runGithubDigest: async () => {
+        legacyHits.github_digest += 1;
+        routes.push('legacy');
+        return { state: 'digest_sent', text: 'gh ok', delivery: { destination: 'slack' } as any };
+      },
+      runTrelloDigest: async () => {
+        legacyHits.trello_digest += 1;
+        routes.push('legacy');
+        return { state: 'digest_sent', text: 'trello ok', delivery: { destination: 'slack' } as any };
+      },
+      runNotionDigest: async () => {
+        legacyHits.notion_digest += 1;
+        return { state: 'digest_sent', text: 'notion ok', delivery: { destination: 'slack' } as any };
+      },
+      runJiraDigest: async () => {
+        legacyHits.myjira_digest += 1;
+        return { state: 'digest_sent', text: 'jira ok', delivery: { destination: 'slack' } as any };
+      },
+      executeDigestRun: async () => {
+        legacyHits.telegram_digest += 1;
+        return { status: 'digest_sent', digestText: 'tg ok', delivery: { destination: 'telegram' } as any };
+      },
+      executeSlackDigestRun: async () => {
+        legacyHits.slack_digest += 1;
+        return { status: 'digest_sent', digestText: 'slack ok', delivery: { destination: 'slack' } as any };
+      },
+      runGenericDigest: async (runId, signal) => {
+        routes.push('generic');
+        return genericRunner.runGenericDigest(runId, signal);
+      },
+    });
+    runners.push(runner);
+
+    // DUE_PER_TICK is 5, so 2 ticks process all 10 due schedules in due_at order.
+    await runner.tick();
+    await runner.tick();
+
+    // Planner received ONLY the 1 plan schedule and ZERO digest schedules.
+    expect(plannerCalls.map((c) => c.scheduleId)).toEqual([planSched.id]);
+
+    // Every single one of the 8 legacy digest kinds hit its designated legacy runner exactly once.
+    expect(legacyHits).toEqual({
+      sheets_digest: 1,
+      calendar_digest: 1,
+      github_digest: 1,
+      trello_digest: 1,
+      notion_digest: 1,
+      myjira_digest: 1,
+      telegram_digest: 1,
+      slack_digest: 1,
+    });
+
+    // Legacy GitHub, legacy Trello, and V1 generic digest routed in exact order.
+    expect(routes).toEqual(['legacy', 'legacy', 'generic']);
+    expect(harness.readCount).toBe(1);
+    expect(harness.deliverCount).toBe(1);
+
+    // Persisted V1 schedule ID, config, hash, version, and history untouched (no transform on read).
+    const v1After = (await db.pool.query<ScheduleRow>('SELECT * FROM schedules WHERE id = $1', [v1Sched.id])).rows[0]!;
+    expect(v1After.id).toBe(v1Sched.id);
+    expect(v1After.kind).toBe('digest');
+    expect(v1After.version).toBe(v1Sched.version);
+    expect(v1After.digest_config).toEqual(v1Config);
+    expect(v1After.digest_config_hash).toBe(v1Hash);
+
+    const v1Run = (await db.pool.query('SELECT status, delivery FROM schedule_runs WHERE schedule_id = $1', [v1Sched.id])).rows[0];
+    expect(v1Run.status).toBe('digest_sent');
+    expect(v1Run.delivery).toMatchObject({ externalId: '1734656400.000900' });
+
+    // Confirm all legacy schedule rows also kept their original ID, kind, and version.
+    for (const s of [sheetsSched, calendarSched, githubSched, trelloSched, notionSched, myjiraSched, telegramSched, slackSched]) {
+      const latest = (await db.pool.query<ScheduleRow>('SELECT id, kind, version FROM schedules WHERE id = $1', [s.id])).rows[0]!;
+      expect(latest).toEqual({ id: s.id, kind: s.kind, version: s.version });
+    }
+  });
+
+  it('T9-2: fails closed for unknown kind at dispatch boundary and for V1 digest with invalid config or missing runner (0 planner/read/deliver calls)', async () => {
+    const trCredId = await createPersonalCred('trello');
+    const slackCredId = await createPersonalCred('slack');
+
+    const v1Base: Omit<GenericDigestConfigV1, 'configHash'> = {
+      version: 1,
+      workspaceMode: 'personal',
+      workspaceId: null,
+      sources: [
+        {
+          pluginId: 'trello',
+          binding: { pluginId: 'trello', bindingKey: 'native:trello', credentialId: trCredId, identityVersion: 1 },
+          params: { boardId: 'BOARD1' },
+        },
+      ],
+      destination: {
+        pluginId: 'slack',
+        binding: { pluginId: 'slack', bindingKey: 'native:slack', credentialId: slackCredId, identityVersion: 1 },
+        target: { channelId: 'C12345' },
+      },
+      includeAiSummary: false,
+    };
+    const v1Hash = digestHash(v1Base, BASE_RECURRENCE);
+    const v1Sched = await seedScheduleRow({
+      name: 'V1 Invalid Config Test',
+      kind: 'digest',
+      services: ['trello', 'slack'],
+      dueAtIso: '2026-12-21T01:00:00.000Z',
+      digestConfig: { ...v1Base, configHash: v1Hash },
+      digestConfigHash: v1Hash,
+    });
+
+    let plannerCalls = 0;
+    let genericCalls = 0;
+    const scheduleSvc = new ScheduleService({ pool: db.pool, timeZone: APP_TIME_ZONE });
+    const runner = new ScheduleRunner({
+      pool: db.pool,
+      timeZone: APP_TIME_ZONE,
+      now: () => new Date('2026-12-21T01:00:30.000Z'),
+      planRun: async () => {
+        plannerCalls += 1;
+        return { persist: async () => ({ state: 'needs_attention' }), afterCommit() {} };
+      },
+      recordState: (client, row, at) => scheduleSvc.recordState(client, row, at),
+      runGenericDigest: async () => {
+        genericCalls += 1;
+        return { externalId: 'should-never-run' };
+      },
+    });
+    runners.push(runner);
+
+    // (a) Invalid V1 config at dispatch boundary -> fail closed before calling runGenericDigest
+    const runConv1 = await createConv();
+    const runId1 = (
+      await db.pool.query(
+        "INSERT INTO schedule_runs(schedule_id,schedule_version,trigger,due_at,status,conv_id) VALUES($1,1,'manual',$2,'planning',$3) RETURNING id",
+        [v1Sched.id, NOW, runConv1],
+      )
+    ).rows[0].id as string;
+    const msgId1 = (
+      await db.pool.query(
+        "INSERT INTO messages(conv_id,role,content,metadata) VALUES($1,'user','run',$2) RETURNING id",
+        [runConv1, JSON.stringify({ type: 'schedule_run', scheduleId: v1Sched.id, runId: runId1, name: v1Sched.name, dueAt: NOW.toISOString(), trigger: 'manual' })],
+      )
+    ).rows[0].id as string;
+
+    const invalidStarted: StartedScheduleRun = {
+      toPlan: {
+        runId: runId1,
+        scheduleId: v1Sched.id,
+        scheduleVersion: 1,
+        userId: alice.id,
+        name: v1Sched.name,
+        request: v1Sched.request,
+        dueAt: NOW,
+        trigger: 'manual',
+        services: v1Sched.services,
+        workspaceId: null,
+        workspaceMode: 'personal',
+        timeZone: APP_TIME_ZONE,
+      },
+      convId: runConv1,
+      messageId: msgId1,
+      scheduleRow: v1Sched,
+      kind: 'digest',
+      recurrence: BASE_RECURRENCE,
+      digestConfig: { broken: true },
+      digestConfigHash: v1Hash,
+    };
+
+    expect(await runner.dispatchStartedRun(runId1, invalidStarted)).toBe('generic');
+    expect((await db.pool.query('SELECT status FROM schedule_runs WHERE id=$1', [runId1])).rows[0].status).toBe('blocked');
+    expect(plannerCalls).toBe(0);
+    expect(genericCalls).toBe(0);
+
+    // (b) Unknown kind at dispatch boundary (DB CHECK constraint intact) -> fail closed
+    const runConv2 = await createConv();
+    const runId2 = (
+      await db.pool.query(
+        "INSERT INTO schedule_runs(schedule_id,schedule_version,trigger,due_at,status,conv_id) VALUES($1,1,'manual',$2,'planning',$3) RETURNING id",
+        [v1Sched.id, NOW, runConv2],
+      )
+    ).rows[0].id as string;
+    const msgId2 = (
+      await db.pool.query(
+        "INSERT INTO messages(conv_id,role,content,metadata) VALUES($1,'user','run',$2) RETURNING id",
+        [runConv2, JSON.stringify({ type: 'schedule_run', scheduleId: v1Sched.id, runId: runId2, name: v1Sched.name, dueAt: NOW.toISOString(), trigger: 'manual' })],
+      )
+    ).rows[0].id as string;
+
+    expect(
+      await runner.dispatchStartedRun(runId2, {
+        ...invalidStarted,
+        toPlan: { ...invalidStarted.toPlan, runId: runId2 },
+        convId: runConv2,
+        messageId: msgId2,
+        kind: 'unrecognized_digest_v99',
+      }),
+    ).toBe('unknown');
+    expect((await db.pool.query('SELECT status FROM schedule_runs WHERE id=$1', [runId2])).rows[0].status).toBe('blocked');
+    expect(plannerCalls).toBe(0);
+    expect(genericCalls).toBe(0);
+  });
+
+  it('T9-3: stop() aborts V1 digest while reading (interrupted, 0 deliveries) and while delivering (needs_attention preserved, no duplicate delivery)', async () => {
+    const trCredId = await createPersonalCred('trello');
+    const slackCredId = await createPersonalCred('slack');
+
+    const v1Base: Omit<GenericDigestConfigV1, 'configHash'> = {
+      version: 1,
+      workspaceMode: 'personal',
+      workspaceId: null,
+      sources: [
+        {
+          pluginId: 'trello',
+          binding: { pluginId: 'trello', bindingKey: 'native:trello', credentialId: trCredId, identityVersion: 1 },
+          params: { boardId: 'BOARD1' },
+        },
+      ],
+      destination: {
+        pluginId: 'slack',
+        binding: { pluginId: 'slack', bindingKey: 'native:slack', credentialId: slackCredId, identityVersion: 1 },
+        target: { channelId: 'C12345' },
+      },
+      includeAiSummary: false,
+    };
+    const v1Hash = digestHash(v1Base, BASE_RECURRENCE);
+    const v1Config: GenericDigestConfigV1 = { ...v1Base, configHash: v1Hash };
+    const v1Sched = await seedScheduleRow({
+      name: 'V1 Stop Test',
+      kind: 'digest',
+      services: ['trello', 'slack'],
+      dueAtIso: '2026-12-21T01:00:00.000Z',
+      digestConfig: v1Config as unknown as Record<string, unknown>,
+      digestConfigHash: v1Hash,
+    });
+
+    const bindingResolver: GenericDigestBindingResolver = {
+      async resolveSource() {
+        return {
+          ok: true,
+          binding: { pluginId: 'trello', bindingKey: 'native:trello', credentialId: trCredId, identityVersion: 1 },
+          params: { boardId: 'BOARD1' },
+        };
+      },
+      async resolveDestination() {
+        return {
+          ok: true,
+          binding: { pluginId: 'slack', bindingKey: 'native:slack', credentialId: slackCredId, identityVersion: 1 },
+          target: { channelId: 'C12345' },
+        };
+      },
+    };
+    const scheduleSvc = new ScheduleService({ pool: db.pool, timeZone: APP_TIME_ZONE });
+
+    // (a) stop() while reading
+    {
+      const readEntered = deferred<void>();
+      let readSignalAborted = false;
+      const harness = makeV1Harness({
+        onRead: (signal) => {
+          readEntered.resolve();
+          return new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => {
+              readSignalAborted = true;
+              reject(new Error('aborted'));
+            }, { once: true });
+          });
+        },
+      });
+      const genericRunner = createGenericDigestRunner({
+        pool: db.pool,
+        pluginRegistry: harness.registry,
+        bindingResolver,
+        now: NOW,
+      });
+      const r = new ScheduleRunner({
+        pool: db.pool,
+        timeZone: APP_TIME_ZONE,
+        now: () => new Date('2026-12-21T01:00:30.000Z'),
+        planRun: async () => {
+          throw new Error('planner must not be called');
+        },
+        recordState: (client, row, at) => scheduleSvc.recordState(client, row, at),
+        runGenericDigest: genericRunner.runGenericDigest,
+      });
+      runners.push(r);
+
+      const runId = (
+        await db.pool.query(
+          "INSERT INTO schedule_runs(schedule_id,schedule_version,trigger,due_at,status) VALUES($1,1,'manual',$2,'planning') RETURNING id",
+          [v1Sched.id, NOW],
+        )
+      ).rows[0].id as string;
+
+      const job = r.planNow(runId);
+      await readEntered.promise;
+      await r.stop();
+      await job;
+
+      expect(readSignalAborted).toBe(true);
+      expect(harness.deliverCount).toBe(0);
+      const runRow = (await db.pool.query('SELECT status, delivery_started_at FROM schedule_runs WHERE id=$1', [runId])).rows[0];
+      expect(runRow.status).toBe('interrupted');
+      expect(runRow.delivery_started_at).toBeNull();
+    }
+
+    // (b) stop() while delivering (after durable dispatch marker committed)
+    {
+      const deliverEntered = deferred<void>();
+      let deliverSignalAborted = false;
+      const harness = makeV1Harness({
+        onDeliver: (signal) => {
+          deliverEntered.resolve();
+          return new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => {
+              deliverSignalAborted = true;
+              reject(new Error('aborted during deliver'));
+            }, { once: true });
+          });
+        },
+      });
+      const genericRunner = createGenericDigestRunner({
+        pool: db.pool,
+        pluginRegistry: harness.registry,
+        bindingResolver,
+        now: NOW,
+      });
+      const r = new ScheduleRunner({
+        pool: db.pool,
+        timeZone: APP_TIME_ZONE,
+        now: () => new Date('2026-12-21T01:00:30.000Z'),
+        planRun: async () => {
+          throw new Error('planner must not be called');
+        },
+        recordState: (client, row, at) => scheduleSvc.recordState(client, row, at),
+        runGenericDigest: genericRunner.runGenericDigest,
+      });
+      runners.push(r);
+
+      const runId = (
+        await db.pool.query(
+          "INSERT INTO schedule_runs(schedule_id,schedule_version,trigger,due_at,status) VALUES($1,1,'manual',$2,'planning') RETURNING id",
+          [v1Sched.id, NOW],
+        )
+      ).rows[0].id as string;
+
+      const job = r.planNow(runId);
+      await deliverEntered.promise;
+      await r.stop();
+      await job;
+
+      expect(deliverSignalAborted).toBe(true);
+      expect(harness.deliverCount).toBe(1);
+      const runRow = (await db.pool.query('SELECT status, delivery_started_at FROM schedule_runs WHERE id=$1', [runId])).rows[0];
+      expect(runRow.status).toBe('needs_attention');
+      expect(runRow.delivery_started_at).not.toBeNull();
     }
   });
 });

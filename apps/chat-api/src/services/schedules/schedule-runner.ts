@@ -1,6 +1,20 @@
 import {captureScheduleArtifact,guardScheduleArtifact,prelockScheduleArtifacts,registerScheduleFields,scheduleRegistry,scheduleSourceContext,tagScheduleContext} from '../slack/slack-schedule-lineage.js';
 import type pg from 'pg';
-import { JIRA_LLM_EGRESS_DISABLED_IN_G2A, type CalendarDigestConfig, type GithubDigestConfig, type MyJiraDigestConfig, type NotionDigestConfig, type ScheduleKind, type ScheduleRecurrence, type ScheduleRunMessageMetadata, type SlackDigestConfig, type TelegramDigestConfig, type TrelloDigestConfig } from '@wap/tool-schemas';
+import {
+  JIRA_LLM_EGRESS_DISABLED_IN_G2A,
+  validateGenericDigestConfigV1,
+  type CalendarDigestConfig,
+  type DeliveryReceipt,
+  type GithubDigestConfig,
+  type MyJiraDigestConfig,
+  type NotionDigestConfig,
+  type ScheduleKind,
+  type ScheduleRecurrence,
+  type ScheduleRunMessageMetadata,
+  type SlackDigestConfig,
+  type TelegramDigestConfig,
+  type TrelloDigestConfig,
+} from '@wap/tool-schemas';
 import { MessageRepo } from '../../db/repositories/message-repo.js';
 import { ScheduleRepo, type Queryable, type ScheduleRow } from '../../db/repositories/schedule-repo.js';
 import {
@@ -43,6 +57,20 @@ import { NOTION_DELIVERY_UNKNOWN, type NotionDigestRunOutcome, type RunNotionDig
 import { TELEGRAM_DELIVERY_UNKNOWN, type DigestRunInput, type DigestRunOutcome } from './telegram-digest-runner.js';
 import { SLACK_DIGEST_DELIVERY_UNKNOWN, type SlackDigestRunInput, type SlackDigestRunOutcome } from './slack-digest-runner.js';
 import { assertDigestScheduleLiveScopeAndAuth } from './digest-scope-guard.js';
+import { failGenericDigestRunBeforeDispatch } from './delivery-recovery.js';
+import {
+  GenericDigestLostClaimError,
+  GenericDigestPreDispatchError,
+  GenericDigestUncertainDeliveryError,
+} from './generic-digest-runner.js';
+import {
+  dispatchLegacyDigest,
+  isLegacyJiraEgressBlocked,
+  resolveScheduleRoute,
+  usesPreRunThreeFailurePausePolicy,
+  usesUnapprovedPlanPausePolicy,
+  type LegacyDigestKind,
+} from './legacy-digest-bridge.js';
 
 export interface RunToPlan {
   runId: string; scheduleId: string; scheduleVersion: number; userId: string;
@@ -59,8 +87,29 @@ export interface PreparedRun {
   afterCommit(): void;
 }
 export type PlanRun = (run: RunToPlan, convId: string, signal: AbortSignal) => Promise<PreparedRun>;
+export type RunGenericDigest = (runId: string, signal: AbortSignal) => Promise<DeliveryReceipt>;
 export type ExecuteDigestRun = (run: DigestRunInput, signal: AbortSignal) => Promise<DigestRunOutcome>;
 export type ExecuteSlackDigestRun = (run: SlackDigestRunInput, signal: AbortSignal) => Promise<SlackDigestRunOutcome>;
+
+export interface StartedScheduleRun {
+  toPlan: RunToPlan;
+  convId: string;
+  messageId: string;
+  scheduleRow: ScheduleRow;
+  kind: ScheduleKind | string;
+  recurrence: ScheduleRecurrence;
+  digestConfig:
+    | CalendarDigestConfig
+    | GithubDigestConfig
+    | TelegramDigestConfig
+    | SlackDigestConfig
+    | TrelloDigestConfig
+    | NotionDigestConfig
+    | MyJiraDigestConfig
+    | Record<string, unknown>
+    | null;
+  digestConfigHash: string | null;
+}
 
 /** The message a run is planned from (design 5.5), saved first in the run's conversation. */
 export function runMessage(run: Pick<RunToPlan, 'name' | 'request' | 'dueAt'>, timeZone: string): string {
@@ -70,6 +119,8 @@ export function runMessage(run: Pick<RunToPlan, 'name' | 'request' | 'dueAt'>, t
 export interface ScheduleRunnerOptions {
   pool: pg.Pool;
   planRun: PlanRun;
+  runGenericDigest?: RunGenericDigest;
+  getGenericDigestRunner?: () => RunGenericDigest | undefined;
   runDigest?: RunCalendarDigest | RunGithubDigest;
   runGithubDigest?: RunGithubDigest;
   runTrelloDigest?: RunTrelloDigest;
@@ -107,6 +158,10 @@ const FAILED = 'Không lập được kế hoạch lúc này. Hãy thử lại.'
 const TIMED_OUT = 'Lập kế hoạch quá thời gian cho phép.';
 const STOPPED = 'Máy chủ dừng khi đang lập kế hoạch.';
 const INTERRUPTED = 'Máy chủ khởi động lại khi đang lập kế hoạch.';
+const UNKNOWN_SCHEDULE_KIND = 'Loại lịch không được hỗ trợ.';
+const GENERIC_DIGEST_UNAVAILABLE = 'Bộ chạy bản tin tổng hợp chưa sẵn sàng trên máy chủ.';
+const GENERIC_DIGEST_CONFIG_INVALID = 'Cấu hình bản tin tổng hợp không hợp lệ hoặc chưa được duyệt.';
+const LEGACY_DIGEST_UNAVAILABLE = 'Bộ chạy bản tin cho dịch vụ này chưa sẵn sàng trên máy chủ.';
 
 async function inTransaction<T>(pool: pg.Pool, work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
   const client = await pool.connect();
@@ -490,13 +545,7 @@ export class ScheduleRunner {
         return candidateChanges;
       }
       if (
-        row.kind !== 'digest' &&
-        row.kind !== 'github_digest' &&
-        row.kind !== 'trello_digest' &&
-        row.kind !== 'notion_digest' &&
-        row.kind !== 'myjira_digest' &&
-        row.kind !== 'telegram_digest' &&
-        row.kind !== 'slack_digest' &&
+        usesUnapprovedPlanPausePolicy(row.kind) &&
         (await this.lastThreeExpired(client, row.id, now))
       ) {
         candidateChanges.push(
@@ -505,7 +554,7 @@ export class ScheduleRunner {
         await client.query('COMMIT');
         return candidateChanges;
       }
-      if (row.kind === 'calendar_digest' && (await this.lastThreeDigestFailed(client, row.id))) {
+      if (usesPreRunThreeFailurePausePolicy(row.kind) && (await this.lastThreeDigestFailed(client, row.id))) {
         candidateChanges.push(
           await this.options.recordState(client, tagScheduleContext(await this.pause(client, row.id, DIGEST_FAILED_3X), segments), now),
         );
@@ -554,18 +603,7 @@ export class ScheduleRunner {
 
   private async planOne(runId: string): Promise<void> {
     const { pool, timeZone } = this.options;
-    let started:
-      | {
-          toPlan: RunToPlan;
-          convId: string;
-          messageId: string;
-          scheduleRow: ScheduleRow;
-          kind: ScheduleKind;
-          recurrence: ScheduleRecurrence;
-          digestConfig: CalendarDigestConfig | GithubDigestConfig | TelegramDigestConfig | TrelloDigestConfig | NotionDigestConfig | null;
-          digestConfigHash: string | null;
-        }
-      | null;
+    let started: StartedScheduleRun | null;
     try {
       started = await withDigestLockRetry(pool, async (client) => {
         const found = (await client.query('SELECT schedule_id FROM schedule_runs WHERE id=$1', [runId])).rows[0];
@@ -748,9 +786,9 @@ export class ScheduleRunner {
           convId,
           messageId: firstMessageId,
           scheduleRow,
-          kind: (scheduleRowLocked.kind ?? 'plan_approval') as ScheduleKind,
+          kind: scheduleRowLocked.kind as ScheduleKind,
           recurrence: scheduleRowLocked.recurrence as ScheduleRecurrence,
-          digestConfig: (scheduleRowLocked.digest_config ?? null) as CalendarDigestConfig | GithubDigestConfig | TelegramDigestConfig | TrelloDigestConfig | NotionDigestConfig | null,
+          digestConfig: (scheduleRowLocked.digest_config ?? null) as StartedScheduleRun['digestConfig'],
           digestConfigHash: (scheduleRowLocked.digest_config_hash ?? null) as string | null,
         };
       });
@@ -763,162 +801,470 @@ export class ScheduleRunner {
     }
     if (!started) return;
 
-    const isDigestSchedule =
-      started.scheduleRow.kind === 'sheets_digest' ||
-      started.kind === 'calendar_digest' ||
-      started.kind === 'github_digest' ||
-      started.kind === 'trello_digest' ||
-      started.kind === 'notion_digest' ||
-      started.kind === 'myjira_digest' ||
-      started.kind === 'telegram_digest' ||
-      started.kind === 'slack_digest';
+    await this.dispatchStartedRun(runId, started);
+  }
 
-    if (isDigestSchedule) {
-      const multiSources = started.kind === 'telegram_digest'
-        ? (started.digestConfig as TelegramDigestConfig | null)?.sources
-        : started.kind === 'slack_digest'
-          ? (started.digestConfig as SlackDigestConfig | null)?.sources
-          : undefined;
-      const hasMultiJiraSource = (started.kind === 'telegram_digest' || started.kind === 'slack_digest') && (
-        started.toPlan.services?.includes('myjira') ||
-        (Array.isArray(multiSources) && multiSources.some((source) =>
-          source?.service === 'myjira' ||
-          (typeof source?.tool === 'string' && source.tool.startsWith('myjira.')),
-        ))
-      );
-      const jiraEgressBlocked = this.options.jiraLlmEgressEnabled === false &&
-        (started.kind === 'myjira_digest' || hasMultiJiraSource);
-      const liveGuard = jiraEgressBlocked ? undefined : await assertDigestScheduleLiveScopeAndAuth({
-        pool,
-        scheduleId: started.toPlan.scheduleId,
-        claimedWorkspaceId: started.toPlan.workspaceId,
-        encryptionKey: this.options.encryptionKey,
-        gmailOAuthClientId: this.options.gmailOAuthClientId,
-        mycalendarOAuthClientId: this.options.mycalendarOAuthClientId,
-        mysheetsOAuthClientId: this.options.mysheetsOAuthClientId,
-      });
-      if (liveGuard) {
-        started.toPlan.workspaceId = liveGuard.trustedWorkspaceId;
-        started.toPlan.workspaceMode = liveGuard.trustedWorkspaceMode as RunToPlan['workspaceMode'];
-      }
-      if (jiraEgressBlocked || liveGuard?.allowed === false) {
-        const blockReason = jiraEgressBlocked
-          ? JIRA_LLM_EGRESS_DISABLED_IN_G2A + ': Bản tin Jira đang bị tắt bởi cấu hình máy chủ.'
-          : liveGuard?.pauseReason ?? BLOCKED;
-        const now = this.now();
-        const blockedChanges = await withDigestLockRetry(pool, async (client) => {
-          const changes: ScheduleChange[] = [];
-          const locked = await lockDigestRunWithContext(client, runId);
-          if (!locked || locked.run.status !== 'planning' || locked.run.delivery_started_at != null || locked.run.delivery_resolution != null) return changes;
-          const schedule = locked.schedule;
-          const targetConvId = locked.run.conv_id ?? started.convId;
-          await this.messages.createMessage(
-            targetConvId,
-            'system',
-            `Lỗi: ${blockReason}`,
-            { type: 'planning_error', replyToMessageId: started.messageId },
-            client,
-          );
-          await client.query(
-            "UPDATE schedule_runs SET status='blocked', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL",
-            [runId, blockReason],
-          );
-          if (schedule.status === 'active' && schedule.version === started.toPlan.scheduleVersion) {
-            const paused = await this.pause(client, schedule.id, blockReason);
-            changes.push(await this.options.recordState(client, paused, now));
-          }
-          return changes;
+  /**
+   * Explicit routing boundary for a claimed schedule run.
+   * Only `'plan'` may invoke `planRun`; `'digest'` runs through T7 `runGenericDigest`;
+   * the 8 legacy `*_digest` kinds route through `legacy-digest-bridge.ts`;
+   * any unknown kind fails closed without invoking the planner or any digest runner.
+   */
+  async dispatchStartedRun(
+    runId: string,
+    started: StartedScheduleRun,
+  ): Promise<'plan' | 'generic' | 'legacy' | 'unknown'> {
+    const decision = resolveScheduleRoute(started.kind);
+
+    if (decision.route === 'plan') {
+      await this.executePlanOne(runId, started);
+      return 'plan';
+    }
+
+    if (decision.route === 'generic') {
+      await this.executeGenericDigestOne(runId, started);
+      return 'generic';
+    }
+
+    if (decision.route === 'legacy') {
+      await this.executeLegacyDigestViaBridge(runId, started, decision.kind);
+      return 'legacy';
+    }
+
+    await this.failUnknownScheduleKind(runId, started);
+    return 'unknown';
+  }
+
+  private async executeLegacyDigestViaBridge(
+    runId: string,
+    started: StartedScheduleRun,
+    kind: LegacyDigestKind,
+  ): Promise<void> {
+    const { pool } = this.options;
+    const jiraEgressBlocked = isLegacyJiraEgressBlocked({
+      kind,
+      services: started.toPlan.services,
+      digestConfig: started.digestConfig,
+      jiraLlmEgressEnabled: this.options.jiraLlmEgressEnabled,
+    });
+    const liveGuard = jiraEgressBlocked
+      ? undefined
+      : await assertDigestScheduleLiveScopeAndAuth({
+          pool,
+          scheduleId: started.toPlan.scheduleId,
+          claimedWorkspaceId: started.toPlan.workspaceId,
+          encryptionKey: this.options.encryptionKey,
+          gmailOAuthClientId: this.options.gmailOAuthClientId,
+          mycalendarOAuthClientId: this.options.mycalendarOAuthClientId,
+          mysheetsOAuthClientId: this.options.mysheetsOAuthClientId,
         });
-        this.announce(blockedChanges);
+    if (liveGuard) {
+      started.toPlan.workspaceId = liveGuard.trustedWorkspaceId;
+      started.toPlan.workspaceMode = liveGuard.trustedWorkspaceMode as RunToPlan['workspaceMode'];
+    }
+    if (jiraEgressBlocked || liveGuard?.allowed === false) {
+      const blockReason = jiraEgressBlocked
+        ? JIRA_LLM_EGRESS_DISABLED_IN_G2A + ': Bản tin Jira đang bị tắt bởi cấu hình máy chủ.'
+        : liveGuard?.pauseReason ?? BLOCKED;
+      const now = this.now();
+      const blockedChanges = await withDigestLockRetry(pool, async (client) => {
+        const changes: ScheduleChange[] = [];
+        const locked = await lockDigestRunWithContext(client, runId);
+        if (!locked || locked.run.status !== 'planning' || locked.run.delivery_started_at != null || locked.run.delivery_resolution != null) return changes;
+        const schedule = locked.schedule;
+        const targetConvId = locked.run.conv_id ?? started.convId;
+        await this.messages.createMessage(
+          targetConvId,
+          'system',
+          `Lỗi: ${blockReason}`,
+          { type: 'planning_error', replyToMessageId: started.messageId },
+          client,
+        );
+        await client.query(
+          "UPDATE schedule_runs SET status='blocked', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL",
+          [runId, blockReason],
+        );
+        if (schedule.status === 'active' && schedule.version === started.toPlan.scheduleVersion) {
+          const paused = await this.pause(client, schedule.id, blockReason);
+          changes.push(await this.options.recordState(client, paused, now));
+        }
+        return changes;
+      });
+      this.announce(blockedChanges);
+      this.send(started.convId, 'error', {
+        conversationId: started.convId,
+        message: blockReason,
+        replyToMessageId: started.messageId,
+      });
+      return;
+    }
+
+    await dispatchLegacyDigest(kind, {
+      sheets_digest: async () => {
+        if (!this.options.sheetsDigestRunner) {
+          await this.failUnconfiguredLegacyDigest(runId, started);
+          return;
+        }
+        await this.executeDigestRun(runId, started);
+      },
+      calendar_digest: async () => {
+        await this.runDigestOne({
+          ...started,
+          digestConfig: started.digestConfig as CalendarDigestConfig | null,
+        });
+      },
+      github_digest: async () => {
+        if (!this.options.runGithubDigest && !this.options.runDigest) {
+          await this.failUnconfiguredLegacyDigest(runId, started);
+          return;
+        }
+        await this.executeGithubDigestOne(runId, {
+          ...started,
+          kind,
+          digestConfig: started.digestConfig as GithubDigestConfig | null,
+        });
+      },
+      trello_digest: async () => {
+        if (!this.options.runTrelloDigest) {
+          await this.failUnconfiguredLegacyDigest(runId, started);
+          return;
+        }
+        await this.executeGithubDigestOne(
+          runId,
+          {
+            ...started,
+            kind,
+            digestConfig: started.digestConfig as any,
+          },
+          this.options.runTrelloDigest as any,
+        );
+      },
+      notion_digest: async () => {
+        if (!this.options.runNotionDigest) {
+          await this.failUnconfiguredLegacyDigest(runId, started);
+          return;
+        }
+        await this.executeGithubDigestOne(
+          runId,
+          {
+            ...started,
+            kind,
+            digestConfig: started.digestConfig as any,
+          },
+          this.options.runNotionDigest as any,
+        );
+      },
+      myjira_digest: async () => {
+        if (!this.options.runJiraDigest) {
+          await this.failUnconfiguredLegacyDigest(runId, started);
+          return;
+        }
+        await this.executeGithubDigestOne(
+          runId,
+          {
+            ...started,
+            kind,
+            digestConfig: started.digestConfig as any,
+          },
+          this.options.runJiraDigest as any,
+        );
+      },
+      telegram_digest: async () => {
+        if (!this.options.executeDigestRun) {
+          await this.failUnconfiguredLegacyDigest(runId, started);
+          return;
+        }
+        await this.executeMultiSourceDigestOne(
+          runId,
+          {
+            ...started,
+            digestConfig: started.digestConfig as TelegramDigestConfig | null,
+          },
+          'telegram_digest',
+        );
+      },
+      slack_digest: async () => {
+        if (!this.options.executeSlackDigestRun) {
+          await this.failUnconfiguredLegacyDigest(runId, started);
+          return;
+        }
+        await this.executeMultiSourceDigestOne(
+          runId,
+          {
+            ...started,
+            digestConfig: started.digestConfig as SlackDigestConfig | null,
+          },
+          'slack_digest',
+        );
+      },
+    });
+  }
+
+  private async failUnconfiguredLegacyDigest(runId: string, started: StartedScheduleRun): Promise<void> {
+    const { pool } = this.options;
+    const ended = await withDigestLockRetry(pool, async (client) => {
+      const locked = await lockDigestRunWithContext(client, runId);
+      if (!locked || locked.run.status !== 'planning' || locked.run.delivery_started_at != null || locked.run.delivery_resolution != null) {
+        return false;
+      }
+      const targetConvId = locked.run.conv_id ?? started.convId;
+      await this.messages.createMessage(
+        targetConvId,
+        'system',
+        `Lỗi: ${LEGACY_DIGEST_UNAVAILABLE}`,
+        { type: 'planning_error', replyToMessageId: started.messageId },
+        client,
+      );
+      const updated = await client.query(
+        "UPDATE schedule_runs SET status='digest_failed', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL",
+        [runId, LEGACY_DIGEST_UNAVAILABLE],
+      );
+      return updated.rowCount === 1;
+    });
+    if (ended) {
+      this.send(started.convId, 'error', {
+        conversationId: started.convId,
+        message: LEGACY_DIGEST_UNAVAILABLE,
+        replyToMessageId: started.messageId,
+      });
+    }
+  }
+
+  private async failUnknownScheduleKind(runId: string, started: StartedScheduleRun): Promise<void> {
+    const { pool } = this.options;
+    const ended = await withDigestLockRetry(pool, async (client) => {
+      const locked = await lockDigestRunWithContext(client, runId);
+      if (!locked || locked.run.status !== 'planning' || locked.run.delivery_started_at != null || locked.run.delivery_resolution != null) {
+        return false;
+      }
+      const targetConvId = locked.run.conv_id ?? started.convId;
+      await this.messages.createMessage(
+        targetConvId,
+        'system',
+        `Lỗi: ${UNKNOWN_SCHEDULE_KIND}`,
+        { type: 'planning_error', replyToMessageId: started.messageId },
+        client,
+      );
+      const updated = await client.query(
+        "UPDATE schedule_runs SET status='blocked', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL",
+        [runId, UNKNOWN_SCHEDULE_KIND],
+      );
+      return updated.rowCount === 1;
+    });
+    if (ended) {
+      this.send(started.convId, 'error', {
+        conversationId: started.convId,
+        message: UNKNOWN_SCHEDULE_KIND,
+        replyToMessageId: started.messageId,
+      });
+    }
+  }
+
+  private async executeGenericDigestOne(runId: string, started: StartedScheduleRun): Promise<void> {
+    const { pool } = this.options;
+    const genericRunner = this.options.runGenericDigest ?? this.options.getGenericDigestRunner?.();
+
+    // Fail closed before any read or delivery when runner/registry is missing.
+    if (!genericRunner) {
+      const failed = await failGenericDigestRunBeforeDispatch({
+        pool,
+        runId,
+        status: 'digest_failed',
+        error: GENERIC_DIGEST_UNAVAILABLE,
+        expectedScheduleId: started.toPlan.scheduleId,
+        expectedScheduleVersion: started.toPlan.scheduleVersion,
+        now: this.now,
+      });
+      if (failed.updated) {
+        await this.recordGenericDigestPostFailure(runId, started, 'digest_failed', GENERIC_DIGEST_UNAVAILABLE);
+      }
+      return;
+    }
+
+    // Fail closed before any read or delivery when persisted V1 config or approval metadata is invalid.
+    const configValidation = validateGenericDigestConfigV1(started.digestConfig);
+    if (
+      !configValidation.ok ||
+      !started.digestConfigHash ||
+      started.scheduleRow.digest_approved_at == null
+    ) {
+      const failed = await failGenericDigestRunBeforeDispatch({
+        pool,
+        runId,
+        status: 'blocked',
+        error: GENERIC_DIGEST_CONFIG_INVALID,
+        expectedScheduleId: started.toPlan.scheduleId,
+        expectedScheduleVersion: started.toPlan.scheduleVersion,
+        now: this.now,
+      });
+      if (failed.updated) {
+        await this.recordGenericDigestPostFailure(runId, started, 'blocked', GENERIC_DIGEST_CONFIG_INVALID);
+      }
+      return;
+    }
+
+    const controller = new AbortController();
+    this.current = controller;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error('timeout'));
+    }, this.planTimeoutMs);
+
+    try {
+      await genericRunner(runId, controller.signal);
+      this.send(started.convId, 'agent_state', {
+        conversationId: started.convId,
+        state: 'idle',
+        replyToMessageId: started.messageId,
+      });
+    } catch (error) {
+      if (error instanceof GenericDigestLostClaimError) {
+        return;
+      }
+      if (error instanceof GenericDigestUncertainDeliveryError) {
+        // T7 already persisted `needs_attention` and recorded the system error message.
         this.send(started.convId, 'error', {
           conversationId: started.convId,
-          message: blockReason,
+          message: error.reason,
           replyToMessageId: started.messageId,
         });
         return;
       }
-    }
+      if (error instanceof GenericDigestPreDispatchError) {
+        // T7 already persisted the terminal pre-dispatch status in `schedule_runs`.
+        await this.recordGenericDigestPostFailure(runId, started, error.terminalStatus, error.reason);
+        return;
+      }
 
-    if (started.scheduleRow.kind === 'sheets_digest' && this.options.sheetsDigestRunner) {
-      await this.executeDigestRun(runId, started);
-      return;
-    }
-
-    if (started.kind === 'calendar_digest') {
-      await this.runDigestOne({
-        ...started,
-        digestConfig: started.digestConfig as CalendarDigestConfig | null,
+      // Unexpected exception outside T7's typed outcomes: never clobber an already-finalized run
+      // and never treat a run with a committed dispatch marker as a safe failure.
+      const now = this.now();
+      const fallback = await withDigestLockRetry(pool, async (client) => {
+        const changes: ScheduleChange[] = [];
+        const locked = await lockDigestRunWithContext(client, runId);
+        if (!locked || locked.run.status !== 'planning' || locked.run.delivery_resolution != null) {
+          return { message: null as string | null, changes };
+        }
+        const targetConvId = locked.run.conv_id ?? started.convId;
+        const replyTo = { replyToMessageId: started.messageId };
+        if (locked.run.delivery_started_at != null) {
+          await this.messages.createMessage(
+            targetConvId,
+            'system',
+            `Lỗi: ${DIGEST_DELIVERY_UNKNOWN_MESSAGE}`,
+            { type: 'planning_error', ...replyTo },
+            client,
+          );
+          await client.query(
+            "UPDATE schedule_runs SET status='needs_attention', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_resolution IS NULL",
+            [runId, DIGEST_DELIVERY_UNKNOWN_MESSAGE],
+          );
+          return { message: DIGEST_DELIVERY_UNKNOWN_MESSAGE, changes };
+        }
+        const nextStatus = this.stopping && !timedOut ? 'interrupted' : 'digest_failed';
+        const nextErr = timedOut ? TIMED_OUT : this.stopping ? STOPPED : DIGEST_FAILED;
+        const updated = await client.query(
+          "UPDATE schedule_runs SET status=$2, error=$3, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL",
+          [runId, nextStatus, nextErr],
+        );
+        if (updated.rowCount !== 1) {
+          return { message: null as string | null, changes };
+        }
+        await this.messages.createMessage(
+          targetConvId,
+          'system',
+          `Lỗi: ${nextErr}`,
+          { type: 'planning_error', ...replyTo },
+          client,
+        );
+        if (
+          nextStatus === 'digest_failed' &&
+          started.toPlan.trigger === 'scheduled' &&
+          locked.schedule.status === 'active' &&
+          locked.schedule.version === started.toPlan.scheduleVersion &&
+          (await this.lastThreeDigestFailed(client, locked.schedule.id))
+        ) {
+          const paused = await this.pause(client, locked.schedule.id, DIGEST_FAILED_3X);
+          changes.push(await this.options.recordState(client, paused, now));
+        }
+        return { message: nextErr, changes };
       });
-      return;
+      this.announce(fallback.changes);
+      if (fallback.message) {
+        this.send(started.convId, 'error', {
+          conversationId: started.convId,
+          message: fallback.message,
+          replyToMessageId: started.messageId,
+        });
+      }
+    } finally {
+      clearTimeout(timer);
+      if (this.current === controller) {
+        this.current = null;
+      }
     }
+  }
 
-    if (started.kind === 'github_digest' && (this.options.runGithubDigest || this.options.runDigest)) {
-      await this.executeGithubDigestOne(runId, {
-        ...started,
-        digestConfig: started.digestConfig as GithubDigestConfig | null,
-      });
-      return;
-    }
+  private async recordGenericDigestPostFailure(
+    runId: string,
+    started: StartedScheduleRun,
+    terminalStatus: 'digest_failed' | 'blocked' | 'discarded' | 'interrupted',
+    reason: string,
+  ): Promise<void> {
+    const { pool } = this.options;
+    const now = this.now();
+    const changes = await withDigestLockRetry(pool, async (client) => {
+      const localChanges: ScheduleChange[] = [];
+      const locked = await lockDigestRunWithContext(client, runId);
+      if (!locked) return localChanges;
+      const targetConvId = locked.run.conv_id ?? started.convId;
+      const replyTo = { replyToMessageId: started.messageId };
+      if (terminalStatus === 'discarded') {
+        await this.messages.createMessage(
+          targetConvId,
+          'system',
+          DISCARDED,
+          { type: 'schedule_discarded', ...replyTo },
+          client,
+        );
+      } else {
+        await this.messages.createMessage(
+          targetConvId,
+          'system',
+          `Lỗi: ${reason}`,
+          { type: 'planning_error', ...replyTo },
+          client,
+        );
+      }
 
-    if (started.kind === 'trello_digest' && this.options.runTrelloDigest) {
-      await this.executeGithubDigestOne(
-        runId,
-        {
-          ...started,
-          digestConfig: started.digestConfig as any,
-        },
-        this.options.runTrelloDigest as any
-      );
-      return;
-    }
+      const schedule = locked.schedule;
+      const canPause =
+        schedule.status === 'active' && schedule.version === started.toPlan.scheduleVersion;
+      if (canPause && terminalStatus === 'blocked') {
+        const paused = await this.pause(client, schedule.id, reason);
+        localChanges.push(await this.options.recordState(client, paused, now));
+      } else if (
+        canPause &&
+        terminalStatus === 'digest_failed' &&
+        started.toPlan.trigger === 'scheduled' &&
+        (await this.lastThreeDigestFailed(client, schedule.id))
+      ) {
+        const paused = await this.pause(client, schedule.id, DIGEST_FAILED_3X);
+        localChanges.push(await this.options.recordState(client, paused, now));
+      }
+      return localChanges;
+    });
+    this.announce(changes);
+    this.send(started.convId, 'error', {
+      conversationId: started.convId,
+      message: terminalStatus === 'discarded' ? DISCARDED : reason,
+      replyToMessageId: started.messageId,
+    });
+  }
 
-    if (started.kind === 'notion_digest' && this.options.runNotionDigest) {
-      await this.executeGithubDigestOne(
-        runId,
-        {
-          ...started,
-          digestConfig: started.digestConfig as any,
-        },
-        this.options.runNotionDigest as any
-      );
-      return;
-    }
-
-    if (started.kind === 'myjira_digest' && this.options.runJiraDigest) {
-      await this.executeGithubDigestOne(
-        runId,
-        {
-          ...started,
-          digestConfig: started.digestConfig as any,
-        },
-        this.options.runJiraDigest as any
-      );
-      return;
-    }
-
-    if (started.kind === 'telegram_digest' && this.options.executeDigestRun) {
-      await this.executeMultiSourceDigestOne(
-        runId,
-        {
-          ...started,
-          digestConfig: started.digestConfig as TelegramDigestConfig | null,
-        },
-        'telegram_digest',
-      );
-      return;
-    }
-
-    if (started.kind === 'slack_digest' && this.options.executeSlackDigestRun) {
-      await this.executeMultiSourceDigestOne(
-        runId,
-        {
-          ...started,
-          digestConfig: started.digestConfig as SlackDigestConfig | null,
-        },
-        'slack_digest',
-      );
-      return;
-    }
+  private async executePlanOne(runId: string, started: StartedScheduleRun): Promise<void> {
+    const { pool } = this.options;
 
     const controller = new AbortController();
     this.current = controller;
