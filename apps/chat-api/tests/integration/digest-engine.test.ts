@@ -22,7 +22,17 @@ import {
   verifyGenericDigestDestinationLive,
   verifyGenericDigestSourceLive,
 } from '../../src/services/schedules/generic-digest-authority.js';
-import { claimGenericDigestDispatch } from '../../src/services/schedules/delivery-recovery.js';
+import {
+  claimGenericDigestDispatch,
+  DIGEST_DELIVERY_UNKNOWN,
+} from '../../src/services/schedules/delivery-recovery.js';
+import {
+  createGenericDigestRunner,
+  GenericDigestLostClaimError,
+  GenericDigestPreDispatchError,
+  GenericDigestUncertainDeliveryError,
+  runGenericDigest,
+} from '../../src/services/schedules/generic-digest-runner.js';
 import { selectScheduleDigestCandidate } from '../../src/services/schedules/multi-source-digest-candidate.js';
 import { ScheduleService } from '../../src/services/schedules/schedule-service.js';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
@@ -888,6 +898,1044 @@ describe('Phase 5.2 T6: shared approved V1 generic digest authority', () => {
       expect(sendCalls).toBe(0);
     } finally {
       blocker.release();
+    }
+  });
+});
+
+describe('Phase 5.2 T7: generic-digest-runner multi-source read, render, AI, and delivery', () => {
+  type Db = Awaited<ReturnType<typeof createMigratedSchema>>;
+  type Person = Awaited<ReturnType<Db['person']>>;
+
+  let db: Db;
+  let alice: Person;
+
+  let trelloCredId: string;
+  let githubCredId: string;
+  let slackCredId: string;
+
+  let readOrder: string[];
+  let trelloReadCalls: number;
+  let githubReadCalls: number;
+  let aiCalls: number;
+  let deliverCalls: number;
+  let lastAiInput: { renderedText: string; focus?: string } | null;
+  let lastDeliverInput: { renderedText: string; sourceResultsCount: number } | null;
+
+  let trelloReadImpl: () => Promise<{ items: Array<Record<string, unknown>>; truncated?: boolean; summaryText?: string }>;
+  let githubReadImpl: () => Promise<{ items: Array<Record<string, unknown>>; truncated?: boolean; summaryText?: string }>;
+  let deliverImpl: (ctx: { renderedText: string; signal: AbortSignal }) => Promise<{ externalId: string; permalink?: string }>;
+
+  let registry: PluginRegistry;
+  let bindingResolver: GenericDigestBindingResolver;
+
+  async function insertServiceCredential(opts: {
+    service: string;
+    userId: string | null;
+    workspaceId?: string | null;
+    status?: string;
+  }): Promise<string> {
+    const id = randomUUID();
+    await db.pool.query(
+      `INSERT INTO service_credentials (id, service, user_id, workspace_id, config, status)
+       VALUES ($1, $2, $3, $4, 'fixture-encrypted', $5)`,
+      [id, opts.service, opts.userId, opts.workspaceId ?? null, opts.status ?? 'active'],
+    );
+    return id;
+  }
+
+  async function makeOrgWorkspace(owner: Person): Promise<string> {
+    const wsId = randomUUID();
+    await db.pool.query(
+      `INSERT INTO workspaces (id, name, invite_code, created_by)
+       VALUES ($1, 'Acme Org T7', $2, $3)`,
+      [wsId, `acme-t7-${wsId.slice(0, 8)}`, owner.id],
+    );
+    await db.pool.query(
+      `INSERT INTO workspace_members (workspace_id, user_id, role, status)
+       VALUES ($1, $2, 'admin', 'active')`,
+      [wsId, owner.id],
+    );
+    return wsId;
+  }
+
+  async function makeConversation(owner: Person, workspaceId: string | null = null): Promise<string> {
+    const convId = randomUUID();
+    await db.pool.query(
+      `INSERT INTO conversations (id, user_id, workspace_mode, workspace_id, title)
+       VALUES ($1, $2, $3, $4, 'Digest T7 conv')`,
+      [convId, owner.id, workspaceId ? 'organization' : 'personal', workspaceId],
+    );
+    return convId;
+  }
+
+  async function seedApprovedRun(options: {
+    workspaceMode?: 'personal' | 'organization';
+    workspaceId?: string | null;
+    includeAiSummary?: boolean;
+    focus?: string;
+    withRunConv?: boolean;
+  } = {}) {
+    const workspaceMode = options.workspaceMode ?? 'personal';
+    const workspaceId = options.workspaceId ?? null;
+    const convId = await makeConversation(alice, workspaceId);
+    const services = ['trello', 'github', 'slack'];
+    const proposal: ScheduleResponse = {
+      kind: 'schedule',
+      action: 'create',
+      name: 'Bản tin tuần T7',
+      request: 'Tổng hợp Trello và GitHub gửi lên Slack #eng',
+      recurrence: BASE_RECURRENCE,
+      summary: 'Mỗi sáng thứ 2/4/6 gửi báo cáo Trello + GitHub lên Slack.',
+    };
+
+    const selection = await selectScheduleDigestCandidate({
+      genericDigestCreateEnabled: true,
+      pluginRegistry: registry,
+      genericDigestBindingResolver: bindingResolver,
+      includeAiSummary: options.includeAiSummary ?? false,
+      focus: options.focus,
+      proposal,
+      services,
+      uniqueServices: services,
+      recurrence: BASE_RECURRENCE,
+      actor: { userId: alice.id, workspaceMode, workspaceId },
+      trustedScope: { workspaceMode, workspaceId },
+      current: null,
+      timeZone: APP_TIME_ZONE,
+      now: NOW,
+      legacyFallback: async () => ({ services }),
+    });
+    expect(isGenericDigestCandidate(selection.digestCandidate)).toBe(true);
+    expect(selection.digestCandidate?.canAutoDigest).toBe(true);
+    const candidate = selection.digestCandidate as Extract<GenericDigestCandidate, { canAutoDigest: true }>;
+
+    const metadata: ScheduleProposalMetadata = {
+      type: 'schedule_proposal',
+      proposal,
+      scheduleId: null,
+      baseVersion: null,
+      services: selection.services,
+      nextRuns: [],
+      previous: null,
+      digestCandidate: candidate,
+      expiresAt: new Date(NOW.getTime() + 15 * 60_000).toISOString(),
+      timeZone: APP_TIME_ZONE,
+    };
+    const msg = await new MessageRepo(db.pool).createMessage(convId, 'assistant', proposal.summary, metadata);
+
+    const svc = new ScheduleService({
+      pool: db.pool,
+      timeZone: APP_TIME_ZONE,
+      pluginRegistry: registry,
+      genericDigestCreateEnabled: true,
+      genericDigestBindingResolver: bindingResolver,
+      clock: () => NOW,
+    });
+    const confirmed = await svc.confirmProposal({
+      userId: alice.id,
+      convId,
+      messageId: msg.id,
+      now: NOW,
+      scope: { workspaceMode, workspaceId },
+      approvalMode: 'auto_digest',
+      expectedConfigHash: candidate.configHash,
+    });
+
+    const runConvId = options.withRunConv ? await makeConversation(alice, workspaceId) : null;
+    const runId = randomUUID();
+    await db.pool.query(
+      `INSERT INTO schedule_runs (id, schedule_id, schedule_version, conv_id, trigger, due_at, status)
+       VALUES ($1, $2, $3, $4, 'scheduled', $5, 'planning')`,
+      [runId, confirmed.schedule.id, confirmed.schedule.version, runConvId, NOW],
+    );
+
+    return {
+      convId,
+      runConvId,
+      scheduleId: confirmed.schedule.id,
+      runId,
+      config: candidate.config,
+      configHash: candidate.configHash,
+    };
+  }
+
+  beforeAll(async () => {
+    db = await createMigratedSchema('digest_engine_t7');
+  });
+
+  afterAll(async () => {
+    await db?.close();
+  });
+
+  beforeEach(async () => {
+    alice = await db.person('Alice T7');
+    trelloCredId = await insertServiceCredential({ service: 'trello', userId: alice.id });
+    githubCredId = await insertServiceCredential({ service: 'github', userId: alice.id });
+    slackCredId = await insertServiceCredential({ service: 'slack', userId: alice.id });
+
+    readOrder = [];
+    trelloReadCalls = 0;
+    githubReadCalls = 0;
+    aiCalls = 0;
+    deliverCalls = 0;
+    lastAiInput = null;
+    lastDeliverInput = null;
+
+    trelloReadImpl = async () => ({
+      items: [
+        { id: 'card-1', title: 'Hoàn thiện T7 runner' },
+        { id: 'card-2', title: 'Kiểm tra khóa PG16' },
+      ],
+    });
+    githubReadImpl = async () => ({
+      items: [{ id: 'pr-1', title: 'PR #372: Digest runtime' }],
+    });
+    deliverImpl = async () => ({
+      externalId: '1700000000.000777',
+      permalink: 'https://slack.example.com/archives/C12345/p1700000000000777',
+    });
+
+    registry = new PluginRegistry();
+    registry.register({
+      id: 'trello',
+      kind: 'native',
+      displayName: 'Trello',
+      description: 'Trello digest source',
+      ui: { category: 'pm', iconKey: 'trello', connectMode: 'oauth2' },
+      resolveRuntime: async () => null,
+      digestSource: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        normalizeParams: (params) =>
+          typeof params.boardId === 'string'
+            ? { ...params, boardId: params.boardId.trim().toUpperCase() }
+            : params,
+        validateParams: (params) =>
+          typeof params.boardId === 'string' && /^[A-Z0-9_-]+$/.test(params.boardId)
+            ? null
+            : 'Invalid boardId',
+        readItems: async () => {
+          trelloReadCalls += 1;
+          readOrder.push('trello');
+          return trelloReadImpl();
+        },
+      },
+    });
+    registry.register({
+      id: 'github',
+      kind: 'native',
+      displayName: 'GitHub',
+      description: 'GitHub digest source',
+      ui: { category: 'dev', iconKey: 'github', connectMode: 'oauth2' },
+      resolveRuntime: async () => null,
+      digestSource: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        normalizeParams: (params) =>
+          typeof params.repo === 'string'
+            ? { ...params, repo: params.repo.trim().toLowerCase() }
+            : params,
+        validateParams: (params) =>
+          typeof params.repo === 'string' && /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/.test(params.repo)
+            ? null
+            : 'Invalid repo',
+        readItems: async () => {
+          githubReadCalls += 1;
+          readOrder.push('github');
+          return githubReadImpl();
+        },
+      },
+    });
+    registry.register({
+      id: 'slack',
+      kind: 'native',
+      displayName: 'Slack',
+      description: 'Slack digest destination',
+      ui: { category: 'chat', iconKey: 'slack', connectMode: 'oauth2' },
+      resolveRuntime: async () => null,
+      digestDestination: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        normalizeTarget: (target) =>
+          typeof target.channelId === 'string'
+            ? { ...target, channelId: target.channelId.trim().toUpperCase() }
+            : target,
+        validateTarget: (target) =>
+          typeof target.channelId === 'string' && /^C[A-Z0-9]+$/.test(target.channelId)
+            ? null
+            : 'Invalid channelId',
+        deliver: async (ctx) => {
+          deliverCalls += 1;
+          lastDeliverInput = {
+            renderedText: ctx.renderedText,
+            sourceResultsCount: ctx.sourceResults.length,
+          };
+          return deliverImpl({ renderedText: ctx.renderedText, signal: ctx.signal });
+        },
+      },
+    });
+
+    bindingResolver = {
+      async resolveSource(ctx) {
+        if (ctx.plugin.id === 'trello') {
+          return {
+            ok: true,
+            binding: {
+              pluginId: 'trello',
+              bindingKey: 'native:trello',
+              credentialId: trelloCredId,
+              identityVersion: 1,
+              scopeHash: 'scope-trello-board1',
+            },
+            params: { boardId: 'BOARD1', limit: 10 },
+          };
+        }
+        if (ctx.plugin.id === 'github') {
+          return {
+            ok: true,
+            binding: {
+              pluginId: 'github',
+              bindingKey: 'native:github',
+              credentialId: githubCredId,
+              identityVersion: 1,
+              scopeHash: 'scope-github-acme-api',
+            },
+            params: { repo: 'acme/api', state: 'open' },
+          };
+        }
+        return { ok: false, reason: `Unsupported source ${ctx.plugin.id}` };
+      },
+      async resolveDestination(ctx) {
+        if (ctx.plugin.id === 'slack') {
+          return {
+            ok: true,
+            binding: {
+              pluginId: 'slack',
+              bindingKey: 'native:slack',
+              credentialId: slackCredId,
+              identityVersion: 1,
+              scopeHash: 'scope-slack-c12345',
+            },
+            target: { channelId: 'C12345' },
+          };
+        }
+        return { ok: false, reason: `Unsupported destination ${ctx.plugin.id}` };
+      },
+    };
+  });
+
+  it('T7-1: happy path (includeAiSummary: false) performs 2 reads in exact config.sources order, 0 AI calls, 1 delivery, and persists digest_sent receipt', async () => {
+    const fx = await seedApprovedRun({ includeAiSummary: false });
+    const runner = createGenericDigestRunner({
+      pool: db.pool,
+      pluginRegistry: registry,
+      bindingResolver,
+      summarizeWithAi: async (input) => {
+        aiCalls += 1;
+        lastAiInput = { renderedText: input.renderedText, focus: input.focus };
+        return 'Should not be called';
+      },
+      now: NOW,
+    });
+
+    const receipt = await runner.runGenericDigest(fx.runId, new AbortController().signal);
+    expect(receipt).toEqual({
+      externalId: '1700000000.000777',
+      permalink: 'https://slack.example.com/archives/C12345/p1700000000000777',
+    });
+    expect(readOrder).toEqual(['trello', 'github']);
+    expect(trelloReadCalls).toBe(1);
+    expect(githubReadCalls).toBe(1);
+    expect(aiCalls).toBe(0);
+    expect(deliverCalls).toBe(1);
+    expect(lastDeliverInput?.sourceResultsCount).toBe(2);
+    expect(lastDeliverInput?.renderedText).toContain('Trello');
+    expect(lastDeliverInput?.renderedText).toContain('GitHub');
+    expect(lastDeliverInput!.renderedText.indexOf('Trello')).toBeLessThan(
+      lastDeliverInput!.renderedText.indexOf('GitHub'),
+    );
+
+    const saved = (
+      await db.pool.query<{ status: string; delivery: { externalId: string; permalink?: string } | null }>(
+        'SELECT status, delivery FROM schedule_runs WHERE id = $1',
+        [fx.runId],
+      )
+    ).rows[0]!;
+    expect(saved.status).toBe('digest_sent');
+    expect(saved.delivery?.externalId).toBe('1700000000.000777');
+    expect(saved.delivery?.permalink).toBe('https://slack.example.com/archives/C12345/p1700000000000777');
+  });
+
+  it('T7-2: happy path (includeAiSummary: true) performs 2 reads, 1 AI call with focus + report, and 1 delivery containing AI summary + both sources', async () => {
+    const fx = await seedApprovedRun({ includeAiSummary: true, focus: 'Ưu tiên việc quá hạn' });
+
+    const receipt = await runGenericDigest(fx.runId, new AbortController().signal, {
+      pool: db.pool,
+      pluginRegistry: registry,
+      bindingResolver,
+      isAiSummaryAllowed: () => true,
+      summarizeWithAi: async (input) => {
+        aiCalls += 1;
+        lastAiInput = { renderedText: input.renderedText, focus: input.focus };
+        return 'Điểm nhấn: T7 runner và PR #372 đang tiến triển tốt.';
+      },
+      now: NOW,
+    });
+
+    expect(receipt.externalId).toBe('1700000000.000777');
+    expect(readOrder).toEqual(['trello', 'github']);
+    expect(aiCalls).toBe(1);
+    expect(deliverCalls).toBe(1);
+    expect(lastAiInput?.focus).toBe('Ưu tiên việc quá hạn');
+    expect(lastAiInput?.renderedText).toContain('Hoàn thiện T7 runner');
+    expect(lastAiInput?.renderedText).toContain('PR #372: Digest runtime');
+    expect(lastDeliverInput?.renderedText).toContain('Điểm nhấn: T7 runner và PR #372 đang tiến triển tốt.');
+    expect(lastDeliverInput?.renderedText).toContain('Trello');
+    expect(lastDeliverInput?.renderedText).toContain('GitHub');
+
+    const saved = (
+      await db.pool.query<{ status: string; delivery: { externalId: string } | null }>(
+        'SELECT status, delivery FROM schedule_runs WHERE id = $1',
+        [fx.runId],
+      )
+    ).rows[0]!;
+    expect(saved.status).toBe('digest_sent');
+    expect(saved.delivery?.externalId).toBe('1700000000.000777');
+  });
+
+  it('T7-3: renders empty source and truncated source explicitly without misleading exact totals', async () => {
+    const fx = await seedApprovedRun({ includeAiSummary: false });
+    trelloReadImpl = async () => ({ items: [] });
+    githubReadImpl = async () => ({
+      items: [{ id: 'pr-9', title: 'PR #999: Partial batch' }],
+      truncated: true,
+    });
+
+    await runGenericDigest(fx.runId, new AbortController().signal, {
+      pool: db.pool,
+      pluginRegistry: registry,
+      bindingResolver,
+      now: NOW,
+    });
+
+    expect(deliverCalls).toBe(1);
+    const text = lastDeliverInput!.renderedText;
+    expect(text).toContain('Trello');
+    expect(text).toMatch(/Không có dữ liệu|Không có mục/i);
+    expect(text).toContain('GitHub');
+    expect(text).toContain('PR #999: Partial batch');
+    expect(text).toMatch(/giới hạn|chưa đầy đủ|truncated/i);
+    expect(text).not.toMatch(/GitHub\s*\(1\)/);
+  });
+
+  it('T7-4: source #2 read failure fails the whole run (digest_failed), leaves delivery_started_at null, 0 AI, 0 deliveries', async () => {
+    const fx = await seedApprovedRun({ includeAiSummary: true });
+    githubReadImpl = async () => {
+      throw new Error('GitHub API 503');
+    };
+
+    let caught: unknown;
+    try {
+      await runGenericDigest(fx.runId, new AbortController().signal, {
+        pool: db.pool,
+        pluginRegistry: registry,
+        bindingResolver,
+        summarizeWithAi: async () => {
+          aiCalls += 1;
+          return 'summary';
+        },
+        now: NOW,
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(GenericDigestPreDispatchError);
+    expect((caught as GenericDigestPreDispatchError).terminalStatus).toBe('digest_failed');
+    expect(trelloReadCalls).toBe(1);
+    expect(githubReadCalls).toBe(1);
+    expect(aiCalls).toBe(0);
+    expect(deliverCalls).toBe(0);
+
+    const saved = (
+      await db.pool.query<{ status: string; delivery_started_at: string | null; delivery: unknown }>(
+        'SELECT status, delivery_started_at::text, delivery FROM schedule_runs WHERE id = $1',
+        [fx.runId],
+      )
+    ).rows[0]!;
+    expect(saved.status).toBe('digest_failed');
+    expect(saved.delivery_started_at).toBeNull();
+    expect(saved.delivery).toBeNull();
+  });
+
+  it('T7-5: AI policy denied when includeAiSummary is true stops with blocked, 0 AI calls, 0 deliveries (never downgrades silently)', async () => {
+    const fx = await seedApprovedRun({ includeAiSummary: true });
+
+    let caught: unknown;
+    try {
+      await runGenericDigest(fx.runId, new AbortController().signal, {
+        pool: db.pool,
+        pluginRegistry: registry,
+        bindingResolver,
+        isAiSummaryAllowed: () => false,
+        summarizeWithAi: async () => {
+          aiCalls += 1;
+          return 'should not run';
+        },
+        now: NOW,
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(GenericDigestPreDispatchError);
+    expect((caught as GenericDigestPreDispatchError).terminalStatus).toBe('blocked');
+    expect(aiCalls).toBe(0);
+    expect(deliverCalls).toBe(0);
+
+    const saved = (
+      await db.pool.query<{ status: string; delivery_started_at: string | null }>(
+        'SELECT status, delivery_started_at::text FROM schedule_runs WHERE id = $1',
+        [fx.runId],
+      )
+    ).rows[0]!;
+    expect(saved.status).toBe('blocked');
+    expect(saved.delivery_started_at).toBeNull();
+  });
+
+  it('T7-6: org membership revocation behind barriers after source #1, after reads (before AI), and after AI (before claim) stops immediately with exact call counts', async () => {
+    // (a) Revoked AFTER source #1 finishes -> 0 calls to source #2, 0 AI, 0 deliveries
+    {
+      const wsId = await makeOrgWorkspace(alice);
+      const fx = await seedApprovedRun({
+        workspaceMode: 'organization',
+        workspaceId: wsId,
+        includeAiSummary: true,
+      });
+
+      const afterSrc1 = deferred();
+      const continueAfterSrc1 = deferred();
+      trelloReadImpl = async () => {
+        afterSrc1.resolve();
+        await continueAfterSrc1.promise;
+        return { items: [{ id: 'card-a', title: 'Card A' }] };
+      };
+
+      const runPromise = runGenericDigest(fx.runId, new AbortController().signal, {
+        pool: db.pool,
+        pluginRegistry: registry,
+        bindingResolver,
+        summarizeWithAi: async () => {
+          aiCalls += 1;
+          return 'ai';
+        },
+        now: NOW,
+      });
+
+      await afterSrc1.promise;
+      await db.pool.query(
+        `UPDATE workspace_members SET status = 'disabled' WHERE workspace_id = $1 AND user_id = $2`,
+        [wsId, alice.id],
+      );
+      continueAfterSrc1.resolve();
+
+      await expect(runPromise).rejects.toSatisfy(
+        (err: unknown) => err instanceof GenericDigestPreDispatchError && err.terminalStatus === 'blocked',
+      );
+      expect(trelloReadCalls).toBe(1);
+      expect(githubReadCalls).toBe(0);
+      expect(aiCalls).toBe(0);
+      expect(deliverCalls).toBe(0);
+
+      const saved = (
+        await db.pool.query<{ status: string; delivery_started_at: string | null }>(
+          'SELECT status, delivery_started_at::text FROM schedule_runs WHERE id = $1',
+          [fx.runId],
+        )
+      ).rows[0]!;
+      expect(saved.status).toBe('blocked');
+      expect(saved.delivery_started_at).toBeNull();
+    }
+
+    // Reset counters for (b)
+    trelloReadCalls = 0;
+    githubReadCalls = 0;
+    aiCalls = 0;
+    deliverCalls = 0;
+    trelloReadImpl = async () => ({ items: [{ id: 'card-b', title: 'Card B' }] });
+
+    // (b) Revoked AFTER both sources finish (before AI) -> 0 AI calls, 0 deliveries
+    {
+      const wsId = await makeOrgWorkspace(alice);
+      const fx = await seedApprovedRun({
+        workspaceMode: 'organization',
+        workspaceId: wsId,
+        includeAiSummary: true,
+      });
+
+      const afterSrc2 = deferred();
+      const continueAfterSrc2 = deferred();
+      githubReadImpl = async () => {
+        afterSrc2.resolve();
+        await continueAfterSrc2.promise;
+        return { items: [{ id: 'pr-b', title: 'PR B' }] };
+      };
+
+      const runPromise = runGenericDigest(fx.runId, new AbortController().signal, {
+        pool: db.pool,
+        pluginRegistry: registry,
+        bindingResolver,
+        summarizeWithAi: async () => {
+          aiCalls += 1;
+          return 'ai';
+        },
+        now: NOW,
+      });
+
+      await afterSrc2.promise;
+      await db.pool.query(
+        `UPDATE workspace_members SET status = 'disabled' WHERE workspace_id = $1 AND user_id = $2`,
+        [wsId, alice.id],
+      );
+      continueAfterSrc2.resolve();
+
+      await expect(runPromise).rejects.toSatisfy(
+        (err: unknown) => err instanceof GenericDigestPreDispatchError && err.terminalStatus === 'blocked',
+      );
+      expect(trelloReadCalls).toBe(1);
+      expect(githubReadCalls).toBe(1);
+      expect(aiCalls).toBe(0);
+      expect(deliverCalls).toBe(0);
+    }
+
+    // Reset counters for (c)
+    trelloReadCalls = 0;
+    githubReadCalls = 0;
+    aiCalls = 0;
+    deliverCalls = 0;
+    githubReadImpl = async () => ({ items: [{ id: 'pr-c', title: 'PR C' }] });
+
+    // (c) Revoked AFTER AI finishes (before claim/deliver) -> 0 deliveries, delivery_started_at = null
+    {
+      const wsId = await makeOrgWorkspace(alice);
+      const fx = await seedApprovedRun({
+        workspaceMode: 'organization',
+        workspaceId: wsId,
+        includeAiSummary: true,
+      });
+
+      const inAi = deferred();
+      const continueAi = deferred();
+
+      const runPromise = runGenericDigest(fx.runId, new AbortController().signal, {
+        pool: db.pool,
+        pluginRegistry: registry,
+        bindingResolver,
+        summarizeWithAi: async () => {
+          aiCalls += 1;
+          inAi.resolve();
+          await continueAi.promise;
+          return 'AI summary complete';
+        },
+        now: NOW,
+      });
+
+      await inAi.promise;
+      await db.pool.query(
+        `UPDATE workspace_members SET status = 'disabled' WHERE workspace_id = $1 AND user_id = $2`,
+        [wsId, alice.id],
+      );
+      continueAi.resolve();
+
+      await expect(runPromise).rejects.toSatisfy(
+        (err: unknown) => err instanceof GenericDigestPreDispatchError && err.terminalStatus === 'blocked',
+      );
+      expect(trelloReadCalls).toBe(1);
+      expect(githubReadCalls).toBe(1);
+      expect(aiCalls).toBe(1);
+      expect(deliverCalls).toBe(0);
+
+      const saved = (
+        await db.pool.query<{ status: string; delivery_started_at: string | null }>(
+          'SELECT status, delivery_started_at::text FROM schedule_runs WHERE id = $1',
+          [fx.runId],
+        )
+      ).rows[0]!;
+      expect(saved.status).toBe('blocked');
+      expect(saved.delivery_started_at).toBeNull();
+    }
+  });
+
+  it('T7-7: AbortSignal aborting mid-read (before claim) transitions to interrupted with NULL delivery_started_at and 0 deliveries', async () => {
+    const fx = await seedApprovedRun({ includeAiSummary: false });
+    const controller = new AbortController();
+    const inSrc1 = deferred();
+    const continueSrc1 = deferred();
+
+    trelloReadImpl = async () => {
+      inSrc1.resolve();
+      await continueSrc1.promise;
+      return { items: [{ id: 'card-1', title: 'Card' }] };
+    };
+
+    const runPromise = runGenericDigest(fx.runId, controller.signal, {
+      pool: db.pool,
+      pluginRegistry: registry,
+      bindingResolver,
+      now: NOW,
+    });
+
+    await inSrc1.promise;
+    controller.abort();
+    continueSrc1.resolve();
+
+    await expect(runPromise).rejects.toSatisfy(
+      (err: unknown) => err instanceof GenericDigestPreDispatchError && err.terminalStatus === 'interrupted',
+    );
+    expect(trelloReadCalls).toBe(1);
+    expect(githubReadCalls).toBe(0);
+    expect(deliverCalls).toBe(0);
+
+    const saved = (
+      await db.pool.query<{ status: string; delivery_started_at: string | null }>(
+        'SELECT status, delivery_started_at::text FROM schedule_runs WHERE id = $1',
+        [fx.runId],
+      )
+    ).rows[0]!;
+    expect(saved.status).toBe('interrupted');
+    expect(saved.delivery_started_at).toBeNull();
+  });
+
+  it('T7-8: AbortSignal aborting AFTER claim (while deliver hangs) transitions to needs_attention, preserves marker, emits 1 planning_error, and does 0 retries', async () => {
+    const fx = await seedApprovedRun({ includeAiSummary: false, withRunConv: true });
+    const controller = new AbortController();
+    const inDeliver = deferred();
+
+    deliverImpl = async ({ signal }) => {
+      inDeliver.resolve();
+      await new Promise<void>((_, reject) => {
+        if (signal.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
+        signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      });
+      return { externalId: 'never' };
+    };
+
+    const runPromise = runGenericDigest(fx.runId, controller.signal, {
+      pool: db.pool,
+      pluginRegistry: registry,
+      bindingResolver,
+      now: NOW,
+    });
+
+    await inDeliver.promise;
+    controller.abort();
+
+    let caught: unknown;
+    try {
+      await runPromise;
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(GenericDigestUncertainDeliveryError);
+    expect((caught as GenericDigestUncertainDeliveryError).reasonCode).toBe('aborted_after_dispatch');
+    expect(deliverCalls).toBe(1);
+
+    const saved = (
+      await db.pool.query<{
+        status: string;
+        delivery_started_at: string | null;
+        delivery: unknown;
+        error: string | null;
+      }>('SELECT status, delivery_started_at::text, delivery, error FROM schedule_runs WHERE id = $1', [fx.runId])
+    ).rows[0]!;
+    expect(saved.status).toBe('needs_attention');
+    expect(saved.delivery_started_at).not.toBeNull();
+    expect(saved.delivery).toBeNull();
+    expect(saved.error).toContain(DIGEST_DELIVERY_UNKNOWN);
+
+    const msgs = await db.pool.query<{ id: string }>(
+      `SELECT id FROM messages WHERE conv_id = $1 AND metadata->>'type' = 'planning_error'`,
+      [fx.runConvId],
+    );
+    expect(msgs.rowCount).toBe(1);
+
+    // Re-running the same runId must fail fast with GenericDigestLostClaimError (0 reads, 0 deliveries)
+    trelloReadCalls = 0;
+    githubReadCalls = 0;
+    deliverCalls = 0;
+    await expect(
+      runGenericDigest(fx.runId, new AbortController().signal, {
+        pool: db.pool,
+        pluginRegistry: registry,
+        bindingResolver,
+        now: NOW,
+      }),
+    ).rejects.toBeInstanceOf(GenericDigestLostClaimError);
+    expect(trelloReadCalls).toBe(0);
+    expect(githubReadCalls).toBe(0);
+    expect(deliverCalls).toBe(0);
+  });
+
+  it('T7-9: holds zero open PostgreSQL TX during readItems, summarizeWithAi, and deliver (concurrent locks/pause succeed immediately)', async () => {
+    // (a) Concurrent pause during readItems succeeds immediately and blocks subsequent claim
+    {
+      const fx = await seedApprovedRun({ includeAiSummary: false });
+      const inRead = deferred();
+      const continueRead = deferred();
+      trelloReadImpl = async () => {
+        inRead.resolve();
+        await continueRead.promise;
+        return { items: [{ id: 'c1', title: 'Card 1' }] };
+      };
+
+      const runPromise = runGenericDigest(fx.runId, new AbortController().signal, {
+        pool: db.pool,
+        pluginRegistry: registry,
+        bindingResolver,
+        now: NOW,
+      });
+
+      await inRead.promise;
+      // If readItems held a TX locking schedules, this UPDATE would block/hang
+      const pauseRes = await db.pool.query(
+        `UPDATE schedules SET status = 'paused', next_run_at = NULL, updated_at = now() WHERE id = $1 RETURNING status`,
+        [fx.scheduleId],
+      );
+      expect(pauseRes.rows[0]?.status).toBe('paused');
+      continueRead.resolve();
+
+      await expect(runPromise).rejects.toSatisfy(
+        (err: unknown) => err instanceof GenericDigestPreDispatchError && err.terminalStatus === 'discarded',
+      );
+      expect(deliverCalls).toBe(0);
+    }
+
+    // (b) Concurrent NOWAIT lock on schedule during summarizeWithAi succeeds immediately (zero open TX during AI)
+    {
+      deliverCalls = 0;
+      trelloReadImpl = async () => ({ items: [{ id: 'c-ai', title: 'Card AI' }] });
+      const fx = await seedApprovedRun({ includeAiSummary: true });
+      const inAi = deferred();
+      const continueAi = deferred();
+
+      const runPromise = runGenericDigest(fx.runId, new AbortController().signal, {
+        pool: db.pool,
+        pluginRegistry: registry,
+        bindingResolver,
+        summarizeWithAi: async () => {
+          aiCalls += 1;
+          inAi.resolve();
+          await continueAi.promise;
+          return 'AI summary with zero TX held';
+        },
+        now: NOW,
+      });
+
+      await inAi.promise;
+      const client = await db.pool.connect();
+      try {
+        await client.query('BEGIN');
+        const lockRes = await client.query<{ id: string }>(
+          'SELECT id FROM schedules WHERE id = $1 FOR UPDATE NOWAIT',
+          [fx.scheduleId],
+        );
+        expect(lockRes.rowCount).toBe(1);
+        await client.query('ROLLBACK');
+      } finally {
+        client.release();
+      }
+      continueAi.resolve();
+
+      const receipt = await runPromise;
+      expect(receipt.externalId).toBe('1700000000.000777');
+      expect(deliverCalls).toBe(1);
+    }
+
+    // (c) Concurrent pause during deliver (after claim committed) succeeds immediately and run still finalizes digest_sent
+    {
+      deliverCalls = 0;
+      trelloReadImpl = async () => ({ items: [{ id: 'c2', title: 'Card 2' }] });
+      const fx = await seedApprovedRun({ includeAiSummary: false });
+      const inDeliver = deferred();
+      const continueDeliver = deferred();
+      deliverImpl = async () => {
+        inDeliver.resolve();
+        await continueDeliver.promise;
+        return { externalId: '1700000000.000888' };
+      };
+
+      const runPromise = runGenericDigest(fx.runId, new AbortController().signal, {
+        pool: db.pool,
+        pluginRegistry: registry,
+        bindingResolver,
+        now: NOW,
+      });
+
+      await inDeliver.promise;
+      const pauseRes = await db.pool.query(
+        `UPDATE schedules SET status = 'paused', next_run_at = NULL, updated_at = now() WHERE id = $1 RETURNING status`,
+        [fx.scheduleId],
+      );
+      expect(pauseRes.rows[0]?.status).toBe('paused');
+      continueDeliver.resolve();
+
+      const receipt = await runPromise;
+      expect(receipt.externalId).toBe('1700000000.000888');
+      expect(deliverCalls).toBe(1);
+
+      const saved = (
+        await db.pool.query<{ status: string; delivery: { externalId: string } | null }>(
+          'SELECT status, delivery FROM schedule_runs WHERE id = $1',
+          [fx.runId],
+        )
+      ).rows[0]!;
+      expect(saved.status).toBe('digest_sent');
+      expect(saved.delivery?.externalId).toBe('1700000000.000888');
+    }
+  });
+
+  it('T7-10: does not discard a valid delivery receipt when signal aborts right before deliver() resolves', async () => {
+    const fx = await seedApprovedRun({ includeAiSummary: false });
+    const controller = new AbortController();
+    const inDeliver = deferred();
+    const resolveDeliver = deferred();
+
+    deliverImpl = async () => {
+      inDeliver.resolve();
+      await resolveDeliver.promise;
+      return {
+        externalId: '1700000000.000999',
+        permalink: 'https://slack.example.com/archives/C12345/p1700000000000999',
+      };
+    };
+
+    const runPromise = runGenericDigest(fx.runId, controller.signal, {
+      pool: db.pool,
+      pluginRegistry: registry,
+      bindingResolver,
+      now: NOW,
+    });
+
+    await inDeliver.promise;
+    controller.abort();
+    resolveDeliver.resolve();
+
+    const receipt = await runPromise;
+    expect(receipt).toEqual({
+      externalId: '1700000000.000999',
+      permalink: 'https://slack.example.com/archives/C12345/p1700000000000999',
+    });
+    expect(deliverCalls).toBe(1);
+
+    const saved = (
+      await db.pool.query<{ status: string; delivery: { externalId: string; permalink?: string } | null }>(
+        'SELECT status, delivery FROM schedule_runs WHERE id = $1',
+        [fx.runId],
+      )
+    ).rows[0]!;
+    expect(saved.status).toBe('digest_sent');
+    expect(saved.delivery?.externalId).toBe('1700000000.000999');
+  });
+
+  it('T7-11: pausing or editing schedule during readItems stops BEFORE summarizeWithAi (0 AI calls, 0 deliveries) and minimizes AI input', async () => {
+    // (a) Pause schedule during source #2 read -> stops before AI with 0 AI calls, 0 deliveries
+    {
+      const fx = await seedApprovedRun({ includeAiSummary: true });
+      const inSrc2 = deferred();
+      const continueSrc2 = deferred();
+      githubReadImpl = async () => {
+        inSrc2.resolve();
+        await continueSrc2.promise;
+        return { items: [{ id: 'pr-pause', title: 'PR Pause' }] };
+      };
+
+      const runPromise = runGenericDigest(fx.runId, new AbortController().signal, {
+        pool: db.pool,
+        pluginRegistry: registry,
+        bindingResolver,
+        summarizeWithAi: async () => {
+          aiCalls += 1;
+          return 'must not run';
+        },
+        now: NOW,
+      });
+
+      await inSrc2.promise;
+      await db.pool.query(
+        `UPDATE schedules SET status = 'paused', next_run_at = NULL, updated_at = now() WHERE id = $1`,
+        [fx.scheduleId],
+      );
+      continueSrc2.resolve();
+
+      await expect(runPromise).rejects.toSatisfy(
+        (err: unknown) => err instanceof GenericDigestPreDispatchError && err.terminalStatus === 'discarded',
+      );
+      expect(aiCalls).toBe(0);
+      expect(deliverCalls).toBe(0);
+    }
+
+    // (b) Bump schedule version during source #2 read -> stops before AI with 0 AI calls, 0 deliveries
+    {
+      aiCalls = 0;
+      deliverCalls = 0;
+      const fx = await seedApprovedRun({ includeAiSummary: true });
+      const inSrc2 = deferred();
+      const continueSrc2 = deferred();
+      githubReadImpl = async () => {
+        inSrc2.resolve();
+        await continueSrc2.promise;
+        return { items: [{ id: 'pr-edit', title: 'PR Edit' }] };
+      };
+
+      const runPromise = runGenericDigest(fx.runId, new AbortController().signal, {
+        pool: db.pool,
+        pluginRegistry: registry,
+        bindingResolver,
+        summarizeWithAi: async () => {
+          aiCalls += 1;
+          return 'must not run';
+        },
+        now: NOW,
+      });
+
+      await inSrc2.promise;
+      await db.pool.query(
+        `UPDATE schedules SET version = version + 1, updated_at = now() WHERE id = $1`,
+        [fx.scheduleId],
+      );
+      continueSrc2.resolve();
+
+      await expect(runPromise).rejects.toSatisfy(
+        (err: unknown) => err instanceof GenericDigestPreDispatchError && err.terminalStatus === 'discarded',
+      );
+      expect(aiCalls).toBe(0);
+      expect(deliverCalls).toBe(0);
+    }
+
+    // (c) Verify summarizeWithAi receives ONLY renderedText, optional focus, and signal (no config/bindings/sourceResults)
+    {
+      aiCalls = 0;
+      deliverCalls = 0;
+      githubReadImpl = async () => ({ items: [{ id: 'pr-min', title: 'PR Minimal' }] });
+      const fx = await seedApprovedRun({ includeAiSummary: true, focus: 'Chỉ tóm tắt rủi ro' });
+      let receivedKeys: string[] = [];
+
+      await runGenericDigest(fx.runId, new AbortController().signal, {
+        pool: db.pool,
+        pluginRegistry: registry,
+        bindingResolver,
+        summarizeWithAi: async (input) => {
+          aiCalls += 1;
+          receivedKeys = Object.keys(input).sort();
+          return 'Rủi ro thấp.';
+        },
+        now: NOW,
+      });
+
+      expect(aiCalls).toBe(1);
+      expect(deliverCalls).toBe(1);
+      expect(receivedKeys).toEqual(['focus', 'renderedText', 'signal']);
     }
   });
 });
