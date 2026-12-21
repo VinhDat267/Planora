@@ -2,7 +2,18 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import pg from 'pg';
 import { randomUUID } from 'node:crypto';
 import { encryptCredentials } from '@wap/tool-adapters';
-import type { CalendarDigestConfig, ScheduleRecurrence, ScheduleResponse } from '@wap/tool-schemas';
+import type {
+  CalendarDigestConfig,
+  DigestInput,
+  ScheduleRecurrence,
+  ScheduleResponse,
+  ServicePlugin,
+  SheetsDigestConfigV2,
+} from '@wap/tool-schemas';
+import {
+  claimGenericDigestDispatch,
+} from '../../src/services/schedules/delivery-recovery.js';
+import { buildGenericDigestCandidate } from '../../src/services/schedules/generic-digest-candidate.js';
 import {
   clearDigestDeliveryMarker,
   DigestLockLinkageChangedError,
@@ -13,10 +24,12 @@ import {
 } from '../../src/services/schedules/digest-locks.js';
 import { CredentialRepo } from '../../src/db/repositories/credential-repo.js';
 import { MessageRepo } from '../../src/db/repositories/message-repo.js';
+import { ScheduleRepo } from '../../src/db/repositories/schedule-repo.js';
 import { computeCalendarDigestHash } from '../../src/services/schedules/calendar-digest-candidate.js';
 import { createCalendarDigestExecutor } from '../../src/services/schedules/calendar-digest-runner.js';
 import { ScheduleRunner } from '../../src/services/schedules/schedule-runner.js';
 import { ScheduleConflict, ScheduleService } from '../../src/services/schedules/schedule-service.js';
+import { SheetsDigestRunner } from '../../src/services/schedules/sheets-digest-runner.js';
 import {
   captureScheduleArtifact,
   guardScheduleArtifact,
@@ -25,6 +38,12 @@ import {
 } from '../../src/services/slack/slack-schedule-lineage.js';
 import { certifyScheduleFixture } from '../../src/services/slack/slack-schedule-origin.js';
 import { createMigratedSchema } from '../helpers/gmail-test-db.js';
+import {
+  DIGEST_TEST_ENC_KEY,
+  createDigestProviderSpy,
+  insertTestSheetsDigestSchedule,
+  seedSheetsDigestTenants,
+} from '../helpers/sheets-digest-tenant-fixtures.js';
 
 type Db = Awaited<ReturnType<typeof createMigratedSchema>>;
 type Person = Awaited<ReturnType<Db['person']>>;
@@ -2066,6 +2085,503 @@ describe('T2 · Serialized schedule mutations, due run creation, and barrier rac
         await client.query('ROLLBACK');
       } finally {
         client.release();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T3.a: V1 claimGenericDigestDispatch vs ScheduleService.setStatus(pause) in BOTH orders has 0 deadlocks and enforces durable authority',
+    async () => {
+      const now = new Date('2026-12-21T01:00:10.000Z');
+      const service = new ScheduleService({ pool: db.pool, timeZone: TZ });
+      const plugins = new Map<string, ServicePlugin>([
+        [
+          'source_alpha',
+          {
+            id: 'source_alpha',
+            kind: 'native',
+            displayName: 'Alpha',
+            description: 'Alpha',
+            ui: { category: 'pm', iconKey: 'alpha', connectMode: 'oauth2' },
+            resolveRuntime: async () => null,
+            digestSource: {
+              supportedWorkspaceModes: ['personal', 'organization'],
+              readItems: async () => ({ items: [] }),
+            },
+          },
+        ],
+        [
+          'dest_chat',
+          {
+            id: 'dest_chat',
+            kind: 'native',
+            displayName: 'Chat',
+            description: 'Chat',
+            ui: { category: 'chat', iconKey: 'chat', connectMode: 'oauth2' },
+            resolveRuntime: async () => null,
+            digestDestination: {
+              supportedWorkspaceModes: ['personal', 'organization'],
+              deliver: async () => ({ externalId: 'ext-1' }),
+            },
+          },
+        ],
+      ]);
+
+      const seedV1 = async () => {
+        await db.pool.query(
+          "DELETE FROM service_credentials WHERE user_id = $1 AND workspace_id IS NULL AND service IN ('source_alpha', 'dest_chat')",
+          [owner.id],
+        );
+        const credSrc = (
+          await db.pool.query<{ id: string }>(
+            `INSERT INTO service_credentials(service, user_id, workspace_id, config)
+             VALUES ('source_alpha', $1, NULL, 'v1:test:src') RETURNING id`,
+            [owner.id],
+          )
+        ).rows[0]!.id;
+        const credDst = (
+          await db.pool.query<{ id: string }>(
+            `INSERT INTO service_credentials(service, user_id, workspace_id, config)
+             VALUES ('dest_chat', $1, NULL, 'v1:test:dst') RETURNING id`,
+            [owner.id],
+          )
+        ).rows[0]!.id;
+        const recurrence: ScheduleRecurrence = { type: 'daily', time: '08:00' };
+        const input: DigestInput = {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [
+            {
+              pluginId: 'source_alpha',
+              binding: {
+                pluginId: 'source_alpha',
+                bindingKey: 'native:source_alpha',
+                credentialId: credSrc,
+                identityVersion: 1,
+              },
+              params: {},
+            },
+          ],
+          destination: {
+            pluginId: 'dest_chat',
+            binding: {
+              pluginId: 'dest_chat',
+              bindingKey: 'native:dest_chat',
+              credentialId: credDst,
+              identityVersion: 1,
+            },
+            target: { channelId: 'C100' },
+          },
+          includeAiSummary: false,
+        };
+        const candidate = buildGenericDigestCandidate({
+          config: input,
+          recurrence,
+          plugins,
+          now,
+          timeZone: TZ,
+        });
+        if (!candidate.canAutoDigest) throw new Error(candidate.disabledReason);
+        const convId = (
+          await db.pool.query<{ id: string }>(
+            `INSERT INTO conversations(user_id, workspace_mode, workspace_id)
+             VALUES ($1, 'personal', NULL) RETURNING id`,
+            [owner.id],
+          )
+        ).rows[0]!.id;
+        const scheduleId = (
+          await db.pool.query<{ id: string }>(
+            `INSERT INTO schedules(
+               user_id, conv_id, name, request, recurrence, services, status, next_run_at,
+               workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at
+             )
+             VALUES (
+               $1, $2, 'V1 Race', 'Tong hop', $3::jsonb, ARRAY['source_alpha','dest_chat'],
+               'active', '2026-12-22T01:00:00.000Z', 'personal', NULL, 'digest', $4::jsonb, $5, now()
+             )
+             RETURNING id`,
+            [owner.id, convId, JSON.stringify(recurrence), JSON.stringify(candidate.config), candidate.configHash],
+          )
+        ).rows[0]!.id;
+        await certifyScheduleFixture(db.pool, scheduleId);
+        const runId = (
+          await db.pool.query<{ id: string }>(
+            `INSERT INTO schedule_runs(schedule_id, schedule_version, trigger, due_at, status)
+             VALUES ($1, 1, 'scheduled', $2, 'planning') RETURNING id`,
+            [scheduleId, now],
+          )
+        ).rows[0]!.id;
+        return { convId, scheduleId, runId, configHash: candidate.configHash };
+      };
+
+      // Order 1: pause wins BEFORE claim -> 0 deliveries, NULL marker
+      {
+        const fx = await seedV1();
+        await service.setStatus({
+          userId: owner.id,
+          scheduleId: fx.scheduleId,
+          action: 'pause',
+          version: 1,
+          now,
+          scope: { workspaceMode: 'personal', workspaceId: null },
+        });
+        const claim = await claimGenericDigestDispatch({
+          pool: db.pool,
+          runId: fx.runId,
+          expectedScheduleId: fx.scheduleId,
+          expectedScheduleVersion: 1,
+          expectedConfigHash: fx.configHash,
+          plugins,
+          now,
+        });
+        expect(claim.status).toBe('not_eligible');
+        expect(
+          (await db.pool.query('SELECT delivery_started_at FROM schedule_runs WHERE id = $1', [fx.runId]))
+            .rows[0]!.delivery_started_at,
+        ).toBeNull();
+      }
+
+      // Order 2: claim wins while pause races concurrently -> 0 deadlocks, 1 delivery, schedule paused cleanly
+      {
+        const fx = await seedV1();
+        const poolClaim = await makeScopedPool('t3a-claim');
+        const poolPause = await makeScopedPool('t3a-pause');
+        const pauseService = new ScheduleService({ pool: poolPause, timeZone: TZ });
+
+        const holder = await db.pool.connect();
+        const observer = await db.pool.connect();
+        let claimPromise: ReturnType<typeof claimGenericDigestDispatch> | undefined;
+        let pausePromise: ReturnType<ScheduleService['setStatus']> | undefined;
+        try {
+          await holder.query('BEGIN');
+          await holder.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [fx.convId]);
+
+          claimPromise = claimGenericDigestDispatch({
+            pool: poolClaim,
+            runId: fx.runId,
+            expectedScheduleId: fx.scheduleId,
+            expectedScheduleVersion: 1,
+            expectedConfigHash: fx.configHash,
+            plugins,
+            now,
+          });
+          pausePromise = pauseService.setStatus({
+            userId: owner.id,
+            scheduleId: fx.scheduleId,
+            action: 'pause',
+            version: 1,
+            now,
+            scope: { workspaceMode: 'personal', workspaceId: null },
+          });
+
+          await vi.waitFor(
+            async () => {
+              const res = await observer.query<{ count: number }>(
+                `SELECT count(*)::int AS count
+                   FROM pg_stat_activity
+                  WHERE application_name = ANY(ARRAY['t3a-claim', 't3a-pause'])
+                    AND wait_event_type = 'Lock'
+                    AND cardinality(pg_blocking_pids(pid)) > 0`,
+              );
+              expect(res.rows[0]?.count).toBe(2);
+            },
+            { timeout: 5_000, interval: 15 },
+          );
+          await holder.query('COMMIT');
+
+          const [claimRes, pauseRes] = await Promise.all([claimPromise, pausePromise]);
+          expect(pauseRes.schedule.status).toBe('paused');
+          expect(['claimed', 'not_eligible']).toContain(claimRes.status);
+          const dbRun = (
+            await db.pool.query('SELECT delivery_started_at FROM schedule_runs WHERE id = $1', [fx.runId])
+          ).rows[0]!;
+          if (claimRes.status === 'claimed') {
+            expect(dbRun.delivery_started_at).not.toBeNull();
+          } else {
+            expect(dbRun.delivery_started_at).toBeNull();
+          }
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await Promise.allSettled([claimPromise, pausePromise].filter(Boolean));
+          await observer.query('ROLLBACK').catch(() => undefined);
+          holder.release();
+          observer.release();
+        }
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T3.b: two legacy Calendar workers racing on the same planning run yield [deadlocks=0, deliveries=1, automaticRetries=0] and losing worker never corrupts winning worker in-flight marker',
+    async () => {
+      const now = new Date('2026-11-02T01:00:10.000Z');
+      const { calCredId } = await seedCalendarCredentials();
+      const service = new ScheduleService({ pool: db.pool, timeZone: TZ, encryptionKey: ENC_KEY });
+      const { schedule } = await seedCalendarDigestSchedule({
+        calCredId,
+        recurrence: { type: 'daily', time: '08:00' },
+        nextRunAt: new Date('2026-11-03T01:00:00.000Z'),
+      });
+      const run = await service.startRun({ scheduleId: schedule.id, trigger: 'manual', userId: owner.id, now });
+
+      const winnerSendBarrier = createBarrier();
+      const loserStartBarrier = createBarrier();
+      let deadlocks = 0;
+      let deliveries = 0;
+      let automaticRetries = 0;
+
+      const makeWorker = (pool: pg.Pool, role: 'winner' | 'loser') => {
+        const exec = createCalendarDigestExecutor({
+          pool,
+          encryptionKey: ENC_KEY,
+          timeZone: TZ,
+          getAdapter: async (name) => {
+            if (name === 'mycalendar') {
+              return {
+                execute: async () => {
+                  if (role === 'loser') {
+                    await loserStartBarrier.wait();
+                  }
+                  return { events: [] };
+                },
+              };
+            }
+            return {
+              execute: async () => {
+                if (deliveries > 0) automaticRetries++;
+                deliveries++;
+                if (role === 'winner') {
+                  await winnerSendBarrier.wait();
+                }
+                return { ts: `1730509210.${deliveries}` };
+              },
+            };
+          },
+        });
+        const r = new ScheduleRunner({
+          pool,
+          timeZone: TZ,
+          now: () => now,
+          runDigest: exec,
+          planRun: async () => {
+            throw new Error('unexpected planRun');
+          },
+          recordState: (c, row, at) => service.recordState(c, row, at),
+        });
+        runners.push(r);
+        return r;
+      };
+
+      const poolW = await makeScopedPool('t3b-cal-winner');
+      const poolL = await makeScopedPool('t3b-cal-loser');
+      const winnerRunner = makeWorker(poolW, 'winner');
+      const loserRunner = makeWorker(poolL, 'loser');
+
+      let loserPromise: Promise<void> | undefined;
+      let winnerPromise: Promise<void> | undefined;
+      try {
+        // Start both workers concurrently on the same planning runId:
+        // 1. Both pass planOne before delivery_started_at is set (simulate duplicate dispatch / two workers).
+        loserPromise = loserRunner.planNow(run.id).catch((err) => {
+          if ((err as { code?: string })?.code === '40P01') deadlocks++;
+          throw err;
+        });
+        await loserStartBarrier.reached;
+
+        winnerPromise = winnerRunner.planNow(run.id).catch((err) => {
+          if ((err as { code?: string })?.code === '40P01') deadlocks++;
+          throw err;
+        });
+        // Winner claims delivery_started_at and enters outbound send (holding behind winnerSendBarrier).
+        await winnerSendBarrier.reached;
+
+        // Release loser while winner is STILL in flight: loser loses claim (returns discarded) and finishes runDigestOne!
+        loserStartBarrier.release();
+        await loserPromise;
+
+        // Winning worker's in-flight run MUST still be 'planning' with non-null delivery_started_at (NOT corrupted to needs_attention/discarded!).
+        const midRow = (
+          await db.pool.query('SELECT status, delivery_started_at, error FROM schedule_runs WHERE id = $1', [run.id])
+        ).rows[0]!;
+        expect(midRow.status).toBe('planning');
+        expect(midRow.delivery_started_at).not.toBeNull();
+        expect(midRow.error).toBeNull();
+
+        // Release winner to finish outbound send and finalize digest_sent.
+        winnerSendBarrier.release();
+        await winnerPromise;
+
+        expect([deadlocks, deliveries, automaticRetries]).toEqual([0, 1, 0]);
+        const finalRow = (
+          await db.pool.query('SELECT status, delivery, error FROM schedule_runs WHERE id = $1', [run.id])
+        ).rows[0]!;
+        expect(finalRow.status).toBe('digest_sent');
+        expect(finalRow.delivery).toBeTruthy();
+        expect(finalRow.error).toBeNull();
+      } finally {
+        loserStartBarrier.release();
+        winnerSendBarrier.release();
+        await Promise.allSettled([loserPromise, winnerPromise].filter(Boolean));
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T3.c: losing Sheets worker returning digest_failed cannot write planning_error or overwrite winning worker in-flight planning + delivery_started_at row',
+    async () => {
+      const now = new Date('2026-11-03T01:00:10.000Z');
+      const fixtures = await seedSheetsDigestTenants(db, DIGEST_TEST_ENC_KEY);
+      await db.pool.query(
+        "UPDATE service_credentials SET created_at = '2026-11-01T00:00:00.000Z', status_changed_at = NULL",
+      );
+      const { personalA } = fixtures;
+      const v2Config: SheetsDigestConfigV2 = {
+        version: 2,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        source: {
+          service: 'mysheets',
+          credentialId: personalA.mysheetsCred.id,
+          email: personalA.email,
+          spreadsheetId: personalA.spreadsheetId,
+          spreadsheetTitle: personalA.spreadsheetTitle,
+          sheetName: 'KPI Tháng 11',
+          tailRows: 20,
+        },
+        destination: {
+          service: 'gmail',
+          credentialId: personalA.gmailCred.id,
+          senderEmail: personalA.email,
+          recipientEmail: personalA.email,
+        },
+        includeAiSummary: false,
+      };
+      const sched = await insertTestSheetsDigestSchedule(db.pool, {
+        userId: personalA.user.id,
+        convId: personalA.conversation.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        digestConfig: v2Config as unknown as Record<string, unknown>,
+      });
+      await certifyScheduleFixture(db.pool, sched.id);
+
+      const service = new ScheduleService({ pool: db.pool, timeZone: TZ, encryptionKey: DIGEST_TEST_ENC_KEY });
+      const run = await service.startRun({
+        scheduleId: sched.id,
+        trigger: 'manual',
+        userId: personalA.user.id,
+        now,
+      });
+
+      const winnerSendBarrier = createBarrier();
+      const loserStartBarrier = createBarrier();
+      let deadlocks = 0;
+      let deliveries = 0;
+      let automaticRetries = 0;
+
+      const makeSheetsWorker = (pool: pg.Pool, role: 'winner' | 'loser') => {
+        const spy = createDigestProviderSpy({
+          onExecute: async (record) => {
+            if (record.service === 'mysheets' && role === 'loser') {
+              await loserStartBarrier.wait();
+              return undefined;
+            }
+            if (record.service === 'gmail') {
+              if (deliveries > 0) automaticRetries++;
+              deliveries++;
+              if (role === 'winner') {
+                await winnerSendBarrier.wait();
+              }
+              return { id: `gmail-msg-${deliveries}`, threadId: `gmail-th-${deliveries}` };
+            }
+            return undefined;
+          },
+        });
+        const sheetsRunner = new SheetsDigestRunner({
+          pool,
+          repo: new ScheduleRepo(pool, TZ),
+          credentialRepo: new CredentialRepo(pool, DIGEST_TEST_ENC_KEY),
+          messageRepo: new MessageRepo(pool),
+          encryptionKey: DIGEST_TEST_ENC_KEY,
+          mysheetsEnabled: true,
+          v2Mode: 'enforce',
+          createAdapter: spy.createAdapter,
+        });
+        const runner = new ScheduleRunner({
+          pool,
+          timeZone: TZ,
+          now: () => now,
+          sheetsDigestRunner: sheetsRunner,
+          planRun: async () => {
+            throw new Error('unexpected planRun');
+          },
+          recordState: (c, row, at) => service.recordState(c, row, at),
+        });
+        runners.push(runner);
+        return runner;
+      };
+
+      const poolW = await makeScopedPool('t3c-sheets-winner');
+      const poolL = await makeScopedPool('t3c-sheets-loser');
+      const winnerRunner = makeSheetsWorker(poolW, 'winner');
+      const loserRunner = makeSheetsWorker(poolL, 'loser');
+
+      let loserPromise: Promise<void> | undefined;
+      let winnerPromise: Promise<void> | undefined;
+      try {
+        loserPromise = loserRunner.planNow(run.id).catch((err) => {
+          if ((err as { code?: string })?.code === '40P01') deadlocks++;
+          throw err;
+        });
+        await loserStartBarrier.reached;
+
+        winnerPromise = winnerRunner.planNow(run.id).catch((err) => {
+          if ((err as { code?: string })?.code === '40P01') deadlocks++;
+          throw err;
+        });
+        await winnerSendBarrier.reached;
+
+        // Release loser while winner is still in flight: loser loses claimSheetsDigestDelivery (returns digest_failed without claimedDeliveryStartedAt).
+        loserStartBarrier.release();
+        await loserPromise;
+
+        // Winning worker's in-flight row MUST still be planning + delivery_started_at non-null, with ZERO planning_error messages!
+        const midRow = (
+          await db.pool.query(
+            'SELECT status, delivery_started_at, error, conv_id FROM schedule_runs WHERE id = $1',
+            [run.id],
+          )
+        ).rows[0]!;
+        expect(midRow.status).toBe('planning');
+        expect(midRow.delivery_started_at).not.toBeNull();
+        expect(midRow.error).toBeNull();
+
+        const planningErrors = await db.pool.query<{ id: string }>(
+          `SELECT id FROM messages
+            WHERE conv_id = $1
+              AND metadata->>'type' = 'planning_error'`,
+          [midRow.conv_id ?? personalA.conversation.id],
+        );
+        expect(planningErrors.rows).toHaveLength(0);
+
+        winnerSendBarrier.release();
+        await winnerPromise;
+
+        expect([deadlocks, deliveries, automaticRetries]).toEqual([0, 1, 0]);
+        const finalRow = (
+          await db.pool.query('SELECT status, delivery, error FROM schedule_runs WHERE id = $1', [run.id])
+        ).rows[0]!;
+        expect(finalRow.status).toBe('digest_sent');
+        expect(finalRow.delivery).toBeTruthy();
+        expect(finalRow.error).toBeNull();
+      } finally {
+        loserStartBarrier.release();
+        winnerSendBarrier.release();
+        await Promise.allSettled([loserPromise, winnerPromise].filter(Boolean));
       }
     },
     TEST_TIMEOUT,

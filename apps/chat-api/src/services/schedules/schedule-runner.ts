@@ -586,11 +586,11 @@ export class ScheduleRunner {
           schedule_created_at: scheduleRowLocked.created_at,
           schedule_updated_at: scheduleRowLocked.updated_at,
         };
-        if (runRowLocked.status !== 'planning' || runRowLocked.delivery_started_at != null) return null;
+        if (runRowLocked.status !== 'planning' || runRowLocked.delivery_started_at != null || runRowLocked.delivery_resolution != null) return null;
         const eligible = await isScheduleRunStatusEligible(client, scheduleRowLocked, runRowLocked);
         if (!checked.allowed || !runChecked.allowed || !eligible) {
           await client.query(
-            "UPDATE schedule_runs SET status='discarded', plan_id=NULL, error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL",
+            "UPDATE schedule_runs SET status='discarded', plan_id=NULL, error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL",
             [runId, DISCARDED],
           );
           return null;
@@ -641,6 +641,7 @@ export class ScheduleRunner {
                 AND schedule_id = $3
                 AND status = 'planning'
                 AND delivery_started_at IS NULL
+                AND delivery_resolution IS NULL
                 AND conv_id IS NULL
              RETURNING id`,
             [runId, convId, scheduleRowLocked.id],
@@ -740,7 +741,7 @@ export class ScheduleRunner {
         const blockedChanges = await withDigestLockRetry(pool, async (client) => {
           const changes: ScheduleChange[] = [];
           const locked = await lockDigestRunWithContext(client, runId);
-          if (!locked || locked.run.status !== 'planning' || locked.run.delivery_started_at != null) return changes;
+          if (!locked || locked.run.status !== 'planning' || locked.run.delivery_started_at != null || locked.run.delivery_resolution != null) return changes;
           const schedule = locked.schedule;
           const targetConvId = locked.run.conv_id ?? started.convId;
           await this.messages.createMessage(
@@ -751,7 +752,7 @@ export class ScheduleRunner {
             client,
           );
           await client.query(
-            "UPDATE schedule_runs SET status='blocked', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL",
+            "UPDATE schedule_runs SET status='blocked', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL",
             [runId, blockReason],
           );
           if (schedule.status === 'active' && schedule.version === started.toPlan.scheduleVersion) {
@@ -896,18 +897,18 @@ export class ScheduleRunner {
       }
       const schedule = locked.schedule;
       const run = locked.run;
-      if (run.status !== 'planning') return null;
+      if (run.status !== 'planning' || run.delivery_started_at != null || run.delivery_resolution != null) return null;
       const targetConvId = run.conv_id ?? started.convId;
       // Both endings answer the run's first message, as the error of a chat turn answers its request.
       const replyTo = { replyToMessageId: started.messageId };
       if(!checked.allowed||!originalAllowed){
         await this.messages.createMessage(targetConvId,'system',DISCARDED,{type:'schedule_discarded',...replyTo},client);
-        await client.query("UPDATE schedule_runs SET status='discarded',plan_id=NULL,error=$2,updated_at=now() WHERE id=$1",[runId,DISCARDED]);return DISCARDED;
+        await client.query("UPDATE schedule_runs SET status='discarded',plan_id=NULL,error=$2,updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL",[runId,DISCARDED]);return DISCARDED;
       }
       if (failure || !prepared) {
         const text = failure ?? FAILED;
         await this.messages.createMessage(targetConvId, 'system', `Lỗi: ${text}`, { type: 'planning_error', ...replyTo }, client);
-        await client.query("UPDATE schedule_runs SET status = $2, error=$3, updated_at=now() WHERE id=$1",
+        await client.query("UPDATE schedule_runs SET status = $2, error=$3, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL",
           [runId, failure === STOPPED ? 'interrupted' : 'planning_failed', text]);
         return text;
       }
@@ -915,7 +916,7 @@ export class ScheduleRunner {
       const eligible = await isScheduleRunStatusEligible(client, schedule, run);
       if (!checked.allowed || !eligible) {
         await this.messages.createMessage(targetConvId, 'system', DISCARDED, { type: 'schedule_discarded', ...replyTo }, client);
-        await client.query("UPDATE schedule_runs SET status='discarded', updated_at=now() WHERE id=$1", [runId]);
+        await client.query("UPDATE schedule_runs SET status='discarded', updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL", [runId]);
         return DISCARDED;
       }
       const outcome = await prepared.persist(client);
@@ -972,7 +973,7 @@ export class ScheduleRunner {
     const result = await withDigestLockRetry(pool, async (client) => {
       const changes: ScheduleChange[] = [];
       const locked = await lockDigestRunWithContext(client, runId);
-      if (!locked || locked.run.status !== 'planning') {
+      if (!locked || locked.run.status !== 'planning' || locked.run.delivery_resolution != null) {
         return { ended: null as string | null, changes, assistantMessageId: undefined as string | undefined, text: undefined as string | undefined };
       }
       const schedule = locked.schedule;
@@ -1014,6 +1015,9 @@ export class ScheduleRunner {
       }
 
       if (stoppedError) {
+        if (run.delivery_started_at != null) {
+          return { ended: null as string | null, changes, assistantMessageId: undefined, text: undefined };
+        }
         await this.messages.createMessage(
           targetConvId,
           'system',
@@ -1022,7 +1026,7 @@ export class ScheduleRunner {
           client
         );
         await client.query(
-          "UPDATE schedule_runs SET status='interrupted', error=$2, updated_at=now() WHERE id=$1",
+          "UPDATE schedule_runs SET status='interrupted', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL",
           [runId, STOPPED]
         );
         return { ended: STOPPED, changes, assistantMessageId: undefined, text: undefined };
@@ -1033,6 +1037,9 @@ export class ScheduleRunner {
         schedule.version !== started.toPlan.scheduleVersion ||
         schedule.status === 'cancelled'
       ) {
+        if (run.delivery_started_at != null) {
+          return { ended: null as string | null, changes, assistantMessageId: undefined, text: undefined };
+        }
         await this.messages.createMessage(
           targetConvId,
           'system',
@@ -1040,11 +1047,14 @@ export class ScheduleRunner {
           { type: 'schedule_discarded', ...replyTo },
           client
         );
-        await client.query("UPDATE schedule_runs SET status='discarded', updated_at=now() WHERE id=$1", [runId]);
+        await client.query("UPDATE schedule_runs SET status='discarded', updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL", [runId]);
         return { ended: DISCARDED, changes, assistantMessageId: undefined, text: undefined };
       }
 
       if (outcome.status === 'blocked') {
+        if (run.delivery_started_at != null) {
+          return { ended: null as string | null, changes, assistantMessageId: undefined, text: undefined };
+        }
         await this.messages.createMessage(
           targetConvId,
           'system',
@@ -1053,7 +1063,7 @@ export class ScheduleRunner {
           client
         );
         await client.query(
-          "UPDATE schedule_runs SET status='blocked', error=$2, updated_at=now() WHERE id=$1",
+          "UPDATE schedule_runs SET status='blocked', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL",
           [runId, outcome.pauseReason]
         );
         const paused = await this.pause(client, schedule.id, outcome.pauseReason);
@@ -1061,16 +1071,36 @@ export class ScheduleRunner {
         return { ended: outcome.pauseReason, changes, assistantMessageId: undefined, text: undefined };
       }
 
+      const claimedAt = outcome.claimedDeliveryStartedAt;
+      if (claimedAt == null) {
+        if (run.delivery_started_at != null) {
+          return { ended: null as string | null, changes, assistantMessageId: undefined, text: undefined };
+        }
+        const updated = await client.query(
+          "UPDATE schedule_runs SET status='digest_failed', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL",
+          [runId, outcome.error]
+        );
+        if (updated.rowCount !== 1) {
+          return { ended: null as string | null, changes, assistantMessageId: undefined, text: undefined };
+        }
+      } else {
+        if (run.delivery_started_at == null) {
+          return { ended: null as string | null, changes, assistantMessageId: undefined, text: undefined };
+        }
+        const updated = await client.query(
+          "UPDATE schedule_runs SET status='digest_failed', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at = $3::timestamptz AND delivery_resolution IS NULL",
+          [runId, outcome.error, claimedAt]
+        );
+        if (updated.rowCount !== 1) {
+          return { ended: null as string | null, changes, assistantMessageId: undefined, text: undefined };
+        }
+      }
       await this.messages.createMessage(
         targetConvId,
         'system',
         `Lỗi: ${outcome.error}`,
         { type: 'planning_error', ...replyTo },
         client
-      );
-      await client.query(
-        "UPDATE schedule_runs SET status='digest_failed', error=$2, updated_at=now() WHERE id=$1",
-        [runId, outcome.error]
       );
       const recent = await client.query(
         'SELECT status FROM schedule_runs WHERE schedule_id=$1 ORDER BY created_at DESC, id DESC LIMIT 3',
@@ -1154,13 +1184,17 @@ export class ScheduleRunner {
 
     const result = await withDigestLockRetry(pool, async (client) => {
       const locked = await lockDigestRunWithContext(client, runId);
-      if (!locked || locked.run.status !== 'planning') {
+      if (!locked || locked.run.status !== 'planning' || locked.run.delivery_resolution != null) {
         return { ended: null as string | null, changes: [] as ScheduleChange[], assistantMessageId: undefined as string | undefined };
       }
       const schedule = locked.schedule;
       const run = locked.run;
       const targetConvId = run.conv_id ?? started.convId;
       const replyTo = { replyToMessageId: started.messageId };
+
+      if (outcome.state === 'discarded' && run.delivery_started_at != null) {
+        return { ended: null as string | null, changes: [] as ScheduleChange[], assistantMessageId: undefined as string | undefined };
+      }
 
       if (outcome.state === 'delivery_unknown' || (run.delivery_started_at && outcome.state !== 'digest_sent')) {
         await this.messages.createMessage(targetConvId, 'system', CALENDAR_DELIVERY_UNKNOWN, { type: 'planning_error', ...replyTo }, client);
@@ -1170,19 +1204,19 @@ export class ScheduleRunner {
 
       if (stoppedError && outcome.state !== 'digest_sent') {
         await this.messages.createMessage(targetConvId, 'system', `Lỗi: ${STOPPED}`, { type: 'planning_error', ...replyTo }, client);
-        await client.query("UPDATE schedule_runs SET status='interrupted', error=$2, updated_at=now() WHERE id=$1", [runId, STOPPED]);
+        await client.query("UPDATE schedule_runs SET status='interrupted', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL", [runId, STOPPED]);
         return { ended: STOPPED, changes: [] as ScheduleChange[], assistantMessageId: undefined };
       }
 
       if (outcome.state === 'discarded' || (outcome.state !== 'digest_sent' && (schedule.version !== started.toPlan.scheduleVersion || schedule.status === 'cancelled'))) {
         await this.messages.createMessage(targetConvId, 'system', DISCARDED, { type: 'schedule_discarded', ...replyTo }, client);
-        await client.query("UPDATE schedule_runs SET status='discarded', updated_at=now() WHERE id=$1", [runId]);
+        await client.query("UPDATE schedule_runs SET status='discarded', updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL", [runId]);
         return { ended: DISCARDED, changes: [] as ScheduleChange[], assistantMessageId: undefined };
       }
 
       if (outcome.state === 'blocked') {
         await this.messages.createMessage(targetConvId, 'system', `Lỗi: ${outcome.pauseReason}`, { type: 'planning_error', ...replyTo }, client);
-        await client.query("UPDATE schedule_runs SET status='blocked', error=$2, updated_at=now() WHERE id=$1", [runId, outcome.pauseReason]);
+        await client.query("UPDATE schedule_runs SET status='blocked', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL", [runId, outcome.pauseReason]);
         const changes: ScheduleChange[] = [];
         if (schedule.status === 'active') {
           const paused = await this.pause(client, schedule.id, outcome.pauseReason);
@@ -1193,7 +1227,7 @@ export class ScheduleRunner {
 
       if (outcome.state === 'digest_failed') {
         await this.messages.createMessage(targetConvId, 'system', `Lỗi: ${outcome.error}`, { type: 'planning_error', ...replyTo }, client);
-        await client.query("UPDATE schedule_runs SET status='digest_failed', error=$2, updated_at=now() WHERE id=$1", [runId, outcome.error]);
+        await client.query("UPDATE schedule_runs SET status='digest_failed', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL", [runId, outcome.error]);
         const changes: ScheduleChange[] = [];
         if (schedule.status === 'active' && await this.lastThreeDigestFailed(client, schedule.id)) {
           const paused = await this.pause(client, schedule.id, DIGEST_FAILED_3X);
@@ -1291,7 +1325,7 @@ export class ScheduleRunner {
     const now = this.now();
     const committed = await withDigestLockRetry(pool, async (client) => {
       const locked = await lockDigestRunWithContext(client, runId);
-      if (!locked || locked.run.status !== 'planning') return null;
+      if (!locked || locked.run.status !== 'planning' || locked.run.delivery_resolution != null) return null;
       const schedule = locked.schedule;
       const run = locked.run;
       const targetConvId = run.conv_id ?? started.convId;
@@ -1306,7 +1340,7 @@ export class ScheduleRunner {
           return null;
         }
         await this.messages.createMessage(targetConvId, 'system', DISCARDED, { type: 'schedule_discarded', ...replyTo }, client);
-        await client.query("UPDATE schedule_runs SET status='discarded', updated_at=now() WHERE id=$1", [runId]);
+        await client.query("UPDATE schedule_runs SET status='discarded', updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL", [runId]);
         return { kind: 'error' as const, error: DISCARDED, changes };
       }
 
@@ -1327,13 +1361,13 @@ export class ScheduleRunner {
 
       if (failure && this.stopping) {
         await this.messages.createMessage(targetConvId, 'system', `Lỗi: ${STOPPED}`, { type: 'planning_error', ...replyTo }, client);
-        await client.query("UPDATE schedule_runs SET status='interrupted', error=$2, updated_at=now() WHERE id=$1", [runId, STOPPED]);
+        await client.query("UPDATE schedule_runs SET status='interrupted', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL", [runId, STOPPED]);
         return { kind: 'error' as const, error: STOPPED, changes };
       }
 
       if (outcome?.state === 'blocked') {
         await this.messages.createMessage(targetConvId, 'system', `Lỗi: ${outcome.error}`, { type: 'planning_error', ...replyTo }, client);
-        await client.query("UPDATE schedule_runs SET status='blocked', error=$2, updated_at=now() WHERE id=$1", [runId, outcome.error]);
+        await client.query("UPDATE schedule_runs SET status='blocked', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL", [runId, outcome.error]);
         if (canPauseSchedule) {
           const paused = await this.pause(client, schedule.id, outcome.pauseReason);
           changes.push(await this.options.recordState(client, paused, now));
@@ -1368,7 +1402,7 @@ export class ScheduleRunner {
           ? TRELLO_READ_UNAVAILABLE_PREFIX + errText
           : errText;
       await this.messages.createMessage(targetConvId, 'system', `Lỗi: ${errText}`, { type: 'planning_error', ...replyTo }, client);
-      await client.query("UPDATE schedule_runs SET status='digest_failed', error=$2, updated_at=now() WHERE id=$1", [runId, storedError]);
+      await client.query("UPDATE schedule_runs SET status='digest_failed', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL", [runId, storedError]);
 
       if (retryableTransientOutage) {
         return { kind: 'error' as const, error: errText, changes };
@@ -1502,7 +1536,7 @@ export class ScheduleRunner {
 
     await withDigestLockRetry(pool, async (client) => {
       const locked = await lockDigestRunWithContext(client, runId);
-      if (!locked || locked.run.status !== 'planning') return;
+      if (!locked || locked.run.status !== 'planning' || locked.run.delivery_resolution != null) return;
       const schedule = locked.schedule;
       const run = locked.run;
       const targetConvId = run.conv_id ?? started.convId;
@@ -1518,7 +1552,7 @@ export class ScheduleRunner {
           { type: 'schedule_discarded', ...replyTo },
           client,
         );
-        await client.query("UPDATE schedule_runs SET status='discarded', updated_at=now() WHERE id=$1", [runId]);
+        await client.query("UPDATE schedule_runs SET status='discarded', updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL", [runId]);
         return;
       }
 
@@ -1548,7 +1582,7 @@ export class ScheduleRunner {
           client,
         );
         await client.query(
-          "UPDATE schedule_runs SET status='interrupted', error=$2, updated_at=now() WHERE id=$1",
+          "UPDATE schedule_runs SET status='interrupted', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL",
           [runId, STOPPED],
         );
         sseResult = { kind: 'error', error: STOPPED };
@@ -1570,7 +1604,7 @@ export class ScheduleRunner {
           { type: 'schedule_discarded', ...replyTo },
           client,
         );
-        await client.query("UPDATE schedule_runs SET status='discarded', updated_at=now() WHERE id=$1", [runId]);
+        await client.query("UPDATE schedule_runs SET status='discarded', updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL", [runId]);
         return;
       }
 
@@ -1599,7 +1633,7 @@ export class ScheduleRunner {
           client,
         );
         await client.query(
-          "UPDATE schedule_runs SET status='blocked', error=$2, updated_at=now() WHERE id=$1",
+          "UPDATE schedule_runs SET status='blocked', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL",
           [runId, outcome.error],
         );
         if (schedule.status === 'active') {
@@ -1618,7 +1652,7 @@ export class ScheduleRunner {
         client,
       );
       await client.query(
-        "UPDATE schedule_runs SET status='digest_failed', error=$2, updated_at=now() WHERE id=$1",
+        "UPDATE schedule_runs SET status='digest_failed', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NULL AND delivery_resolution IS NULL",
         [runId, outcome.error],
       );
       const shouldPause =

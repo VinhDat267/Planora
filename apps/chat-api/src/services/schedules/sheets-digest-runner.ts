@@ -67,7 +67,7 @@ export interface SheetsDigestRunnerOptions {
 
 export type SheetsDigestOutcome =
   | { status: 'digest_sent'; delivery: SheetsDigestDelivery; text: string }
-  | { status: 'digest_failed'; error: string }
+  | { status: 'digest_failed'; error: string; claimedDeliveryStartedAt?: string }
   | { status: 'delivery_unknown'; error: string }
   | { status: 'blocked'; pauseReason: string }
   | { status: 'discarded' };
@@ -824,7 +824,7 @@ export class SheetsDigestRunner {
     runVersion: number,
     outerSignal?: AbortSignal
   ): Promise<
-    | { status: 'claimed'; config: SheetsDigestConfig }
+    | { status: 'claimed'; config: SheetsDigestConfig; deliveryStartedAt: string }
     | { status: 'discarded' }
     | { status: 'blocked'; pauseReason: string }
     | { status: 'digest_failed'; error: string }
@@ -964,7 +964,7 @@ export class SheetsDigestRunner {
           };
         }
 
-        const claimUpdate = await client.query(
+        const claimUpdate = await client.query<{ delivery_started_at: string }>(
           `UPDATE schedule_runs
            SET delivery_started_at = now(),
                dispatched_config = COALESCE(dispatched_config, $4::jsonb),
@@ -974,7 +974,8 @@ export class SheetsDigestRunner {
              AND schedule_id = $2
              AND schedule_version = $3
              AND status = 'planning'
-             AND delivery_started_at IS NULL`,
+             AND delivery_started_at IS NULL
+           RETURNING delivery_started_at::text AS delivery_started_at`,
           [
             runId,
             s.id,
@@ -983,7 +984,7 @@ export class SheetsDigestRunner {
             s.digest_config_hash ?? null,
           ]
         );
-        if (claimUpdate.rowCount !== 1) {
+        if (claimUpdate.rowCount !== 1 || !claimUpdate.rows[0]?.delivery_started_at) {
           await client.query('ROLLBACK');
           return {
             status: 'digest_failed',
@@ -992,7 +993,11 @@ export class SheetsDigestRunner {
         }
 
         await client.query('COMMIT');
-        return { status: 'claimed', config: verifiedConfig };
+        return {
+          status: 'claimed',
+          config: verifiedConfig,
+          deliveryStartedAt: claimUpdate.rows[0].delivery_started_at,
+        };
       } catch (err: any) {
         await client.query('ROLLBACK').catch(() => undefined);
         if (err instanceof SheetsClaimEarlyExit) {
@@ -1338,6 +1343,7 @@ export class SheetsDigestRunner {
         return {
           status: 'digest_failed',
           error: `Không gửi được báo cáo tới ${destLabel}.`,
+          claimedDeliveryStartedAt: claim.deliveryStartedAt,
         };
       }
       return {

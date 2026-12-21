@@ -304,6 +304,8 @@ export class ScheduleRepo {
     if (!isUuid(runId)) return null;
     const res = await client.query<RunRow>(
       `SELECT r.*,
+              r.dispatched_config,
+              r.dispatched_config_hash,
               r.delivery_started_at,
               r.delivery_resolution,
               r.delivery_resolved_at,
