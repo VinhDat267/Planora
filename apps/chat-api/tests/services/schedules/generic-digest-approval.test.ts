@@ -1455,6 +1455,7 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
         convId,
         messageId: prop.messageId,
         now,
+        clock: () => now,
         approvalMode: 'auto_digest',
         expectedConfigHash: prop.candidate.configHash,
       });
@@ -3877,5 +3878,312 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
         bindingResolver.resolveDestination = origResolveDestination;
       }
     }, 20_000);
+  });
+
+  describe('direct service fallback clock and precedence (Task 4D P2-06.1)', () => {
+    it('decisionClockFallback confirm: reads live system Date at write time when both clocks are omitted, enforcing strict < boundary', async () => {
+      const svc = makeService();
+      const t0 = new Date(NOW);
+      now = new Date(t0);
+
+      // Seed all PG fixtures before enabling fake Date timers
+      const convExpired = await makeConversation(alice);
+      const expMs1 = t0.getTime() + 1_500;
+      const prop1 = await proposeV1(convExpired, { expiresAt: new Date(expMs1).toISOString() });
+
+      const convExact = await makeConversation(alice);
+      const expMs2 = t0.getTime() + 1_500;
+      const prop2 = await proposeV1(convExact, { expiresAt: new Date(expMs2).toISOString() });
+
+      const convValid = await makeConversation(alice);
+      const expMs3 = t0.getTime() + 1_500;
+      const prop3 = await proposeV1(convValid, { expiresAt: new Date(expMs3).toISOString() });
+
+      const schedulesBefore1 = (await db.pool.query<{ n: number }>('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convExpired])).rows[0]!.n;
+      const statesBefore1 = (
+        await db.pool.query<{ n: number }>(
+          "SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state'",
+          [convExpired],
+        )
+      ).rows[0]!.n;
+      const runsBefore = (await db.pool.query<{ n: number }>('SELECT count(*)::int AS n FROM schedule_runs')).rows[0]!.n;
+
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        // 1. Live Date crosses expiresAt + 200ms during authority check while input.now stays at t0 -> STALE_PROPOSAL
+        vi.setSystemTime(t0);
+        await runWithDestinationResolve(
+          () => {
+            vi.setSystemTime(new Date(expMs1 + 200));
+          },
+          async () => {
+            await expect(
+              svc.confirmProposal({
+                userId: alice.id,
+                convId: convExpired,
+                messageId: prop1.messageId,
+                now: new Date(t0),
+                approvalMode: 'auto_digest',
+                expectedConfigHash: prop1.candidate.configHash,
+              }),
+            ).rejects.toMatchObject({ code: 'STALE_PROPOSAL' });
+          },
+        );
+        expect((await db.pool.query<{ n: number }>('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convExpired])).rows[0]!.n).toBe(schedulesBefore1);
+        expect(
+          (
+            await db.pool.query<{ n: number }>(
+              "SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state'",
+              [convExpired],
+            )
+          ).rows[0]!.n,
+        ).toBe(statesBefore1);
+        expect((await db.pool.query<{ n: number }>('SELECT count(*)::int AS n FROM schedule_runs')).rows[0]!.n).toBe(runsBefore);
+
+        // 2. Exact equality boundary (live Date === expiresAt) -> STALE_PROPOSAL, 0 writes
+        vi.setSystemTime(t0);
+        await runWithDestinationResolve(
+          () => {
+            vi.setSystemTime(new Date(expMs2));
+          },
+          async () => {
+            await expect(
+              svc.confirmProposal({
+                userId: alice.id,
+                convId: convExact,
+                messageId: prop2.messageId,
+                now: new Date(t0),
+                approvalMode: 'auto_digest',
+                expectedConfigHash: prop2.candidate.configHash,
+              }),
+            ).rejects.toMatchObject({ code: 'STALE_PROPOSAL' });
+          },
+        );
+        expect((await db.pool.query<{ n: number }>('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convExact])).rows[0]!.n).toBe(0);
+        expect(
+          (
+            await db.pool.query<{ n: number }>(
+              "SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state'",
+              [convExact],
+            )
+          ).rows[0]!.n,
+        ).toBe(0);
+
+        // 3. 1ms before expiry (live Date === expiresAt - 1) -> succeeds and stamps digest_approved_at from live Date
+        vi.setSystemTime(t0);
+        const confirmed = await runWithDestinationResolve(
+          () => {
+            vi.setSystemTime(new Date(expMs3 - 1));
+          },
+          () =>
+            svc.confirmProposal({
+              userId: alice.id,
+              convId: convValid,
+              messageId: prop3.messageId,
+              now: new Date(t0),
+              approvalMode: 'auto_digest',
+              expectedConfigHash: prop3.candidate.configHash,
+            }),
+        );
+        expect(confirmed.schedule.digest?.approvedAt).toBe(new Date(expMs3 - 1).toISOString());
+        const saved = await snapshotSchedule(confirmed.schedule.id);
+        expect(saved.digest_approved_at?.toISOString()).toBe(new Date(expMs3 - 1).toISOString());
+      } finally {
+        vi.useRealTimers();
+      }
+    }, 15_000);
+
+    it('decisionClockFallback refresh: reads live system Date at write time when both clocks are omitted, enforcing strict < boundary', async () => {
+      const svc = makeService();
+      const t0 = new Date(NOW);
+      now = new Date(t0);
+
+      // Seed all PG fixtures before enabling fake Date timers
+      const convExpired = await makeConversation(alice);
+      const expMs1 = t0.getTime() + 1_500;
+      const prop1 = await proposeV1(convExpired, { expiresAt: new Date(expMs1).toISOString() });
+
+      const convExact = await makeConversation(alice);
+      const expMs2 = t0.getTime() + 1_500;
+      const prop2 = await proposeV1(convExact, { expiresAt: new Date(expMs2).toISOString() });
+
+      const convValid = await makeConversation(alice);
+      const expMs3 = t0.getTime() + 1_500;
+      const prop3 = await proposeV1(convValid, { expiresAt: new Date(expMs3).toISOString() });
+
+      const proposalsBefore1 = await countProposalMessages(convExpired);
+      const proposalsBefore2 = await countProposalMessages(convExact);
+
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        // 1. Live Date crosses expiresAt + 200ms during authority check while input.now stays at t0 -> STALE_PROPOSAL
+        vi.setSystemTime(t0);
+        await runWithDestinationResolve(
+          () => {
+            vi.setSystemTime(new Date(expMs1 + 200));
+          },
+          async () => {
+            await expect(
+              svc.refreshGenericDigestPreview({
+                userId: alice.id,
+                convId: convExpired,
+                messageId: prop1.messageId,
+                expectedConfigHash: prop1.candidate.configHash,
+                includeAiSummary: false,
+                now: new Date(t0),
+              }),
+            ).rejects.toMatchObject({ code: 'STALE_PROPOSAL' });
+          },
+        );
+        expect(await countProposalMessages(convExpired)).toBe(proposalsBefore1);
+        expect((await db.pool.query<{ n: number }>('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convExpired])).rows[0]!.n).toBe(0);
+
+        // 2. Exact equality boundary (live Date === expiresAt) -> STALE_PROPOSAL, only A remains
+        vi.setSystemTime(t0);
+        await runWithDestinationResolve(
+          () => {
+            vi.setSystemTime(new Date(expMs2));
+          },
+          async () => {
+            await expect(
+              svc.refreshGenericDigestPreview({
+                userId: alice.id,
+                convId: convExact,
+                messageId: prop2.messageId,
+                expectedConfigHash: prop2.candidate.configHash,
+                includeAiSummary: false,
+                now: new Date(t0),
+              }),
+            ).rejects.toMatchObject({ code: 'STALE_PROPOSAL' });
+          },
+        );
+        expect(await countProposalMessages(convExact)).toBe(proposalsBefore2);
+
+        // 3. 1ms before expiry (live Date === expiresAt - 1) -> succeeds and stamps B expiresAt from live Date
+        vi.setSystemTime(t0);
+        const expectedBExpiry = new Date(expMs3 - 1 + 15 * 60_000).toISOString();
+        const refreshed = await runWithDestinationResolve(
+          () => {
+            vi.setSystemTime(new Date(expMs3 - 1));
+          },
+          () =>
+            svc.refreshGenericDigestPreview({
+              userId: alice.id,
+              convId: convValid,
+              messageId: prop3.messageId,
+              expectedConfigHash: prop3.candidate.configHash,
+              includeAiSummary: false,
+              now: new Date(t0),
+            }),
+        );
+        expect(refreshed.expiresAt).toBe(expectedBExpiry);
+        expect(refreshed.metadata.expiresAt).toBe(expectedBExpiry);
+        expect(await countProposalMessages(convValid)).toBe(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    }, 15_000);
+
+    it('decisionClockFallback precedence: prefers input.clock over this.clock, and this.clock over system Date for both confirm and refresh', async () => {
+      const t0 = new Date(NOW);
+      now = new Date(t0);
+      const expMs = t0.getTime() + 1_500;
+      const expIso = new Date(expMs).toISOString();
+
+      // Seed fixtures before fake Date timers
+      const convConfirmInputWinsAllow = await makeConversation(alice);
+      const propConfirmInputWinsAllow = await proposeV1(convConfirmInputWinsAllow, { expiresAt: expIso });
+      const convConfirmInputWinsDeny = await makeConversation(alice);
+      const propConfirmInputWinsDeny = await proposeV1(convConfirmInputWinsDeny, { expiresAt: expIso });
+      const convConfirmSvcClockWins = await makeConversation(alice);
+      const propConfirmSvcClockWins = await proposeV1(convConfirmSvcClockWins, { expiresAt: expIso });
+
+      const convRefreshInputWinsAllow = await makeConversation(alice);
+      const propRefreshInputWinsAllow = await proposeV1(convRefreshInputWinsAllow, { expiresAt: expIso });
+      const convRefreshInputWinsDeny = await makeConversation(alice);
+      const propRefreshInputWinsDeny = await proposeV1(convRefreshInputWinsDeny, { expiresAt: expIso });
+      const convRefreshSvcClockWins = await makeConversation(alice);
+      const propRefreshSvcClockWins = await proposeV1(convRefreshSvcClockWins, { expiresAt: expIso });
+
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        // System Date far past expiry; service clock expired; input.clock valid -> input.clock wins
+        vi.setSystemTime(new Date(expMs + 5_000));
+        const svcExpiredClock = makeService({ clock: () => new Date(expMs + 500) });
+
+        const confirmedAllow = await svcExpiredClock.confirmProposal({
+          userId: alice.id,
+          convId: convConfirmInputWinsAllow,
+          messageId: propConfirmInputWinsAllow.messageId,
+          now: new Date(t0),
+          clock: () => new Date(expMs - 1),
+          approvalMode: 'auto_digest',
+          expectedConfigHash: propConfirmInputWinsAllow.candidate.configHash,
+        });
+        expect(confirmedAllow.schedule.digest?.approvedAt).toBe(new Date(expMs - 1).toISOString());
+
+        const refreshedAllow = await svcExpiredClock.refreshGenericDigestPreview({
+          userId: alice.id,
+          convId: convRefreshInputWinsAllow,
+          messageId: propRefreshInputWinsAllow.messageId,
+          expectedConfigHash: propRefreshInputWinsAllow.candidate.configHash,
+          includeAiSummary: false,
+          now: new Date(t0),
+          clock: () => new Date(expMs - 1),
+        });
+        expect(refreshedAllow.expiresAt).toBe(new Date(expMs - 1 + 15 * 60_000).toISOString());
+
+        // Service clock valid; input.clock at exact expiry -> input.clock wins and rejects STALE_PROPOSAL
+        const svcValidClock = makeService({ clock: () => new Date(expMs - 500) });
+        await expect(
+          svcValidClock.confirmProposal({
+            userId: alice.id,
+            convId: convConfirmInputWinsDeny,
+            messageId: propConfirmInputWinsDeny.messageId,
+            now: new Date(t0),
+            clock: () => new Date(expMs),
+            approvalMode: 'auto_digest',
+            expectedConfigHash: propConfirmInputWinsDeny.candidate.configHash,
+          }),
+        ).rejects.toMatchObject({ code: 'STALE_PROPOSAL' });
+        expect((await db.pool.query<{ n: number }>('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convConfirmInputWinsDeny])).rows[0]!.n).toBe(0);
+
+        await expect(
+          svcValidClock.refreshGenericDigestPreview({
+            userId: alice.id,
+            convId: convRefreshInputWinsDeny,
+            messageId: propRefreshInputWinsDeny.messageId,
+            expectedConfigHash: propRefreshInputWinsDeny.candidate.configHash,
+            includeAiSummary: false,
+            now: new Date(t0),
+            clock: () => new Date(expMs),
+          }),
+        ).rejects.toMatchObject({ code: 'STALE_PROPOSAL' });
+        expect(await countProposalMessages(convRefreshInputWinsDeny)).toBe(1);
+
+        // input.clock omitted; this.clock valid while system Date is past expiry -> this.clock wins over system Date
+        const confirmedSvcWins = await svcValidClock.confirmProposal({
+          userId: alice.id,
+          convId: convConfirmSvcClockWins,
+          messageId: propConfirmSvcClockWins.messageId,
+          now: new Date(t0),
+          approvalMode: 'auto_digest',
+          expectedConfigHash: propConfirmSvcClockWins.candidate.configHash,
+        });
+        expect(confirmedSvcWins.schedule.digest?.approvedAt).toBe(new Date(expMs - 500).toISOString());
+
+        const refreshedSvcWins = await svcValidClock.refreshGenericDigestPreview({
+          userId: alice.id,
+          convId: convRefreshSvcClockWins,
+          messageId: propRefreshSvcClockWins.messageId,
+          expectedConfigHash: propRefreshSvcClockWins.candidate.configHash,
+          includeAiSummary: false,
+          now: new Date(t0),
+        });
+        expect(refreshedSvcWins.expiresAt).toBe(new Date(expMs - 500 + 15 * 60_000).toISOString());
+      } finally {
+        vi.useRealTimers();
+      }
+    }, 15_000);
   });
 });

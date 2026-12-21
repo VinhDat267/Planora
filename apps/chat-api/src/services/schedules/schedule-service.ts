@@ -485,7 +485,7 @@ export class ScheduleService {
     expectedConfigHash?: string;
   }): Promise<ScheduleChange> {
     const { userId, convId, messageId, now, scope, approvalMode, includeAiSummary, expectedConfigHash } = input;
-    const decisionClock = input.clock ?? this.clock ?? (() => input.now);
+    const decisionClock = input.clock ?? this.clock ?? (() => new Date());
     if (!isUuid(convId) || !isUuid(messageId)) throw new ScheduleNotFound();
     // Check provider metadata before acquiring scheduler transaction locks.
     const verifyNotionSource = this.options.verifyNotionSource;
@@ -3092,7 +3092,7 @@ export class ScheduleService {
     },
   ): Promise<RefreshedDigestPreview> {
     const { userId, convId, messageId, expectedConfigHash, includeAiSummary, focus, scope } = input;
-    const decisionClock = input.clock ?? this.clock ?? (() => input.now ?? new Date());
+    const decisionClock = input.clock ?? this.clock ?? (() => new Date());
     const initialNow = input.now ?? decisionClock();
     if (!isUuid(userId) || !isUuid(convId) || !isUuid(messageId)) throw new ScheduleNotFound();
     if (typeof expectedConfigHash !== 'string' || !HEX_SHA256_RE.test(expectedConfigHash)) {
