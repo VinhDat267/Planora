@@ -13,7 +13,13 @@ import {
 } from './digest-locks.js';
 import type { DigestRunOutcome as CalendarDigestRunOutcome, RunCalendarDigest } from './calendar-digest-runner.js';
 import { CALENDAR_DELIVERY_UNKNOWN } from './calendar-digest-runner.js';
-import { RUN_SELECT, runState, type RunRow } from './run-state.js';
+import {
+  DIGEST_DELIVERY_UNKNOWN_MESSAGE,
+  isGenericDigestDispatchedSnapshot,
+  RUN_SELECT,
+  runState,
+  type RunRow,
+} from './run-state.js';
 import { localLabel, nextOccurrence } from './next-occurrence.js';
 import type { ScheduleChange } from './schedule-service.js';
 import { SHEETS_DELIVERY_UNKNOWN, type SheetsDigestRunner } from './sheets-digest-runner.js';
@@ -129,72 +135,134 @@ async function inTransaction<T>(pool: pg.Pool, work: (client: pg.PoolClient) => 
   }
 }
 
+const RECONCILE_BATCH_SIZE = 100;
+
+function classifyReconcileUnknownDeliveryError(run: RunRow, schedule: ScheduleRow): string {
+  const hash = typeof run.dispatched_config_hash === 'string' ? run.dispatched_config_hash : '';
+  const cfg =
+    run.dispatched_config && typeof run.dispatched_config === 'object' && !Array.isArray(run.dispatched_config)
+      ? (run.dispatched_config as Record<string, unknown>)
+      : null;
+
+  if (hash !== '' && cfg) {
+    if (cfg.source === 'mycalendar' && cfg.version === 1 && Array.isArray(cfg.calendars)) {
+      return CALENDAR_DELIVERY_UNKNOWN;
+    }
+    if (typeof cfg.githubUserId === 'string' && Array.isArray(cfg.repos)) {
+      return GITHUB_DELIVERY_UNKNOWN;
+    }
+    if (
+      typeof cfg.workspaceId === 'string' &&
+      typeof cfg.grantId === 'string' &&
+      typeof cfg.atlassianAccountId === 'string' &&
+      Array.isArray(cfg.projects)
+    ) {
+      return MYJIRA_DELIVERY_UNKNOWN;
+    }
+    if (
+      cfg.destination === 'slack' &&
+      typeof cfg.slackCredentialId === 'string' &&
+      typeof cfg.channelId === 'string' &&
+      Array.isArray(cfg.sources)
+    ) {
+      return SLACK_DIGEST_DELIVERY_UNKNOWN;
+    }
+    if (
+      typeof cfg.credentialId === 'string' &&
+      typeof cfg.telegramUserId === 'string' &&
+      typeof cfg.chatId === 'string' &&
+      Array.isArray(cfg.sources)
+    ) {
+      return TELEGRAM_DELIVERY_UNKNOWN;
+    }
+    if (typeof cfg.trelloMemberId === 'string' && Array.isArray(cfg.boards)) {
+      return TRELLO_DELIVERY_UNKNOWN;
+    }
+  }
+
+  if (isGenericDigestDispatchedSnapshot(run.dispatched_config)) {
+    return DIGEST_DELIVERY_UNKNOWN_MESSAGE;
+  }
+
+  switch (schedule.kind) {
+    case 'digest':
+      return DIGEST_DELIVERY_UNKNOWN_MESSAGE;
+    case 'sheets_digest':
+      return SHEETS_DELIVERY_UNKNOWN;
+    case 'trello_digest':
+      return TRELLO_DELIVERY_UNKNOWN;
+    case 'telegram_digest':
+      return TELEGRAM_DELIVERY_UNKNOWN;
+    case 'github_digest':
+      return GITHUB_DELIVERY_UNKNOWN;
+    case 'notion_digest':
+      return NOTION_DELIVERY_UNKNOWN;
+    case 'myjira_digest':
+      return MYJIRA_DELIVERY_UNKNOWN;
+    case 'slack_digest':
+      return SLACK_DIGEST_DELIVERY_UNKNOWN;
+    default:
+      return CALENDAR_DELIVERY_UNKNOWN;
+  }
+}
+
 /** Startup: a run that was planning when the server stopped is interrupted, never planned again on its own. */
 export async function reconcileScheduleRuns(pool: pg.Pool): Promise<void> {
   const messages = new MessageRepo(pool);
-  await inTransaction(pool, async (client) => {
-    const res = await client.query(
-      `UPDATE schedule_runs r
-       SET
-         status = CASE WHEN r.delivery_started_at IS NOT NULL THEN 'needs_attention' ELSE 'interrupted' END,
-         error = CASE
-           WHEN r.delivery_started_at IS NOT NULL AND r.dispatched_config_hash <> ''
-             AND r.dispatched_config @> '{"source":"mycalendar","version":1}'
-             AND jsonb_typeof(r.dispatched_config->'calendars') = 'array' THEN $2
-           WHEN r.delivery_started_at IS NOT NULL AND r.dispatched_config_hash <> ''
-             AND jsonb_typeof(r.dispatched_config->'githubUserId') = 'string'
-             AND jsonb_typeof(r.dispatched_config->'repos') = 'array' THEN $6
-           WHEN r.delivery_started_at IS NOT NULL AND r.dispatched_config_hash <> ''
-             AND jsonb_typeof(r.dispatched_config->'workspaceId') = 'string'
-             AND jsonb_typeof(r.dispatched_config->'grantId') = 'string'
-             AND jsonb_typeof(r.dispatched_config->'atlassianAccountId') = 'string'
-             AND jsonb_typeof(r.dispatched_config->'projects') = 'array' THEN $8
-           WHEN r.delivery_started_at IS NOT NULL AND r.dispatched_config_hash <> ''
-             AND r.dispatched_config @> '{"destination":"slack"}'
-             AND jsonb_typeof(r.dispatched_config->'slackCredentialId') = 'string'
-             AND jsonb_typeof(r.dispatched_config->'channelId') = 'string'
-             AND jsonb_typeof(r.dispatched_config->'sources') = 'array' THEN $9
-           WHEN r.delivery_started_at IS NOT NULL AND r.dispatched_config_hash <> ''
-             AND jsonb_typeof(r.dispatched_config->'credentialId') = 'string'
-             AND jsonb_typeof(r.dispatched_config->'telegramUserId') = 'string'
-             AND jsonb_typeof(r.dispatched_config->'chatId') = 'string'
-             AND jsonb_typeof(r.dispatched_config->'sources') = 'array' THEN $5
-           WHEN r.delivery_started_at IS NOT NULL AND r.dispatched_config_hash <> ''
-             AND jsonb_typeof(r.dispatched_config->'trelloMemberId') = 'string'
-             AND jsonb_typeof(r.dispatched_config->'boards') = 'array' THEN $4
-           WHEN r.delivery_started_at IS NOT NULL AND s.kind = 'sheets_digest' THEN $3
-           WHEN r.delivery_started_at IS NOT NULL AND s.kind = 'trello_digest' THEN $4
-           WHEN r.delivery_started_at IS NOT NULL AND s.kind = 'telegram_digest' THEN $5
-           WHEN r.delivery_started_at IS NOT NULL AND s.kind = 'github_digest' THEN $6
-           WHEN r.delivery_started_at IS NOT NULL AND s.kind = 'notion_digest' THEN $7
-           WHEN r.delivery_started_at IS NOT NULL AND s.kind = 'myjira_digest' THEN $8
-           WHEN r.delivery_started_at IS NOT NULL AND s.kind = 'slack_digest' THEN $9
-           WHEN r.delivery_started_at IS NOT NULL THEN $2
-           ELSE $1
-         END,
-         updated_at = now()
-       FROM schedules s
-       WHERE r.schedule_id = s.id AND r.status = 'planning'
-       RETURNING r.conv_id, r.error`,
-      [
-        INTERRUPTED,
-        CALENDAR_DELIVERY_UNKNOWN,
-        SHEETS_DELIVERY_UNKNOWN,
-        TRELLO_DELIVERY_UNKNOWN,
-        TELEGRAM_DELIVERY_UNKNOWN,
-        GITHUB_DELIVERY_UNKNOWN,
-        NOTION_DELIVERY_UNKNOWN,
-        MYJIRA_DELIVERY_UNKNOWN,
-        SLACK_DIGEST_DELIVERY_UNKNOWN,
-      ],
-    );
-    for (const row of res.rows) {
-      if (!row.conv_id) continue;
-      // Answer the run's first message, so reopening the conversation ends its planning state.
-      const first = (await client.query("SELECT id FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_run' ORDER BY created_at, id LIMIT 1", [row.conv_id])).rows[0];
-      await messages.createMessage(row.conv_id, 'system', `Lỗi: ${row.error}`, { type: 'planning_error', ...(first ? { replyToMessageId: first.id } : {}) }, client);
+  const repo = new ScheduleRepo(pool, 'UTC');
+  let cursor: { scheduleId: string; id: string } | null = null;
+
+  for (;;) {
+    const candidates = await repo.findPlanningRunIdsForReconcile(RECONCILE_BATCH_SIZE, cursor);
+    if (candidates.length === 0) break;
+
+    for (const candidate of candidates) {
+      await withDigestLockRetry(pool, async (client) => {
+        const locked = await lockDigestRunWithContext(client, candidate.id, { lockRunConv: true });
+        if (!locked || locked.run.status !== 'planning') return;
+
+        const hasDeliveryMarker = locked.run.delivery_started_at != null;
+        const nextStatus = hasDeliveryMarker ? 'needs_attention' : 'interrupted';
+        const nextError = hasDeliveryMarker
+          ? classifyReconcileUnknownDeliveryError(locked.run, locked.schedule)
+          : INTERRUPTED;
+
+        const updated = await client.query<{ conv_id: string | null; error: string }>(
+          `UPDATE schedule_runs
+              SET status = $2,
+                  delivery = NULL,
+                  error = $3,
+                  updated_at = now()
+            WHERE id = $1
+              AND status = 'planning'
+           RETURNING conv_id, error`,
+          [locked.run.id, nextStatus, nextError],
+        );
+
+        const row = updated.rows[0];
+        if (updated.rowCount !== 1 || !row?.conv_id) return;
+
+        // Answer the run's first message, so reopening the conversation ends its planning state.
+        const first = (
+          await client.query<{ id: string }>(
+            "SELECT id FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_run' ORDER BY created_at, id LIMIT 1",
+            [row.conv_id],
+          )
+        ).rows[0];
+        await messages.createMessage(
+          row.conv_id,
+          'system',
+          `Lỗi: ${row.error}`,
+          { type: 'planning_error', ...(first ? { replyToMessageId: first.id } : {}) },
+          client,
+        );
+      });
     }
-  });
+
+    const last = candidates[candidates.length - 1]!;
+    cursor = { scheduleId: last.schedule_id, id: last.id };
+    if (candidates.length < RECONCILE_BATCH_SIZE) break;
+  }
 }
 
 /**

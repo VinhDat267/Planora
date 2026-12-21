@@ -300,6 +300,23 @@ export class ScheduleRepo {
     return res.rows;
   }
 
+  async findPlanningRunIdsForReconcile(
+    limit: number,
+    cursor?: { scheduleId: string; id: string } | null,
+    db: Queryable = this.pool,
+  ): Promise<Array<{ id: string; schedule_id: string }>> {
+    const res = await db.query<{ id: string; schedule_id: string }>(
+      `SELECT id, schedule_id
+         FROM schedule_runs
+        WHERE status = 'planning'
+          AND ($1::uuid IS NULL OR (schedule_id, id) > ($1::uuid, $2::uuid))
+        ORDER BY schedule_id ASC, id ASC
+        LIMIT $3`,
+      [cursor?.scheduleId ?? null, cursor?.id ?? null, limit],
+    );
+    return res.rows;
+  }
+
   async runForUpdate(runId: string, client: pg.PoolClient): Promise<RunRow | null> {
     if (!isUuid(runId)) return null;
     const res = await client.query<RunRow>(

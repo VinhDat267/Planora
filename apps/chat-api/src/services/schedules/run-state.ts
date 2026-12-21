@@ -1,16 +1,18 @@
-import type {
-  CalendarDigestDelivery,
-  GithubDigestDelivery,
-  MyJiraDigestDelivery,
-  NotionDigestDelivery,
-  ScheduleRunDeliveryResolution,
-  ScheduleRunState,
-  ScheduleRunView,
-  SheetsDigestConfig,
-  SheetsDigestDelivery,
-  SlackDigestDelivery,
-  TelegramDigestDelivery,
-  TrelloDigestDelivery,
+import {
+  validateGenericDigestConfigV1,
+  type CalendarDigestDelivery,
+  type GenericDigestConfigV1,
+  type GithubDigestDelivery,
+  type MyJiraDigestDelivery,
+  type NotionDigestDelivery,
+  type ScheduleRunDeliveryResolution,
+  type ScheduleRunState,
+  type ScheduleRunView,
+  type SheetsDigestConfig,
+  type SheetsDigestDelivery,
+  type SlackDigestDelivery,
+  type TelegramDigestDelivery,
+  type TrelloDigestDelivery,
 } from '@wap/tool-schemas';
 import type { ScheduleRow } from '../../db/repositories/schedule-repo.js';
 import { CALENDAR_DELIVERY_UNKNOWN } from './calendar-digest-runner.js';
@@ -20,6 +22,87 @@ import { isValidJiraDigestConfig, JIRA_READ_UNAVAILABLE_PREFIX, MYJIRA_DELIVERY_
 import { NOTION_DELIVERY_UNKNOWN } from './notion-digest-runner.js';
 import { TELEGRAM_DELIVERY_UNKNOWN } from './telegram-digest-runner.js';
 import { TRELLO_DELIVERY_UNKNOWN, TRELLO_READ_UNAVAILABLE_PREFIX } from './trello-digest-runner.js';
+
+export const DIGEST_DELIVERY_UNKNOWN = 'DIGEST_DELIVERY_UNKNOWN';
+export const DIGEST_DELIVERY_UNKNOWN_MESSAGE =
+  `${DIGEST_DELIVERY_UNKNOWN}: Đã bắt đầu gửi bản tin nhưng chưa nhận được xác nhận hoàn tất. Hệ thống tạm dừng tự động gửi lại để tránh trùng lặp.`;
+
+export interface GenericDigestDelivery {
+  kind: 'digest';
+  externalId: string;
+  permalink?: string;
+  destinationPluginId: string;
+  target: Record<string, unknown>;
+  scheduleVersion: number;
+  configHash: string;
+  sentAt: string;
+  manualResolution?: {
+    status: 'confirmed_sent';
+    resolvedAt: string;
+    resolvedBy: string;
+  };
+}
+
+export interface GenericDigestDeliveryUnknown {
+  snapshot: GenericDigestConfigV1 | null;
+  destinationPluginId: string | null;
+  target: Record<string, unknown> | null;
+}
+
+/**
+ * Shape-based detector for an immutable V1 generic digest snapshot.
+ * Deliberately does NOT depend on the live plugin registry so historical runs
+ * remain classifiable even if a plugin is later unregistered.
+ */
+export function isGenericDigestDispatchedSnapshot(value: unknown): value is GenericDigestConfigV1 {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  if (obj.version !== 1) {
+    return false;
+  }
+  if (!Array.isArray(obj.sources) || obj.sources.length === 0) {
+    return false;
+  }
+  for (const source of obj.sources) {
+    if (!source || typeof source !== 'object' || Array.isArray(source)) {
+      return false;
+    }
+    const src = source as Record<string, unknown>;
+    if (typeof src.pluginId !== 'string' || src.pluginId.trim().length === 0) {
+      return false;
+    }
+  }
+  const dest = obj.destination;
+  if (!dest || typeof dest !== 'object' || Array.isArray(dest)) {
+    return false;
+  }
+  const destObj = dest as Record<string, unknown>;
+  if (typeof destObj.pluginId !== 'string' || destObj.pluginId.trim().length === 0) {
+    return false;
+  }
+  if (!destObj.target || typeof destObj.target !== 'object' || Array.isArray(destObj.target)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Strict schema + hash validation for a persisted V1 generic digest snapshot
+ * before permitting delivery completion or retry eligibility (`canRetryDelivery`).
+ * Does not require live plugin registration.
+ */
+export function isValidGenericDigestSnapshotForRetry(
+  config: unknown,
+  configHash: string | null | undefined,
+): config is GenericDigestConfigV1 {
+  if (typeof configHash !== 'string' || configHash.length === 0) {
+    return false;
+  }
+  const parsed = validateGenericDigestConfigV1(config);
+  return parsed.ok && parsed.value.configHash === configHash;
+}
 
 /** A schedule_runs row joined with the latest plan of its conversation (see RUN_SELECT). */
 export interface RunRow {
@@ -34,6 +117,7 @@ export interface RunRow {
   plan_id: string | null;
   error: string | null;
   delivery?:
+    | GenericDigestDelivery
     | SheetsDigestDelivery
     | CalendarDigestDelivery
     | GithubDigestDelivery
@@ -283,6 +367,34 @@ export function isNotionDeliveryUnknown(run: RunRow, schedule?: DeliverySchedule
     effectiveConfig !== null && typeof effectiveConfig === 'object' && 'databases' in effectiveConfig && Array.isArray(effectiveConfig.databases);
 }
 
+export function getGenericDigestDeliveryUnknown(
+  run: RunRow,
+  schedule?: Pick<ScheduleRow, 'kind'>,
+): GenericDigestDeliveryUnknown | null {
+  if (
+    (run.status !== 'needs_attention' && run.status !== 'planning') ||
+    run.delivery_started_at == null ||
+    run.delivery_resolution != null
+  ) {
+    return null;
+  }
+  const snapshot = isGenericDigestDispatchedSnapshot(run.dispatched_config)
+    ? run.dispatched_config
+    : null;
+  const hasDigestMarker =
+    snapshot !== null ||
+    schedule?.kind === 'digest' ||
+    (typeof run.error === 'string' && run.error.includes(DIGEST_DELIVERY_UNKNOWN));
+  if (!hasDigestMarker) {
+    return null;
+  }
+  return {
+    snapshot,
+    destinationPluginId: snapshot ? snapshot.destination.pluginId : null,
+    target: snapshot ? snapshot.destination.target : null,
+  };
+}
+
 export function runView(row: RunRow, now: Date, schedule?: DeliverySchedule): ScheduleRunView {
   const jiraUnknown = getJiraDeliveryUnknown(row);
   const slackUnknown = getSlackDeliveryUnknown(row);
@@ -290,7 +402,24 @@ export function runView(row: RunRow, now: Date, schedule?: DeliverySchedule): Sc
   const sheetsUnknown = getSheetsDeliveryUnknown(row, schedule);
   const trelloUnknown = getTrelloDeliveryUnknown(row, schedule);
   const notionUnknown = isNotionDeliveryUnknown(row, schedule);
-  let error = jiraUnknown ? MYJIRA_DELIVERY_UNKNOWN
+  const calendarOrGithubUnknown = calendarOrGithubDeliveryUnknownKind(row, schedule);
+  const genericUnknown = getGenericDigestDeliveryUnknown(row, schedule);
+  const hasLegacyUnknown = Boolean(
+    jiraUnknown ||
+      slackUnknown ||
+      telegramUnknown ||
+      sheetsUnknown ||
+      trelloUnknown ||
+      notionUnknown ||
+      calendarOrGithubUnknown,
+  );
+  const isV1Unknown =
+    genericUnknown !== null && (genericUnknown.snapshot !== null || !hasLegacyUnknown);
+  let error = isV1Unknown && row.status === 'needs_attention'
+    ? (typeof row.error === 'string' && row.error.includes(DIGEST_DELIVERY_UNKNOWN)
+        ? row.error
+        : DIGEST_DELIVERY_UNKNOWN_MESSAGE)
+    : jiraUnknown ? MYJIRA_DELIVERY_UNKNOWN
     : slackUnknown && !row.error?.startsWith(SLACK_DELIVERY_UNKNOWN_PREFIX) ? SLACK_DIGEST_DELIVERY_UNKNOWN
     : telegramUnknown ? TELEGRAM_DELIVERY_UNKNOWN
     : trelloUnknown ? TRELLO_DELIVERY_UNKNOWN
@@ -318,8 +447,20 @@ export function runView(row: RunRow, now: Date, schedule?: DeliverySchedule): Sc
     : telegramUnknown ? 'telegram_digest'
     : trelloUnknown ? 'trello_digest'
     : notionUnknown ? 'notion_digest'
-    : calendarOrGithubDeliveryUnknownKind(row, schedule);
-  if (schedule && jiraUnknown) {
+    : calendarOrGithubUnknown;
+  if (schedule && isV1Unknown) {
+    view.canRetryDelivery =
+      row.status === 'needs_attention' &&
+      row.delivery_resolution == null &&
+      schedule.kind === 'digest' &&
+      schedule.status !== 'cancelled' &&
+      (schedule.status === 'active' ||
+        (schedule.status === 'completed' && schedule.recurrence.type === 'once')) &&
+      row.schedule_version === schedule.version &&
+      Boolean(row.dispatched_config_hash) &&
+      isValidGenericDigestSnapshotForRetry(row.dispatched_config, row.dispatched_config_hash) &&
+      matchesDispatchedDigestConfig(row, schedule);
+  } else if (schedule && jiraUnknown) {
     view.canRetryDelivery = schedule.kind === 'myjira_digest' && schedule.status === 'active' &&
       matchesDispatchedDigestConfig(row, schedule);
   } else if (schedule && sheetsUnknown) {

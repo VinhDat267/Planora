@@ -1,9 +1,11 @@
 import type pg from 'pg';
 import {
   validateGenericDigestConfigV1,
+  type DeliveryReceipt,
   type DigestPluginLookup,
   type GenericDigestConfigV1,
 } from '@wap/tool-schemas';
+import { MessageRepo } from '../../db/repositories/message-repo.js';
 import type { Queryable, ScheduleRow } from '../../db/repositories/schedule-repo.js';
 import { isUuid } from '../../db/repositories/uuid.js';
 import {
@@ -14,6 +16,19 @@ import {
   type LockedConversationRow,
 } from './digest-locks.js';
 import { digestHash, HEX_SHA256_RE } from './generic-digest-candidate.js';
+import {
+  DIGEST_DELIVERY_UNKNOWN,
+  DIGEST_DELIVERY_UNKNOWN_MESSAGE,
+  isGenericDigestDispatchedSnapshot,
+  type GenericDigestDelivery,
+} from './run-state.js';
+
+export {
+  DIGEST_DELIVERY_UNKNOWN,
+  DIGEST_DELIVERY_UNKNOWN_MESSAGE,
+  isGenericDigestDispatchedSnapshot,
+  type GenericDigestDelivery,
+};
 
 export type VerifyGenericDigestLocalInTxFn = (
   client: pg.PoolClient,
@@ -823,4 +838,657 @@ export async function failGenericDigestRunBeforeDispatch(
       deliveryResolution,
     };
   });
+}
+
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+const WHITESPACE_OR_CONTROL_RE = /[\s\u0000-\u001F\u007F]/;
+const MAX_EXTERNAL_ID_LEN = 512;
+const MAX_PERMALINK_LEN = 2048;
+
+export type GenericDigestUnknownReasonCode =
+  | 'timeout'
+  | 'aborted_after_dispatch'
+  | 'invalid_receipt'
+  | 'provider_uncertain'
+  | 'commit_uncertain'
+  | 'unknown';
+
+const UNKNOWN_REASON_MESSAGES: Readonly<Record<GenericDigestUnknownReasonCode, string>> = {
+  timeout: `${DIGEST_DELIVERY_UNKNOWN}: Hết thời gian chờ phản hồi sau khi bắt đầu gửi bản tin. Hệ thống tạm dừng tự động gửi lại để tránh trùng lặp.`,
+  aborted_after_dispatch: `${DIGEST_DELIVERY_UNKNOWN}: Lượt gửi bản tin bị ngắt sau khi bắt đầu gửi. Hệ thống tạm dừng tự động gửi lại để tránh trùng lặp.`,
+  invalid_receipt: `${DIGEST_DELIVERY_UNKNOWN}: Đã bắt đầu gửi bản tin nhưng biên nhận trả về không hợp lệ. Hệ thống tạm dừng tự động gửi lại để tránh trùng lặp.`,
+  provider_uncertain: `${DIGEST_DELIVERY_UNKNOWN}: Đã bắt đầu gửi bản tin nhưng trạng thái từ dịch vụ đích chưa rõ ràng. Hệ thống tạm dừng tự động gửi lại để tránh trùng lặp.`,
+  commit_uncertain: `${DIGEST_DELIVERY_UNKNOWN}: Không nhận được xác nhận lưu kết quả sau khi gửi bản tin. Hệ thống tạm dừng tự động gửi lại để tránh trùng lặp.`,
+  unknown: DIGEST_DELIVERY_UNKNOWN_MESSAGE,
+};
+
+export interface CompleteGenericDigestDeliveryInput {
+  pool: pg.Pool;
+  runId: string;
+  expectedScheduleId: string;
+  expectedScheduleVersion: number;
+  expectedDispatchedConfigHash: string;
+  expectedDeliveryStartedAt: Date | string;
+  receipt: DeliveryReceipt;
+  now?: Date | (() => Date);
+  maxLinkageRetries?: number;
+}
+
+export type CompleteGenericDigestDeliveryResult =
+  | {
+      status: 'completed';
+      runId: string;
+      delivery: GenericDigestDelivery;
+    }
+  | {
+      status: 'invalid_receipt';
+      reason: string;
+    }
+  | {
+      status: 'stale_run';
+      currentStatus: string | null;
+      deliveryResolution: string | null;
+      reason: string;
+    }
+  | {
+      status: 'commit_uncertain';
+      committedState: 'committed' | 'rolled_back' | 'unverifiable';
+      runStatus: string | null;
+      delivery: GenericDigestDelivery | null;
+      deliveryStartedAt: string | null;
+      deliveryResolution: string | null;
+      reason: string;
+    };
+
+export interface MarkGenericDigestNeedsAttentionInput {
+  pool: pg.Pool;
+  runId: string;
+  expectedScheduleId: string;
+  expectedScheduleVersion: number;
+  expectedDispatchedConfigHash?: string;
+  expectedDeliveryStartedAt: Date | string;
+  reason?: GenericDigestUnknownReasonCode | string;
+  now?: Date | (() => Date);
+  maxLinkageRetries?: number;
+}
+
+export type MarkGenericDigestNeedsAttentionResult =
+  | {
+      status: 'marked';
+      runId: string;
+      error: string;
+      messageCreated: boolean;
+    }
+  | {
+      status: 'stale_run';
+      currentStatus: string | null;
+      deliveryResolution: string | null;
+      reason: string;
+    }
+  | {
+      status: 'commit_uncertain';
+      committedState: 'committed' | 'rolled_back' | 'unverifiable';
+      runStatus: string | null;
+      deliveryStartedAt: string | null;
+      deliveryResolution: string | null;
+      reason: string;
+    };
+
+export function validateDeliveryReceipt(
+  receipt: unknown,
+): { ok: true; externalId: string; permalink?: string } | { ok: false; reason: string } {
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) {
+    return { ok: false, reason: 'Delivery receipt must be a plain object.' };
+  }
+  const rec = receipt as { externalId?: unknown; permalink?: unknown };
+  if (typeof rec.externalId !== 'string') {
+    return { ok: false, reason: 'Delivery receipt externalId must be a non-empty string.' };
+  }
+  const externalId = rec.externalId.trim();
+  if (
+    externalId.length === 0 ||
+    externalId.length > MAX_EXTERNAL_ID_LEN ||
+    CONTROL_CHAR_RE.test(externalId)
+  ) {
+    return { ok: false, reason: 'Delivery receipt externalId is empty or contains invalid characters.' };
+  }
+  if (rec.permalink !== undefined) {
+    if (
+      typeof rec.permalink !== 'string' ||
+      rec.permalink.length === 0 ||
+      rec.permalink.length > MAX_PERMALINK_LEN ||
+      WHITESPACE_OR_CONTROL_RE.test(rec.permalink)
+    ) {
+      return { ok: false, reason: 'Delivery receipt permalink is malformed or contains whitespace/control characters.' };
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(rec.permalink);
+    } catch {
+      return { ok: false, reason: 'Delivery receipt permalink is not a valid URL.' };
+    }
+    if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) {
+      return { ok: false, reason: 'Delivery receipt permalink must use https:// with a valid host and no embedded credentials.' };
+    }
+    return { ok: true, externalId, permalink: rec.permalink };
+  }
+  return { ok: true, externalId };
+}
+
+function sanitizeUnknownReason(reason?: GenericDigestUnknownReasonCode | string): string {
+  if (typeof reason === 'string') {
+    const key = reason.trim();
+    if (Object.prototype.hasOwnProperty.call(UNKNOWN_REASON_MESSAGES, key)) {
+      return UNKNOWN_REASON_MESSAGES[key as GenericDigestUnknownReasonCode];
+    }
+  }
+  return DIGEST_DELIVERY_UNKNOWN_MESSAGE;
+}
+
+function normalizeTimestampParam(value: Date | string): string | null {
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  }
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  const parsed = new Date(trimmed);
+  return Number.isNaN(parsed.getTime()) ? null : trimmed;
+}
+
+async function verifyAmbiguousCompletionCommit(
+  pool: pg.Pool,
+  runId: string,
+  expectedExternalId: string,
+  commitErr: Error,
+): Promise<Extract<CompleteGenericDigestDeliveryResult, { status: 'commit_uncertain' }>> {
+  try {
+    const res = await pool.query<{
+      status: string;
+      delivery: GenericDigestDelivery | null;
+      delivery_started_at: string | null;
+      delivery_resolution: string | null;
+    }>(
+      `SELECT status,
+              delivery,
+              delivery_started_at::text AS delivery_started_at,
+              delivery_resolution
+         FROM schedule_runs
+        WHERE id = $1`,
+      [runId],
+    );
+    const row = res.rows[0];
+    if (
+      row &&
+      row.status === 'digest_sent' &&
+      row.delivery != null &&
+      row.delivery_resolution == null &&
+      typeof row.delivery.externalId === 'string' &&
+      row.delivery.externalId === expectedExternalId &&
+      row.delivery.manualResolution == null
+    ) {
+      return {
+        status: 'commit_uncertain',
+        committedState: 'committed',
+        runStatus: row.status,
+        delivery: row.delivery,
+        deliveryStartedAt: row.delivery_started_at,
+        deliveryResolution: row.delivery_resolution,
+        reason: `Delivery completion COMMIT acknowledgement was lost; fresh read confirmed digest_sent (${commitErr.message}).`,
+      };
+    }
+    return {
+      status: 'commit_uncertain',
+      committedState: 'rolled_back',
+      runStatus: row?.status ?? null,
+      delivery: row?.delivery ?? null,
+      deliveryStartedAt: row?.delivery_started_at ?? null,
+      deliveryResolution: row?.delivery_resolution ?? null,
+      reason: `Delivery completion COMMIT acknowledgement was lost; fresh read confirmed completion was not committed (${commitErr.message}).`,
+    };
+  } catch (verifyErr) {
+    const verifyMsg = verifyErr instanceof Error ? verifyErr.message : String(verifyErr);
+    return {
+      status: 'commit_uncertain',
+      committedState: 'unverifiable',
+      runStatus: null,
+      delivery: null,
+      deliveryStartedAt: null,
+      deliveryResolution: null,
+      reason: `Delivery completion COMMIT acknowledgement was lost (${commitErr.message}) and fresh verification query failed (${verifyMsg}).`,
+    };
+  }
+}
+
+async function verifyAmbiguousNeedsAttentionCommit(
+  pool: pg.Pool,
+  runId: string,
+  commitErr: Error,
+): Promise<Extract<MarkGenericDigestNeedsAttentionResult, { status: 'commit_uncertain' }>> {
+  try {
+    const res = await pool.query<{
+      status: string;
+      delivery_started_at: string | null;
+      delivery_resolution: string | null;
+    }>(
+      `SELECT status,
+              delivery_started_at::text AS delivery_started_at,
+              delivery_resolution
+         FROM schedule_runs
+        WHERE id = $1`,
+      [runId],
+    );
+    const row = res.rows[0];
+    if (row && row.status === 'needs_attention') {
+      return {
+        status: 'commit_uncertain',
+        committedState: 'committed',
+        runStatus: row.status,
+        deliveryStartedAt: row.delivery_started_at,
+        deliveryResolution: row.delivery_resolution,
+        reason: `Needs-attention COMMIT acknowledgement was lost; fresh read confirmed needs_attention (${commitErr.message}).`,
+      };
+    }
+    return {
+      status: 'commit_uncertain',
+      committedState: 'rolled_back',
+      runStatus: row?.status ?? null,
+      deliveryStartedAt: row?.delivery_started_at ?? null,
+      deliveryResolution: row?.delivery_resolution ?? null,
+      reason: `Needs-attention COMMIT acknowledgement was lost; fresh read confirmed transition was not committed (${commitErr.message}).`,
+    };
+  } catch (verifyErr) {
+    const verifyMsg = verifyErr instanceof Error ? verifyErr.message : String(verifyErr);
+    return {
+      status: 'commit_uncertain',
+      committedState: 'unverifiable',
+      runStatus: null,
+      deliveryStartedAt: null,
+      deliveryResolution: null,
+      reason: `Needs-attention COMMIT acknowledgement was lost (${commitErr.message}) and fresh verification query failed (${verifyMsg}).`,
+    };
+  }
+}
+
+/**
+ * Persists a verified provider receipt for a claimed V1 generic digest run in a
+ * fresh H-13 transaction. Builds `delivery` strictly from the immutable
+ * `run.dispatched_config` snapshot (never from the mutable `schedules` row) and
+ * never modifies the schedule row.
+ */
+export async function completeGenericDigestDelivery(
+  input: CompleteGenericDigestDeliveryInput,
+): Promise<CompleteGenericDigestDeliveryResult> {
+  const validatedReceipt = validateDeliveryReceipt(input.receipt);
+  if (!validatedReceipt.ok) {
+    return {
+      status: 'invalid_receipt',
+      reason: validatedReceipt.reason,
+    };
+  }
+
+  const expectedStartedAtParam = normalizeTimestampParam(input.expectedDeliveryStartedAt);
+  if (
+    !isUuid(input.runId) ||
+    !isUuid(input.expectedScheduleId) ||
+    !Number.isSafeInteger(input.expectedScheduleVersion) ||
+    input.expectedScheduleVersion < 1 ||
+    !HEX_SHA256_RE.test(input.expectedDispatchedConfigHash) ||
+    !expectedStartedAtParam
+  ) {
+    return {
+      status: 'stale_run',
+      currentStatus: null,
+      deliveryResolution: null,
+      reason: 'Invalid completion guard parameters.',
+    };
+  }
+
+  const maxAttempts = Math.max(1, input.maxLinkageRetries ?? 3);
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const client = await input.pool.connect();
+    let connectionErr: Error | undefined;
+    const onError = (err: unknown) => {
+      connectionErr = err instanceof Error ? err : new Error(String(err));
+    };
+    (client as { on?: (ev: string, fn: (err: unknown) => void) => void }).on?.('error', onError);
+
+    let released = false;
+    const releaseClient = (err?: Error) => {
+      if (released) return;
+      released = true;
+      (
+        client as { removeListener?: (ev: string, fn: (err: unknown) => void) => void }
+      ).removeListener?.('error', onError);
+      client.release(err);
+    };
+
+    let updateSucceeded = false;
+    let commitAttempted = false;
+
+    try {
+      await client.query('BEGIN');
+      const locked = await lockDigestRunWithContext(client, input.runId, { lockRunConv: false });
+      if (!locked) {
+        await client.query('ROLLBACK');
+        releaseClient(connectionErr);
+        return {
+          status: 'stale_run',
+          currentStatus: null,
+          deliveryResolution: null,
+          reason: 'Schedule run not found.',
+        };
+      }
+
+      const { run } = locked;
+      const parsedSnapshot = validateGenericDigestConfigV1(run.dispatched_config);
+      if (
+        run.schedule_id !== input.expectedScheduleId ||
+        Number(run.schedule_version) !== input.expectedScheduleVersion ||
+        run.status !== 'planning' ||
+        run.delivery_started_at == null ||
+        run.delivery_resolution != null ||
+        run.dispatched_config_hash !== input.expectedDispatchedConfigHash ||
+        !parsedSnapshot.ok ||
+        parsedSnapshot.value.configHash !== run.dispatched_config_hash
+      ) {
+        await client.query('ROLLBACK');
+        releaseClient(connectionErr);
+        return {
+          status: 'stale_run',
+          currentStatus: run.status,
+          deliveryResolution: run.delivery_resolution ?? null,
+          reason: 'Run state, marker, resolution, or dispatched snapshot no longer matches claimed dispatch.',
+        };
+      }
+
+      const snapshot = parsedSnapshot.value;
+      const completedAt = resolveNow(input.now);
+      const delivery: GenericDigestDelivery = {
+        kind: 'digest',
+        externalId: validatedReceipt.externalId,
+        ...(validatedReceipt.permalink ? { permalink: validatedReceipt.permalink } : {}),
+        destinationPluginId: snapshot.destination.pluginId,
+        target: snapshot.destination.target,
+        scheduleVersion: Number(run.schedule_version),
+        configHash: run.dispatched_config_hash,
+        sentAt: completedAt.toISOString(),
+      };
+
+      const updated = await client.query<{
+        id: string;
+        status: string;
+        delivery: GenericDigestDelivery;
+      }>(
+        `UPDATE schedule_runs
+            SET status = 'digest_sent',
+                delivery = $5::jsonb,
+                error = NULL,
+                updated_at = $6
+          WHERE id = $1
+            AND schedule_id = $2
+            AND schedule_version = $3
+            AND status = 'planning'
+            AND delivery_started_at = $4::timestamptz
+            AND delivery_resolution IS NULL
+            AND dispatched_config_hash = $7
+         RETURNING id, status, delivery`,
+        [
+          run.id,
+          input.expectedScheduleId,
+          input.expectedScheduleVersion,
+          expectedStartedAtParam,
+          JSON.stringify(delivery),
+          completedAt,
+          input.expectedDispatchedConfigHash,
+        ],
+      );
+
+      if (updated.rowCount !== 1 || !updated.rows[0]) {
+        await client.query('ROLLBACK');
+        releaseClient(connectionErr);
+        return {
+          status: 'stale_run',
+          currentStatus: run.status,
+          deliveryResolution: run.delivery_resolution ?? null,
+          reason: 'Conditional completion UPDATE matched 0 rows.',
+        };
+      }
+
+      updateSucceeded = true;
+      const savedDelivery = updated.rows[0].delivery;
+      commitAttempted = true;
+      await client.query('COMMIT');
+      releaseClient(connectionErr);
+
+      return {
+        status: 'completed',
+        runId: updated.rows[0].id,
+        delivery: savedDelivery,
+      };
+    } catch (error) {
+      if (updateSucceeded && commitAttempted) {
+        const commitErr = error instanceof Error ? error : new Error(String(error));
+        releaseClient(commitErr);
+        return verifyAmbiguousCompletionCommit(
+          input.pool,
+          input.runId,
+          validatedReceipt.externalId,
+          commitErr,
+        );
+      }
+
+      try {
+        await client.query('ROLLBACK');
+      } catch (rbErr) {
+        if (!connectionErr) {
+          connectionErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+        }
+      }
+      releaseClient(connectionErr);
+
+      if (error instanceof DigestLockLinkageChangedError && attempt < maxAttempts) {
+        continue;
+      }
+      throw error;
+    } finally {
+      releaseClient(connectionErr);
+    }
+  }
+
+  return {
+    status: 'stale_run',
+    currentStatus: null,
+    deliveryResolution: null,
+    reason: 'Exceeded H-13 linkage retry limit while completing delivery.',
+  };
+}
+
+/**
+ * Transitions a claimed V1 generic digest run with an uncertain delivery outcome
+ * (timeout, abort, missing/invalid receipt, transport error) to `needs_attention`
+ * while preserving the immutable dispatched snapshot & marker and appending at
+ * most one `planning_error` message to `run.conv_id`.
+ */
+export async function markGenericDigestNeedsAttention(
+  input: MarkGenericDigestNeedsAttentionInput,
+): Promise<MarkGenericDigestNeedsAttentionResult> {
+  const expectedStartedAtParam = normalizeTimestampParam(input.expectedDeliveryStartedAt);
+  if (
+    !isUuid(input.runId) ||
+    !isUuid(input.expectedScheduleId) ||
+    !Number.isSafeInteger(input.expectedScheduleVersion) ||
+    input.expectedScheduleVersion < 1 ||
+    !expectedStartedAtParam
+  ) {
+    return {
+      status: 'stale_run',
+      currentStatus: null,
+      deliveryResolution: null,
+      reason: 'Invalid needs-attention guard parameters.',
+    };
+  }
+
+  const sanitizedError = sanitizeUnknownReason(input.reason);
+  const messages = new MessageRepo(input.pool);
+  const maxAttempts = Math.max(1, input.maxLinkageRetries ?? 3);
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const client = await input.pool.connect();
+    let connectionErr: Error | undefined;
+    const onError = (err: unknown) => {
+      connectionErr = err instanceof Error ? err : new Error(String(err));
+    };
+    (client as { on?: (ev: string, fn: (err: unknown) => void) => void }).on?.('error', onError);
+
+    let released = false;
+    const releaseClient = (err?: Error) => {
+      if (released) return;
+      released = true;
+      (
+        client as { removeListener?: (ev: string, fn: (err: unknown) => void) => void }
+      ).removeListener?.('error', onError);
+      client.release(err);
+    };
+
+    let updateSucceeded = false;
+    let commitAttempted = false;
+
+    try {
+      await client.query('BEGIN');
+      const locked = await lockDigestRunWithContext(client, input.runId, { lockRunConv: true });
+      if (!locked) {
+        await client.query('ROLLBACK');
+        releaseClient(connectionErr);
+        return {
+          status: 'stale_run',
+          currentStatus: null,
+          deliveryResolution: null,
+          reason: 'Schedule run not found.',
+        };
+      }
+
+      const { run } = locked;
+      if (
+        run.schedule_id !== input.expectedScheduleId ||
+        Number(run.schedule_version) !== input.expectedScheduleVersion ||
+        run.status !== 'planning' ||
+        run.delivery_started_at == null ||
+        run.delivery_resolution != null ||
+        (input.expectedDispatchedConfigHash !== undefined &&
+          run.dispatched_config_hash !== input.expectedDispatchedConfigHash)
+      ) {
+        await client.query('ROLLBACK');
+        releaseClient(connectionErr);
+        return {
+          status: 'stale_run',
+          currentStatus: run.status,
+          deliveryResolution: run.delivery_resolution ?? null,
+          reason: 'Run state, marker, resolution, or dispatched hash no longer matches claimed dispatch.',
+        };
+      }
+
+      const updatedAt = resolveNow(input.now);
+      const updated = await client.query<{ id: string; conv_id: string | null }>(
+        `UPDATE schedule_runs
+            SET status = 'needs_attention',
+                delivery = NULL,
+                error = $5,
+                updated_at = $6
+          WHERE id = $1
+            AND schedule_id = $2
+            AND schedule_version = $3
+            AND status = 'planning'
+            AND delivery_started_at = $4::timestamptz
+            AND delivery_resolution IS NULL
+            AND ($7::text IS NULL OR dispatched_config_hash = $7)
+         RETURNING id, conv_id`,
+        [
+          run.id,
+          input.expectedScheduleId,
+          input.expectedScheduleVersion,
+          expectedStartedAtParam,
+          sanitizedError,
+          updatedAt,
+          input.expectedDispatchedConfigHash ?? null,
+        ],
+      );
+
+      if (updated.rowCount !== 1 || !updated.rows[0]) {
+        await client.query('ROLLBACK');
+        releaseClient(connectionErr);
+        return {
+          status: 'stale_run',
+          currentStatus: run.status,
+          deliveryResolution: run.delivery_resolution ?? null,
+          reason: 'Conditional needs-attention UPDATE matched 0 rows.',
+        };
+      }
+
+      const convId = updated.rows[0].conv_id;
+      let messageCreated = false;
+      if (convId) {
+        const first = (
+          await client.query<{ id: string }>(
+            "SELECT id FROM messages WHERE conv_id = $1 AND metadata->>'type' = 'schedule_run' ORDER BY created_at, id LIMIT 1",
+            [convId],
+          )
+        ).rows[0];
+        await messages.createMessage(
+          convId,
+          'system',
+          `Lỗi: ${sanitizedError}`,
+          { type: 'planning_error', ...(first ? { replyToMessageId: first.id } : {}) },
+          client,
+        );
+        messageCreated = true;
+      }
+
+      updateSucceeded = true;
+      commitAttempted = true;
+      await client.query('COMMIT');
+      releaseClient(connectionErr);
+
+      return {
+        status: 'marked',
+        runId: updated.rows[0].id,
+        error: sanitizedError,
+        messageCreated,
+      };
+    } catch (error) {
+      if (updateSucceeded && commitAttempted) {
+        const commitErr = error instanceof Error ? error : new Error(String(error));
+        releaseClient(commitErr);
+        return verifyAmbiguousNeedsAttentionCommit(input.pool, input.runId, commitErr);
+      }
+
+      try {
+        await client.query('ROLLBACK');
+      } catch (rbErr) {
+        if (!connectionErr) {
+          connectionErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+        }
+      }
+      releaseClient(connectionErr);
+
+      if (error instanceof DigestLockLinkageChangedError && attempt < maxAttempts) {
+        continue;
+      }
+      throw error;
+    } finally {
+      releaseClient(connectionErr);
+    }
+  }
+
+  return {
+    status: 'stale_run',
+    currentStatus: null,
+    deliveryResolution: null,
+    reason: 'Exceeded H-13 linkage retry limit while marking needs_attention.',
+  };
 }

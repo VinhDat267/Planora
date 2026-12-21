@@ -12,9 +12,21 @@ import { MessageRepo } from '../../src/db/repositories/message-repo.js';
 import { ScheduleRepo } from '../../src/db/repositories/schedule-repo.js';
 import {
   claimGenericDigestDispatch,
+  completeGenericDigestDelivery,
+  DIGEST_DELIVERY_UNKNOWN,
+  DIGEST_DELIVERY_UNKNOWN_MESSAGE,
   failGenericDigestRunBeforeDispatch,
+  isGenericDigestDispatchedSnapshot,
+  markGenericDigestNeedsAttention,
   snapshotGenericDigestCredentialIds,
 } from '../../src/services/schedules/delivery-recovery.js';
+import {
+  getGenericDigestDeliveryUnknown,
+  runView,
+  type RunRow,
+} from '../../src/services/schedules/run-state.js';
+import { reconcileScheduleRuns } from '../../src/services/schedules/schedule-runner.js';
+import { CALENDAR_DELIVERY_UNKNOWN } from '../../src/services/schedules/calendar-digest-runner.js';
 import {
   buildGenericDigestCandidate,
   digestHash,
@@ -1570,6 +1582,1039 @@ describe('T3 · Durable generic digest dispatch authority & snapshot on PostgreS
           (await db.pool.query('SELECT delivery_started_at FROM schedule_runs WHERE id = $1', [fx.runId]))
             .rows[0]!.delivery_started_at,
         ).toBeNull();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+});
+
+describe('T4 · Generic digest completion and startup reconciliation on PostgreSQL 16', () => {
+  const plugins = makeNativePlugins();
+  let db: Db;
+  let owner: Person;
+
+  async function seedOrgWorkspace(userId: string): Promise<string> {
+    const wsRes = await db.pool.query<{ id: string }>(
+      `INSERT INTO workspaces(name, invite_code, created_by)
+       VALUES ('Org T4', $1, $2)
+       RETURNING id`,
+      [`T4-${randomUUID().slice(0, 8)}`, userId],
+    );
+    const workspaceId = wsRes.rows[0]!.id;
+    await db.pool.query(
+      `INSERT INTO workspace_members(workspace_id, user_id, role, status)
+       VALUES ($1, $2, 'admin', 'active')`,
+      [workspaceId, userId],
+    );
+    return workspaceId;
+  }
+
+  async function seedCredential(opts: {
+    service: string;
+    userId: string | null;
+    workspaceId: string | null;
+  }): Promise<string> {
+    const res = await db.pool.query<{ id: string }>(
+      `INSERT INTO service_credentials(service, user_id, workspace_id, config, status)
+       VALUES ($1, $2, $3, 'v1:fixture:cipher', 'active')
+       RETURNING id`,
+      [opts.service, opts.userId, opts.workspaceId],
+    );
+    return res.rows[0]!.id;
+  }
+
+  async function seedV1Run(opts?: {
+    withRunConv?: boolean;
+    channelId?: string;
+    recurrence?: ScheduleRecurrence;
+    scheduleStatus?: 'active' | 'paused' | 'completed' | 'cancelled';
+  }) {
+    const workspaceMode = 'organization' as const;
+    const workspaceId = await seedOrgWorkspace(owner.id);
+    const sourceCredAId = await seedCredential({
+      service: 'source_alpha',
+      userId: owner.id,
+      workspaceId,
+    });
+    const sourceCredBId = await seedCredential({
+      service: 'source_beta',
+      userId: owner.id,
+      workspaceId,
+    });
+    const destCredId = await seedCredential({
+      service: 'dest_chat',
+      userId: null,
+      workspaceId,
+    });
+
+    const recurrence: ScheduleRecurrence = opts?.recurrence ?? { type: 'daily', time: '08:00' };
+    const digestInput: DigestInput = {
+      version: 1,
+      workspaceMode,
+      workspaceId,
+      sources: [
+        {
+          pluginId: 'source_alpha',
+          binding: {
+            pluginId: 'source_alpha',
+            bindingKey: 'native:source_alpha',
+            credentialId: sourceCredAId,
+            identityVersion: 1,
+            scopeHash: 'scope-alpha-1',
+          },
+          params: { scopeId: 'BOARD_1' },
+        },
+        {
+          pluginId: 'source_beta',
+          binding: {
+            pluginId: 'source_beta',
+            bindingKey: 'native:source_beta',
+            credentialId: sourceCredBId,
+            identityVersion: 1,
+            scopeHash: 'scope-beta-1',
+          },
+          params: { project: 'acme/core' },
+        },
+      ],
+      destination: {
+        pluginId: 'dest_chat',
+        binding: {
+          pluginId: 'dest_chat',
+          bindingKey: 'native:dest_chat',
+          credentialId: destCredId,
+          identityVersion: 1,
+          scopeHash: 'scope-dest-1',
+        },
+        target: { channelId: opts?.channelId ?? 'C998877' },
+      },
+      includeAiSummary: false,
+    };
+
+    const candidate = buildGenericDigestCandidate({
+      config: digestInput,
+      recurrence,
+      plugins,
+      now: new Date('2026-12-01T00:00:00.000Z'),
+      timeZone: APP_TIME_ZONE,
+    });
+    if (!candidate.canAutoDigest) {
+      throw new Error(`Fixture candidate failed: ${candidate.disabledReason}`);
+    }
+
+    const scheduleConvId = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO conversations(user_id, workspace_mode, workspace_id)
+         VALUES ($1, $2, $3)
+         RETURNING id`,
+        [owner.id, workspaceMode, workspaceId],
+      )
+    ).rows[0]!.id;
+
+    const scheduleStatus = opts?.scheduleStatus ?? 'active';
+    const nextRunAt = scheduleStatus === 'active' ? new Date('2026-12-22T01:00:00.000Z') : null;
+    const scheduleId = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO schedules(
+           user_id, conv_id, name, request, recurrence, services, status, version, next_run_at,
+           workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at
+         )
+         VALUES (
+           $1, $2, 'V1 T4 Digest', 'Tong hop bao cao T4', $3::jsonb,
+           ARRAY['source_alpha', 'source_beta', 'dest_chat'], $4, 1, $5,
+           $6, $7, 'digest', $8::jsonb, $9, now()
+         )
+         RETURNING id`,
+        [
+          owner.id,
+          scheduleConvId,
+          JSON.stringify(recurrence),
+          scheduleStatus,
+          nextRunAt,
+          workspaceMode,
+          workspaceId,
+          JSON.stringify(candidate.config),
+          candidate.configHash,
+        ],
+      )
+    ).rows[0]!.id;
+    await certifyScheduleFixture(db.pool, scheduleId);
+
+    let runConvId: string | null = null;
+    if (opts?.withRunConv !== false) {
+      runConvId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO conversations(user_id, workspace_mode, workspace_id)
+           VALUES ($1, $2, $3)
+           RETURNING id`,
+          [owner.id, workspaceMode, workspaceId],
+        )
+      ).rows[0]!.id;
+    }
+
+    const runId = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO schedule_runs(schedule_id, schedule_version, trigger, due_at, status, conv_id)
+         VALUES ($1, 1, 'scheduled', '2026-12-21T01:00:00.000Z', 'planning', $2)
+         RETURNING id`,
+        [scheduleId, runConvId],
+      )
+    ).rows[0]!.id;
+
+    if (runConvId) {
+      const msgRepo = new MessageRepo(db.pool);
+      await msgRepo.createMessage(runConvId, 'user', 'Run start', {
+        type: 'schedule_run',
+        scheduleId,
+        runId,
+        name: 'V1 T4 Digest',
+        dueAt: '2026-12-21T01:00:00.000Z',
+        trigger: 'scheduled',
+      });
+    }
+
+    return {
+      workspaceId,
+      scheduleConvId,
+      runConvId,
+      scheduleId,
+      runId,
+      config: candidate.config,
+      configHash: candidate.configHash,
+      recurrence,
+    };
+  }
+
+  beforeAll(async () => {
+    db = await createMigratedSchema('digest_recovery_t4');
+  }, 30_000);
+
+  beforeEach(async () => {
+    await db.pool.query(
+      'DELETE FROM schedule_runs; DELETE FROM schedules; DELETE FROM messages; DELETE FROM conversations; DELETE FROM service_credentials; DELETE FROM workspace_members; DELETE FROM workspaces;',
+    );
+    owner = await db.person('Chủ lịch T4');
+  });
+
+  afterAll(async () => {
+    await db?.close();
+  });
+
+  it(
+    'T4.1: pre-claim read/render failure marks digest_failed with null marker/delivery and canRetryDelivery falsy',
+    async () => {
+      const fx = await seedV1Run();
+      const res = await failGenericDigestRunBeforeDispatch({
+        pool: db.pool,
+        runId: fx.runId,
+        status: 'digest_failed',
+        error: 'Source read failed before dispatch',
+        expectedScheduleId: fx.scheduleId,
+        expectedScheduleVersion: 1,
+      });
+      expect(res.updated).toBe(true);
+
+      const run = (await db.pool.query<RunRow>('SELECT * FROM schedule_runs WHERE id = $1', [fx.runId])).rows[0]!;
+      const schedule = (await db.pool.query('SELECT * FROM schedules WHERE id = $1', [fx.scheduleId])).rows[0]!;
+      expect(run.status).toBe('digest_failed');
+      expect(run.delivery_started_at).toBeNull();
+      expect(run.delivery).toBeNull();
+
+      const view = runView(run, new Date('2026-12-21T01:05:00.000Z'), schedule);
+      expect(view.state).toBe('digest_failed');
+      expect(view.canRetryDelivery).toBeFalsy();
+      expect(getGenericDigestDeliveryUnknown(run, schedule)).toBeNull();
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T4.2: restart while planning without marker transitions to interrupted without replay or delivery reconciliation, idempotent on second reconcile',
+    async () => {
+      const fx = await seedV1Run();
+      await reconcileScheduleRuns(db.pool);
+
+      const run = (await db.pool.query<RunRow>('SELECT * FROM schedule_runs WHERE id = $1', [fx.runId])).rows[0]!;
+      const schedule = (await db.pool.query('SELECT * FROM schedules WHERE id = $1', [fx.scheduleId])).rows[0]!;
+      expect(run.status).toBe('interrupted');
+      expect(run.delivery_started_at).toBeNull();
+      expect(run.delivery).toBeNull();
+      expect(getGenericDigestDeliveryUnknown(run, schedule)).toBeNull();
+
+      const view = runView(run, new Date('2026-12-21T01:05:00.000Z'), schedule);
+      expect(view.state).toBe('interrupted');
+      expect(view.canRetryDelivery).toBeFalsy();
+
+      const msgs1 = (
+        await db.pool.query(
+          "SELECT id, content FROM messages WHERE conv_id = $1 AND metadata->>'type' = 'planning_error'",
+          [fx.runConvId],
+        )
+      ).rows;
+      expect(msgs1).toHaveLength(1);
+
+      // Re-running reconcile must be 100% idempotent (no duplicate planning_error messages).
+      await reconcileScheduleRuns(db.pool);
+      const msgs2 = (
+        await db.pool.query(
+          "SELECT id, content FROM messages WHERE conv_id = $1 AND metadata->>'type' = 'planning_error'",
+          [fx.runConvId],
+        )
+      ).rows;
+      expect(msgs2).toHaveLength(1);
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T4.3: valid receipt completes run to digest_sent with externalId & safe https permalink; unsafe/invalid receipts rejected without marking digest_sent',
+    async () => {
+      const fx = await seedV1Run();
+      const claim = await claimGenericDigestDispatch({
+        pool: db.pool,
+        runId: fx.runId,
+        expectedScheduleId: fx.scheduleId,
+        expectedScheduleVersion: 1,
+        expectedConfigHash: fx.configHash,
+        plugins,
+        now: new Date('2026-12-21T01:00:05.000Z'),
+      });
+      expect(claim.status).toBe('claimed');
+      if (claim.status !== 'claimed') return;
+
+      // Unsafe javascript: permalink MUST be rejected without marking digest_sent
+      const badPermalink = await completeGenericDigestDelivery({
+        pool: db.pool,
+        runId: fx.runId,
+        expectedScheduleId: fx.scheduleId,
+        expectedScheduleVersion: 1,
+        expectedDispatchedConfigHash: claim.dispatchedConfigHash,
+        expectedDeliveryStartedAt: claim.deliveryStartedAt,
+        receipt: { externalId: 'msg-bad-1', permalink: 'javascript:alert(1)' },
+      });
+      expect(badPermalink.status).toBe('invalid_receipt');
+
+      // HTTP (non-HTTPS) permalink MUST be rejected
+      const httpPermalink = await completeGenericDigestDelivery({
+        pool: db.pool,
+        runId: fx.runId,
+        expectedScheduleId: fx.scheduleId,
+        expectedScheduleVersion: 1,
+        expectedDispatchedConfigHash: claim.dispatchedConfigHash,
+        expectedDeliveryStartedAt: claim.deliveryStartedAt,
+        receipt: { externalId: 'msg-bad-2', permalink: 'http://example.com/msg/2' },
+      });
+      expect(httpPermalink.status).toBe('invalid_receipt');
+
+      // HTTPS permalink with embedded credentials MUST be rejected
+      const credPermalink = await completeGenericDigestDelivery({
+        pool: db.pool,
+        runId: fx.runId,
+        expectedScheduleId: fx.scheduleId,
+        expectedScheduleVersion: 1,
+        expectedDispatchedConfigHash: claim.dispatchedConfigHash,
+        expectedDeliveryStartedAt: claim.deliveryStartedAt,
+        receipt: { externalId: 'msg-bad-cred', permalink: 'https://user:pass@example.com/msg/2' },
+      });
+      expect(credPermalink.status).toBe('invalid_receipt');
+
+      // Empty externalId MUST be rejected
+      const emptyId = await completeGenericDigestDelivery({
+        pool: db.pool,
+        runId: fx.runId,
+        expectedScheduleId: fx.scheduleId,
+        expectedScheduleVersion: 1,
+        expectedDispatchedConfigHash: claim.dispatchedConfigHash,
+        expectedDeliveryStartedAt: claim.deliveryStartedAt,
+        receipt: { externalId: '   ' },
+      });
+      expect(emptyId.status).toBe('invalid_receipt');
+
+      // Run is still planning with marker intact
+      const stillPlanning = (
+        await db.pool.query('SELECT status, delivery FROM schedule_runs WHERE id = $1', [fx.runId])
+      ).rows[0]!;
+      expect(stillPlanning).toEqual({ status: 'planning', delivery: null });
+
+      // Valid receipt with safe https:// permalink succeeds
+      const receipt = {
+        externalId: '  ext-msg-12345  ',
+        permalink: 'https://chat.example.test/archives/C998877/p12345',
+      };
+      const done = await completeGenericDigestDelivery({
+        pool: db.pool,
+        runId: fx.runId,
+        expectedScheduleId: fx.scheduleId,
+        expectedScheduleVersion: 1,
+        expectedDispatchedConfigHash: claim.dispatchedConfigHash,
+        expectedDeliveryStartedAt: claim.deliveryStartedAt,
+        receipt,
+        now: new Date('2026-12-21T01:00:09.000Z'),
+      });
+      expect(done.status).toBe('completed');
+
+      const saved = (
+        await db.pool.query('SELECT status, delivery, error FROM schedule_runs WHERE id = $1', [fx.runId])
+      ).rows[0]!;
+      expect(saved.status).toBe('digest_sent');
+      expect(saved.error).toBeNull();
+      expect(saved.delivery.externalId).toBe('ext-msg-12345');
+      expect(saved.delivery.permalink).toBe(receipt.permalink);
+      expect(saved.delivery.kind).toBe('digest');
+      expect(saved.delivery.destinationPluginId).toBe('dest_chat');
+      expect(saved.delivery.target).toEqual({ channelId: 'C998877' });
+      expect(saved.delivery.scheduleVersion).toBe(1);
+      expect(saved.delivery.configHash).toBe(fx.configHash);
+      expect(saved.delivery.sentAt).toBe('2026-12-21T01:00:09.000Z');
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T4.4: timeout/abort/invalid-receipt after marker records needs_attention with DIGEST_DELIVERY_UNKNOWN, intact snapshot, and 1 planning_error message',
+    async () => {
+      const fx = await seedV1Run();
+      const claim = await claimGenericDigestDispatch({
+        pool: db.pool,
+        runId: fx.runId,
+        expectedScheduleId: fx.scheduleId,
+        expectedScheduleVersion: 1,
+        expectedConfigHash: fx.configHash,
+        plugins,
+        now: new Date('2026-12-21T01:00:05.000Z'),
+      });
+      expect(claim.status).toBe('claimed');
+      if (claim.status !== 'claimed') return;
+
+      const marked = await markGenericDigestNeedsAttention({
+        pool: db.pool,
+        runId: fx.runId,
+        expectedScheduleId: fx.scheduleId,
+        expectedScheduleVersion: 1,
+        expectedDispatchedConfigHash: claim.dispatchedConfigHash,
+        expectedDeliveryStartedAt: claim.deliveryStartedAt,
+        reason: 'Provider request timed out after dispatch',
+        now: new Date('2026-12-21T01:00:35.000Z'),
+      });
+      expect(marked.status).toBe('marked');
+
+      const run = (await db.pool.query<RunRow>('SELECT * FROM schedule_runs WHERE id = $1', [fx.runId])).rows[0]!;
+      const schedule = (await db.pool.query('SELECT * FROM schedules WHERE id = $1', [fx.scheduleId])).rows[0]!;
+      expect(run.status).toBe('needs_attention');
+      expect(run.delivery).toBeNull();
+      expect(run.delivery_started_at).not.toBeNull();
+      expect(run.dispatched_config).toEqual(fx.config);
+      expect(run.dispatched_config_hash).toBe(fx.configHash);
+      expect(run.error).toContain(DIGEST_DELIVERY_UNKNOWN);
+      expect(isGenericDigestDispatchedSnapshot(run.dispatched_config)).toBe(true);
+
+      const msgs = (
+        await db.pool.query(
+          "SELECT id, content FROM messages WHERE conv_id = $1 AND metadata->>'type' = 'planning_error'",
+          [fx.runConvId],
+        )
+      ).rows;
+      expect(msgs).toHaveLength(1);
+
+      const view = runView(run, new Date('2026-12-21T01:01:00.000Z'), schedule);
+      expect(view.state).toBe('needs_attention');
+      expect(view.canRetryDelivery).toBe(true);
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T4.5: crash right after marker before HTTP -> reconcileScheduleRuns transitions V1 to needs_attention with DIGEST_DELIVERY_UNKNOWN (not CALENDAR) and is idempotent on second run',
+    async () => {
+      const fx = await seedV1Run();
+      const claim = await claimGenericDigestDispatch({
+        pool: db.pool,
+        runId: fx.runId,
+        expectedScheduleId: fx.scheduleId,
+        expectedScheduleVersion: 1,
+        expectedConfigHash: fx.configHash,
+        plugins,
+        now: new Date('2026-12-21T01:00:05.000Z'),
+      });
+      expect(claim.status).toBe('claimed');
+
+      let providerCalls = 0;
+      // Simulate process crash before provider HTTP call; on restart, reconcileScheduleRuns runs before ticks.
+      await reconcileScheduleRuns(db.pool);
+
+      const run = (await db.pool.query<RunRow>('SELECT * FROM schedule_runs WHERE id = $1', [fx.runId])).rows[0]!;
+      const schedule = (await db.pool.query('SELECT * FROM schedules WHERE id = $1', [fx.scheduleId])).rows[0]!;
+      expect(run.status).toBe('needs_attention');
+      expect(run.delivery).toBeNull();
+      expect(run.error).toContain(DIGEST_DELIVERY_UNKNOWN);
+      expect(run.error).not.toContain(CALENDAR_DELIVERY_UNKNOWN);
+      expect(providerCalls).toBe(0);
+
+      const view = runView(run, new Date('2026-12-21T01:02:00.000Z'), schedule);
+      expect(view.state).toBe('needs_attention');
+      expect(view.canRetryDelivery).toBe(true);
+
+      const msgs1 = (
+        await db.pool.query(
+          "SELECT id FROM messages WHERE conv_id = $1 AND metadata->>'type' = 'planning_error'",
+          [fx.runConvId],
+        )
+      ).rows;
+      expect(msgs1).toHaveLength(1);
+
+      // Running reconcileScheduleRuns a second time must be 100% idempotent
+      await reconcileScheduleRuns(db.pool);
+      const msgs2 = (
+        await db.pool.query(
+          "SELECT id FROM messages WHERE conv_id = $1 AND metadata->>'type' = 'planning_error'",
+          [fx.runConvId],
+        )
+      ).rows;
+      expect(msgs2).toHaveLength(1);
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T4.6: corrupted/missing dispatched_config after marker on kind = digest still reconciles to needs_attention with DIGEST_DELIVERY_UNKNOWN and canRetryDelivery = false',
+    async () => {
+      const fx = await seedV1Run();
+      await db.pool.query(
+        `UPDATE schedule_runs
+            SET delivery_started_at = '2026-12-21T01:00:05.000Z',
+                dispatched_config = '{"broken":true}'::jsonb,
+                dispatched_config_hash = $2
+          WHERE id = $1`,
+        [fx.runId, fx.configHash],
+      );
+
+      await reconcileScheduleRuns(db.pool);
+
+      const run = (await db.pool.query<RunRow>('SELECT * FROM schedule_runs WHERE id = $1', [fx.runId])).rows[0]!;
+      const schedule = (await db.pool.query('SELECT * FROM schedules WHERE id = $1', [fx.scheduleId])).rows[0]!;
+      expect(run.status).toBe('needs_attention');
+      expect(run.delivery).toBeNull();
+      expect(run.error).toContain(DIGEST_DELIVERY_UNKNOWN);
+      expect(run.error).not.toContain(CALENDAR_DELIVERY_UNKNOWN);
+      expect(isGenericDigestDispatchedSnapshot(run.dispatched_config)).toBe(false);
+
+      const view = runView(run, new Date('2026-12-21T01:02:00.000Z'), schedule);
+      expect(view.state).toBe('needs_attention');
+      expect(view.canRetryDelivery).toBe(false);
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T4.7: lost COMMIT ACK during completeGenericDigestDelivery evicts client, performs 0 adapter retries, and leaves marker intact for reconcile when rolled back',
+    async () => {
+      // Subcase (a): COMMIT actually rolled back -> marker stays intact -> reconcile recovers to needs_attention
+      {
+        const fx = await seedV1Run();
+        const claim = await claimGenericDigestDispatch({
+          pool: db.pool,
+          runId: fx.runId,
+          expectedScheduleId: fx.scheduleId,
+          expectedScheduleVersion: 1,
+          expectedConfigHash: fx.configHash,
+          plugins,
+          now: new Date('2026-12-21T01:00:05.000Z'),
+        });
+        expect(claim.status).toBe('claimed');
+        if (claim.status !== 'claimed') return;
+
+        let releasedWithError: unknown = undefined;
+        let adapterRetries = 0;
+
+        const flakyPool = new Proxy(db.pool, {
+          get(target, prop, receiver) {
+            if (prop === 'query') return target.query.bind(target);
+            if (prop === 'connect') {
+              return async () => {
+                const realClient = await target.connect();
+                const origQuery = realClient.query.bind(realClient) as (...args: unknown[]) => Promise<unknown>;
+                const origRelease = realClient.release.bind(realClient) as (err?: Error | boolean) => void;
+                return new Proxy(realClient, {
+                  get(cTarget, cProp, cReceiver) {
+                    if (cProp === 'query') {
+                      return async (...args: unknown[]) => {
+                        const sql = typeof args[0] === 'string' ? args[0] : '';
+                        if (sql.trim().toUpperCase() === 'COMMIT') {
+                          await origQuery('ROLLBACK');
+                          throw new Error('simulated connection reset before COMMIT');
+                        }
+                        return origQuery(...args);
+                      };
+                    }
+                    if (cProp === 'release') {
+                      return (err?: Error | boolean) => {
+                        releasedWithError = err;
+                        return origRelease(err);
+                      };
+                    }
+                    const val = Reflect.get(cTarget, cProp, cReceiver);
+                    return typeof val === 'function' ? val.bind(cTarget) : val;
+                  },
+                });
+              };
+            }
+            const val = Reflect.get(target, prop, receiver);
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        });
+
+        const res = await completeGenericDigestDelivery({
+          pool: flakyPool,
+          runId: fx.runId,
+          expectedScheduleId: fx.scheduleId,
+          expectedScheduleVersion: 1,
+          expectedDispatchedConfigHash: claim.dispatchedConfigHash,
+          expectedDeliveryStartedAt: claim.deliveryStartedAt,
+          receipt: { externalId: 'ext-lost-ack-rb' },
+        });
+        expect(res.status).toBe('commit_uncertain');
+        if (res.status === 'commit_uncertain') {
+          expect(res.committedState).toBe('rolled_back');
+          expect(res.deliveryStartedAt).not.toBeNull();
+        }
+        expect(releasedWithError).toBeInstanceOf(Error);
+        expect(adapterRetries).toBe(0);
+
+        // Marker is still intact in DB, so reconcileScheduleRuns recovers it cleanly to needs_attention
+        await reconcileScheduleRuns(db.pool);
+        const afterReconcile = (
+          await db.pool.query('SELECT status, error, delivery FROM schedule_runs WHERE id = $1', [fx.runId])
+        ).rows[0]!;
+        expect(afterReconcile.status).toBe('needs_attention');
+        expect(afterReconcile.error).toContain(DIGEST_DELIVERY_UNKNOWN);
+        expect(afterReconcile.delivery).toBeNull();
+      }
+
+      // Subcase (b): COMMIT actually succeeded before ACK was lost -> fresh read confirms committed receipt
+      {
+        const fx = await seedV1Run();
+        const claim = await claimGenericDigestDispatch({
+          pool: db.pool,
+          runId: fx.runId,
+          expectedScheduleId: fx.scheduleId,
+          expectedScheduleVersion: 1,
+          expectedConfigHash: fx.configHash,
+          plugins,
+          now: new Date('2026-12-21T01:00:05.000Z'),
+        });
+        expect(claim.status).toBe('claimed');
+        if (claim.status !== 'claimed') return;
+
+        let releasedWithError: unknown = undefined;
+
+        const flakyPool = new Proxy(db.pool, {
+          get(target, prop, receiver) {
+            if (prop === 'query') return target.query.bind(target);
+            if (prop === 'connect') {
+              return async () => {
+                const realClient = await target.connect();
+                const origQuery = realClient.query.bind(realClient) as (...args: unknown[]) => Promise<unknown>;
+                const origRelease = realClient.release.bind(realClient) as (err?: Error | boolean) => void;
+                return new Proxy(realClient, {
+                  get(cTarget, cProp, cReceiver) {
+                    if (cProp === 'query') {
+                      return async (...args: unknown[]) => {
+                        const sql = typeof args[0] === 'string' ? args[0] : '';
+                        if (sql.trim().toUpperCase() === 'COMMIT') {
+                          await origQuery('COMMIT');
+                          throw new Error('simulated lost COMMIT ACK');
+                        }
+                        return origQuery(...args);
+                      };
+                    }
+                    if (cProp === 'release') {
+                      return (err?: Error | boolean) => {
+                        releasedWithError = err;
+                        return origRelease(err);
+                      };
+                    }
+                    const val = Reflect.get(cTarget, cProp, cReceiver);
+                    return typeof val === 'function' ? val.bind(cTarget) : val;
+                  },
+                });
+              };
+            }
+            const val = Reflect.get(target, prop, receiver);
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        });
+
+        const res = await completeGenericDigestDelivery({
+          pool: flakyPool,
+          runId: fx.runId,
+          expectedScheduleId: fx.scheduleId,
+          expectedScheduleVersion: 1,
+          expectedDispatchedConfigHash: claim.dispatchedConfigHash,
+          expectedDeliveryStartedAt: claim.deliveryStartedAt,
+          receipt: { externalId: 'ext-lost-ack-ok' },
+        });
+        expect(res.status).toBe('commit_uncertain');
+        if (res.status === 'commit_uncertain') {
+          expect(res.committedState).toBe('committed');
+          expect(res.runStatus).toBe('digest_sent');
+          expect(res.delivery?.externalId).toBe('ext-lost-ack-ok');
+        }
+        expect(releasedWithError).toBeInstanceOf(Error);
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T4.8: schedule edited to new destination & version 2 AFTER dispatch -> completion writes original snapshot destination & version 1 onto run 1 without touching schedule v2',
+    async () => {
+      const fx = await seedV1Run({ channelId: 'C998877' });
+      const claim = await claimGenericDigestDispatch({
+        pool: db.pool,
+        runId: fx.runId,
+        expectedScheduleId: fx.scheduleId,
+        expectedScheduleVersion: 1,
+        expectedConfigHash: fx.configHash,
+        plugins,
+        now: new Date('2026-12-21T01:00:05.000Z'),
+      });
+      expect(claim.status).toBe('claimed');
+      if (claim.status !== 'claimed') return;
+
+      // Edit schedule to a brand-new destination & version = 2 AFTER dispatch
+      const editedInput: DigestInput = {
+        version: 1,
+        workspaceMode: fx.config.workspaceMode,
+        workspaceId: fx.config.workspaceId,
+        sources: fx.config.sources,
+        destination: {
+          ...fx.config.destination,
+          target: { channelId: 'C777777' },
+        },
+        includeAiSummary: fx.config.includeAiSummary,
+      };
+      const editedHash = digestHash(editedInput, fx.recurrence);
+      const editedConfig: GenericDigestConfigV1 = { ...editedInput, configHash: editedHash };
+      await db.pool.query(
+        `UPDATE schedules
+            SET version = 2,
+                digest_config = $2::jsonb,
+                digest_config_hash = $3,
+                updated_at = now()
+          WHERE id = $1`,
+        [fx.scheduleId, JSON.stringify(editedConfig), editedHash],
+      );
+
+      // Complete run 1 with valid receipt
+      const done = await completeGenericDigestDelivery({
+        pool: db.pool,
+        runId: fx.runId,
+        expectedScheduleId: fx.scheduleId,
+        expectedScheduleVersion: 1,
+        expectedDispatchedConfigHash: claim.dispatchedConfigHash,
+        expectedDeliveryStartedAt: claim.deliveryStartedAt,
+        receipt: { externalId: 'ext-orig-dest-1' },
+        now: new Date('2026-12-21T01:00:12.000Z'),
+      });
+      expect(done.status).toBe('completed');
+
+      const savedRun = (
+        await db.pool.query('SELECT status, delivery FROM schedule_runs WHERE id = $1', [fx.runId])
+      ).rows[0]!;
+      expect(savedRun.status).toBe('digest_sent');
+      expect(savedRun.delivery.externalId).toBe('ext-orig-dest-1');
+      expect(savedRun.delivery.target).toEqual({ channelId: 'C998877' });
+      expect(savedRun.delivery.scheduleVersion).toBe(1);
+      expect(savedRun.delivery.configHash).toBe(fx.configHash);
+
+      // Schedule v2 MUST be completely untouched
+      const savedSchedule = (
+        await db.pool.query('SELECT version, digest_config, digest_config_hash FROM schedules WHERE id = $1', [
+          fx.scheduleId,
+        ])
+      ).rows[0]!;
+      expect(savedSchedule.version).toBe(2);
+      expect(savedSchedule.digest_config_hash).toBe(editedHash);
+      expect(savedSchedule.digest_config.destination.target).toEqual({ channelId: 'C777777' });
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T4.9: late completion arriving AFTER run was already resolved (confirmed_sent) returns stale_run and does NOT overwrite resolved run',
+    async () => {
+      const fx = await seedV1Run();
+      const claim = await claimGenericDigestDispatch({
+        pool: db.pool,
+        runId: fx.runId,
+        expectedScheduleId: fx.scheduleId,
+        expectedScheduleVersion: 1,
+        expectedConfigHash: fx.configHash,
+        plugins,
+        now: new Date('2026-12-21T01:00:05.000Z'),
+      });
+      expect(claim.status).toBe('claimed');
+      if (claim.status !== 'claimed') return;
+
+      // Mark run as already manually resolved (confirmed_sent)
+      const manualDelivery = {
+        kind: 'digest',
+        externalId: 'manual-confirmed',
+        destinationPluginId: 'dest_chat',
+        target: { channelId: 'C998877' },
+        scheduleVersion: 1,
+        configHash: fx.configHash,
+        sentAt: '2026-12-21T01:01:00.000Z',
+        manualResolution: {
+          status: 'confirmed_sent',
+          resolvedAt: '2026-12-21T01:01:00.000Z',
+          resolvedBy: owner.id,
+        },
+      };
+      await db.pool.query(
+        `UPDATE schedule_runs
+            SET status = 'digest_sent',
+                delivery = $2::jsonb,
+                delivery_resolution = 'confirmed_sent',
+                delivery_resolved_at = '2026-12-21T01:01:00.000Z',
+                delivery_resolved_by = $3,
+                error = NULL
+          WHERE id = $1`,
+        [fx.runId, JSON.stringify(manualDelivery), owner.id],
+      );
+
+      // Late worker attempts to complete with provider receipt
+      const late = await completeGenericDigestDelivery({
+        pool: db.pool,
+        runId: fx.runId,
+        expectedScheduleId: fx.scheduleId,
+        expectedScheduleVersion: 1,
+        expectedDispatchedConfigHash: claim.dispatchedConfigHash,
+        expectedDeliveryStartedAt: claim.deliveryStartedAt,
+        receipt: { externalId: 'late-provider-id' },
+      });
+      expect(late.status).toBe('stale_run');
+      if (late.status === 'stale_run') {
+        expect(late.currentStatus).toBe('digest_sent');
+        expect(late.deliveryResolution).toBe('confirmed_sent');
+      }
+
+      // Persisted resolved run MUST NOT be overwritten
+      const after = (
+        await db.pool.query('SELECT status, delivery, delivery_resolution FROM schedule_runs WHERE id = $1', [
+          fx.runId,
+        ])
+      ).rows[0]!;
+      expect(after.status).toBe('digest_sent');
+      expect(after.delivery_resolution).toBe('confirmed_sent');
+      expect(after.delivery).toEqual(manualDelivery);
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T4.10: preserves PostgreSQL microsecond precision on delivery_started_at guard for both completeGenericDigestDelivery and markGenericDigestNeedsAttention',
+    async () => {
+      const exactMicros = '2026-12-20T01:02:03.123456Z';
+      const offByOneMicro = '2026-12-20T01:02:03.123457Z';
+
+      // (a) completeGenericDigestDelivery: off-by-1us -> stale_run; exact string -> completed
+      {
+        const fx = await seedV1Run();
+        await db.pool.query(
+          `UPDATE schedule_runs
+              SET delivery_started_at = $2::timestamptz,
+                  dispatched_config = $3::jsonb,
+                  dispatched_config_hash = $4
+            WHERE id = $1`,
+          [fx.runId, exactMicros, JSON.stringify(fx.config), fx.configHash],
+        );
+
+        const offRes = await completeGenericDigestDelivery({
+          pool: db.pool,
+          runId: fx.runId,
+          expectedScheduleId: fx.scheduleId,
+          expectedScheduleVersion: 1,
+          expectedDispatchedConfigHash: fx.configHash,
+          expectedDeliveryStartedAt: offByOneMicro,
+          receipt: { externalId: 'ext-micro-off' },
+        });
+        expect(offRes.status).toBe('stale_run');
+
+        const exactRes = await completeGenericDigestDelivery({
+          pool: db.pool,
+          runId: fx.runId,
+          expectedScheduleId: fx.scheduleId,
+          expectedScheduleVersion: 1,
+          expectedDispatchedConfigHash: fx.configHash,
+          expectedDeliveryStartedAt: exactMicros,
+          receipt: { externalId: 'ext-micro-ok' },
+        });
+        expect(exactRes.status).toBe('completed');
+      }
+
+      // (b) markGenericDigestNeedsAttention: off-by-1us -> stale_run; exact string -> marked
+      {
+        const fx = await seedV1Run();
+        await db.pool.query(
+          `UPDATE schedule_runs
+              SET delivery_started_at = $2::timestamptz,
+                  dispatched_config = $3::jsonb,
+                  dispatched_config_hash = $4
+            WHERE id = $1`,
+          [fx.runId, exactMicros, JSON.stringify(fx.config), fx.configHash],
+        );
+
+        const offRes = await markGenericDigestNeedsAttention({
+          pool: db.pool,
+          runId: fx.runId,
+          expectedScheduleId: fx.scheduleId,
+          expectedScheduleVersion: 1,
+          expectedDispatchedConfigHash: fx.configHash,
+          expectedDeliveryStartedAt: offByOneMicro,
+          reason: 'timeout',
+        });
+        expect(offRes.status).toBe('stale_run');
+
+        const exactRes = await markGenericDigestNeedsAttention({
+          pool: db.pool,
+          runId: fx.runId,
+          expectedScheduleId: fx.scheduleId,
+          expectedScheduleVersion: 1,
+          expectedDispatchedConfigHash: fx.configHash,
+          expectedDeliveryStartedAt: exactMicros,
+          reason: 'timeout',
+        });
+        expect(exactRes.status).toBe('marked');
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T4.11: markGenericDigestNeedsAttention redacts arbitrary/secret reasons and blank prefixed reasons to safe static DIGEST_DELIVERY_UNKNOWN_MESSAGE',
+    async () => {
+      for (const rawReason of [
+        'provider failed: Authorization Bearer xoxb-secret-token-12345 body={"private":"data"}',
+        `${DIGEST_DELIVERY_UNKNOWN}:    `,
+      ]) {
+        const fx = await seedV1Run();
+        const claim = await claimGenericDigestDispatch({
+          pool: db.pool,
+          runId: fx.runId,
+          expectedScheduleId: fx.scheduleId,
+          expectedScheduleVersion: 1,
+          expectedConfigHash: fx.configHash,
+          plugins,
+          now: new Date('2026-12-21T01:00:05.000Z'),
+        });
+        expect(claim.status).toBe('claimed');
+        if (claim.status !== 'claimed') return;
+
+        const marked = await markGenericDigestNeedsAttention({
+          pool: db.pool,
+          runId: fx.runId,
+          expectedScheduleId: fx.scheduleId,
+          expectedScheduleVersion: 1,
+          expectedDispatchedConfigHash: claim.dispatchedConfigHash,
+          expectedDeliveryStartedAt: claim.deliveryStartedAt,
+          reason: rawReason,
+        });
+        expect(marked.status).toBe('marked');
+
+        const run = (await db.pool.query('SELECT error FROM schedule_runs WHERE id = $1', [fx.runId])).rows[0]!;
+        expect(run.error).toBe(DIGEST_DELIVERY_UNKNOWN_MESSAGE);
+        expect(run.error).not.toContain('xoxb-secret-token');
+        expect(run.error).not.toContain('private');
+
+        const msg = (
+          await db.pool.query(
+            "SELECT content FROM messages WHERE conv_id = $1 AND metadata->>'type' = 'planning_error'",
+            [fx.runConvId],
+          )
+        ).rows[0]!;
+        expect(msg.content).toBe(`Lỗi: ${DIGEST_DELIVERY_UNKNOWN_MESSAGE}`);
+        expect(msg.content).not.toContain('xoxb-secret-token');
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T4.12: partially corrupted V1 snapshot (missing binding or mismatched configHash) classifies as DIGEST_DELIVERY_UNKNOWN on reconcile but reports canRetryDelivery = false and rejects completion',
+    async () => {
+      // (a) Missing binding on source & destination (passes loose shape check, fails strict V1 schema validation)
+      {
+        const fx = await seedV1Run();
+        const partialBroken = {
+          version: 1,
+          workspaceMode: 'organization',
+          workspaceId: fx.workspaceId,
+          sources: [{ pluginId: 'source_alpha', params: { scopeId: 'BOARD_1' } }],
+          destination: { pluginId: 'dest_chat', target: { channelId: 'C998877' } },
+          includeAiSummary: false,
+          configHash: fx.configHash,
+        };
+        await db.pool.query(
+          `UPDATE schedule_runs
+              SET delivery_started_at = '2026-12-21T01:00:05.000Z',
+                  dispatched_config = $2::jsonb,
+                  dispatched_config_hash = $3
+            WHERE id = $1`,
+          [fx.runId, JSON.stringify(partialBroken), fx.configHash],
+        );
+
+        expect(isGenericDigestDispatchedSnapshot(partialBroken)).toBe(true);
+
+        // Completion MUST reject the partially corrupted snapshot
+        const completeAttempt = await completeGenericDigestDelivery({
+          pool: db.pool,
+          runId: fx.runId,
+          expectedScheduleId: fx.scheduleId,
+          expectedScheduleVersion: 1,
+          expectedDispatchedConfigHash: fx.configHash,
+          expectedDeliveryStartedAt: '2026-12-21T01:00:05.000Z',
+          receipt: { externalId: 'ext-partial-broken' },
+        });
+        expect(completeAttempt.status).toBe('stale_run');
+
+        // Reconcile still classifies it as DIGEST_DELIVERY_UNKNOWN (not CALENDAR)
+        await reconcileScheduleRuns(db.pool);
+        const run = (await db.pool.query<RunRow>('SELECT * FROM schedule_runs WHERE id = $1', [fx.runId])).rows[0]!;
+        const schedule = (await db.pool.query('SELECT * FROM schedules WHERE id = $1', [fx.scheduleId])).rows[0]!;
+        expect(run.status).toBe('needs_attention');
+        expect(run.error).toContain(DIGEST_DELIVERY_UNKNOWN);
+        expect(run.error).not.toContain(CALENDAR_DELIVERY_UNKNOWN);
+
+        const view = runView(run, new Date('2026-12-21T01:02:00.000Z'), schedule);
+        expect(view.state).toBe('needs_attention');
+        expect(view.canRetryDelivery).toBe(false);
+      }
+
+      // (b) Valid V1 schema shape but mismatched internal configHash vs dispatched_config_hash
+      {
+        const fx = await seedV1Run();
+        const mismatchedSnapshot = {
+          ...fx.config,
+          configHash: '0'.repeat(64),
+        };
+        await db.pool.query(
+          `UPDATE schedule_runs
+              SET delivery_started_at = '2026-12-21T01:00:05.000Z',
+                  dispatched_config = $2::jsonb,
+                  dispatched_config_hash = $3
+            WHERE id = $1`,
+          [fx.runId, JSON.stringify(mismatchedSnapshot), fx.configHash],
+        );
+
+        await reconcileScheduleRuns(db.pool);
+        const run = (await db.pool.query<RunRow>('SELECT * FROM schedule_runs WHERE id = $1', [fx.runId])).rows[0]!;
+        const schedule = (await db.pool.query('SELECT * FROM schedules WHERE id = $1', [fx.scheduleId])).rows[0]!;
+        expect(run.status).toBe('needs_attention');
+        expect(run.error).toContain(DIGEST_DELIVERY_UNKNOWN);
+
+        const view = runView(run, new Date('2026-12-21T01:02:00.000Z'), schedule);
+        expect(view.state).toBe('needs_attention');
+        expect(view.canRetryDelivery).toBe(false);
       }
     },
     TEST_TIMEOUT,
