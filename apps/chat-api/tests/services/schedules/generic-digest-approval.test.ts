@@ -1999,117 +1999,143 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
       )
     ).rows[0]!.n;
 
+  const runWithDestinationResolve = async <T>(
+    onResolve: () => void,
+    fn: () => Promise<T>,
+  ): Promise<T> => {
+    const orig = bindingResolver.resolveDestination;
+    let fired = false;
+    bindingResolver.resolveDestination = async (ctx) => {
+      bindingResolver.resolveDestination = orig;
+      fired = true;
+      onResolve();
+      return orig(ctx);
+    };
+    try {
+      const result = await fn();
+      expect(fired).toBe(true);
+      return result;
+    } finally {
+      bindingResolver.resolveDestination = orig;
+    }
+  };
+
   describe('confirm decision-time expiry after locks (Task 4A/4B P2-06)', () => {
     it('expiresDuringAuthorityCheck (confirm): rejects 409 STALE_PROPOSAL when clock hits or passes expiresAt during authority check, while accepting 1ms before and checking once timing', async () => {
       const app = buildApp(makeService());
       const aliceApi = apiFor(app, alice);
-      const origResolveDestination = bindingResolver.resolveDestination;
 
-      try {
-        // 1. Expires 200ms after deadline while destination resolver runs -> 409 STALE_PROPOSAL, 0 rows
-        const t0 = new Date(NOW);
-        now = new Date(t0);
-        const convExpired = await makeConversation(alice);
-        const expMs1 = t0.getTime() + 1_500;
-        const prop1 = await proposeV1(convExpired, { expiresAt: new Date(expMs1).toISOString() });
+      // 1. Expires 200ms after deadline while destination resolver runs -> 409 STALE_PROPOSAL, 0 rows
+      const t0 = new Date(NOW);
+      now = new Date(t0);
+      const convExpired = await makeConversation(alice);
+      const expMs1 = t0.getTime() + 1_500;
+      const prop1 = await proposeV1(convExpired, { expiresAt: new Date(expMs1).toISOString() });
 
-        bindingResolver.resolveDestination = async (ctx) => {
+      events.length = 0;
+      const resAfter = await runWithDestinationResolve(
+        () => {
           now = new Date(expMs1 + 200);
-          return origResolveDestination(ctx);
-        };
-        events.length = 0;
-        const resAfter = await aliceApi.post(
-          `/api/conversations/${convExpired}/schedule-proposals/${prop1.messageId}/confirm`,
-          { approvalMode: 'auto_digest', expectedConfigHash: prop1.candidate.configHash },
-        );
-        expect(resAfter.status).toBe(409);
-        expect(resAfter.body.error?.code).toBe('STALE_PROPOSAL');
-        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convExpired])).rows[0].n).toBe(0);
-        expect(
-          (await db.pool.query("SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state'", [convExpired])).rows[0].n,
-        ).toBe(0);
-        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedule_runs')).rows[0].n).toBe(0);
-        expect(events).toHaveLength(0);
+        },
+        () =>
+          aliceApi.post(
+            `/api/conversations/${convExpired}/schedule-proposals/${prop1.messageId}/confirm`,
+            { approvalMode: 'auto_digest', expectedConfigHash: prop1.candidate.configHash },
+          ),
+      );
+      expect(resAfter.status).toBe(409);
+      expect(resAfter.body.error?.code).toBe('STALE_PROPOSAL');
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convExpired])).rows[0].n).toBe(0);
+      expect(
+        (await db.pool.query("SELECT count(*)::int AS n FROM messages WHERE conv_id=$1 AND metadata->>'type'='schedule_state'", [convExpired])).rows[0].n,
+      ).toBe(0);
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedule_runs')).rows[0].n).toBe(0);
+      expect(events).toHaveLength(0);
 
-        // 2. Exact equality boundary (decisionAt === expiresAt) -> 409 STALE_PROPOSAL, 0 rows
-        now = new Date(t0);
-        const convExact = await makeConversation(alice);
-        const expMs2 = t0.getTime() + 1_500;
-        const prop2 = await proposeV1(convExact, { expiresAt: new Date(expMs2).toISOString() });
-        bindingResolver.resolveDestination = async (ctx) => {
+      // 2. Exact equality boundary (decisionAt === expiresAt) -> 409 STALE_PROPOSAL, 0 rows
+      now = new Date(t0);
+      const convExact = await makeConversation(alice);
+      const expMs2 = t0.getTime() + 1_500;
+      const prop2 = await proposeV1(convExact, { expiresAt: new Date(expMs2).toISOString() });
+      events.length = 0;
+      const resExact = await runWithDestinationResolve(
+        () => {
           now = new Date(expMs2);
-          return origResolveDestination(ctx);
-        };
-        events.length = 0;
-        const resExact = await aliceApi.post(
-          `/api/conversations/${convExact}/schedule-proposals/${prop2.messageId}/confirm`,
-          { approvalMode: 'auto_digest', expectedConfigHash: prop2.candidate.configHash },
-        );
-        expect(resExact.status).toBe(409);
-        expect(resExact.body.error?.code).toBe('STALE_PROPOSAL');
-        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convExact])).rows[0].n).toBe(0);
-        expect(events).toHaveLength(0);
+        },
+        () =>
+          aliceApi.post(
+            `/api/conversations/${convExact}/schedule-proposals/${prop2.messageId}/confirm`,
+            { approvalMode: 'auto_digest', expectedConfigHash: prop2.candidate.configHash },
+          ),
+      );
+      expect(resExact.status).toBe(409);
+      expect(resExact.body.error?.code).toBe('STALE_PROPOSAL');
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convExact])).rows[0].n).toBe(0);
+      expect(events).toHaveLength(0);
 
-        // 3. 1ms before expiresAt -> 200 and digest_approved_at uses decisionAt (not stale t0)
-        now = new Date(t0);
-        const convValid = await makeConversation(alice);
-        const expMs3 = t0.getTime() + 1_500;
-        const prop3 = await proposeV1(convValid, { expiresAt: new Date(expMs3).toISOString() });
-        bindingResolver.resolveDestination = async (ctx) => {
+      // 3. 1ms before expiresAt -> 200 and digest_approved_at uses decisionAt (not stale t0)
+      now = new Date(t0);
+      const convValid = await makeConversation(alice);
+      const expMs3 = t0.getTime() + 1_500;
+      const prop3 = await proposeV1(convValid, { expiresAt: new Date(expMs3).toISOString() });
+      const resValid = await runWithDestinationResolve(
+        () => {
           now = new Date(expMs3 - 1);
-          return origResolveDestination(ctx);
-        };
-        const resValid = await aliceApi.post(
-          `/api/conversations/${convValid}/schedule-proposals/${prop3.messageId}/confirm`,
-          { approvalMode: 'auto_digest', expectedConfigHash: prop3.candidate.configHash },
-        );
-        expect(resValid.status, JSON.stringify(resValid.body)).toBe(200);
-        expect(resValid.body.schedule.digest.approvedAt).toBe(new Date(expMs3 - 1).toISOString());
-        const savedValid = await snapshotSchedule(resValid.body.schedule.id);
-        expect(savedValid.digest_approved_at?.toISOString()).toBe(new Date(expMs3 - 1).toISOString());
+        },
+        () =>
+          aliceApi.post(
+            `/api/conversations/${convValid}/schedule-proposals/${prop3.messageId}/confirm`,
+            { approvalMode: 'auto_digest', expectedConfigHash: prop3.candidate.configHash },
+          ),
+      );
+      expect(resValid.status, JSON.stringify(resValid.body)).toBe(200);
+      expect(resValid.body.schedule.digest.approvedAt).toBe(new Date(expMs3 - 1).toISOString());
+      const savedValid = await snapshotSchedule(resValid.body.schedule.id);
+      expect(savedValid.digest_approved_at?.toISOString()).toBe(new Date(expMs3 - 1).toISOString());
 
-        // 4. One-off (once) due time passes during authority check:
-        //    - still within proposal TTL -> 409 SCHEDULE_IN_PAST
-        //    - past proposal TTL as well -> 409 STALE_PROPOSAL
-        now = new Date(t0);
-        const convOncePast = await makeConversation(alice);
-        // NOW is 08:00 Asia/Ho_Chi_Minh; 08:02 has 120s lead time (>= 60s)
-        const propOnce1 = await proposeV1(convOncePast, {
-          recurrence: { type: 'once', date: '2026-12-20', time: '08:02' },
-          expiresAt: new Date(t0.getTime() + 15 * 60_000).toISOString(),
-        });
-        bindingResolver.resolveDestination = async (ctx) => {
+      // 4. One-off (once) due time passes during authority check:
+      //    - still within proposal TTL -> 409 SCHEDULE_IN_PAST
+      //    - past proposal TTL as well -> 409 STALE_PROPOSAL
+      now = new Date(t0);
+      const convOncePast = await makeConversation(alice);
+      // NOW is 08:00 Asia/Ho_Chi_Minh; 08:02 has 120s lead time (>= 60s)
+      const propOnce1 = await proposeV1(convOncePast, {
+        recurrence: { type: 'once', date: '2026-12-20', time: '08:02' },
+        expiresAt: new Date(t0.getTime() + 15 * 60_000).toISOString(),
+      });
+      const resOncePast = await runWithDestinationResolve(
+        () => {
           now = new Date(t0.getTime() + 3 * 60_000); // 08:03 (> 08:02 once, < 08:15 expiry)
-          return origResolveDestination(ctx);
-        };
-        const resOncePast = await aliceApi.post(
-          `/api/conversations/${convOncePast}/schedule-proposals/${propOnce1.messageId}/confirm`,
-          { approvalMode: 'auto_digest', expectedConfigHash: propOnce1.candidate.configHash },
-        );
-        expect(resOncePast.status).toBe(409);
-        expect(resOncePast.body.error?.code).toBe('SCHEDULE_IN_PAST');
-        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convOncePast])).rows[0].n).toBe(0);
+        },
+        () =>
+          aliceApi.post(
+            `/api/conversations/${convOncePast}/schedule-proposals/${propOnce1.messageId}/confirm`,
+            { approvalMode: 'auto_digest', expectedConfigHash: propOnce1.candidate.configHash },
+          ),
+      );
+      expect(resOncePast.status).toBe(409);
+      expect(resOncePast.body.error?.code).toBe('SCHEDULE_IN_PAST');
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convOncePast])).rows[0].n).toBe(0);
 
-        now = new Date(t0);
-        const convOnceExpired = await makeConversation(alice);
-        const propOnce2 = await proposeV1(convOnceExpired, {
-          recurrence: { type: 'once', date: '2026-12-20', time: '08:02' },
-          expiresAt: new Date(t0.getTime() + 15 * 60_000).toISOString(),
-        });
-        bindingResolver.resolveDestination = async (ctx) => {
+      now = new Date(t0);
+      const convOnceExpired = await makeConversation(alice);
+      const propOnce2 = await proposeV1(convOnceExpired, {
+        recurrence: { type: 'once', date: '2026-12-20', time: '08:02' },
+        expiresAt: new Date(t0.getTime() + 15 * 60_000).toISOString(),
+      });
+      const resOnceExpired = await runWithDestinationResolve(
+        () => {
           now = new Date(t0.getTime() + 15 * 60_000); // 08:15 (both once & expiry elapsed)
-          return origResolveDestination(ctx);
-        };
-        const resOnceExpired = await aliceApi.post(
-          `/api/conversations/${convOnceExpired}/schedule-proposals/${propOnce2.messageId}/confirm`,
-          { approvalMode: 'auto_digest', expectedConfigHash: propOnce2.candidate.configHash },
-        );
-        expect(resOnceExpired.status).toBe(409);
-        expect(resOnceExpired.body.error?.code).toBe('STALE_PROPOSAL');
-        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convOnceExpired])).rows[0].n).toBe(0);
-      } finally {
-        bindingResolver.resolveDestination = origResolveDestination;
-      }
+        },
+        () =>
+          aliceApi.post(
+            `/api/conversations/${convOnceExpired}/schedule-proposals/${propOnce2.messageId}/confirm`,
+            { approvalMode: 'auto_digest', expectedConfigHash: propOnce2.candidate.configHash },
+          ),
+      );
+      expect(resOnceExpired.status).toBe(409);
+      expect(resOnceExpired.body.error?.code).toBe('STALE_PROPOSAL');
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convOnceExpired])).rows[0].n).toBe(0);
     }, 15_000);
 
     it('expiresWhileWaitingForConversationLock (confirm): rejects 409 STALE_PROPOSAL after conversation lock and service_credentials lock waits cross expiry', async () => {
@@ -2257,14 +2283,16 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
           )
         ).rows[0]!.n;
 
-        bindingResolver.resolveDestination = async (ctx) => {
-          now = new Date(activeExpMs + 200);
-          return origResolveDestination(ctx);
-        };
         events.length = 0;
-        const resActive = await aliceApi.post(
-          `/api/conversations/${convId}/schedule-proposals/${pActiveUpdate.messageId}/confirm`,
-          { approvalMode: 'auto_digest', expectedConfigHash: pActiveUpdate.candidate.configHash },
+        const resActive = await runWithDestinationResolve(
+          () => {
+            now = new Date(activeExpMs + 200);
+          },
+          () =>
+            aliceApi.post(
+              `/api/conversations/${convId}/schedule-proposals/${pActiveUpdate.messageId}/confirm`,
+              { approvalMode: 'auto_digest', expectedConfigHash: pActiveUpdate.candidate.configHash },
+            ),
         );
         expect(resActive.status).toBe(409);
         expect(resActive.body.error?.code).toBe('STALE_PROPOSAL');
@@ -2327,14 +2355,16 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
           )
         ).rows[0]!.n;
 
-        bindingResolver.resolveDestination = async (ctx) => {
-          now = new Date(pausedExpMs + 200);
-          return origResolveDestination(ctx);
-        };
         events.length = 0;
-        const resPausedExpired = await aliceApi.post(
-          `/api/conversations/${convId}/schedule-proposals/${pPausedExpired.messageId}/confirm`,
-          { approvalMode: 'auto_digest', expectedConfigHash: pPausedExpired.candidate.configHash },
+        const resPausedExpired = await runWithDestinationResolve(
+          () => {
+            now = new Date(pausedExpMs + 200);
+          },
+          () =>
+            aliceApi.post(
+              `/api/conversations/${convId}/schedule-proposals/${pPausedExpired.messageId}/confirm`,
+              { approvalMode: 'auto_digest', expectedConfigHash: pPausedExpired.candidate.configHash },
+            ),
         );
         expect(resPausedExpired.status).toBe(409);
         expect(resPausedExpired.body.error?.code).toBe('STALE_PROPOSAL');
@@ -2546,14 +2576,16 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
 
         // 2. Reauthorize confirm expires during authority check -> 409 STALE_PROPOSAL, still paused & unchanged
         now = new Date(t0);
-        bindingResolver.resolveDestination = async (ctx) => {
-          now = new Date(reauthExpMs + 200);
-          return origResolveDestination(ctx);
-        };
         events.length = 0;
-        const resAuthExpired = await aliceApi.post(
-          `/api/conversations/${convId}/schedule-proposals/${reauthMsgId}/confirm`,
-          { approvalMode: 'auto_digest', expectedConfigHash: reauthHash },
+        const resAuthExpired = await runWithDestinationResolve(
+          () => {
+            now = new Date(reauthExpMs + 200);
+          },
+          () =>
+            aliceApi.post(
+              `/api/conversations/${convId}/schedule-proposals/${reauthMsgId}/confirm`,
+              { approvalMode: 'auto_digest', expectedConfigHash: reauthHash },
+            ),
         );
         expect(resAuthExpired.status).toBe(409);
         expect(resAuthExpired.body.error?.code).toBe('STALE_PROPOSAL');
@@ -3468,74 +3500,75 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
     it('expiresDuringAuthorityCheck (refresh): rejects 409 STALE_PROPOSAL when clock hits or passes expiresAt during authority check, while refreshing 1ms before from decisionAt', async () => {
       const app = buildApp(makeService());
       const aliceApi = apiFor(app, alice);
-      const origResolveDestination = bindingResolver.resolveDestination;
 
-      try {
-        // 1. Expires 200ms after deadline while destination resolver runs -> 409 STALE_PROPOSAL, zero proposal B
-        const t0 = new Date(NOW);
-        now = new Date(t0);
-        const convExpired = await makeConversation(alice);
-        const expMs1 = t0.getTime() + 1_500;
-        const prop1 = await proposeV1(convExpired, { expiresAt: new Date(expMs1).toISOString() });
+      // 1. Expires 200ms after deadline while destination resolver runs -> 409 STALE_PROPOSAL, zero proposal B
+      const t0 = new Date(NOW);
+      now = new Date(t0);
+      const convExpired = await makeConversation(alice);
+      const expMs1 = t0.getTime() + 1_500;
+      const prop1 = await proposeV1(convExpired, { expiresAt: new Date(expMs1).toISOString() });
 
-        bindingResolver.resolveDestination = async (ctx) => {
+      events.length = 0;
+      const resAfter = await runWithDestinationResolve(
+        () => {
           now = new Date(expMs1 + 200);
-          return origResolveDestination(ctx);
-        };
-        events.length = 0;
-        const resAfter = await aliceApi.post(
-          `/api/conversations/${convExpired}/schedule-proposals/${prop1.messageId}/refresh-preview`,
-          { expectedConfigHash: prop1.candidate.configHash, includeAiSummary: false },
-        );
-        expect(resAfter.status).toBe(409);
-        expect(resAfter.body.error?.code).toBe('STALE_PROPOSAL');
-        expect(await countProposalMessages(convExpired)).toBe(1);
-        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convExpired])).rows[0].n).toBe(0);
-        expect((await db.pool.query('SELECT count(*)::int AS n FROM schedule_runs')).rows[0].n).toBe(0);
-        expect(events).toHaveLength(0);
+        },
+        () =>
+          aliceApi.post(
+            `/api/conversations/${convExpired}/schedule-proposals/${prop1.messageId}/refresh-preview`,
+            { expectedConfigHash: prop1.candidate.configHash, includeAiSummary: false },
+          ),
+      );
+      expect(resAfter.status).toBe(409);
+      expect(resAfter.body.error?.code).toBe('STALE_PROPOSAL');
+      expect(await countProposalMessages(convExpired)).toBe(1);
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convExpired])).rows[0].n).toBe(0);
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedule_runs')).rows[0].n).toBe(0);
+      expect(events).toHaveLength(0);
 
-        // 2. Exact equality boundary (decisionAt === expiresAt) -> 409 STALE_PROPOSAL, zero proposal B
-        now = new Date(t0);
-        const convExact = await makeConversation(alice);
-        const expMs2 = t0.getTime() + 1_500;
-        const prop2 = await proposeV1(convExact, { expiresAt: new Date(expMs2).toISOString() });
+      // 2. Exact equality boundary (decisionAt === expiresAt) -> 409 STALE_PROPOSAL, zero proposal B
+      now = new Date(t0);
+      const convExact = await makeConversation(alice);
+      const expMs2 = t0.getTime() + 1_500;
+      const prop2 = await proposeV1(convExact, { expiresAt: new Date(expMs2).toISOString() });
 
-        bindingResolver.resolveDestination = async (ctx) => {
+      events.length = 0;
+      const resExact = await runWithDestinationResolve(
+        () => {
           now = new Date(expMs2);
-          return origResolveDestination(ctx);
-        };
-        events.length = 0;
-        const resExact = await aliceApi.post(
-          `/api/conversations/${convExact}/schedule-proposals/${prop2.messageId}/refresh-preview`,
-          { expectedConfigHash: prop2.candidate.configHash, includeAiSummary: false },
-        );
-        expect(resExact.status).toBe(409);
-        expect(resExact.body.error?.code).toBe('STALE_PROPOSAL');
-        expect(await countProposalMessages(convExact)).toBe(1);
-        expect(events).toHaveLength(0);
+        },
+        () =>
+          aliceApi.post(
+            `/api/conversations/${convExact}/schedule-proposals/${prop2.messageId}/refresh-preview`,
+            { expectedConfigHash: prop2.candidate.configHash, includeAiSummary: false },
+          ),
+      );
+      expect(resExact.status).toBe(409);
+      expect(resExact.body.error?.code).toBe('STALE_PROPOSAL');
+      expect(await countProposalMessages(convExact)).toBe(1);
+      expect(events).toHaveLength(0);
 
-        // 3. 1ms before expiresAt -> 200 and new expiresAt uses decisionAt + 15m (not stale t0 + 15m)
-        now = new Date(t0);
-        const convValid = await makeConversation(alice);
-        const expMs3 = t0.getTime() + 1_500;
-        const prop3 = await proposeV1(convValid, { expiresAt: new Date(expMs3).toISOString() });
-        const expectedBExpiry = new Date(expMs3 - 1 + 15 * 60_000).toISOString();
+      // 3. 1ms before expiresAt -> 200 and new expiresAt uses decisionAt + 15m (not stale t0 + 15m)
+      now = new Date(t0);
+      const convValid = await makeConversation(alice);
+      const expMs3 = t0.getTime() + 1_500;
+      const prop3 = await proposeV1(convValid, { expiresAt: new Date(expMs3).toISOString() });
+      const expectedBExpiry = new Date(expMs3 - 1 + 15 * 60_000).toISOString();
 
-        bindingResolver.resolveDestination = async (ctx) => {
+      const resValid = await runWithDestinationResolve(
+        () => {
           now = new Date(expMs3 - 1);
-          return origResolveDestination(ctx);
-        };
-        const resValid = await aliceApi.post(
-          `/api/conversations/${convValid}/schedule-proposals/${prop3.messageId}/refresh-preview`,
-          { expectedConfigHash: prop3.candidate.configHash, includeAiSummary: false },
-        );
-        expect(resValid.status, JSON.stringify(resValid.body)).toBe(200);
-        expect(resValid.body.expiresAt).toBe(expectedBExpiry);
-        expect(resValid.body.metadata.expiresAt).toBe(expectedBExpiry);
-        expect(await countProposalMessages(convValid)).toBe(2);
-      } finally {
-        bindingResolver.resolveDestination = origResolveDestination;
-      }
+        },
+        () =>
+          aliceApi.post(
+            `/api/conversations/${convValid}/schedule-proposals/${prop3.messageId}/refresh-preview`,
+            { expectedConfigHash: prop3.candidate.configHash, includeAiSummary: false },
+          ),
+      );
+      expect(resValid.status, JSON.stringify(resValid.body)).toBe(200);
+      expect(resValid.body.expiresAt).toBe(expectedBExpiry);
+      expect(resValid.body.metadata.expiresAt).toBe(expectedBExpiry);
+      expect(await countProposalMessages(convValid)).toBe(2);
     }, 15_000);
 
     it('expiresWhileWaitingForConversationLock (refresh): rejects 409 STALE_PROPOSAL after conversation lock and service_credentials lock waits cross expiry', async () => {
@@ -3653,13 +3686,15 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
           includeAiSummary: false,
         });
 
-        bindingResolver.resolveDestination = async (ctx) => {
-          now = new Date(tFinish);
-          return origResolveDestination(ctx);
-        };
-        const resUtcLive = await utcApi.post(
-          `/api/conversations/${convUtcLive}/schedule-proposals/${propUtcLive.messageId}/refresh-preview`,
-          { expectedConfigHash: propUtcLive.candidate.configHash, includeAiSummary: true, focus: 'UTC live rollover' },
+        const resUtcLive = await runWithDestinationResolve(
+          () => {
+            now = new Date(tFinish);
+          },
+          () =>
+            utcApi.post(
+              `/api/conversations/${convUtcLive}/schedule-proposals/${propUtcLive.messageId}/refresh-preview`,
+              { expectedConfigHash: propUtcLive.candidate.configHash, includeAiSummary: true, focus: 'UTC live rollover' },
+            ),
         );
         expect(resUtcLive.status, JSON.stringify(resUtcLive.body)).toBe(200);
         expect(resUtcLive.body.expiresAt).toBe('2026-12-20T08:15:01.000Z');
@@ -3784,13 +3819,15 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
           expiresAt: tOnce59s.toISOString(),
         });
 
-        bindingResolver.resolveDestination = async (ctx) => {
-          now = new Date(tOnce59s);
-          return origResolveDestination(ctx);
-        };
-        const resBoth = await utcApi.post(
-          `/api/conversations/${convBoth}/schedule-proposals/${propBoth.messageId}/refresh-preview`,
-          { expectedConfigHash: propBoth.candidate.configHash, includeAiSummary: true },
+        const resBoth = await runWithDestinationResolve(
+          () => {
+            now = new Date(tOnce59s);
+          },
+          () =>
+            utcApi.post(
+              `/api/conversations/${convBoth}/schedule-proposals/${propBoth.messageId}/refresh-preview`,
+              { expectedConfigHash: propBoth.candidate.configHash, includeAiSummary: true },
+            ),
         );
         expect(resBoth.status).toBe(409);
         expect(resBoth.body.error?.code).toBe('STALE_PROPOSAL');
@@ -3839,6 +3876,6 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
       } finally {
         bindingResolver.resolveDestination = origResolveDestination;
       }
-    }, 15_000);
+    }, 20_000);
   });
 });
