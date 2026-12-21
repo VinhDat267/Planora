@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import http from 'node:http';
+import type { Socket } from 'node:net';
 import type pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { encryptCredentials, SlackAdapter, TelegramAdapter } from '@wap/tool-adapters';
 import type {
   GenericConnectionBinding,
   GenericDigestCandidate,
@@ -33,9 +36,12 @@ import {
   GenericDigestUncertainDeliveryError,
   runGenericDigest,
 } from '../../src/services/schedules/generic-digest-runner.js';
+import { createSlackDigestDestinationCapability } from '../../src/services/schedules/slack-digest-runner.js';
+import { createTelegramDigestDestinationCapability } from '../../src/services/schedules/telegram-digest-runner.js';
 import { selectScheduleDigestCandidate } from '../../src/services/schedules/multi-source-digest-candidate.js';
 import { ScheduleService } from '../../src/services/schedules/schedule-service.js';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
+import { registerServices } from '../../src/services/plugins/register.js';
 import { MessageRepo } from '../../src/db/repositories/message-repo.js';
 import type { ScheduleRow } from '../../src/db/repositories/schedule-repo.js';
 import { createMigratedSchema } from '../helpers/gmail-test-db.js';
@@ -1936,6 +1942,1215 @@ describe('Phase 5.2 T7: generic-digest-runner multi-source read, render, AI, and
       expect(aiCalls).toBe(1);
       expect(deliverCalls).toBe(1);
       expect(receivedKeys).toEqual(['focus', 'renderedText', 'signal']);
+    }
+  });
+});
+
+describe('Phase 5.2 T8: Slack and Telegram digest destinations via loopback HTTP', () => {
+  type Db = Awaited<ReturnType<typeof createMigratedSchema>>;
+  type Person = Awaited<ReturnType<Db['person']>>;
+
+  const T8_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+  const T8_TELEGRAM_BOT_TOKEN = '123456789:AABBCCDDEEFFGGHHIIJJKKLLMMNNOOPPQQRR';
+
+  let db: Db;
+  let alice: Person;
+
+  async function startLoopbackServer(
+    handler: (req: http.IncomingMessage, res: http.ServerResponse, body: string) => void,
+  ): Promise<{ baseUrl: string; close: () => Promise<void> }> {
+    const sockets = new Set<Socket>();
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => {
+        body += chunk;
+      });
+      req.on('end', () => {
+        handler(req, res, body);
+      });
+    });
+    server.on('connection', (socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    return {
+      baseUrl: `http://127.0.0.1:${port}`,
+      close: async () => {
+        for (const s of sockets) {
+          s.destroy();
+        }
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      },
+    };
+  }
+
+  beforeAll(async () => {
+    db = await createMigratedSchema('t8_engine');
+    alice = await db.person('Alice T8');
+  });
+
+  afterAll(async () => {
+    await db.close();
+  });
+
+  async function seedV1Run(opts: {
+    registry: PluginRegistry;
+    destPluginId: 'slack' | 'telegram';
+    destCredentialId: string;
+    destTarget: Record<string, unknown>;
+    sourceCredentialId: string;
+    sourceItems?: Array<Record<string, unknown>>;
+  }): Promise<{
+    runId: string;
+    scheduleId: string;
+    config: GenericDigestConfigV1;
+    bindingResolver: GenericDigestBindingResolver;
+  }> {
+    const convId = randomUUID();
+    await db.pool.query(
+      `INSERT INTO conversations (id, user_id, workspace_mode, workspace_id, title)
+       VALUES ($1, $2, 'personal', NULL, 'T8 Conv')`,
+      [convId, alice.id],
+    );
+
+    const sourceBinding: GenericConnectionBinding = {
+      pluginId: 'source_t8',
+      bindingKey: 'native:source_t8',
+      credentialId: opts.sourceCredentialId,
+      identityVersion: 1,
+    };
+    const destBinding: GenericConnectionBinding = {
+      pluginId: opts.destPluginId,
+      bindingKey: `native:${opts.destPluginId}`,
+      credentialId: opts.destCredentialId,
+      identityVersion: 1,
+    };
+
+    const configBase: Omit<GenericDigestConfigV1, 'configHash'> = {
+      version: 1,
+      workspaceMode: 'personal',
+      workspaceId: null,
+      sources: [
+        {
+          pluginId: 'source_t8',
+          binding: sourceBinding,
+          params: { scopeId: 'MAIN' },
+        },
+      ],
+      destination: {
+        pluginId: opts.destPluginId,
+        binding: destBinding,
+        target: opts.destTarget,
+      },
+      includeAiSummary: false,
+    };
+    const configHash = digestHash(configBase, BASE_RECURRENCE);
+    const config: GenericDigestConfigV1 = { ...configBase, configHash };
+
+    const scheduleId = randomUUID();
+    await db.pool.query(
+      `INSERT INTO schedules (
+         id, user_id, conv_id, name, request, recurrence, services, status, version, next_run_at,
+         workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at
+       )
+       VALUES (
+         $1, $2, $3, 'Bản tin T8', 'Gửi báo cáo T8', $4::jsonb, $5::text[], 'active', 1, $8,
+         'personal', NULL, 'digest', $6::jsonb, $7, now()
+       )`,
+      [
+        scheduleId,
+        alice.id,
+        convId,
+        JSON.stringify(BASE_RECURRENCE),
+        ['source_t8', opts.destPluginId],
+        JSON.stringify(config),
+        configHash,
+        NOW,
+      ],
+    );
+
+    const runId = randomUUID();
+    await db.pool.query(
+      `INSERT INTO schedule_runs (
+         id, schedule_id, schedule_version, conv_id, due_at, status, trigger
+       )
+       VALUES ($1, $2, 1, $3, $4, 'planning', 'scheduled')`,
+      [runId, scheduleId, convId, NOW],
+    );
+
+    const bindingResolver: GenericDigestBindingResolver = {
+      resolveSource: async () => ({
+        ok: true,
+        binding: sourceBinding,
+        params: { scopeId: 'MAIN' },
+      }),
+      resolveDestination: async () => ({
+        ok: true,
+        binding: destBinding,
+        target: opts.destTarget,
+      }),
+    };
+
+    return { runId, scheduleId, config, bindingResolver };
+  }
+
+  function makeSourcePlugin(items: Array<Record<string, unknown>>): ServicePlugin {
+    return {
+      id: 'source_t8',
+      kind: 'native',
+      displayName: 'Nguồn T8',
+      description: 'Fixture source for T8',
+      ui: { category: 'pm', iconKey: 'source_t8', connectMode: 'oauth2' },
+      resolveRuntime: async () => null,
+      digestSource: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        normalizeParams: (params) => params,
+        validateParams: () => null,
+        readItems: async () => ({ items }),
+      },
+    };
+  }
+
+  async function insertEncryptedCred(opts: {
+    service: string;
+    userId: string | null;
+    workspaceId?: string | null;
+    payload: Record<string, unknown>;
+    status?: string;
+  }): Promise<string> {
+    const id = randomUUID();
+    const encrypted = encryptCredentials(opts.payload, T8_ENCRYPTION_KEY);
+    await db.pool.query(
+      `DELETE FROM service_credentials
+        WHERE service = $1
+          AND user_id IS NOT DISTINCT FROM $2
+          AND workspace_id IS NOT DISTINCT FROM $3`,
+      [opts.service, opts.userId, opts.workspaceId ?? null],
+    );
+    await db.pool.query(
+      `INSERT INTO service_credentials (id, service, user_id, workspace_id, config, status)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [id, opts.service, opts.userId, opts.workspaceId ?? null, encrypted, opts.status ?? 'active'],
+    );
+    return id;
+  }
+
+  it('T8-1: registers Slack & Telegram capabilities on existing plugins without duplicate IDs and delivers Slack digest with verified ts + permalink (<= 3500 codepoints)', async () => {
+    let postCount = 0;
+    let lastPostedText = '';
+    const srv = await startLoopbackServer((req, res, body) => {
+      if (req.url?.startsWith('/conversations.info')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, channel: { id: 'C12345', name: 'eng', is_private: false, is_archived: false } }));
+        return;
+      }
+      if (req.url === '/chat.postMessage' && req.method === 'POST') {
+        postCount += 1;
+        const parsed = JSON.parse(body || '{}');
+        lastPostedText = String(parsed.text ?? '');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, channel: 'C12345', ts: '1734656400.000100' }));
+        return;
+      }
+      if (req.url?.startsWith('/chat.getPermalink')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, permalink: 'https://team.slack.com/archives/C12345/p1734656400000100' }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      const slackCap = createSlackDigestDestinationCapability({
+        pool: db.pool,
+        encryptionKey: T8_ENCRYPTION_KEY,
+        baseUrl: srv.baseUrl,
+      });
+      const telegramCap = createTelegramDigestDestinationCapability({
+        pool: db.pool,
+        encryptionKey: T8_ENCRYPTION_KEY,
+        botToken: T8_TELEGRAM_BOT_TOKEN,
+        baseUrl: srv.baseUrl,
+      });
+
+      const longItems = Array.from({ length: 20 }, (_, i) => ({
+        id: `item-${i}`,
+        title: `Mục dài #${i + 1}: ${'🚀'.repeat(110)}`,
+      }));
+      const registry = registerServices(new PluginRegistry(), {
+        digestDestinations: new Map([
+          ['slack', slackCap],
+          ['telegram', telegramCap],
+        ]),
+        extraPlugins: [makeSourcePlugin(longItems)],
+      });
+
+      // Verify zero duplicate plugin IDs and capabilities attached directly to existing plugins
+      const allIds = registry.list().map((p) => p.id);
+      expect(new Set(allIds).size).toBe(allIds.length);
+      expect(registry.get('slack')?.digestDestination).toBe(slackCap);
+      expect(registry.get('telegram')?.digestDestination).toBe(telegramCap);
+
+      const srcCredId = await insertEncryptedCred({
+        service: 'source_t8',
+        userId: alice.id,
+        payload: { token: 'src-tok' },
+      });
+      const slackCredId = await insertEncryptedCred({
+        service: 'slack',
+        userId: alice.id,
+        payload: {
+          botToken: 'xoxb-t8-valid-token',
+          allowedScope: { channels: ['C12345'] },
+        },
+      });
+
+      const fx = await seedV1Run({
+        registry,
+        destPluginId: 'slack',
+        destCredentialId: slackCredId,
+        destTarget: { channelId: 'C12345' },
+        sourceCredentialId: srcCredId,
+      });
+
+      const receipt = await runGenericDigest(fx.runId, new AbortController().signal, {
+        pool: db.pool,
+        pluginRegistry: registry,
+        bindingResolver: fx.bindingResolver,
+        now: NOW,
+      });
+
+      expect(postCount).toBe(1);
+      expect(Array.from(lastPostedText).length).toBeGreaterThan(0);
+      expect(Array.from(lastPostedText).length).toBeLessThanOrEqual(3500);
+      expect(receipt).toEqual({
+        externalId: 'slack:C12345:1734656400.000100',
+        permalink: 'https://team.slack.com/archives/C12345/p1734656400000100',
+      });
+
+      const saved = (
+        await db.pool.query<{ status: string; delivery: { externalId: string; permalink?: string } | null }>(
+          'SELECT status, delivery FROM schedule_runs WHERE id = $1',
+          [fx.runId],
+        )
+      ).rows[0]!;
+      expect(saved.status).toBe('digest_sent');
+      expect(saved.delivery?.externalId).toBe('slack:C12345:1734656400.000100');
+      expect(saved.delivery?.permalink).toBe('https://team.slack.com/archives/C12345/p1734656400000100');
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('T8-2: Slack wrong channel, missing ts, or invalid ts enters needs_attention with 0 receipts and 1 HTTP POST each', async () => {
+    const cases: Array<{ name: string; responseBody: Record<string, unknown> }> = [
+      { name: 'wrong channel', responseBody: { ok: true, channel: 'C99999', ts: '1734656400.000100' } },
+      { name: 'missing ts', responseBody: { ok: true, channel: 'C12345' } },
+      { name: 'invalid ts', responseBody: { ok: true, channel: 'C12345', ts: 'abc' } },
+    ];
+
+    for (const tc of cases) {
+      let postCount = 0;
+      const srv = await startLoopbackServer((req, res) => {
+        if (req.url?.startsWith('/conversations.info')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, channel: { id: 'C12345', name: 'eng', is_private: false, is_archived: false } }));
+          return;
+        }
+        if (req.url === '/chat.postMessage' && req.method === 'POST') {
+          postCount += 1;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(tc.responseBody));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+
+      try {
+        const slackCap = createSlackDigestDestinationCapability({
+          pool: db.pool,
+          encryptionKey: T8_ENCRYPTION_KEY,
+          baseUrl: srv.baseUrl,
+        });
+        const registry = registerServices(new PluginRegistry(), {
+          digestDestinations: new Map([['slack', slackCap]]),
+          extraPlugins: [makeSourcePlugin([{ id: '1', title: `Case ${tc.name}` }])],
+        });
+        const srcCredId = await insertEncryptedCred({
+          service: 'source_t8',
+          userId: alice.id,
+          payload: { token: 'src-tok' },
+        });
+        const slackCredId = await insertEncryptedCred({
+          service: 'slack',
+          userId: alice.id,
+          payload: { botToken: 'xoxb-t8-bad-receipt', allowedScope: { channels: ['C12345'] } },
+        });
+        const fx = await seedV1Run({
+          registry,
+          destPluginId: 'slack',
+          destCredentialId: slackCredId,
+          destTarget: { channelId: 'C12345' },
+          sourceCredentialId: srcCredId,
+        });
+
+        await expect(
+          runGenericDigest(fx.runId, new AbortController().signal, {
+            pool: db.pool,
+            pluginRegistry: registry,
+            bindingResolver: fx.bindingResolver,
+            now: NOW,
+          }),
+          `Slack case '${tc.name}' must throw GenericDigestUncertainDeliveryError`,
+        ).rejects.toBeInstanceOf(GenericDigestUncertainDeliveryError);
+
+        expect(postCount, `Slack case '${tc.name}' HTTP POST count`).toBe(1);
+        const saved = (
+          await db.pool.query<{ status: string; delivery: unknown }>(
+            'SELECT status, delivery FROM schedule_runs WHERE id = $1',
+            [fx.runId],
+          )
+        ).rows[0]!;
+        expect(saved.status, `Slack case '${tc.name}' status`).toBe('needs_attention');
+        expect(saved.delivery, `Slack case '${tc.name}' delivery`).toBeNull();
+      } finally {
+        await srv.close();
+      }
+    }
+  });
+
+  it('T8-3: Slack channel removed from allowedScope or credential revoked before request sends 0 HTTP POSTs', async () => {
+    let postCount = 0;
+    const srv = await startLoopbackServer((req, res) => {
+      if (req.url?.startsWith('/conversations.info')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, channel: { id: 'C12345', name: 'eng', is_private: false, is_archived: false } }));
+        return;
+      }
+      if (req.url === '/chat.postMessage' && req.method === 'POST') {
+        postCount += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, channel: 'C12345', ts: '1734656400.000100' }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      const slackCap = createSlackDigestDestinationCapability({
+        pool: db.pool,
+        encryptionKey: T8_ENCRYPTION_KEY,
+        baseUrl: srv.baseUrl,
+      });
+      const registry = registerServices(new PluginRegistry(), {
+        digestDestinations: new Map([['slack', slackCap]]),
+        extraPlugins: [makeSourcePlugin([{ id: '1', title: 'Revoked test' }])],
+      });
+
+      // (a) Channel removed from allowedScope
+      {
+        const srcCredId = await insertEncryptedCred({
+          service: 'source_t8',
+          userId: alice.id,
+          payload: { token: 'src-tok' },
+        });
+        const slackCredId = await insertEncryptedCred({
+          service: 'slack',
+          userId: alice.id,
+          payload: { botToken: 'xoxb-t8-revoked', allowedScope: { channels: ['C99999'] } },
+        });
+        const fx = await seedV1Run({
+          registry,
+          destPluginId: 'slack',
+          destCredentialId: slackCredId,
+          destTarget: { channelId: 'C12345' },
+          sourceCredentialId: srcCredId,
+        });
+        await expect(
+          runGenericDigest(fx.runId, new AbortController().signal, {
+            pool: db.pool,
+            pluginRegistry: registry,
+            bindingResolver: fx.bindingResolver,
+            now: NOW,
+          }),
+        ).rejects.toThrow();
+        expect(postCount).toBe(0);
+      }
+
+      // (b) Credential revoked before request
+      {
+        const srcCredId = await insertEncryptedCred({
+          service: 'source_t8',
+          userId: alice.id,
+          payload: { token: 'src-tok' },
+        });
+        const slackCredId = await insertEncryptedCred({
+          service: 'slack',
+          userId: alice.id,
+          payload: { botToken: 'xoxb-t8-revoked', allowedScope: { channels: ['C12345'] } },
+          status: 'reconnect_required',
+        });
+        const fx = await seedV1Run({
+          registry,
+          destPluginId: 'slack',
+          destCredentialId: slackCredId,
+          destTarget: { channelId: 'C12345' },
+          sourceCredentialId: srcCredId,
+        });
+        await expect(
+          runGenericDigest(fx.runId, new AbortController().signal, {
+            pool: db.pool,
+            pluginRegistry: registry,
+            bindingResolver: fx.bindingResolver,
+            now: NOW,
+          }),
+        ).rejects.toBeInstanceOf(GenericDigestPreDispatchError);
+        expect(postCount).toBe(0);
+      }
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('T8-4: Telegram delivers digest through pinned chat and persists externalId telegram:<chatId>:<messageId>', async () => {
+    let sendCount = 0;
+    const srv = await startLoopbackServer((req, res) => {
+      if (req.url === `/bot${T8_TELEGRAM_BOT_TOKEN}/getChat` && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { id: 123456, type: 'private', first_name: 'Alice' } }));
+        return;
+      }
+      if (req.url === `/bot${T8_TELEGRAM_BOT_TOKEN}/sendMessage` && req.method === 'POST') {
+        sendCount += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: { message_id: 42, date: 1734656400, chat: { id: 123456, type: 'private' } },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      const telegramCap = createTelegramDigestDestinationCapability({
+        pool: db.pool,
+        encryptionKey: T8_ENCRYPTION_KEY,
+        botToken: T8_TELEGRAM_BOT_TOKEN,
+        baseUrl: srv.baseUrl,
+      });
+      const registry = registerServices(new PluginRegistry(), {
+        digestDestinations: new Map([['telegram', telegramCap]]),
+        extraPlugins: [makeSourcePlugin([{ id: 'tg-1', title: 'Telegram digest item' }])],
+      });
+
+      const srcCredId = await insertEncryptedCred({
+        service: 'source_t8',
+        userId: alice.id,
+        payload: { token: 'src-tok' },
+      });
+      const tgCredId = await insertEncryptedCred({
+        service: 'telegram',
+        userId: alice.id,
+        payload: {
+          telegramUserId: '123456',
+          username: 'alice',
+          selectedChats: [{ chatId: '123456', title: 'Alice', type: 'private' }],
+        },
+      });
+      const fx = await seedV1Run({
+        registry,
+        destPluginId: 'telegram',
+        destCredentialId: tgCredId,
+        destTarget: { chatId: '123456' },
+        sourceCredentialId: srcCredId,
+      });
+
+      const receipt = await runGenericDigest(fx.runId, new AbortController().signal, {
+        pool: db.pool,
+        pluginRegistry: registry,
+        bindingResolver: fx.bindingResolver,
+        now: NOW,
+      });
+
+      expect(sendCount).toBe(1);
+      expect(receipt).toEqual({ externalId: 'telegram:123456:42' });
+
+      const saved = (
+        await db.pool.query<{ status: string; delivery: { externalId: string } | null }>(
+          'SELECT status, delivery FROM schedule_runs WHERE id = $1',
+          [fx.runId],
+        )
+      ).rows[0]!;
+      expect(saved.status).toBe('digest_sent');
+      expect(saved.delivery?.externalId).toBe('telegram:123456:42');
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('T8-5: Telegram wrong chat.id, message_id=0, message_id=1.5, or missing message_id enters needs_attention with 0 receipts and 1 HTTP POST each', async () => {
+    const cases: Array<{ name: string; result: Record<string, unknown> }> = [
+      { name: 'wrong chat.id', result: { message_id: 42, date: 1734656400, chat: { id: 999999, type: 'private' } } },
+      { name: 'message_id 0', result: { message_id: 0, date: 1734656400, chat: { id: 123456, type: 'private' } } },
+      { name: 'non-integer message_id', result: { message_id: 1.5, date: 1734656400, chat: { id: 123456, type: 'private' } } },
+      { name: 'missing message_id', result: { date: 1734656400, chat: { id: 123456, type: 'private' } } },
+    ];
+
+    for (const tc of cases) {
+      let sendCount = 0;
+      const srv = await startLoopbackServer((req, res) => {
+        if (req.url === `/bot${T8_TELEGRAM_BOT_TOKEN}/getChat` && req.method === 'POST') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result: { id: 123456, type: 'private', first_name: 'Alice' } }));
+          return;
+        }
+        if (req.url === `/bot${T8_TELEGRAM_BOT_TOKEN}/sendMessage` && req.method === 'POST') {
+          sendCount += 1;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result: tc.result }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+
+      try {
+        const telegramCap = createTelegramDigestDestinationCapability({
+          pool: db.pool,
+          encryptionKey: T8_ENCRYPTION_KEY,
+          botToken: T8_TELEGRAM_BOT_TOKEN,
+          baseUrl: srv.baseUrl,
+        });
+        const registry = registerServices(new PluginRegistry(), {
+          digestDestinations: new Map([['telegram', telegramCap]]),
+          extraPlugins: [makeSourcePlugin([{ id: 'tg-bad', title: `Case ${tc.name}` }])],
+        });
+        const srcCredId = await insertEncryptedCred({
+          service: 'source_t8',
+          userId: alice.id,
+          payload: { token: 'src-tok' },
+        });
+        const tgCredId = await insertEncryptedCred({
+          service: 'telegram',
+          userId: alice.id,
+          payload: {
+            telegramUserId: '123456',
+            username: 'alice',
+            selectedChats: [{ chatId: '123456', title: 'Alice', type: 'private' }],
+          },
+        });
+        const fx = await seedV1Run({
+          registry,
+          destPluginId: 'telegram',
+          destCredentialId: tgCredId,
+          destTarget: { chatId: '123456' },
+          sourceCredentialId: srcCredId,
+        });
+
+        await expect(
+          runGenericDigest(fx.runId, new AbortController().signal, {
+            pool: db.pool,
+            pluginRegistry: registry,
+            bindingResolver: fx.bindingResolver,
+            now: NOW,
+          }),
+          `Telegram case '${tc.name}' must throw GenericDigestUncertainDeliveryError`,
+        ).rejects.toBeInstanceOf(GenericDigestUncertainDeliveryError);
+
+        expect(sendCount, `Telegram case '${tc.name}' HTTP POST count`).toBe(1);
+        const saved = (
+          await db.pool.query<{ status: string; delivery: unknown }>(
+            'SELECT status, delivery FROM schedule_runs WHERE id = $1',
+            [fx.runId],
+          )
+        ).rows[0]!;
+        expect(saved.status, `Telegram case '${tc.name}' status`).toBe('needs_attention');
+        expect(saved.delivery, `Telegram case '${tc.name}' delivery`).toBeNull();
+      } finally {
+        await srv.close();
+      }
+    }
+  });
+
+  it('T8-6: Telegram chat removed from selectedChats or credential revoked before request sends 0 HTTP POSTs', async () => {
+    let sendCount = 0;
+    const srv = await startLoopbackServer((req, res) => {
+      if (req.url === `/bot${T8_TELEGRAM_BOT_TOKEN}/getChat` && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { id: 123456, type: 'private', first_name: 'Alice' } }));
+        return;
+      }
+      if (req.url === `/bot${T8_TELEGRAM_BOT_TOKEN}/sendMessage` && req.method === 'POST') {
+        sendCount += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: { message_id: 42, date: 1734656400, chat: { id: 123456, type: 'private' } },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      const telegramCap = createTelegramDigestDestinationCapability({
+        pool: db.pool,
+        encryptionKey: T8_ENCRYPTION_KEY,
+        botToken: T8_TELEGRAM_BOT_TOKEN,
+        baseUrl: srv.baseUrl,
+      });
+      const registry = registerServices(new PluginRegistry(), {
+        digestDestinations: new Map([['telegram', telegramCap]]),
+        extraPlugins: [makeSourcePlugin([{ id: 'tg-rev', title: 'Revoked test' }])],
+      });
+
+      // (a) Chat removed from selectedChats
+      {
+        const srcCredId = await insertEncryptedCred({
+          service: 'source_t8',
+          userId: alice.id,
+          payload: { token: 'src-tok' },
+        });
+        const tgCredId = await insertEncryptedCred({
+          service: 'telegram',
+          userId: alice.id,
+          payload: {
+            telegramUserId: '123456',
+            username: 'alice',
+            selectedChats: [{ chatId: '999999', title: 'Other', type: 'private' }],
+          },
+        });
+        const fx = await seedV1Run({
+          registry,
+          destPluginId: 'telegram',
+          destCredentialId: tgCredId,
+          destTarget: { chatId: '123456' },
+          sourceCredentialId: srcCredId,
+        });
+        await expect(
+          runGenericDigest(fx.runId, new AbortController().signal, {
+            pool: db.pool,
+            pluginRegistry: registry,
+            bindingResolver: fx.bindingResolver,
+            now: NOW,
+          }),
+        ).rejects.toThrow();
+        expect(sendCount).toBe(0);
+      }
+
+      // (b) Credential revoked before request
+      {
+        const srcCredId = await insertEncryptedCred({
+          service: 'source_t8',
+          userId: alice.id,
+          payload: { token: 'src-tok' },
+        });
+        const tgCredId = await insertEncryptedCred({
+          service: 'telegram',
+          userId: alice.id,
+          payload: {
+            telegramUserId: '123456',
+            username: 'alice',
+            selectedChats: [{ chatId: '123456', title: 'Alice', type: 'private' }],
+          },
+          status: 'reconnect_required',
+        });
+        const fx = await seedV1Run({
+          registry,
+          destPluginId: 'telegram',
+          destCredentialId: tgCredId,
+          destTarget: { chatId: '123456' },
+          sourceCredentialId: srcCredId,
+        });
+        await expect(
+          runGenericDigest(fx.runId, new AbortController().signal, {
+            pool: db.pool,
+            pluginRegistry: registry,
+            bindingResolver: fx.bindingResolver,
+            now: NOW,
+          }),
+        ).rejects.toBeInstanceOf(GenericDigestPreDispatchError);
+        expect(sendCount).toBe(0);
+      }
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('T8-7: Slack (>3500) and Telegram (>4000) fail closed on over-limit or empty text with 0 HTTP POSTs (never split)', async () => {
+    let httpCalls = 0;
+    const srv = await startLoopbackServer((_req, res) => {
+      httpCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+
+    try {
+      const slackCap = createSlackDigestDestinationCapability({
+        pool: db.pool,
+        encryptionKey: T8_ENCRYPTION_KEY,
+        baseUrl: srv.baseUrl,
+      });
+      const telegramCap = createTelegramDigestDestinationCapability({
+        pool: db.pool,
+        encryptionKey: T8_ENCRYPTION_KEY,
+        botToken: T8_TELEGRAM_BOT_TOKEN,
+        baseUrl: srv.baseUrl,
+      });
+
+      const dummyConfig = (pluginId: string, target: Record<string, unknown>): GenericDigestConfigV1 => {
+        const base: Omit<GenericDigestConfigV1, 'configHash'> = {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [
+            {
+              pluginId: 'source_t8',
+              binding: { pluginId: 'source_t8', bindingKey: 'native:source_t8', credentialId: randomUUID(), identityVersion: 1 },
+              params: {},
+            },
+          ],
+          destination: {
+            pluginId,
+            binding: { pluginId, bindingKey: `native:${pluginId}`, credentialId: randomUUID(), identityVersion: 1 },
+            target,
+          },
+          includeAiSummary: false,
+        };
+        return { ...base, configHash: digestHash(base, BASE_RECURRENCE) };
+      };
+
+      await expect(
+        slackCap.deliver({
+          userId: alice.id,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          config: dummyConfig('slack', { channelId: 'C12345' }),
+          renderedText: 'a'.repeat(3501),
+          sourceResults: [],
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toThrow(/3500/);
+
+      await expect(
+        slackCap.deliver({
+          userId: alice.id,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          config: dummyConfig('slack', { channelId: 'C12345' }),
+          renderedText: '',
+          sourceResults: [],
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toThrow(/3500/);
+
+      await expect(
+        telegramCap.deliver({
+          userId: alice.id,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          config: dummyConfig('telegram', { chatId: '123456' }),
+          renderedText: 'b'.repeat(4001),
+          sourceResults: [],
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toThrow(/4000/);
+
+      await expect(
+        telegramCap.deliver({
+          userId: alice.id,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          config: dummyConfig('telegram', { chatId: '123456' }),
+          renderedText: '   \n\t  ',
+          sourceResults: [],
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toThrow(/4000/);
+
+      expect(httpCalls).toBe(0);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('T8-8: exercises adapterFactory production wiring path for Slack & Telegram (forwards signal) and strips unsafe Slack permalink', async () => {
+    let slackPosts = 0;
+    let tgPosts = 0;
+    let slackAdapterSignal: AbortSignal | undefined;
+    let tgAdapterSignal: AbortSignal | undefined;
+
+    const srv = await startLoopbackServer((req, res) => {
+      if (req.url?.startsWith('/conversations.info')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, channel: { id: 'C12345', name: 'eng', is_private: false, is_archived: false } }));
+        return;
+      }
+      if (req.url === '/chat.postMessage' && req.method === 'POST') {
+        slackPosts += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, channel: 'C12345', ts: '1734656400.000200' }));
+        return;
+      }
+      if (req.url?.startsWith('/chat.getPermalink')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        // Credential-bearing URL must be stripped while preserving externalId
+        res.end(JSON.stringify({ ok: true, permalink: 'https://user:secret@team.slack.com/archives/C12345/p1734656400000200' }));
+        return;
+      }
+      if (req.url === `/bot${T8_TELEGRAM_BOT_TOKEN}/getChat` && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { id: 123456, type: 'private', first_name: 'Alice' } }));
+        return;
+      }
+      if (req.url === `/bot${T8_TELEGRAM_BOT_TOKEN}/sendMessage` && req.method === 'POST') {
+        tgPosts += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { message_id: 99, date: 1734656400, chat: { id: 123456, type: 'private' } } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      const adapterFactory = {
+        getAdapterForService: async (serviceName: string, ctx?: { signal?: AbortSignal }) => {
+          if (serviceName === 'slack') {
+            slackAdapterSignal = ctx?.signal;
+            return new SlackAdapter({
+              credentials: { botToken: 'xoxb-factory-tok' },
+              allowedScope: { channels: ['C12345'] },
+              baseUrl: srv.baseUrl,
+            });
+          }
+          if (serviceName === 'telegram') {
+            tgAdapterSignal = ctx?.signal;
+            return new TelegramAdapter({
+              credentials: { botToken: T8_TELEGRAM_BOT_TOKEN },
+              allowedScope: { chats: ['123456'] },
+              telegramUserId: '123456',
+              baseUrl: srv.baseUrl,
+            });
+          }
+          throw new Error(`Unexpected service ${serviceName}`);
+        },
+      };
+
+      const slackCap = createSlackDigestDestinationCapability({
+        pool: db.pool,
+        encryptionKey: T8_ENCRYPTION_KEY,
+        adapterFactory,
+      });
+      const tgCap = createTelegramDigestDestinationCapability({
+        pool: db.pool,
+        encryptionKey: T8_ENCRYPTION_KEY,
+        adapterFactory,
+      });
+
+      const registry = registerServices(new PluginRegistry(), {
+        digestDestinations: new Map([
+          ['slack', slackCap],
+          ['telegram', tgCap],
+        ]),
+        extraPlugins: [makeSourcePlugin([{ id: '1', title: 'Factory path item' }])],
+      });
+
+      // Slack via adapterFactory + credential-bearing permalink stripped
+      {
+        const srcCredId = await insertEncryptedCred({ service: 'source_t8', userId: alice.id, payload: { token: 'src' } });
+        const slackCredId = await insertEncryptedCred({
+          service: 'slack',
+          userId: alice.id,
+          payload: { botToken: 'xoxb-factory-tok', allowedScope: { channels: ['C12345'] } },
+        });
+        const fx = await seedV1Run({
+          registry,
+          destPluginId: 'slack',
+          destCredentialId: slackCredId,
+          destTarget: { channelId: 'C12345' },
+          sourceCredentialId: srcCredId,
+        });
+        const controller = new AbortController();
+        const receipt = await runGenericDigest(fx.runId, controller.signal, {
+          pool: db.pool,
+          pluginRegistry: registry,
+          bindingResolver: fx.bindingResolver,
+          now: NOW,
+        });
+        expect(slackAdapterSignal).toBe(controller.signal);
+        expect(slackPosts).toBe(1);
+        expect(receipt).toEqual({ externalId: 'slack:C12345:1734656400.000200' });
+        expect('permalink' in receipt).toBe(false);
+      }
+
+      // Telegram via adapterFactory
+      {
+        const srcCredId = await insertEncryptedCred({ service: 'source_t8', userId: alice.id, payload: { token: 'src' } });
+        const tgCredId = await insertEncryptedCred({
+          service: 'telegram',
+          userId: alice.id,
+          payload: {
+            telegramUserId: '123456',
+            username: 'alice',
+            selectedChats: [{ chatId: '123456', title: 'Alice', type: 'private' }],
+          },
+        });
+        const fx = await seedV1Run({
+          registry,
+          destPluginId: 'telegram',
+          destCredentialId: tgCredId,
+          destTarget: { chatId: '123456' },
+          sourceCredentialId: srcCredId,
+        });
+        const controller = new AbortController();
+        const receipt = await runGenericDigest(fx.runId, controller.signal, {
+          pool: db.pool,
+          pluginRegistry: registry,
+          bindingResolver: fx.bindingResolver,
+          now: NOW,
+        });
+        expect(tgAdapterSignal).toBe(controller.signal);
+        expect(tgPosts).toBe(1);
+        expect(receipt).toEqual({ externalId: 'telegram:123456:99' });
+      }
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('T8-9: mid-flight revocation right before beforeDispatch aborts with 0 HTTP POSTs for both Slack and Telegram', async () => {
+    let slackPosts = 0;
+    let tgPosts = 0;
+    let slackCredIdToRevoke = '';
+    let tgCredIdToRevoke = '';
+
+    const srv = await startLoopbackServer((req, res) => {
+      if (req.url?.startsWith('/conversations.info')) {
+        // Revoke Slack channel in DB AFTER initial check and BEFORE beforeDispatch runs!
+        void db.pool
+          .query(`UPDATE service_credentials SET config = $2 WHERE id = $1`, [
+            slackCredIdToRevoke,
+            encryptCredentials({ botToken: 'xoxb-mid', allowedScope: { channels: ['C99999'] } }, T8_ENCRYPTION_KEY),
+          ])
+          .then(() => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, channel: { id: 'C12345', name: 'eng', is_private: false, is_archived: false } }));
+          });
+        return;
+      }
+      if (req.url === '/chat.postMessage' && req.method === 'POST') {
+        slackPosts += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, channel: 'C12345', ts: '1734656400.000300' }));
+        return;
+      }
+      if (req.url === `/bot${T8_TELEGRAM_BOT_TOKEN}/getChat` && req.method === 'POST') {
+        // Revoke Telegram chat in DB AFTER initial check and BEFORE beforeDispatch runs!
+        void db.pool
+          .query(`UPDATE service_credentials SET config = $2 WHERE id = $1`, [
+            tgCredIdToRevoke,
+            encryptCredentials(
+              {
+                telegramUserId: '123456',
+                username: 'alice',
+                selectedChats: [{ chatId: '999999', title: 'Other', type: 'private' }],
+              },
+              T8_ENCRYPTION_KEY,
+            ),
+          ])
+          .then(() => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, result: { id: 123456, type: 'private', first_name: 'Alice' } }));
+          });
+        return;
+      }
+      if (req.url === `/bot${T8_TELEGRAM_BOT_TOKEN}/sendMessage` && req.method === 'POST') {
+        tgPosts += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { message_id: 77, date: 1734656400, chat: { id: 123456, type: 'private' } } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      const slackCap = createSlackDigestDestinationCapability({
+        pool: db.pool,
+        encryptionKey: T8_ENCRYPTION_KEY,
+        baseUrl: srv.baseUrl,
+      });
+      const tgCap = createTelegramDigestDestinationCapability({
+        pool: db.pool,
+        encryptionKey: T8_ENCRYPTION_KEY,
+        botToken: T8_TELEGRAM_BOT_TOKEN,
+        baseUrl: srv.baseUrl,
+      });
+      const registry = registerServices(new PluginRegistry(), {
+        digestDestinations: new Map([
+          ['slack', slackCap],
+          ['telegram', tgCap],
+        ]),
+        extraPlugins: [makeSourcePlugin([{ id: '1', title: 'Mid-flight revoke' }])],
+      });
+
+      // Slack mid-flight revocation
+      {
+        const srcCredId = await insertEncryptedCred({ service: 'source_t8', userId: alice.id, payload: { token: 'src' } });
+        slackCredIdToRevoke = await insertEncryptedCred({
+          service: 'slack',
+          userId: alice.id,
+          payload: { botToken: 'xoxb-mid', allowedScope: { channels: ['C12345'] } },
+        });
+        const fx = await seedV1Run({
+          registry,
+          destPluginId: 'slack',
+          destCredentialId: slackCredIdToRevoke,
+          destTarget: { channelId: 'C12345' },
+          sourceCredentialId: srcCredId,
+        });
+        await expect(
+          runGenericDigest(fx.runId, new AbortController().signal, {
+            pool: db.pool,
+            pluginRegistry: registry,
+            bindingResolver: fx.bindingResolver,
+            now: NOW,
+          }),
+        ).rejects.toBeInstanceOf(GenericDigestUncertainDeliveryError);
+        expect(slackPosts).toBe(0);
+      }
+
+      // Telegram mid-flight revocation
+      {
+        const srcCredId = await insertEncryptedCred({ service: 'source_t8', userId: alice.id, payload: { token: 'src' } });
+        tgCredIdToRevoke = await insertEncryptedCred({
+          service: 'telegram',
+          userId: alice.id,
+          payload: {
+            telegramUserId: '123456',
+            username: 'alice',
+            selectedChats: [{ chatId: '123456', title: 'Alice', type: 'private' }],
+          },
+        });
+        const fx = await seedV1Run({
+          registry,
+          destPluginId: 'telegram',
+          destCredentialId: tgCredIdToRevoke,
+          destTarget: { chatId: '123456' },
+          sourceCredentialId: srcCredId,
+        });
+        await expect(
+          runGenericDigest(fx.runId, new AbortController().signal, {
+            pool: db.pool,
+            pluginRegistry: registry,
+            bindingResolver: fx.bindingResolver,
+            now: NOW,
+          }),
+        ).rejects.toBeInstanceOf(GenericDigestUncertainDeliveryError);
+        expect(tgPosts).toBe(0);
+      }
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('T8-10: Telegram group chat fails closed when botClient is missing or getChatMember returns false (0 HTTP POSTs)', async () => {
+    let tgPosts = 0;
+    const srv = await startLoopbackServer((req, res) => {
+      if (req.url === `/bot${T8_TELEGRAM_BOT_TOKEN}/sendMessage` && req.method === 'POST') {
+        tgPosts += 1;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, result: { id: -100123456, type: 'supergroup', title: 'Team' } }));
+    });
+
+    try {
+      const tgCredId = await insertEncryptedCred({
+        service: 'telegram',
+        userId: alice.id,
+        payload: {
+          telegramUserId: '123456',
+          username: 'alice',
+          selectedChats: [{ chatId: '-100123456', title: 'Team', type: 'supergroup' }],
+        },
+      });
+      const base: Omit<GenericDigestConfigV1, 'configHash'> = {
+        version: 1,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sources: [
+          {
+            pluginId: 'source_t8',
+            binding: { pluginId: 'source_t8', bindingKey: 'native:source_t8', credentialId: randomUUID(), identityVersion: 1 },
+            params: {},
+          },
+        ],
+        destination: {
+          pluginId: 'telegram',
+          binding: { pluginId: 'telegram', bindingKey: 'native:telegram', credentialId: tgCredId, identityVersion: 1 },
+          target: { chatId: '-100123456' },
+        },
+        includeAiSummary: false,
+      };
+      const cfg: GenericDigestConfigV1 = { ...base, configHash: digestHash(base, BASE_RECURRENCE) };
+
+      // (a) Missing botClient -> fail closed
+      const capNoBot = createTelegramDigestDestinationCapability({
+        pool: db.pool,
+        encryptionKey: T8_ENCRYPTION_KEY,
+        botToken: T8_TELEGRAM_BOT_TOKEN,
+        baseUrl: srv.baseUrl,
+      });
+      await expect(
+        capNoBot.deliver({
+          userId: alice.id,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          config: cfg,
+          renderedText: 'Group digest',
+          sourceResults: [],
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toThrow(/botClient/);
+
+      // (b) botClient.getChatMember returns false -> fail closed
+      const capRejected = createTelegramDigestDestinationCapability({
+        pool: db.pool,
+        encryptionKey: T8_ENCRYPTION_KEY,
+        botToken: T8_TELEGRAM_BOT_TOKEN,
+        baseUrl: srv.baseUrl,
+        botClient: { getChatMember: async () => false },
+      });
+      await expect(
+        capRejected.deliver({
+          userId: alice.id,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          config: cfg,
+          renderedText: 'Group digest',
+          sourceResults: [],
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toThrow(/thành viên/);
+
+      expect(tgPosts).toBe(0);
+    } finally {
+      await srv.close();
     }
   });
 });

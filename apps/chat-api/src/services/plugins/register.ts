@@ -1,4 +1,8 @@
-import type { PluginRoutingMetadata, ServicePlugin } from '@wap/tool-schemas';
+import type {
+  DigestDestinationCapability,
+  PluginRoutingMetadata,
+  ServicePlugin,
+} from '@wap/tool-schemas';
 import {
   createLegacyServiceBridgePlugins,
   type LegacyServiceBridgeDeps,
@@ -7,17 +11,35 @@ import { PluginRegistry } from './registry.js';
 
 export interface CreatePluginRegistryOptions {
   legacyBridgeDeps?: LegacyServiceBridgeDeps;
+  digestDestinations?: ReadonlyMap<string, DigestDestinationCapability>;
   extraPlugins?: readonly ServicePlugin[];
   externalConnectorHost?: ServicePlugin;
   trustedReplacements?: ReadonlyArray<{ pluginId: string; replacesPluginId: string }>;
 }
+
+export type RegisterServicesOptions = CreatePluginRegistryOptions;
 
 /** Registers LegacyServiceBridge plugins followed by any additional native/external plugins. */
 export function registerServices(
   registry: PluginRegistry,
   options: CreatePluginRegistryOptions = {},
 ): PluginRegistry {
-  for (const plugin of createLegacyServiceBridgePlugins(options.legacyBridgeDeps)) {
+  const mergedDigestDestinations =
+    options.digestDestinations && options.legacyBridgeDeps?.digestDestinations
+      ? new Map([
+          ...options.legacyBridgeDeps.digestDestinations.entries(),
+          ...options.digestDestinations.entries(),
+        ])
+      : options.digestDestinations ?? options.legacyBridgeDeps?.digestDestinations;
+
+  const legacyBridgeDeps: LegacyServiceBridgeDeps | undefined = mergedDigestDestinations
+    ? {
+        ...options.legacyBridgeDeps,
+        digestDestinations: mergedDigestDestinations,
+      }
+    : options.legacyBridgeDeps;
+
+  for (const plugin of createLegacyServiceBridgePlugins(legacyBridgeDeps)) {
     registry.register(plugin);
   }
   for (const plugin of options.extraPlugins ?? []) {

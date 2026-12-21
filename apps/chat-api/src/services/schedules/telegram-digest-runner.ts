@@ -3,6 +3,9 @@ import { decryptCredentials, TelegramAdapter } from '@wap/tool-adapters';
 import {
   normalizeTelegramChatId,
   TELEGRAM_CHAT_ID_PATTERN,
+  type DeliveryReceipt,
+  type DigestDeliverContext,
+  type DigestDestinationCapability,
   type GmailDigestBinding,
   type TelegramDigestConfig,
   type TelegramDigestDelivery,
@@ -56,6 +59,320 @@ const notionBlocked = (): DigestRunOutcome => ({
 
 export const TELEGRAM_DELIVERY_UNKNOWN =
   'TELEGRAM_DELIVERY_UNKNOWN: Đã bắt đầu gửi bản tin Telegram nhưng mất kết nối hoặc thiếu biên nhận hợp lệ từ dịch vụ đích. Hệ thống tạm dừng tự động gửi lại để tránh trùng lặp.';
+
+export const TELEGRAM_DIGEST_MAX_CHARS = 4000;
+
+interface VerifiedPinnedTelegramCredential {
+  credentialId: string;
+  config: string;
+  telegramUserId: string;
+  username: string;
+  botToken?: string;
+}
+
+async function loadAndVerifyPinnedTelegramCredential(input: {
+  pool?: pg.Pool | Pick<pg.Pool, 'query'> | null;
+  credentialRepo?: Pick<CredentialRepo, 'getPersonalCredentials'>;
+  encryptionKey: string;
+  userId: string;
+  credentialId: string;
+  chatId: string;
+}): Promise<VerifiedPinnedTelegramCredential> {
+  let record: { id: string; status: string; config: string } | null = null;
+  if (input.pool) {
+    const res = await input.pool.query<{ id: string; status: string; config: string }>(
+      `SELECT id, status, config
+         FROM service_credentials
+        WHERE id = $1 AND user_id = $2 AND service = 'telegram' AND workspace_id IS NULL`,
+      [input.credentialId, input.userId],
+    );
+    record = res.rows[0] ?? null;
+  } else if (input.credentialRepo) {
+    const personal = await input.credentialRepo.getPersonalCredentials('telegram', input.userId);
+    if (personal && personal.id === input.credentialId) {
+      record = personal;
+    }
+  }
+
+  if (!record || record.status !== 'active' || record.id !== input.credentialId) {
+    throw new Error('Kết nối Telegram đã thay đổi hoặc bị ngắt. Hãy kết nối lại.');
+  }
+
+  let decrypted: Record<string, any>;
+  try {
+    decrypted = decryptCredentials(record.config, input.encryptionKey);
+  } catch {
+    throw new Error('Không đọc được thông tin kết nối Telegram. Hãy kết nối lại.');
+  }
+
+  const telegramUserId =
+    typeof decrypted.telegramUserId === 'string' &&
+    TELEGRAM_CHAT_ID_PATTERN.test(decrypted.telegramUserId.trim())
+      ? normalizeTelegramChatId(decrypted.telegramUserId.trim())
+      : undefined;
+
+  const selectedChatIds = new Set<string>();
+  if (Array.isArray(decrypted.selectedChats)) {
+    for (const c of decrypted.selectedChats) {
+      if (c && typeof c.chatId === 'string' && TELEGRAM_CHAT_ID_PATTERN.test(c.chatId.trim())) {
+        selectedChatIds.add(normalizeTelegramChatId(c.chatId));
+      }
+    }
+  }
+
+  if (!telegramUserId || !selectedChatIds.has(input.chatId)) {
+    throw new Error('Cuộc trò chuyện nhận báo cáo đã bị gỡ khỏi phạm vi cho phép.');
+  }
+
+  if (!input.chatId.startsWith('-') && input.chatId !== telegramUserId) {
+    throw new Error('Cuộc trò chuyện cá nhân không khớp tài khoản Telegram đã liên kết.');
+  }
+
+  const username =
+    typeof decrypted.username === 'string' && decrypted.username.trim()
+      ? decrypted.username.trim()
+      : 'user';
+  const botToken =
+    typeof decrypted.botToken === 'string' && decrypted.botToken.trim()
+      ? decrypted.botToken.trim()
+      : undefined;
+
+  return {
+    credentialId: record.id,
+    config: record.config,
+    telegramUserId,
+    username,
+    ...(botToken ? { botToken } : {}),
+  };
+}
+
+export interface TelegramDigestDestinationCapabilityOptions {
+  pool?: pg.Pool | Pick<pg.Pool, 'query'> | null;
+  credentialRepo?: Pick<CredentialRepo, 'getPersonalCredentials'>;
+  encryptionKey: string;
+  adapterFactory?: {
+    getAdapterForService(serviceName: string, context?: AdapterContext): Promise<any> | any;
+  };
+  botClient?: Pick<TelegramBotClient, 'getChatMember'>;
+  botToken?: string;
+  baseUrl?: string;
+  fetchFn?: typeof fetch;
+  maxRenderedChars?: number;
+}
+
+/**
+ * Creates the V1 `DigestDestinationCapability` for Telegram using the shared pinned
+ * personal credential, chat scope, and receipt verification rules. Never performs a
+ * second DB dispatch claim (T7 already claimed) and never auto-splits messages.
+ */
+export function createTelegramDigestDestinationCapability(
+  options: TelegramDigestDestinationCapabilityOptions,
+): DigestDestinationCapability {
+  const requestedMax =
+    typeof options.maxRenderedChars === 'number' && Number.isFinite(options.maxRenderedChars)
+      ? Math.floor(options.maxRenderedChars)
+      : TELEGRAM_DIGEST_MAX_CHARS;
+  const maxChars = Math.min(TELEGRAM_DIGEST_MAX_CHARS, Math.max(1, requestedMax));
+
+  return {
+    supportedWorkspaceModes: ['personal'],
+    normalizeTarget(target: Record<string, unknown>): Record<string, unknown> {
+      if (typeof target.chatId === 'string' && target.chatId.trim().length > 0) {
+        const trimmed = target.chatId.trim();
+        return {
+          ...target,
+          chatId: TELEGRAM_CHAT_ID_PATTERN.test(trimmed) ? normalizeTelegramChatId(trimmed) : trimmed,
+        };
+      }
+      return target;
+    },
+    validateTarget(target: Record<string, unknown>): string | null {
+      if (typeof target.chatId !== 'string') {
+        return 'Telegram destination requires a non-empty chatId string.';
+      }
+      const trimmed = target.chatId.trim();
+      if (!TELEGRAM_CHAT_ID_PATTERN.test(trimmed)) {
+        return `Invalid Telegram chatId '${trimmed}'.`;
+      }
+      return null;
+    },
+    async deliver(ctx: DigestDeliverContext): Promise<DeliveryReceipt> {
+      if (ctx.signal.aborted) {
+        throw ctx.signal.reason instanceof Error
+          ? ctx.signal.reason
+          : new Error('Telegram digest delivery aborted before dispatch.');
+      }
+
+      if (ctx.workspaceMode !== 'personal') {
+        throw new Error('Telegram digest destination only supports personal workspace mode.');
+      }
+
+      const rawText = typeof ctx.renderedText === 'string' ? ctx.renderedText : '';
+      const codepointLength = Array.from(rawText).length;
+      if (rawText.trim().length === 0 || codepointLength < 1 || codepointLength > maxChars) {
+        throw new Error(
+          `Telegram digest message length (${codepointLength}) must be non-empty and at most ${maxChars} codepoints.`,
+        );
+      }
+
+      const rawChatId = ctx.config.destination.target?.chatId;
+      if (typeof rawChatId !== 'string' || !TELEGRAM_CHAT_ID_PATTERN.test(rawChatId.trim())) {
+        throw new Error('Invalid pinned Telegram chatId.');
+      }
+      const pinnedChatId = normalizeTelegramChatId(rawChatId.trim());
+      const userId = ctx.userId ?? '';
+      const credentialId = ctx.config.destination.binding.credentialId;
+
+      const verifiedCred = await loadAndVerifyPinnedTelegramCredential({
+        pool: options.pool,
+        credentialRepo: options.credentialRepo,
+        encryptionKey: options.encryptionKey,
+        userId,
+        credentialId,
+        chatId: pinnedChatId,
+      });
+
+      const isGroupChat = pinnedChatId.startsWith('-');
+      if (isGroupChat) {
+        if (!options.botClient) {
+          throw new Error('Không thể xác minh tư cách thành viên nhóm Telegram khi thiếu botClient.');
+        }
+        const isMember = await options.botClient.getChatMember(
+          pinnedChatId,
+          verifiedCred.telegramUserId,
+          ctx.signal,
+        );
+        if (!isMember) {
+          throw new Error('Bạn không còn là thành viên của nhóm Telegram nhận báo cáo.');
+        }
+      }
+
+      let telegramAdapter: any;
+      if (options.adapterFactory) {
+        telegramAdapter = await options.adapterFactory.getAdapterForService('telegram', {
+          userId,
+          phase: 'execution',
+          workspaceMode: ctx.workspaceMode,
+          workspaceId: ctx.workspaceId,
+          signal: ctx.signal,
+          connections: {
+            telegram: {
+              credentialId: verifiedCred.credentialId,
+              telegramUserId: verifiedCred.telegramUserId,
+              username: verifiedCred.username,
+              chatIds: [pinnedChatId],
+            },
+          },
+        });
+      } else {
+        const botToken = options.botToken ?? verifiedCred.botToken;
+        if (!botToken) {
+          throw new Error('Telegram digest destination is missing botToken.');
+        }
+        const baseFetch = options.fetchFn ?? globalThis.fetch;
+        let sendDispatched = false;
+        const singleShotFetch: typeof fetch = async (input, init) => {
+          const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+          if (/\/sendMessage(?:$|\?)/.test(urlStr)) {
+            if (sendDispatched) {
+              throw new Error('Automatic retry of Telegram sendMessage after dispatch is forbidden.');
+            }
+            sendDispatched = true;
+          }
+          return baseFetch(input, init);
+        };
+        telegramAdapter = new TelegramAdapter({
+          credentials: { botToken },
+          allowedScope: { chats: [pinnedChatId] },
+          telegramUserId: verifiedCred.telegramUserId,
+          ...(options.baseUrl ? { baseUrl: options.baseUrl } : {}),
+          fetchFn: singleShotFetch,
+        });
+      }
+
+      if (!telegramAdapter || typeof telegramAdapter.execute !== 'function') {
+        throw new Error('Không khởi tạo được bộ kết nối Telegram.');
+      }
+
+      // Live re-check right before HTTP dispatch (NO second DB claim — T7 already claimed).
+      const beforeDispatch = async () => {
+        if (ctx.signal.aborted) {
+          throw ctx.signal.reason instanceof Error
+            ? ctx.signal.reason
+            : new Error('Telegram digest delivery aborted before dispatch.');
+        }
+        const live = await loadAndVerifyPinnedTelegramCredential({
+          pool: options.pool,
+          credentialRepo: options.credentialRepo,
+          encryptionKey: options.encryptionKey,
+          userId,
+          credentialId,
+          chatId: pinnedChatId,
+        });
+        if (live.config !== verifiedCred.config) {
+          throw new Error('Kết nối hoặc phạm vi Telegram vừa thay đổi ngay trước khi gửi.');
+        }
+        if (isGroupChat) {
+          if (!options.botClient) {
+            throw new Error('Không thể xác minh tư cách thành viên nhóm Telegram khi thiếu botClient.');
+          }
+          const isMember = await options.botClient.getChatMember(
+            pinnedChatId,
+            live.telegramUserId,
+            ctx.signal,
+          );
+          if (!isMember) {
+            throw new Error('Bạn không còn là thành viên của nhóm Telegram nhận báo cáo.');
+          }
+        }
+        if (ctx.signal.aborted) {
+          throw ctx.signal.reason instanceof Error
+            ? ctx.signal.reason
+            : new Error('Telegram digest delivery aborted before dispatch.');
+        }
+      };
+
+      const isNativeTelegram = telegramAdapter instanceof TelegramAdapter;
+      if (!isNativeTelegram) {
+        await beforeDispatch();
+      }
+
+      const sendRes = await telegramAdapter.execute(
+        'telegram.send_message',
+        { chatId: pinnedChatId, text: ctx.renderedText },
+        {
+          signal: ctx.signal,
+          chatId: pinnedChatId,
+          disableWriteRetry: true,
+          ...(isNativeTelegram ? { beforeDispatch } : {}),
+        },
+      );
+
+      const validMessageId =
+        typeof sendRes?.messageId === 'number' &&
+        Number.isSafeInteger(sendRes.messageId) &&
+        sendRes.messageId > 0;
+      const rawResChatId =
+        sendRes?.chatId !== undefined && sendRes?.chatId !== null
+          ? String(sendRes.chatId).trim()
+          : '';
+      const validChatId =
+        rawResChatId.length > 0 &&
+        TELEGRAM_CHAT_ID_PATTERN.test(rawResChatId) &&
+        normalizeTelegramChatId(rawResChatId) === pinnedChatId;
+
+      if (!validMessageId || !validChatId) {
+        throw new Error(
+          `Telegram sendMessage returned unverified receipt (expected chatId=${pinnedChatId}, got chatId=${rawResChatId || 'missing'}, messageId=${String(sendRes?.messageId)}).`,
+        );
+      }
+
+      return {
+        externalId: `telegram:${pinnedChatId}:${sendRes.messageId}`,
+      };
+    },
+  };
+}
 
 function isDefiniteWriteRejection(error: unknown): boolean {
   const details = (error as { details?: { requestSent?: unknown } } | null)?.details;

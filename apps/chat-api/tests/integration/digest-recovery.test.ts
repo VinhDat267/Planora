@@ -1,9 +1,13 @@
 import { randomUUID } from 'node:crypto';
+import http from 'node:http';
+import type { Socket } from 'node:net';
 import pg from 'pg';
 import request from 'supertest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { encryptCredentials, TelegramAdapter } from '@wap/tool-adapters';
 import type {
   DigestInput,
+  GenericConnectionBinding,
   GenericDigestConfigV1,
   ScheduleRecurrence,
   ScheduleResponse,
@@ -15,6 +19,7 @@ import { MessageRepo } from '../../src/db/repositories/message-repo.js';
 import { ScheduleRepo } from '../../src/db/repositories/schedule-repo.js';
 import { WorkspaceRepo } from '../../src/db/repositories/workspace-repo.js';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
+import { registerServices } from '../../src/services/plugins/register.js';
 import {
   claimGenericDigestDispatch,
   completeGenericDigestDelivery,
@@ -25,6 +30,13 @@ import {
   markGenericDigestNeedsAttention,
   snapshotGenericDigestCredentialIds,
 } from '../../src/services/schedules/delivery-recovery.js';
+import {
+  GenericDigestLostClaimError,
+  GenericDigestUncertainDeliveryError,
+  runGenericDigest,
+} from '../../src/services/schedules/generic-digest-runner.js';
+import { createSlackDigestDestinationCapability } from '../../src/services/schedules/slack-digest-runner.js';
+import { createTelegramDigestDestinationCapability } from '../../src/services/schedules/telegram-digest-runner.js';
 import {
   getGenericDigestDeliveryUnknown,
   runView,
@@ -3575,6 +3587,436 @@ describe('T5 · Unified V1 digest delivery resolution (mark_sent & retry_new_run
 
       expect(planned).toEqual([]);
       expect(deliverCalls).toBe(0);
+    },
+    TEST_TIMEOUT,
+  );
+});
+
+describe('T8 · Loopback HTTP hang/timeout + restart recovery without duplicate Slack/Telegram sends', () => {
+  const T8_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+  const T8_TELEGRAM_BOT_TOKEN = '987654321:AABBCCDDEEFFGGHHIIJJKKLLMMNNOOPPQQRR';
+  const T8_NOW = new Date('2026-12-21T01:00:00.000Z');
+  const T8_RECURRENCE: ScheduleRecurrence = { type: 'daily', time: '08:00' };
+
+  let db: Db;
+  let alice: Person;
+
+  async function startHangingLoopbackServer(
+    handler: (req: http.IncomingMessage, res: http.ServerResponse, body: string) => void,
+  ): Promise<{ baseUrl: string; close: () => Promise<void> }> {
+    const sockets = new Set<Socket>();
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => {
+        body += chunk;
+      });
+      req.on('end', () => {
+        handler(req, res, body);
+      });
+    });
+    server.on('connection', (socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    return {
+      baseUrl: `http://127.0.0.1:${port}`,
+      close: async () => {
+        for (const s of sockets) {
+          s.destroy();
+        }
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      },
+    };
+  }
+
+  beforeAll(async () => {
+    db = await createMigratedSchema('t8_recovery');
+    alice = await db.person('Alice T8 Recovery');
+  });
+
+  afterAll(async () => {
+    await db.close();
+  });
+
+  async function seedRecoveryRun(opts: {
+    destPluginId: 'slack' | 'telegram';
+    destCredentialId: string;
+    destTarget: Record<string, unknown>;
+    sourceCredentialId: string;
+  }) {
+    const convId = randomUUID();
+    await db.pool.query(
+      `INSERT INTO conversations (id, user_id, workspace_mode, workspace_id, title)
+       VALUES ($1, $2, 'personal', NULL, 'T8 Recovery Conv')`,
+      [convId, alice.id],
+    );
+
+    const sourceBinding: GenericConnectionBinding = {
+      pluginId: 'source_t8_rec',
+      bindingKey: 'native:source_t8_rec',
+      credentialId: opts.sourceCredentialId,
+      identityVersion: 1,
+    };
+    const destBinding: GenericConnectionBinding = {
+      pluginId: opts.destPluginId,
+      bindingKey: `native:${opts.destPluginId}`,
+      credentialId: opts.destCredentialId,
+      identityVersion: 1,
+    };
+    const configBase: Omit<GenericDigestConfigV1, 'configHash'> = {
+      version: 1,
+      workspaceMode: 'personal',
+      workspaceId: null,
+      sources: [{ pluginId: 'source_t8_rec', binding: sourceBinding, params: {} }],
+      destination: { pluginId: opts.destPluginId, binding: destBinding, target: opts.destTarget },
+      includeAiSummary: false,
+    };
+    const configHash = digestHash(configBase, T8_RECURRENCE);
+    const config: GenericDigestConfigV1 = { ...configBase, configHash };
+
+    const scheduleId = randomUUID();
+    await db.pool.query(
+      `INSERT INTO schedules (
+         id, user_id, conv_id, name, request, recurrence, services, status, version, next_run_at,
+         workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at
+       )
+       VALUES (
+         $1, $2, $3, 'Bản tin T8 Recovery', 'Gửi báo cáo T8 Recovery', $4::jsonb, $5::text[], 'active', 1, $8,
+         'personal', NULL, 'digest', $6::jsonb, $7, now()
+       )`,
+      [
+        scheduleId,
+        alice.id,
+        convId,
+        JSON.stringify(T8_RECURRENCE),
+        ['source_t8_rec', opts.destPluginId],
+        JSON.stringify(config),
+        configHash,
+        T8_NOW,
+      ],
+    );
+
+    const runId = randomUUID();
+    await db.pool.query(
+      `INSERT INTO schedule_runs (
+         id, schedule_id, schedule_version, conv_id, due_at, status, trigger
+       )
+       VALUES ($1, $2, 1, $3, $4, 'planning', 'scheduled')`,
+      [runId, scheduleId, convId, T8_NOW],
+    );
+
+    const bindingResolver: GenericDigestBindingResolver = {
+      resolveSource: async () => ({ ok: true, binding: sourceBinding, params: {} }),
+      resolveDestination: async () => ({ ok: true, binding: destBinding, target: opts.destTarget }),
+    };
+
+    const sourcePlugin: ServicePlugin = {
+      id: 'source_t8_rec',
+      kind: 'native',
+      displayName: 'Nguồn T8 Recovery',
+      description: 'Fixture source',
+      ui: { category: 'pm', iconKey: 'source_t8_rec', connectMode: 'oauth2' },
+      resolveRuntime: async () => null,
+      digestSource: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        readItems: async () => ({ items: [{ id: '1', title: 'Item hang test' }] }),
+      },
+    };
+
+    return { runId, scheduleId, convId, bindingResolver, sourcePlugin };
+  }
+
+  it(
+    'T8-R1: Slack server hangs after receiving POST body -> real AbortSignal.timeout -> needs_attention; reconcile + retry sends 0 extra POSTs',
+    async () => {
+      let postCount = 0;
+      const srv = await startHangingLoopbackServer((req, res) => {
+        if (req.url?.startsWith('/conversations.info')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, channel: { id: 'C12345', name: 'eng', is_private: false, is_archived: false } }));
+          return;
+        }
+        if (req.url === '/chat.postMessage' && req.method === 'POST') {
+          postCount += 1;
+          // Intentionally hold socket open after reading request body!
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+
+      try {
+        const srcCredId = randomUUID();
+        const slackCredId = randomUUID();
+        await db.pool.query(
+          `INSERT INTO service_credentials (id, service, user_id, workspace_id, config, status)
+           VALUES ($1, 'source_t8_rec', $2, NULL, $3, 'active'),
+                  ($4, 'slack', $2, NULL, $5, 'active')`,
+          [
+            srcCredId,
+            alice.id,
+            encryptCredentials({ token: 'src' }, T8_ENCRYPTION_KEY),
+            slackCredId,
+            encryptCredentials({ botToken: 'xoxb-t8-hang', allowedScope: { channels: ['C12345'] } }, T8_ENCRYPTION_KEY),
+          ],
+        );
+
+        const fx = await seedRecoveryRun({
+          destPluginId: 'slack',
+          destCredentialId: slackCredId,
+          destTarget: { channelId: 'C12345' },
+          sourceCredentialId: srcCredId,
+        });
+
+        const slackCap = createSlackDigestDestinationCapability({
+          pool: db.pool,
+          encryptionKey: T8_ENCRYPTION_KEY,
+          baseUrl: srv.baseUrl,
+        });
+        const registry = registerServices(new PluginRegistry(), {
+          digestDestinations: new Map([['slack', slackCap]]),
+          extraPlugins: [fx.sourcePlugin],
+        });
+
+        await expect(
+          runGenericDigest(fx.runId, AbortSignal.timeout(150), {
+            pool: db.pool,
+            pluginRegistry: registry,
+            bindingResolver: fx.bindingResolver,
+            now: T8_NOW,
+          }),
+        ).rejects.toBeInstanceOf(GenericDigestUncertainDeliveryError);
+
+        expect(postCount).toBe(1);
+        const afterHang = (
+          await db.pool.query<{ status: string; delivery: unknown; delivery_started_at: string | null }>(
+            'SELECT status, delivery, delivery_started_at::text FROM schedule_runs WHERE id = $1',
+            [fx.runId],
+          )
+        ).rows[0]!;
+        expect(afterHang.status).toBe('needs_attention');
+        expect(afterHang.delivery).toBeNull();
+        expect(afterHang.delivery_started_at).not.toBeNull();
+
+        // Simulate restart reconciliation + second runner attempt -> 0 extra POSTs
+        await reconcileScheduleRuns(db.pool);
+        await expect(
+          runGenericDigest(fx.runId, new AbortController().signal, {
+            pool: db.pool,
+            pluginRegistry: registry,
+            bindingResolver: fx.bindingResolver,
+            now: new Date(T8_NOW.getTime() + 61_000),
+          }),
+        ).rejects.toBeInstanceOf(GenericDigestLostClaimError);
+
+        expect(postCount).toBe(1);
+      } finally {
+        await srv.close();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T8-R2: Telegram server hangs after receiving POST body -> real AbortSignal.timeout -> needs_attention; reconcile + retry sends 0 extra POSTs',
+    async () => {
+      let sendCount = 0;
+      const srv = await startHangingLoopbackServer((req, res) => {
+        if (req.url === `/bot${T8_TELEGRAM_BOT_TOKEN}/getChat` && req.method === 'POST') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result: { id: 123456, type: 'private', first_name: 'Alice' } }));
+          return;
+        }
+        if (req.url === `/bot${T8_TELEGRAM_BOT_TOKEN}/sendMessage` && req.method === 'POST') {
+          sendCount += 1;
+          // Intentionally hold socket open after reading request body!
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+
+      try {
+        const srcCredId = randomUUID();
+        const tgCredId = randomUUID();
+        await db.pool.query(
+          `DELETE FROM service_credentials WHERE user_id = $1 AND service IN ('source_t8_rec', 'telegram')`,
+          [alice.id],
+        );
+        await db.pool.query(
+          `INSERT INTO service_credentials (id, service, user_id, workspace_id, config, status)
+           VALUES ($1, 'source_t8_rec', $2, NULL, $3, 'active'),
+                  ($4, 'telegram', $2, NULL, $5, 'active')`,
+          [
+            srcCredId,
+            alice.id,
+            encryptCredentials({ token: 'src' }, T8_ENCRYPTION_KEY),
+            tgCredId,
+            encryptCredentials(
+              {
+                telegramUserId: '123456',
+                username: 'alice',
+                selectedChats: [{ chatId: '123456', title: 'Alice', type: 'private' }],
+              },
+              T8_ENCRYPTION_KEY,
+            ),
+          ],
+        );
+
+        const fx = await seedRecoveryRun({
+          destPluginId: 'telegram',
+          destCredentialId: tgCredId,
+          destTarget: { chatId: '123456' },
+          sourceCredentialId: srcCredId,
+        });
+
+        const telegramCap = createTelegramDigestDestinationCapability({
+          pool: db.pool,
+          encryptionKey: T8_ENCRYPTION_KEY,
+          botToken: T8_TELEGRAM_BOT_TOKEN,
+          baseUrl: srv.baseUrl,
+        });
+        const registry = registerServices(new PluginRegistry(), {
+          digestDestinations: new Map([['telegram', telegramCap]]),
+          extraPlugins: [fx.sourcePlugin],
+        });
+
+        await expect(
+          runGenericDigest(fx.runId, AbortSignal.timeout(150), {
+            pool: db.pool,
+            pluginRegistry: registry,
+            bindingResolver: fx.bindingResolver,
+            now: T8_NOW,
+          }),
+        ).rejects.toBeInstanceOf(GenericDigestUncertainDeliveryError);
+
+        expect(sendCount).toBe(1);
+        const afterHang = (
+          await db.pool.query<{ status: string; delivery: unknown; delivery_started_at: string | null }>(
+            'SELECT status, delivery, delivery_started_at::text FROM schedule_runs WHERE id = $1',
+            [fx.runId],
+          )
+        ).rows[0]!;
+        expect(afterHang.status).toBe('needs_attention');
+        expect(afterHang.delivery).toBeNull();
+        expect(afterHang.delivery_started_at).not.toBeNull();
+
+        // Simulate restart reconciliation + second runner attempt -> 0 extra POSTs
+        await reconcileScheduleRuns(db.pool);
+        await expect(
+          runGenericDigest(fx.runId, new AbortController().signal, {
+            pool: db.pool,
+            pluginRegistry: registry,
+            bindingResolver: fx.bindingResolver,
+            now: new Date(T8_NOW.getTime() + 61_000),
+          }),
+        ).rejects.toBeInstanceOf(GenericDigestLostClaimError);
+
+        expect(sendCount).toBe(1);
+      } finally {
+        await srv.close();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T8-R3: Telegram HTTP 429 with Retry-After/retry_after via adapterFactory dispatches strictly 1 sendMessage POST (0 automatic retries) and marks needs_attention',
+    async () => {
+      let sendCount = 0;
+      const srv = await startHangingLoopbackServer((req, res) => {
+        if (req.url === `/bot${T8_TELEGRAM_BOT_TOKEN}/getChat` && req.method === 'POST') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result: { id: 123456, type: 'private', first_name: 'Alice' } }));
+          return;
+        }
+        if (req.url === `/bot${T8_TELEGRAM_BOT_TOKEN}/sendMessage` && req.method === 'POST') {
+          sendCount += 1;
+          res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '1' });
+          res.end(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 1 } }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+
+      try {
+        const srcCredId = randomUUID();
+        const tgCredId = randomUUID();
+        await db.pool.query(
+          `DELETE FROM service_credentials WHERE user_id = $1 AND service IN ('source_t8_rec', 'telegram')`,
+          [alice.id],
+        );
+        await db.pool.query(
+          `INSERT INTO service_credentials (id, service, user_id, workspace_id, config, status)
+           VALUES ($1, 'source_t8_rec', $2, NULL, $3, 'active'),
+                  ($4, 'telegram', $2, NULL, $5, 'active')`,
+          [
+            srcCredId,
+            alice.id,
+            encryptCredentials({ token: 'src' }, T8_ENCRYPTION_KEY),
+            tgCredId,
+            encryptCredentials(
+              {
+                telegramUserId: '123456',
+                username: 'alice',
+                selectedChats: [{ chatId: '123456', title: 'Alice', type: 'private' }],
+              },
+              T8_ENCRYPTION_KEY,
+            ),
+          ],
+        );
+
+        const fx = await seedRecoveryRun({
+          destPluginId: 'telegram',
+          destCredentialId: tgCredId,
+          destTarget: { chatId: '123456' },
+          sourceCredentialId: srcCredId,
+        });
+
+        const telegramCap = createTelegramDigestDestinationCapability({
+          pool: db.pool,
+          encryptionKey: T8_ENCRYPTION_KEY,
+          adapterFactory: {
+            getAdapterForService: async () =>
+              new TelegramAdapter({
+                credentials: { botToken: T8_TELEGRAM_BOT_TOKEN },
+                allowedScope: { chats: ['123456'] },
+                telegramUserId: '123456',
+                baseUrl: srv.baseUrl,
+              }),
+          },
+        });
+        const registry = registerServices(new PluginRegistry(), {
+          digestDestinations: new Map([['telegram', telegramCap]]),
+          extraPlugins: [fx.sourcePlugin],
+        });
+
+        await expect(
+          runGenericDigest(fx.runId, new AbortController().signal, {
+            pool: db.pool,
+            pluginRegistry: registry,
+            bindingResolver: fx.bindingResolver,
+            now: T8_NOW,
+          }),
+        ).rejects.toBeInstanceOf(GenericDigestUncertainDeliveryError);
+
+        expect(sendCount).toBe(1);
+        const saved = (
+          await db.pool.query<{ status: string; delivery: unknown }>(
+            'SELECT status, delivery FROM schedule_runs WHERE id = $1',
+            [fx.runId],
+          )
+        ).rows[0]!;
+        expect(saved.status).toBe('needs_attention');
+        expect(saved.delivery).toBeNull();
+      } finally {
+        await srv.close();
+      }
     },
     TEST_TIMEOUT,
   );

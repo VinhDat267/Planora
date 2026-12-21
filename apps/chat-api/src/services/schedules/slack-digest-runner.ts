@@ -1,6 +1,9 @@
 import type pg from 'pg';
 import { decryptCredentials, SlackAdapter } from '@wap/tool-adapters';
 import type {
+  DeliveryReceipt,
+  DigestDeliverContext,
+  DigestDestinationCapability,
   SlackDigestConfig,
   SlackDigestDelivery,
 } from '@wap/tool-schemas';
@@ -41,6 +44,302 @@ import {
 } from './digest-locks.js';
 
 export { SLACK_DIGEST_DELIVERY_UNKNOWN };
+
+export const SLACK_DIGEST_MAX_CHARS = 3500;
+const SLACK_CHANNEL_ID_PATTERN = /^[CGD][A-Z0-9]{2,64}$/;
+const MAX_PERMALINK_LEN = 2048;
+const WHITESPACE_OR_CONTROL_RE = /[\u0000-\u0020\u007F]/;
+
+function allowsSlackChannelInEncryptedConfig(
+  encryptedConfig: string,
+  encryptionKey: string,
+  channelId: string,
+): boolean {
+  const channels = decryptCredentials(encryptedConfig, encryptionKey)?.allowedScope?.channels;
+  return Array.isArray(channels) && channels.includes(channelId);
+}
+
+function extractSafeHttpsPermalink(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > MAX_PERMALINK_LEN ||
+    WHITESPACE_OR_CONTROL_RE.test(trimmed)
+  ) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) {
+      return undefined;
+    }
+    return trimmed;
+  } catch {
+    return undefined;
+  }
+}
+
+interface VerifiedPinnedSlackCredential {
+  id: string;
+  config: string;
+  botToken?: string;
+}
+
+async function loadAndVerifyPinnedSlackCredential(
+  pool: pg.Pool | Pick<pg.Pool, 'query'>,
+  encryptionKey: string,
+  input: {
+    credentialId: string;
+    channelId: string;
+    userId: string;
+    workspaceMode: 'personal' | 'organization';
+    workspaceId: string | null;
+  },
+): Promise<VerifiedPinnedSlackCredential> {
+  const expectedWorkspaceId = input.workspaceMode === 'organization' ? input.workspaceId : null;
+  const credRes = await pool.query<{
+    id: string;
+    service: string;
+    user_id: string | null;
+    workspace_id: string | null;
+    status: string;
+    config: string;
+  }>(
+    `SELECT id, service, user_id, workspace_id, status, config
+       FROM service_credentials
+      WHERE id = $1`,
+    [input.credentialId],
+  );
+  const slackCred = credRes.rows[0];
+  if (
+    !slackCred ||
+    slackCred.status !== 'active' ||
+    !matchesSlackDigestCredentialOwner(slackCred, {
+      userId: input.userId,
+      workspaceMode: input.workspaceMode,
+      trustedWorkspaceId: expectedWorkspaceId,
+    })
+  ) {
+    throw new Error('Kết nối Slack đã thay đổi hoặc bị ngắt. Hãy kết nối lại.');
+  }
+
+  let decrypted: Record<string, any>;
+  try {
+    decrypted = decryptCredentials(slackCred.config, encryptionKey);
+  } catch {
+    throw new Error('Không đọc được thông tin kết nối Slack. Hãy kết nối lại.');
+  }
+
+  const channels = decrypted?.allowedScope?.channels;
+  if (!Array.isArray(channels) || !channels.includes(input.channelId)) {
+    throw new Error('Kênh Slack nhận báo cáo đã bị gỡ khỏi phạm vi cho phép.');
+  }
+
+  const botToken = typeof decrypted?.botToken === 'string' && decrypted.botToken.trim()
+    ? decrypted.botToken.trim()
+    : undefined;
+  return {
+    id: slackCred.id,
+    config: slackCred.config,
+    ...(botToken ? { botToken } : {}),
+  };
+}
+
+export interface SlackDigestDestinationCapabilityOptions {
+  pool: pg.Pool | Pick<pg.Pool, 'query'>;
+  encryptionKey: string;
+  adapterFactory?: {
+    getAdapterForService(serviceName: string, context?: AdapterContext): Promise<any> | any;
+  };
+  baseUrl?: string;
+  fetchFn?: typeof fetch;
+  verifyChannel?: boolean;
+  includePermalink?: boolean;
+  maxRenderedChars?: number;
+}
+
+/**
+ * Creates the V1 `DigestDestinationCapability` for Slack using the shared pinned
+ * credential, scope, and receipt verification rules. Never performs a second DB
+ * dispatch claim (T7 already claimed) and never auto-splits messages.
+ */
+export function createSlackDigestDestinationCapability(
+  options: SlackDigestDestinationCapabilityOptions,
+): DigestDestinationCapability {
+  const requestedMax =
+    typeof options.maxRenderedChars === 'number' && Number.isFinite(options.maxRenderedChars)
+      ? Math.floor(options.maxRenderedChars)
+      : SLACK_DIGEST_MAX_CHARS;
+  const maxChars = Math.min(SLACK_DIGEST_MAX_CHARS, Math.max(1, requestedMax));
+
+  return {
+    supportedWorkspaceModes: ['personal', 'organization'],
+    normalizeTarget(target: Record<string, unknown>): Record<string, unknown> {
+      if (typeof target.channelId === 'string') {
+        return { ...target, channelId: target.channelId.trim().toUpperCase() };
+      }
+      return target;
+    },
+    validateTarget(target: Record<string, unknown>): string | null {
+      if (typeof target.channelId !== 'string') {
+        return 'Slack destination requires a non-empty channelId string.';
+      }
+      const channelId = target.channelId.trim().toUpperCase();
+      if (!SLACK_CHANNEL_ID_PATTERN.test(channelId)) {
+        return `Invalid Slack channelId '${channelId}'.`;
+      }
+      return null;
+    },
+    async deliver(ctx: DigestDeliverContext): Promise<DeliveryReceipt> {
+      if (ctx.signal.aborted) {
+        throw ctx.signal.reason instanceof Error
+          ? ctx.signal.reason
+          : new Error('Slack digest delivery aborted before dispatch.');
+      }
+
+      const rawText = typeof ctx.renderedText === 'string' ? ctx.renderedText : '';
+      const codepointLength = Array.from(rawText).length;
+      if (rawText.trim().length === 0 || codepointLength < 1 || codepointLength > maxChars) {
+        throw new Error(
+          `Slack digest message length (${codepointLength}) must be non-empty and at most ${maxChars} codepoints.`,
+        );
+      }
+
+      const rawChannelId = ctx.config.destination.target?.channelId;
+      if (typeof rawChannelId !== 'string') {
+        throw new Error('Slack digest destination target is missing channelId.');
+      }
+      const pinnedChannelId = rawChannelId.trim().toUpperCase();
+      if (!SLACK_CHANNEL_ID_PATTERN.test(pinnedChannelId)) {
+        throw new Error(`Invalid pinned Slack channelId '${pinnedChannelId}'.`);
+      }
+
+      const userId = ctx.userId ?? '';
+      const credentialId = ctx.config.destination.binding.credentialId;
+      const expectedWorkspaceId = ctx.workspaceMode === 'organization' ? (ctx.workspaceId ?? null) : null;
+
+      const verifiedCred = await loadAndVerifyPinnedSlackCredential(
+        options.pool,
+        options.encryptionKey,
+        {
+          credentialId,
+          channelId: pinnedChannelId,
+          userId,
+          workspaceMode: ctx.workspaceMode,
+          workspaceId: expectedWorkspaceId,
+        },
+      );
+
+      let slackAdapter: any;
+      if (options.adapterFactory) {
+        slackAdapter = await options.adapterFactory.getAdapterForService('slack', {
+          userId,
+          phase: 'execution',
+          workspaceMode: ctx.workspaceMode,
+          workspaceId: expectedWorkspaceId,
+          expectedCredential: { id: verifiedCred.id, config: verifiedCred.config },
+          binding: ctx.config.destination.binding,
+          signal: ctx.signal,
+        });
+      } else {
+        if (!verifiedCred.botToken) {
+          throw new Error('Pinned Slack credential is missing botToken.');
+        }
+        const baseFetch = options.fetchFn ?? globalThis.fetch;
+        let postDispatched = false;
+        const singleShotFetch: typeof fetch = async (input, init) => {
+          const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+          if (urlStr.includes('/chat.postMessage')) {
+            if (postDispatched) {
+              throw new Error('Automatic retry of Slack chat.postMessage after dispatch is forbidden.');
+            }
+            postDispatched = true;
+          }
+          return baseFetch(input, init);
+        };
+        slackAdapter = new SlackAdapter({
+          credentials: { botToken: verifiedCred.botToken },
+          allowedScope: { channels: [pinnedChannelId] },
+          ...(options.baseUrl ? { baseUrl: options.baseUrl } : {}),
+          fetchFn: singleShotFetch,
+        });
+      }
+
+      if (!slackAdapter || typeof slackAdapter.execute !== 'function') {
+        throw new Error('Không khởi tạo được bộ kết nối Slack.');
+      }
+
+      if (options.verifyChannel !== false) {
+        const channels = await slackAdapter.execute(
+          'slack.search_channels',
+          { query: '', channelId: pinnedChannelId },
+          { signal: ctx.signal },
+        );
+        if (!Array.isArray(channels) || !channels.some((c: any) => String(c?.id) === pinnedChannelId)) {
+          throw new Error('Kênh Slack nhận bản tin không còn nằm trong phạm vi cho phép.');
+        }
+      }
+
+      // Live re-check right before HTTP dispatch (NO second DB claim — T7 already claimed).
+      const beforeDispatch = async () => {
+        if (ctx.signal.aborted) {
+          throw ctx.signal.reason instanceof Error
+            ? ctx.signal.reason
+            : new Error('Slack digest delivery aborted before dispatch.');
+        }
+        const live = await loadAndVerifyPinnedSlackCredential(
+          options.pool,
+          options.encryptionKey,
+          {
+            credentialId,
+            channelId: pinnedChannelId,
+            userId,
+            workspaceMode: ctx.workspaceMode,
+            workspaceId: expectedWorkspaceId,
+          },
+        );
+        if (live.config !== verifiedCred.config) {
+          throw new Error('Kết nối hoặc phạm vi Slack vừa thay đổi ngay trước khi gửi.');
+        }
+        if (ctx.signal.aborted) {
+          throw ctx.signal.reason instanceof Error
+            ? ctx.signal.reason
+            : new Error('Slack digest delivery aborted before dispatch.');
+        }
+      };
+
+      const isNativeSlack = slackAdapter instanceof SlackAdapter;
+      if (!isNativeSlack) {
+        await beforeDispatch();
+      }
+
+      const sendRes = await slackAdapter.execute(
+        'slack.send_message',
+        { channel: pinnedChannelId, text: ctx.renderedText },
+        {
+          signal: ctx.signal,
+          includePermalink: options.includePermalink !== false,
+          ...(isNativeSlack ? { beforeDispatch } : {}),
+        },
+      );
+
+      const resChannel = typeof sendRes?.channel === 'string' ? sendRes.channel.trim() : '';
+      const resTs = typeof sendRes?.ts === 'string' ? sendRes.ts.trim() : '';
+      if (resChannel !== pinnedChannelId || !isSlackMessageTimestamp(resTs)) {
+        throw new Error(
+          `Slack chat.postMessage returned unverified receipt (expected channel=${pinnedChannelId}, got channel=${resChannel || 'missing'}, ts=${resTs || 'missing'}).`,
+        );
+      }
+
+      const safePermalink = extractSafeHttpsPermalink(sendRes?.permalink);
+      return {
+        externalId: `slack:${pinnedChannelId}:${resTs}`,
+        ...(safePermalink ? { permalink: safePermalink } : {}),
+      };
+    },
+  };
+}
 
 function isDefiniteSlackRejection(error: unknown): boolean {
   const details = (error as { details?: { requestSent?: unknown } } | null)?.details;
@@ -110,8 +409,7 @@ export class SlackDigestRunner {
   constructor(private options: SlackDigestRunnerOptions) {}
 
   private allowsSlackChannel(config: string, channelId: string): boolean {
-    const channels = decryptCredentials(config, this.options.encryptionKey)?.allowedScope?.channels;
-    return Array.isArray(channels) && channels.includes(channelId);
+    return allowsSlackChannelInEncryptedConfig(config, this.options.encryptionKey, channelId);
   }
 
   private async verifyAuthorityAndMaybeClaim(

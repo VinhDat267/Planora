@@ -31,7 +31,7 @@ import {
   type GenericDigestBindingResolver,
 } from './generic-digest-candidate.js';
 
-const DEFAULT_MAX_RENDERED_CHARS = 12_000;
+const DEFAULT_MAX_RENDERED_CHARS = 3_500;
 const MAX_ITEMS_PER_SOURCE = 20;
 const MAX_ITEM_TITLE_CHARS = 240;
 const MAX_SOURCE_SUMMARY_CHARS = 2_000;
@@ -289,14 +289,16 @@ function formatDigestItemLine(item: Record<string, unknown>, idx: number): strin
 }
 
 function applyMaxRenderedChars(text: string, maxChars: number): string {
-  if (!Number.isFinite(maxChars) || maxChars <= 0 || text.length <= maxChars) {
+  const codepoints = Array.from(text);
+  if (!Number.isFinite(maxChars) || maxChars <= 0 || codepoints.length <= maxChars) {
     return text;
   }
   const suffix = '\n... (Báo cáo đã được rút gọn do vượt quá giới hạn độ dài)';
-  if (maxChars <= suffix.length) {
-    return text.slice(0, maxChars);
+  const suffixLen = Array.from(suffix).length;
+  if (maxChars <= suffixLen) {
+    return codepoints.slice(0, maxChars).join('');
   }
-  return `${text.slice(0, maxChars - suffix.length).trimEnd()}${suffix}`;
+  return `${codepoints.slice(0, maxChars - suffixLen).join('').trimEnd()}${suffix}`;
 }
 
 export function renderGenericDigestReport(input: {
@@ -1008,7 +1010,9 @@ export async function runGenericDigest(
     });
   } catch (err) {
     const reasonCode: GenericDigestUnknownReasonCode = signal.aborted
-      ? 'aborted_after_dispatch'
+      ? isTimeoutError(signal.reason)
+        ? 'timeout'
+        : 'aborted_after_dispatch'
       : isTimeoutError(err)
         ? 'timeout'
         : 'provider_uncertain';
