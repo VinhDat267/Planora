@@ -990,6 +990,7 @@ export class ApiClient {
     runId: string,
     body: { resolution: 'mark_sent' | 'retry_new_run'; confirmDuplicateRisk?: boolean }
   ) {
+    // Delivery recovery is non-idempotent for retry_new_run; never auto-replay this POST.
     return this.request<{
       run: ScheduleRunView;
       followUpRun: ScheduleRunView | null;
@@ -997,7 +998,7 @@ export class ApiClient {
     }>(`/api/schedule-runs/${encodeURIComponent(runId)}/resolve-delivery`, {
       method: 'POST',
       body: JSON.stringify(body),
-    });
+    }, true);
   }
 
   async getAdminUsers(options: { status?: 'pending' | 'active' | 'disabled'; search?: string; page?: number; limit?: number } = {}): Promise<AdminUserPage> {

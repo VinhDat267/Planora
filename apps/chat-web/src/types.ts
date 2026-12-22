@@ -6,6 +6,7 @@ import type {
   GenericConnectionBinding,
   GenericDigestCandidate,
   GenericDigestConfigV1,
+  GenericDigestDelivery,
   GenericDigestSourceEntry,
   JiraPlanConnection,
   PinnedStepPolicy,
@@ -22,6 +23,7 @@ export type {
   DigestPreviewChanges,
   GenericDigestCandidate,
   GenericDigestConfigV1,
+  GenericDigestDelivery,
   GenericDigestSourceEntry,
   RefreshedDigestPreview,
 };

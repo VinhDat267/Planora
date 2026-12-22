@@ -218,15 +218,61 @@ export function maskCredentialId(credentialId: string): string {
 export function sanitizeDigestPermalink(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
-  if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return undefined;
+  if (!trimmed || trimmed.length > 2048 || /[\s\u0000-\u001F\u007F]/.test(trimmed)) return undefined;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    if (parsed.protocol !== 'https:' || !parsed.hostname) return undefined;
     if (parsed.username || parsed.password) return undefined;
     return parsed.href;
   } catch {
     return undefined;
   }
+}
+
+export interface DigestSnapshotTargetDisplay {
+  pluginId: string;
+  label: string;
+  id: string | null;
+}
+
+/**
+ * Extracts a strictly whitelisted, secret-free display target from an immutable
+ * V1 `GenericDigestDelivery` snapshot. Never reads from the mutable schedule row
+ * and never exposes raw config, bindings, tokens, or unwhitelisted keys.
+ */
+export function extractGenericDigestSnapshotTargetDisplay(
+  delivery: unknown,
+): DigestSnapshotTargetDisplay | null {
+  if (!isRecord(delivery) || delivery.kind !== 'digest') return null;
+  const pluginId = cleanText(delivery.destinationPluginId);
+  if (!pluginId || pluginId === '[đã ẩn]' || pluginId === 'unknown') return null;
+  const target = isRecord(delivery.target) ? delivery.target : null;
+  if (!target) return null;
+
+  let rawLabel: string | null = null;
+  for (const key of DEST_LABEL_KEYS) {
+    const candidate = cleanText(target[key]);
+    if (candidate && candidate !== '[đã ẩn]') {
+      rawLabel = key === 'channelName' ? `#${candidate.replace(/^#/, '')}` : candidate;
+      break;
+    }
+  }
+
+  let rawId: string | null = null;
+  for (const key of DEST_ID_KEYS) {
+    const candidate = cleanDestinationId(target[key]);
+    if (candidate && candidate !== '[đã ẩn]') {
+      rawId = candidate;
+      break;
+    }
+  }
+
+  if (!rawLabel && !rawId) return null;
+  return {
+    pluginId,
+    label: rawLabel ?? rawId!,
+    id: rawId && rawId !== rawLabel ? rawId : null,
+  };
 }
 
 export function formatGenericDigestWorkspace(config: Pick<GenericDigestConfigV1, 'workspaceMode' | 'workspaceId'>): {
