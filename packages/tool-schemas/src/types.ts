@@ -947,6 +947,11 @@ export interface ScheduleRunView {
   /** A Vietnamese sentence for the user. */
   error: string | null;
   delivery?: GenericDigestDelivery | DeliveryReceipt | SheetsDigestDelivery | CalendarDigestDelivery | GithubDigestDelivery | TelegramDigestDelivery | SlackDigestDelivery | TrelloDigestDelivery | NotionDigestDelivery | MyJiraDigestDelivery | null;
+  /** Filtered, secret-free snapshot target extracted from `dispatched_config` for V1 digest runs (available even when `delivery` is null). */
+  dispatchedTarget?: {
+    destinationPluginId: string;
+    target: Record<string, string>;
+  } | null;
   deliveryStartedAt?: string | null;
   deliveryResolution?: ScheduleRunDeliveryResolution | null;
   /** The current schedule and dispatched configuration permit a confirmed resend for this run. */

@@ -371,6 +371,11 @@ describe('FLOW-06 Web: Schedule approval modes, timezone, next run, and recovery
       planStatus: null,
       missedCount: 0,
       deliveryStartedAt: '2026-12-20T01:00:08.000Z',
+      delivery: null,
+      dispatchedTarget: {
+        destinationPluginId: 'slack',
+        target: { channelId: 'C_SNAP_1', channelName: 'bao-cao-goc' },
+      },
       error: 'DIGEST_DELIVERY_UNKNOWN: Đã bắt đầu gửi bản tin nhưng chưa nhận được xác nhận hoàn tất.',
       canRetryDelivery: true,
     };
@@ -410,6 +415,8 @@ describe('FLOW-06 Web: Schedule approval modes, timezone, next run, and recovery
 
     const cockpitMount = render(<ScheduleRunRecovery message={message} navigate={vi.fn()} />);
     expect(await screen.findByTestId('sheets-delivery-recovery-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('delivery-snapshot-target')).toHaveTextContent('#bao-cao-goc');
+    expect(screen.getByTestId('delivery-snapshot-target')).toHaveTextContent('C_SNAP_1');
     expect(screen.queryByRole('button', { name: 'Lập lại kế hoạch' })).toBeNull();
     expect(screen.getByTestId('recovery-option-mark-sent')).toBeInTheDocument();
     expect(screen.getByTestId('recovery-option-retry-new-run')).toBeInTheDocument();
@@ -426,6 +433,10 @@ describe('FLOW-06 Web: Schedule approval modes, timezone, next run, and recovery
     fireEvent.click(retryBtn);
     fireEvent.click(retryBtn);
     expect(resolveSpy).toHaveBeenCalledTimes(1);
+    expect(resolveSpy).toHaveBeenCalledWith('run-v1-unknown-1', {
+      resolution: 'retry_new_run',
+      confirmDuplicateRisk: true,
+    });
     expect(retryBtn).toBeDisabled();
     expect(markSentBtn).toBeDisabled();
     expect(confirmBox).toBeDisabled();
@@ -443,14 +454,26 @@ describe('FLOW-06 Web: Schedule approval modes, timezone, next run, and recovery
     expect(resolveSpy).toHaveBeenCalledTimes(1);
     expect(confirmBox).not.toBeChecked();
 
-    // Subcase 2: Network failure also reloads cleanly with 0 auto-retries
+    // Subcase 2: Network failure also reloads cleanly, resets duplicate-risk confirmation, and sends 0 auto-retries
+    fireEvent.click(confirmBox);
+    expect(confirmBox).toBeChecked();
     resolveSpy.mockRejectedValueOnce(new TypeError('Failed to fetch'));
     const runsCallsBeforeNet = getRunsSpy.mock.calls.length;
-    fireEvent.click(markSentBtn);
+    fireEvent.click(retryBtn);
     expect(await screen.findByRole('alert')).toHaveTextContent(/Failed to fetch/);
     expect(getRunsSpy.mock.calls.length).toBeGreaterThan(runsCallsBeforeNet);
     expect(resolveSpy).toHaveBeenCalledTimes(2);
+    expect(confirmBox).not.toBeChecked();
     cockpitMount.unmount();
+
+    // Subcase 2b: Cancelled schedule shows accurate warning (never tells user to resume a cancelled schedule)
+    getSchedulesSpy.mockResolvedValueOnce({ schedules: [{ ...schedule, status: 'cancelled' }] });
+    getRunsSpy.mockResolvedValueOnce({ runs: [{ ...unknownRun, canRetryDelivery: false }] });
+    const cancelledCockpit = render(<ScheduleRunRecovery message={message} navigate={vi.fn()} />);
+    const cancelledNote = await screen.findByTestId('paused-schedule-retry-warning');
+    expect(cancelledNote).toHaveTextContent(/Lịch đã hủy/);
+    expect(cancelledNote).not.toHaveTextContent(/Chạy tiếp/);
+    cancelledCockpit.unmount();
 
     // Subcase 3: apiClient.resolveScheduleRunDelivery never auto-replays POST on 401
     const fetchMock = vi.fn().mockResolvedValue(
@@ -545,6 +568,7 @@ describe('FLOW-06 Web: Schedule approval modes, timezone, next run, and recovery
       />,
     );
     const cockpitFollowup = await screen.findByTestId('delivery-followup-run');
+    expect(screen.getByTestId('delivery-snapshot-target')).toHaveTextContent('#bao-cao-goc');
     expect(cockpitFollowup).toHaveAttribute('data-followup-run-id', 'run-v1-followup-99');
     const cockpitFollowupLink = within(cockpitFollowup).getByRole('link', { name: 'run-v1-followup-99' });
     expect(cockpitFollowupLink).toHaveAttribute('href', '/c/conv-followup-99');

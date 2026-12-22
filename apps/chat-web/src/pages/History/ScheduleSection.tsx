@@ -87,7 +87,7 @@ function RunLink({
             : ''
         }`
       : null;
-  const snapshotTarget = extractGenericDigestSnapshotTargetDisplay(run.delivery);
+  const snapshotTarget = extractGenericDigestSnapshotTargetDisplay(run);
   const deliveryReceipt = getDeliveryReceipt(run);
   const resolution = getEffectiveDeliveryResolution(run);
   const resolvedBy = getDeliveryResolvedBy(run);
@@ -244,10 +244,10 @@ function ScheduleRow({ schedule, navigate, reload, onChanged }: { schedule: Sche
       </p>
     )}
     <p className="text-sm text-[#51463E]">{describeRecurrence(schedule.recurrence, schedule.timeZone)}</p><p className="text-xs text-[#6A5F56]">{scheduleLabel(schedule)}</p>
-    {schedule.lastRun?.state === 'needs_attention' && (
+    {effectiveLastRun?.state === 'needs_attention' && (
       <div role="alert" className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 v3-space-y-1">
         <p className="font-semibold">Lượt chạy cần bạn xem:</p>
-        <p>{schedule.lastRun.error || 'Chưa xác định kết quả gửi. Để tránh gửi trùng, lượt này không tự động gửi lại.'}</p>
+        <p>{effectiveLastRun.error || 'Chưa xác định kết quả gửi. Để tránh gửi trùng, lượt này không tự động gửi lại.'}</p>
       </div>
     )}
     {primaryRecoveryRun && (
@@ -255,6 +255,7 @@ function ScheduleRow({ schedule, navigate, reload, onChanged }: { schedule: Sche
         run={primaryRecoveryRun}
         isSheetsSchedule={schedule.kind === 'sheets_digest'}
         scheduleStatus={schedule.status}
+        timeZone={schedule.timeZone}
         followUpConvId={resolveFollowUpConvId(primaryRecoveryRun)}
         navigate={navigate}
         onReload={reloadRow}
@@ -299,7 +300,7 @@ function ScheduleRow({ schedule, navigate, reload, onChanged }: { schedule: Sche
     {effectiveLastRun && <p className="text-xs text-[#51463E]">Lần trước: <RunLink run={effectiveLastRun} timeZone={schedule.timeZone} navigate={navigate} followUpConvId={resolveFollowUpConvId(effectiveLastRun)} /></p>}
     <ScheduleActions schedule={schedule} navigate={navigate} onChanged={onChanged} onConflict={reload} />
     <button type="button" className="text-xs font-semibold underline text-[#51463E]" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? 'Ẩn các lượt gần nhất' : 'Xem 10 lượt gần nhất'}</button>
-    {open && <div className="text-sm text-[#51463E] v3-space-y-2">{error && <p role="alert">{error}</p>}{!error && !runs.length && <p>Chưa có lượt chạy.</p>}{runs.map(run => <div key={run.id} className="v3-space-y-1.5"><RunLink run={run} timeZone={schedule.timeZone} navigate={navigate} followUpConvId={resolveFollowUpConvId(run)} />{run.id !== primaryRecoveryRun?.id && <SheetsDeliveryRecoveryControl run={run} isSheetsSchedule={schedule.kind === 'sheets_digest'} scheduleStatus={schedule.status} followUpConvId={resolveFollowUpConvId(run)} navigate={navigate} onReload={reloadRow} onResolved={handleResolved} />}</div>)}</div>}
+    {open && <div className="text-sm text-[#51463E] v3-space-y-2">{error && <p role="alert">{error}</p>}{!error && !runs.length && <p>Chưa có lượt chạy.</p>}{runs.map(run => <div key={run.id} className="v3-space-y-1.5"><RunLink run={run} timeZone={schedule.timeZone} navigate={navigate} followUpConvId={resolveFollowUpConvId(run)} />{run.id !== primaryRecoveryRun?.id && <SheetsDeliveryRecoveryControl run={run} isSheetsSchedule={schedule.kind === 'sheets_digest'} scheduleStatus={schedule.status} timeZone={schedule.timeZone} followUpConvId={resolveFollowUpConvId(run)} navigate={navigate} onReload={reloadRow} onResolved={handleResolved} />}</div>)}</div>}
   </article>;
 }
 // PBI-05: chỉ mô tả đúng luồng có thật — lịch được lưu khi người dùng bấm "Xác nhận" trên đề xuất

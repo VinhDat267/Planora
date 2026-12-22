@@ -28,19 +28,14 @@ export function getEffectiveDeliveryResolution(
   run: ScheduleRunView | null | undefined,
 ): 'confirmed_sent' | 'retried_new_run' | null {
   if (!run) return null;
-  const raw = run.deliveryResolution as string | null | undefined;
-  if (raw === 'confirmed_sent' || raw === 'marked_sent') {
-    return 'confirmed_sent';
-  }
-  if (raw === 'retried_new_run') {
-    return 'retried_new_run';
+  if (run.deliveryResolution === 'confirmed_sent' || run.deliveryResolution === 'retried_new_run') {
+    return run.deliveryResolution;
   }
   if (
     run.delivery &&
     typeof run.delivery === 'object' &&
     'manualResolution' in run.delivery &&
-    (run.delivery.manualResolution?.status === 'confirmed_sent' ||
-      (run.delivery.manualResolution?.status as string | undefined) === 'marked_sent')
+    run.delivery.manualResolution?.status === 'confirmed_sent'
   ) {
     return 'confirmed_sent';
   }

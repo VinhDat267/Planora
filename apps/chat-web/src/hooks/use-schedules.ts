@@ -218,7 +218,8 @@ export function maskCredentialId(credentialId: string): string {
 export function sanitizeDigestPermalink(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 2048 || /[\s\u0000-\u001F\u007F]/.test(trimmed)) return undefined;
+  if (!trimmed || trimmed.length > 2048 || /[\s\u0000-\u001F\u007F-\u009F]/.test(trimmed)) return undefined;
+  if (/^https:\/\/[^/?#]*@/i.test(trimmed)) return undefined;
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:' || !parsed.hostname) return undefined;
@@ -235,18 +236,13 @@ export interface DigestSnapshotTargetDisplay {
   id: string | null;
 }
 
-/**
- * Extracts a strictly whitelisted, secret-free display target from an immutable
- * V1 `GenericDigestDelivery` snapshot. Never reads from the mutable schedule row
- * and never exposes raw config, bindings, tokens, or unwhitelisted keys.
- */
-export function extractGenericDigestSnapshotTargetDisplay(
-  delivery: unknown,
+function extractTargetDisplayFields(
+  pluginIdRaw: unknown,
+  targetRaw: unknown,
 ): DigestSnapshotTargetDisplay | null {
-  if (!isRecord(delivery) || delivery.kind !== 'digest') return null;
-  const pluginId = cleanText(delivery.destinationPluginId);
+  const pluginId = cleanText(pluginIdRaw);
   if (!pluginId || pluginId === '[đã ẩn]' || pluginId === 'unknown') return null;
-  const target = isRecord(delivery.target) ? delivery.target : null;
+  const target = isRecord(targetRaw) ? targetRaw : null;
   if (!target) return null;
 
   let rawLabel: string | null = null;
@@ -273,6 +269,33 @@ export function extractGenericDigestSnapshotTargetDisplay(
     label: rawLabel ?? rawId!,
     id: rawId && rawId !== rawLabel ? rawId : null,
   };
+}
+
+/**
+ * Extracts a strictly whitelisted, secret-free display target from an immutable
+ * V1 run snapshot (`run.dispatchedTarget`, falling back to `run.delivery` when
+ * `delivery.kind === 'digest'`). Never reads from the mutable schedule row and
+ * never exposes raw config, bindings, tokens, or unwhitelisted keys.
+ */
+export function extractGenericDigestSnapshotTargetDisplay(
+  runOrDelivery: unknown,
+): DigestSnapshotTargetDisplay | null {
+  if (!isRecord(runOrDelivery)) return null;
+
+  if ('dispatchedTarget' in runOrDelivery && isRecord(runOrDelivery.dispatchedTarget)) {
+    const fromDispatched = extractTargetDisplayFields(
+      runOrDelivery.dispatchedTarget.destinationPluginId,
+      runOrDelivery.dispatchedTarget.target,
+    );
+    if (fromDispatched) return fromDispatched;
+  }
+
+  const delivery = 'delivery' in runOrDelivery ? runOrDelivery.delivery : runOrDelivery;
+  if (isRecord(delivery) && delivery.kind === 'digest') {
+    return extractTargetDisplayFields(delivery.destinationPluginId, delivery.target);
+  }
+
+  return null;
 }
 
 export function formatGenericDigestWorkspace(config: Pick<GenericDigestConfigV1, 'workspaceMode' | 'workspaceId'>): {

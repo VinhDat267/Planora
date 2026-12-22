@@ -1244,5 +1244,218 @@ describe('schedule routes over HTTP and PostgreSQL', () => {
       expect(retryRes.body.followUpRun?.id).toBeTruthy();
       expect(planned).toContain(retryRes.body.followUpRun.id);
     }, 15_000);
+
+    it('exposes strictly filtered dispatchedTarget on needs_attention and retried_new_run V1 runs without leaking config, bindings, or secrets', async () => {
+      const trelloPlugin: ServicePlugin = {
+        id: 'trello',
+        kind: 'native',
+        displayName: 'Trello',
+        description: 'Trello source',
+        ui: { category: 'pm', iconKey: 'trello', connectMode: 'oauth2' },
+        resolveRuntime: async () => null,
+        digestSource: {
+          supportedWorkspaceModes: ['personal', 'organization'],
+          validateParams: () => null,
+          readItems: async () => ({ items: [] }),
+        },
+      };
+      const slackPlugin: ServicePlugin = {
+        id: 'slack',
+        kind: 'native',
+        displayName: 'Slack',
+        description: 'Slack destination',
+        ui: { category: 'chat', iconKey: 'slack', connectMode: 'oauth2' },
+        resolveRuntime: async () => null,
+        digestDestination: {
+          supportedWorkspaceModes: ['personal', 'organization'],
+          validateTarget: (t) => (typeof t.channelId === 'string' && t.channelId ? null : 'Missing channelId'),
+          deliver: async () => ({ externalId: '1700000000.000200' }),
+        },
+      };
+      const registry = new PluginRegistry();
+      registry.register(trelloPlugin);
+      registry.register(slackPlugin);
+
+      const bindingResolver: GenericDigestBindingResolver = {
+        async resolveSource(req) {
+          return {
+            ok: true,
+            binding: {
+              pluginId: req.plugin.id,
+              bindingKey: `native:${req.plugin.id}`,
+              credentialId: 'cred-trello-snap',
+              identityVersion: 1,
+              scopeHash: 'scope-trello-snap',
+            },
+            params: {},
+          };
+        },
+        async resolveDestination(req) {
+          return {
+            ok: true,
+            binding: {
+              pluginId: req.plugin.id,
+              bindingKey: `native:${req.plugin.id}`,
+              credentialId: 'cred-slack-snap',
+              identityVersion: 1,
+              scopeHash: 'scope-slack-snap',
+            },
+            target: { channelId: 'C_SNAP_ORIG', channelName: 'kenh-goc' },
+          };
+        },
+      };
+
+      const snapService = new ScheduleService({
+        pool: db.pool,
+        timeZone: VN,
+        runner: { planNow: async (id) => { planned.push(id); } },
+        genericDigestCreateEnabled: true,
+        pluginRegistry: registry,
+        genericDigestBindingResolver: bindingResolver,
+        clock: () => now,
+      });
+      const snapApp = createApp({
+        jwtSecret: secret,
+        userRepo: db.users,
+        pool: db.pool,
+        schedules: {
+          service: snapService,
+          pool: db.pool,
+          clock: () => now,
+        },
+      } as any);
+
+      const proposal = create();
+      const candidate = buildGenericDigestCandidate({
+        config: {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [
+            {
+              pluginId: 'trello',
+              binding: {
+                pluginId: 'trello',
+                bindingKey: 'native:trello',
+                credentialId: 'cred-trello-snap',
+                identityVersion: 1,
+                scopeHash: 'scope-trello-snap',
+              },
+              params: {},
+            },
+          ],
+          destination: {
+            pluginId: 'slack',
+            binding: {
+              pluginId: 'slack',
+              bindingKey: 'native:slack',
+              credentialId: 'cred-slack-snap',
+              identityVersion: 1,
+              scopeHash: 'scope-slack-snap',
+            },
+            target: { channelId: 'C_SNAP_ORIG', channelName: 'kenh-goc' },
+          },
+          includeAiSummary: false,
+        },
+        recurrence: proposal.recurrence!,
+        plugins: registry.list(),
+        now: new Date(NOW),
+        timeZone: VN,
+      });
+      expect(candidate.canAutoDigest).toBe(true);
+      if (!candidate.canAutoDigest) return;
+
+      const convId = await conversation(alice);
+      const scheduleId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedules(
+             user_id, conv_id, name, request, recurrence, services, status, next_run_at,
+             workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at
+           )
+           VALUES (
+             $1, $2, 'Lịch V1 Snapshot', 'Gửi báo cáo V1', $3::jsonb, ARRAY['trello','slack'],
+             'active', $4, 'personal', NULL, 'digest', $5::jsonb, $6, now()
+           )
+           RETURNING id`,
+          [alice.id, convId, JSON.stringify(proposal.recurrence), new Date(NOW.getTime() + 86_400_000), JSON.stringify(candidate.config), candidate.configHash],
+        )
+      ).rows[0]!.id;
+
+      // Insert a needs_attention run whose dispatched_config has extra secret fields in target & binding
+      const runConvId = await conversation(alice);
+      const noisySnapshot = {
+        ...candidate.config,
+        destination: {
+          ...candidate.config.destination,
+          target: {
+            channelId: 'C_SNAP_ORIG',
+            channelName: 'kenh-goc',
+            token: 'xoxb-secret-never-leak',
+            binding: { credentialId: 'cred-secret-leak' },
+            displayName: 'Bearer super_secret_token_value',
+          },
+        },
+      };
+      const runIdNoisy = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedule_runs(
+             schedule_id, schedule_version, trigger, due_at, status, conv_id,
+             delivery_started_at, dispatched_config, dispatched_config_hash, error
+           )
+           VALUES ($1, 1, 'scheduled', $2, 'needs_attention', $3, $2, $4::jsonb, $5, 'DIGEST_DELIVERY_UNKNOWN: uncertain')
+           RETURNING id`,
+          [scheduleId, NOW, runConvId, JSON.stringify(noisySnapshot), candidate.configHash],
+        )
+      ).rows[0]!.id;
+
+      // 1. GET /api/schedules/:id/runs returns filtered dispatchedTarget even while delivery is null
+      const runsRes = await request(snapApp)
+        .get(`/api/schedules/${scheduleId}/runs`)
+        .set('Authorization', bearer(alice));
+      expect(runsRes.status).toBe(200);
+      const noisyView = runsRes.body.runs.find((r: any) => r.id === runIdNoisy);
+      expect(noisyView).toBeTruthy();
+      expect(noisyView.delivery).toBeNull();
+      expect(noisyView.dispatchedTarget).toEqual({
+        destinationPluginId: 'slack',
+        target: {
+          channelName: 'kenh-goc',
+          channelId: 'C_SNAP_ORIG',
+        },
+      });
+      const serialized = JSON.stringify(noisyView);
+      expect(serialized).not.toContain('xoxb-secret-never-leak');
+      expect(serialized).not.toContain('cred-secret-leak');
+      expect(serialized).not.toContain('super_secret_token_value');
+      expect(serialized).not.toContain('cred-trello-snap');
+
+      // 2. Clean snapshot run resolved via retry_new_run keeps dispatchedTarget while delivery remains null
+      const cleanRunId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedule_runs(
+             schedule_id, schedule_version, trigger, due_at, status, conv_id,
+             delivery_started_at, dispatched_config, dispatched_config_hash, error
+           )
+           VALUES ($1, 1, 'scheduled', $2, 'needs_attention', $3, $2, $4::jsonb, $5, 'DIGEST_DELIVERY_UNKNOWN: uncertain')
+           RETURNING id`,
+          [scheduleId, new Date(NOW.getTime() + 60_000), runConvId, JSON.stringify(candidate.config), candidate.configHash],
+        )
+      ).rows[0]!.id;
+
+      const retryRes = await request(snapApp)
+        .post(`/api/schedule-runs/${cleanRunId}/resolve-delivery`)
+        .set('Authorization', bearer(alice))
+        .send({ resolution: 'retry_new_run', confirmDuplicateRisk: true });
+      expect(retryRes.status, JSON.stringify(retryRes.body)).toBe(200);
+      expect(retryRes.body.run.delivery).toBeNull();
+      expect(retryRes.body.run.deliveryResolution).toBe('retried_new_run');
+      expect(retryRes.body.run.dispatchedTarget).toEqual({
+        destinationPluginId: 'slack',
+        target: {
+          channelName: 'kenh-goc',
+          channelId: 'C_SNAP_ORIG',
+        },
+      });
+    }, 15_000);
   });
 });

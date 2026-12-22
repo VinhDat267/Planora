@@ -79,6 +79,7 @@ export function FollowUpRunLink({
 export function SheetsDeliveryRecoveryControl({
   run,
   scheduleStatus,
+  timeZone,
   followUpConvId,
   navigate,
   onResolved,
@@ -87,6 +88,7 @@ export function SheetsDeliveryRecoveryControl({
   run: ScheduleRunView;
   isSheetsSchedule?: boolean;
   scheduleStatus?: ScheduleView['status'] | 'unknown';
+  timeZone?: string;
   followUpConvId?: string | null;
   navigate?: (path: string) => void;
   onResolved: (res: {
@@ -146,7 +148,7 @@ export function SheetsDeliveryRecoveryControl({
             navigate={navigate}
           />
         )}
-        {resolvedAtRaw && <p className="text-emerald-800 tabular-nums">Lúc: {formatRunTime(resolvedAtRaw)}</p>}
+        {resolvedAtRaw && <p className="text-emerald-800 tabular-nums">Lúc: {formatRunTime(resolvedAtRaw, timeZone)}</p>}
       </div>
     );
   }
@@ -169,9 +171,7 @@ export function SheetsDeliveryRecoveryControl({
       onResolved(res);
     } catch (err: any) {
       setResolveError(err?.message || 'Không thể xử lý trạng thái gửi của lượt chạy.');
-      if (err?.status === 409) {
-        setConfirmDuplicateRisk(false);
-      }
+      setConfirmDuplicateRisk(false);
       schedulesChanged();
       if (onReload) {
         await Promise.resolve(onReload()).catch(() => {});
@@ -219,11 +219,13 @@ export function SheetsDeliveryRecoveryControl({
           >
             {scheduleStatus === 'unknown'
               ? 'Chưa xác minh được trạng thái hoạt động hiện tại của lịch. Vui lòng tải lại để kiểm tra lịch đang bật trước khi tạo lượt gửi bù mới.'
-              : scheduleStatus === 'completed'
-                ? 'Lịch đã chạy xong. Lượt chạy này không thể tạo lượt gửi bù.'
-                : scheduleStatus === 'active'
-                  ? 'Cấu hình lịch đã thay đổi. Lượt chạy này không thể tạo lượt gửi bù.'
-                  : 'Lịch đang tạm dừng hoặc đã hủy. Vui lòng tiếp tục (Chạy tiếp) hoặc cấp quyền lại lịch trước khi tạo lượt gửi bù mới để lượt chạy bù không bị hủy.'}
+              : scheduleStatus === 'cancelled'
+                ? 'Lịch đã hủy. Lượt chạy này không thể tạo lượt gửi bù.'
+                : scheduleStatus === 'completed'
+                  ? 'Lịch đã chạy xong. Lượt chạy này không thể tạo lượt gửi bù.'
+                  : scheduleStatus === 'active'
+                    ? 'Cấu hình lịch đã thay đổi. Lượt chạy này không thể tạo lượt gửi bù.'
+                    : 'Lịch đang tạm dừng. Vui lòng tiếp tục (Chạy tiếp) hoặc cấp quyền lại lịch trước khi tạo lượt gửi bù mới để lượt chạy bù không bị hủy.'}
           </p>
         )}
         <label className="flex items-start gap-2 cursor-pointer text-[#1a0e08]">
@@ -265,6 +267,7 @@ export function ScheduleRunRecovery({ message, navigate }: { message: ChatMessag
   const [run, setRun] = useState<ScheduleRunView | null>(null);
   const [followUpConvId, setFollowUpConvId] = useState<string | null>(null);
   const [scheduleStatus, setScheduleStatus] = useState<ScheduleView['status'] | 'unknown'>('unknown');
+  const [scheduleTimeZone, setScheduleTimeZone] = useState<string | undefined>(undefined);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const resolvedRunRef = useRef<ScheduleRunView | null>(null);
@@ -298,6 +301,7 @@ export function ScheduleRunRecovery({ message, navigate }: { message: ChatMessag
         if (!owns()) return;
         const matchedSchedule = schedulesData?.schedules?.find(item => item.id === scheduleId);
         setScheduleStatus(matchedSchedule ? matchedSchedule.status : 'unknown');
+        setScheduleTimeZone(matchedSchedule?.timeZone);
         const fetched = data.runs.find(row => row.id === message.metadata?.runId) ?? null;
         const value =
           fetched &&
@@ -345,7 +349,7 @@ export function ScheduleRunRecovery({ message, navigate }: { message: ChatMessag
       !isDigestDeliveryUnknownError(run.error) &&
       !(typeof run.error === 'string' && run.error.includes('SHEETS_APPEND_UNKNOWN_OUTCOME'))
   );
-  const snapshotTarget = extractGenericDigestSnapshotTargetDisplay(run?.delivery);
+  const snapshotTarget = extractGenericDigestSnapshotTargetDisplay(run);
   const receipt = getDeliveryReceipt(run);
   return <div className="mb-5 v3-space-y-2">
     {run && ['digest_sent', 'needs_attention'].includes(run.state) && <p role="status" className="text-sm font-medium text-[#1a0e08]">{runLabel(run)}</p>}
@@ -378,6 +382,7 @@ export function ScheduleRunRecovery({ message, navigate }: { message: ChatMessag
       <SheetsDeliveryRecoveryControl
         run={run}
         scheduleStatus={scheduleStatus}
+        timeZone={scheduleTimeZone}
         followUpConvId={followUpConvId}
         navigate={navigate}
         onReload={() => refreshRef.current?.()}
@@ -387,6 +392,7 @@ export function ScheduleRunRecovery({ message, navigate }: { message: ChatMessag
           setRun(res.run);
           setFollowUpConvId(res.followUpRun?.convId ?? null);
           setScheduleStatus(res.schedule.status);
+          setScheduleTimeZone(res.schedule.timeZone);
           schedulesChanged();
         }}
       />

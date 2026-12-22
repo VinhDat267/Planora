@@ -359,6 +359,80 @@ export function isNotionDeliveryUnknown(run: RunRow, schedule?: DeliverySchedule
     effectiveConfig !== null && typeof effectiveConfig === 'object' && 'databases' in effectiveConfig && Array.isArray(effectiveConfig.databases);
 }
 
+const DISPATCHED_TARGET_SAFE_KEYS = [
+  'channelName',
+  'channelLabel',
+  'chatTitle',
+  'chatLabel',
+  'recipientName',
+  'recipientEmail',
+  'displayName',
+  'label',
+  'name',
+  'title',
+  'channelId',
+  'chatId',
+  'targetId',
+  'recipientId',
+  'conversationId',
+  'destinationId',
+  'id',
+] as const;
+
+const DISPATCHED_TARGET_CONTROL_RE = /[\u0000-\u001F\u007F-\u009F]/;
+const DISPATCHED_TARGET_SECRET_VALUE_RE =
+  /(?<![A-Za-z0-9])(?:bearer\s+[A-Za-z0-9._~+/-]{8,}=*|sk[-_][A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|xox[bpasr]-[A-Za-z0-9_-]{10,}|xapp-\d+-[A-Za-z0-9_-]+|AIza[0-9A-Za-z_-]{16,}|[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,})/i;
+
+/**
+ * Extracts a strictly whitelisted, secret-free snapshot destination target from
+ * `schedule_runs.dispatched_config` for V1 generic digest runs.
+ * Never reads from the mutable `schedules` row and drops all non-whitelisted
+ * keys (bindings, credentials, tokens, configs, etc.).
+ */
+export function extractFilteredDispatchedTarget(
+  dispatchedConfig: unknown,
+): { destinationPluginId: string; target: Record<string, string> } | null {
+  if (!isGenericDigestDispatchedSnapshot(dispatchedConfig)) {
+    return null;
+  }
+  const destinationPluginId = dispatchedConfig.destination.pluginId.trim();
+  if (
+    !destinationPluginId ||
+    destinationPluginId === 'unknown' ||
+    DISPATCHED_TARGET_CONTROL_RE.test(destinationPluginId) ||
+    DISPATCHED_TARGET_SECRET_VALUE_RE.test(destinationPluginId)
+  ) {
+    return null;
+  }
+  const rawTarget = dispatchedConfig.destination.target as Record<string, unknown>;
+  const safeTarget: Record<string, string> = {};
+  for (const key of DISPATCHED_TARGET_SAFE_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(rawTarget, key)) continue;
+    const rawValue = rawTarget[key];
+    let normalized: string | null = null;
+    if (typeof rawValue === 'string') {
+      const trimmed = rawValue.trim();
+      if (
+        trimmed.length > 0 &&
+        trimmed.length <= 256 &&
+        !DISPATCHED_TARGET_CONTROL_RE.test(trimmed) &&
+        !DISPATCHED_TARGET_SECRET_VALUE_RE.test(trimmed)
+      ) {
+        normalized = trimmed;
+      }
+    } else if (typeof rawValue === 'number' && Number.isFinite(rawValue)) {
+      normalized = String(rawValue);
+    }
+    if (normalized !== null) {
+      safeTarget[key] = normalized;
+    }
+  }
+  if (Object.keys(safeTarget).length === 0) {
+    return null;
+  }
+  return { destinationPluginId, target: safeTarget };
+}
+
 export function getGenericDigestDeliveryUnknown(
   run: RunRow,
   schedule?: Pick<ScheduleRow, 'kind'>,
@@ -422,6 +496,7 @@ export function runView(row: RunRow, now: Date, schedule?: DeliverySchedule): Sc
   if (row.status === 'digest_failed' && error?.startsWith(JIRA_READ_UNAVAILABLE_PREFIX)) {
     error = error.slice(JIRA_READ_UNAVAILABLE_PREFIX.length);
   }
+  const dispatchedTarget = extractFilteredDispatchedTarget(row.dispatched_config);
   const view: ScheduleRunView = {
     id: row.id, scheduleId: row.schedule_id, trigger: row.trigger,
     dueAt: iso(row.due_at), createdAt: iso(row.created_at),
@@ -430,6 +505,7 @@ export function runView(row: RunRow, now: Date, schedule?: DeliverySchedule): Sc
     planStatus: row.plan_status ?? null,
     error,
     delivery: row.delivery ?? null,
+    ...(dispatchedTarget ? { dispatchedTarget } : {}),
     deliveryStartedAt: row.delivery_started_at ? iso(row.delivery_started_at) : null,
     deliveryResolution: row.delivery_resolution ?? null,
     deliveryResolvedAt: row.delivery_resolved_at ? iso(row.delivery_resolved_at) : null,
