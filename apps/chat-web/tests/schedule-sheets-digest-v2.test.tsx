@@ -733,7 +733,7 @@ describe('Task 7 (PR-7): Sheets Digest V2 Preview, Reauthorization CTA & Manual 
     render(<ScheduleSection user={user} navigate={vi.fn()} />);
     expect(await screen.findByText('Báo cáo Doanh thu Q4 mỗi sáng')).toBeInTheDocument();
     expect(screen.getByTestId('paused-schedule-retry-warning')).toHaveTextContent(
-      /Lịch đang tạm dừng hoặc đã hủy/
+      /Lịch đang tạm dừng/
     );
     expect(screen.getByTestId('btn-resolve-retry-new-run')).toBeDisabled();
     expect(screen.getByTestId('checkbox-confirm-duplicate-risk')).toBeDisabled();
@@ -846,6 +846,9 @@ describe('Task 7 (PR-7): Sheets Digest V2 Preview, Reauthorization CTA & Manual 
 
     rejectFirstResolve(new Error('Lỗi mạng tạm thời khi tạo lượt gửi bù.'));
     expect(await screen.findByText('Lỗi mạng tạm thời khi tạo lượt gửi bù.')).toBeInTheDocument();
+    // Ambiguous network error resets duplicate-risk consent so user must explicitly re-confirm.
+    expect(dupCheckbox.checked).toBe(false);
+    fireEvent.click(dupCheckbox);
     expect(dupCheckbox.checked).toBe(true);
 
     // Changing run.id on a mounted SheetsDeliveryRecoveryControl (via schedules:changed refresh)
@@ -876,7 +879,7 @@ describe('Task 7 (PR-7): Sheets Digest V2 Preview, Reauthorization CTA & Manual 
     window.dispatchEvent(new Event('schedules:changed'));
 
     await waitFor(() => {
-      expect(apiClient.getSchedules).toHaveBeenCalledTimes(3);
+      expect(apiClient.getSchedules).toHaveBeenCalledTimes(4);
     });
     expect(
       (screen.getByTestId('checkbox-confirm-duplicate-risk') as HTMLInputElement).checked

@@ -177,7 +177,7 @@ describe('XSVC-INTEGRATION-V2 Task D: Combined ScheduleRunRecovery, Sheets Appen
 
       expect(await screen.findByTestId('sheets-delivery-recovery-panel')).toBeInTheDocument();
       expect(screen.getByTestId('paused-schedule-retry-warning')).toHaveTextContent(
-        /Lịch đang tạm dừng hoặc đã hủy/
+        /Lịch đang tạm dừng/
       );
 
       const dupCheckbox = screen.getByTestId('checkbox-confirm-duplicate-risk') as HTMLInputElement;

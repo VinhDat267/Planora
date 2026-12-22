@@ -172,9 +172,10 @@ export function SheetsDeliveryRecoveryControl({
     } catch (err: any) {
       setResolveError(err?.message || 'Không thể xử lý trạng thái gửi của lượt chạy.');
       setConfirmDuplicateRisk(false);
-      schedulesChanged();
       if (onReload) {
         await Promise.resolve(onReload()).catch(() => {});
+      } else {
+        schedulesChanged();
       }
     } finally {
       locked.current = false;
