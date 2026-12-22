@@ -324,6 +324,16 @@ export async function reconcileScheduleRuns(pool: pg.Pool): Promise<void> {
   }
 }
 
+function formatTickError(error: unknown): string {
+  if (error instanceof AggregateError) {
+    const causes = error.errors
+      .map((err) => (err instanceof Error ? err.message : String(err)))
+      .join('; ');
+    return `${error.message} [${causes}]`;
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
 /**
  * Picks up due schedules every tick and plans their runs one at a time. One API
  * instance: schedule rows are claimed with SKIP LOCKED and each scheduled time
@@ -355,7 +365,7 @@ export class ScheduleRunner {
     const beat = () => {
       if (this.ticking || this.stopping) return;
       this.ticking = this.tick()
-        .catch((error) => console.error('[schedules] tick failed:', error instanceof Error ? error.message : error))
+        .catch((error) => console.error('[schedules] tick failed:', formatTickError(error)))
         .finally(() => { this.ticking = null; });
     };
     this.timer = setInterval(beat, this.options.tickMs ?? 30_000);
@@ -456,7 +466,7 @@ export class ScheduleRunner {
           }
         }
         this.scanCursor =
-          last && candidates.length === DUE_PER_TICK && toPlan.length < DUE_PER_TICK && inspected < SCAN_CAP
+          last && candidates.length === DUE_PER_TICK && toPlan.length < DUE_PER_TICK
             ? { at: last.cursor_at, id: last.id }
             : null;
         if (this.scanCursor === null) break;

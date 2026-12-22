@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import pg from 'pg';
 import type { GenericDigestConfigV1, ScheduleRecurrence } from '@wap/tool-schemas';
 import {
@@ -219,9 +219,8 @@ describe('ScheduleRunner on PostgreSQL', () => {
     });
 
     it('drains committed run A when fetching a subsequent scan page throws', async () => {
-      // Seed 6 due schedules: page 1 returns 5 (A is blocked/skipped -> cursor advances to page 2).
-      // Actually make A valid and the other 4 paused-by-3-expired so toPlan.length (1) < DUE_PER_TICK (5)
-      // and tick() fetches page 2, where we inject a scan query failure.
+      // Seed 6 due schedules: A is valid while the next 4 auto-pause after 3 expired runs,
+      // keeping toPlan.length (1) < DUE_PER_TICK (5) so tick() fetches page 2 where the scan query fails.
       const sA = await schedule('2026-10-25T01:00:00.000Z');
       for (let i = 1; i <= 4; i++) {
         const sSkip = await schedule(`2026-10-25T01:00:0${i}.000Z`);
@@ -303,10 +302,11 @@ describe('ScheduleRunner on PostgreSQL', () => {
 
     it('does not retry a failing candidate inside the same tick when cursor advances across pages', async () => {
       const sA = await schedule('2026-10-25T01:00:00.000Z');
-      const sFail = await schedule('2026-10-25T01:00:01.000Z', { type: 'once', date: '2026-10-25', time: '08:00' });
+      await schedule('2026-10-25T01:00:01.000Z');
       await schedule('2026-10-25T01:00:02.000Z');
       await schedule('2026-10-25T01:00:03.000Z');
-      await schedule('2026-10-25T01:00:04.000Z');
+      // Place failing candidate on the exact page boundary (row 5 = DUE_PER_TICK).
+      const sFail = await schedule('2026-10-25T01:00:04.000Z', { type: 'once', date: '2026-10-25', time: '08:00' });
       const sPage2 = await schedule('2026-10-25T01:00:05.000Z');
 
       let failAttempts = 0;
@@ -329,6 +329,74 @@ describe('ScheduleRunner on PostgreSQL', () => {
       expect(calls.map((c) => c.scheduleId)).toContain(sA.id);
       expect(calls.map((c) => c.scheduleId)).toContain(sPage2.id);
       expect(calls).toHaveLength(5);
+    });
+
+    it('preserves scanCursor at SCAN_CAP so healthy row 51 runs on the next tick', async () => {
+      const baseMs = Date.parse('2026-10-25T01:00:00.000Z');
+      now = new Date(baseMs + 60_000);
+      const failingIds = new Set<string>();
+      for (let i = 0; i < 50; i++) {
+        const s = await schedule(new Date(baseMs + i * 1000).toISOString(), {
+          type: 'once',
+          date: '2026-10-25',
+          time: '08:00',
+        });
+        failingIds.add(s.id);
+      }
+      const s51 = await schedule(new Date(baseMs + 50_000).toISOString());
+
+      let failCount = 0;
+      const r = runner({
+        recordState: async (client, row, at) => {
+          if (failingIds.has(row.id) && row.status === 'completed') {
+            failCount++;
+            throw new Error(`failing row ${failCount}`);
+          }
+          return service.recordState(client, row, at);
+        },
+      });
+
+      // Tick #1 inspects rows 1..50 (SCAN_CAP) and preserves scanCursor past row 50.
+      await expect(r.tick()).rejects.toBeInstanceOf(AggregateError);
+      expect(failCount).toBe(50);
+      expect(calls).toHaveLength(0);
+      expect((r as unknown as { scanCursor: unknown }).scanCursor).not.toBeNull();
+
+      // Tick #2 resumes strictly after row 50 and runs healthy row 51.
+      await expect(r.tick()).resolves.toBeUndefined();
+      expect(calls.map((c) => c.scheduleId)).toEqual([s51.id]);
+      expect((await runs(s51.id)).map((row) => row.status)).toEqual(['planned']);
+      expect((r as unknown as { scanCursor: unknown }).scanCursor).toBeNull();
+    });
+
+    it('logs all inner messages when start() catches an AggregateError from tick()', async () => {
+      const s1 = await schedule('2026-10-25T01:00:00.000Z', { type: 'once', date: '2026-10-25', time: '08:00' });
+      const s2 = await schedule('2026-10-25T01:00:01.000Z', { type: 'once', date: '2026-10-25', time: '08:00' });
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        const r = runner({
+          tickMs: 60_000,
+          recordState: async (client, row, at) => {
+            if (row.id === s1.id && row.status === 'completed') {
+              throw new Error('inner failure alpha');
+            }
+            if (row.id === s2.id && row.status === 'completed') {
+              throw new Error('inner failure beta');
+            }
+            return service.recordState(client, row, at);
+          },
+        });
+        r.start();
+        await expect.poll(() => errSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
+        await r.stop();
+
+        const logged = errSpy.mock.calls.map((args) => args.join(' ')).join('\n');
+        expect(logged).toContain('Schedule tick encountered multiple errors.');
+        expect(logged).toContain('inner failure alpha');
+        expect(logged).toContain('inner failure beta');
+      } finally {
+        errSpy.mockRestore();
+      }
     });
 
     it('does not start new deliveries after stop() even when candidates already committed', async () => {
