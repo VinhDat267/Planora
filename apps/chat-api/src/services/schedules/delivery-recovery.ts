@@ -64,6 +64,32 @@ export interface ClaimGenericDigestDispatchInput {
   maxLinkageRetries?: number;
 }
 
+export type ClaimCommitOwnership = 'matched' | 'none' | 'mismatch' | 'unknown';
+
+export interface InternalClaimCommitEvidence {
+  expectedScheduleId: string;
+  expectedScheduleVersion: number;
+  expectedConfigHash: string;
+  expectedDeliveryStartedAt: string;
+  claimXmin: string;
+}
+
+const internalClaimCommitEvidence = new WeakMap<
+  Extract<ClaimGenericDigestDispatchResult, { status: 'commit_uncertain' }>,
+  InternalClaimCommitEvidence
+>();
+
+/**
+ * Returns internal transaction evidence (`claimXmin`, exact `delivery_started_at`)
+ * associated with a `commit_uncertain` claim result. Kept strictly in a WeakMap
+ * so `claimXmin` is never serialized, persisted, or exposed in API/logs/UI.
+ */
+export function getInternalClaimCommitEvidence(
+  result: Extract<ClaimGenericDigestDispatchResult, { status: 'commit_uncertain' }>,
+): InternalClaimCommitEvidence | undefined {
+  return internalClaimCommitEvidence.get(result);
+}
+
 export type ClaimGenericDigestDispatchResult =
   | {
       status: 'claimed';
@@ -94,6 +120,7 @@ export type ClaimGenericDigestDispatchResult =
       status: 'commit_uncertain';
       committedState: 'committed' | 'rolled_back' | 'unverifiable';
       committedMarkerPresent: boolean;
+      claimOwnership?: ClaimCommitOwnership;
       runStatus: string | null;
       deliveryStartedAt: string | null;
       dispatchedConfigHash: string | null;
@@ -122,6 +149,15 @@ export interface FailGenericDigestRunBeforeDispatchInput {
   expectedScheduleId?: string;
   expectedScheduleVersion?: number;
   now?: Date | (() => Date);
+  lockRunConv?: boolean;
+  /**
+   * Optional callback executed inside the SAME transaction strictly when the
+   * conditional pre-dispatch UPDATE won (`rowCount === 1`).
+   */
+  afterUpdate?: (
+    client: pg.PoolClient,
+    locked: { run: RunRow; schedule: ScheduleRow },
+  ) => Promise<void>;
 }
 
 export interface FailGenericDigestRunBeforeDispatchResult {
@@ -148,64 +184,241 @@ function resolveNow(now: Date | (() => Date) | undefined): Date {
   return now ?? new Date();
 }
 
-async function verifyAmbiguousClaimCommit(
+/**
+ * Verifies the durable outcome of an ambiguous claim `COMMIT` on a fresh
+ * PostgreSQL connection under strict H-13 row locks (`lockDigestRunWithContext`).
+ * Compares `xmin::text` against the internal `claimXmin` returned by the
+ * claim `UPDATE ... RETURNING` along with `scheduleId`, `scheduleVersion`,
+ * microsecond-exact `delivery_started_at`, `dispatched_config_hash`, `status`,
+ * `delivery`, and `delivery_resolution`.
+ */
+export async function verifyAmbiguousClaimCommit(
   pool: pg.Pool,
   runId: string,
-  commitErr: Error,
+  evidence: InternalClaimCommitEvidence | undefined,
 ): Promise<Extract<ClaimGenericDigestDispatchResult, { status: 'commit_uncertain' }>> {
-  try {
-    const res = await pool.query<{
-      id: string;
-      status: string;
-      delivery_started_at: string | null;
-      dispatched_config_hash: string | null;
-      delivery_resolution: string | null;
-    }>(
-      `SELECT id,
-              status,
-              delivery_started_at::text AS delivery_started_at,
-              dispatched_config_hash,
-              delivery_resolution
-         FROM schedule_runs
-        WHERE id = $1`,
-      [runId],
-    );
-    const row = res.rows[0];
-    if (row && row.delivery_started_at !== null) {
-      return {
-        status: 'commit_uncertain',
-        committedState: 'committed',
-        committedMarkerPresent: true,
-        runStatus: row.status,
-        deliveryStartedAt: row.delivery_started_at,
-        dispatchedConfigHash: row.dispatched_config_hash,
-        deliveryResolution: row.delivery_resolution,
-        reason: `Dispatch claim COMMIT acknowledgement was lost; fresh read confirmed durable delivery marker is present (${commitErr.message}).`,
-      };
-    }
-    return {
-      status: 'commit_uncertain',
-      committedState: 'rolled_back',
-      committedMarkerPresent: false,
-      runStatus: row?.status ?? null,
-      deliveryStartedAt: null,
-      dispatchedConfigHash: row?.dispatched_config_hash ?? null,
-      deliveryResolution: row?.delivery_resolution ?? null,
-      reason: `Dispatch claim COMMIT acknowledgement was lost; fresh read confirmed no delivery marker was committed (${commitErr.message}).`,
-    };
-  } catch (verifyErr) {
-    const verifyMsg = verifyErr instanceof Error ? verifyErr.message : String(verifyErr);
+  if (!evidence) {
     return {
       status: 'commit_uncertain',
       committedState: 'unverifiable',
       committedMarkerPresent: false,
+      claimOwnership: 'unknown',
       runStatus: null,
       deliveryStartedAt: null,
       dispatchedConfigHash: null,
       deliveryResolution: null,
-      reason: `Dispatch claim COMMIT acknowledgement was lost (${commitErr.message}) and fresh verification query failed (${verifyMsg}).`,
+      reason: 'Dispatch claim COMMIT acknowledgement was lost and internal claim evidence is unavailable.',
     };
   }
+
+  const maxLinkageAttempts = 2;
+  for (let attempt = 1; attempt <= maxLinkageAttempts; attempt++) {
+    let client: pg.PoolClient | undefined;
+    let connectionErr: Error | undefined;
+    let released = false;
+    const onError = (err: unknown) => {
+      connectionErr = err instanceof Error ? err : new Error(String(err));
+    };
+    const releaseClient = (err?: Error) => {
+      if (released || !client) return;
+      released = true;
+      (
+        client as { removeListener?: (ev: string, fn: (err: unknown) => void) => void }
+      ).removeListener?.('error', onError);
+      client.release(err);
+    };
+
+    try {
+      client = await pool.connect();
+      (client as { on?: (ev: string, fn: (err: unknown) => void) => void }).on?.('error', onError);
+      await client.query('BEGIN');
+      await client.query("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s';");
+
+      const locked = await lockDigestRunWithContext(client, runId, { lockRunConv: false });
+      if (!locked) {
+        await client.query('ROLLBACK');
+        releaseClient(connectionErr);
+        const result: Extract<ClaimGenericDigestDispatchResult, { status: 'commit_uncertain' }> = {
+          status: 'commit_uncertain',
+          committedState: 'rolled_back',
+          committedMarkerPresent: false,
+          claimOwnership: 'mismatch',
+          runStatus: null,
+          deliveryStartedAt: null,
+          dispatchedConfigHash: null,
+          deliveryResolution: null,
+          reason: 'Dispatch claim COMMIT acknowledgement was lost; locked verification found run no longer exists.',
+        };
+        internalClaimCommitEvidence.set(result, evidence);
+        return result;
+      }
+
+      const rowRes = await client.query<{
+        id: string;
+        schedule_id: string;
+        schedule_version: number;
+        status: string;
+        delivery: GenericDigestDelivery | null;
+        delivery_started_at: string | null;
+        marker_matches: boolean;
+        dispatched_config_hash: string | null;
+        delivery_resolution: string | null;
+        row_xmin: string;
+      }>(
+        `SELECT id,
+                schedule_id,
+                schedule_version,
+                status,
+                delivery,
+                delivery_started_at::text AS delivery_started_at,
+                (delivery_started_at = $2::timestamptz) AS marker_matches,
+                dispatched_config_hash,
+                delivery_resolution,
+                xmin::text AS row_xmin
+           FROM schedule_runs
+          WHERE id = $1`,
+        [runId, evidence.expectedDeliveryStartedAt],
+      );
+      await client.query('ROLLBACK');
+      releaseClient(connectionErr);
+
+      const row = rowRes.rows[0];
+      if (!row) {
+        const result: Extract<ClaimGenericDigestDispatchResult, { status: 'commit_uncertain' }> = {
+          status: 'commit_uncertain',
+          committedState: 'rolled_back',
+          committedMarkerPresent: false,
+          claimOwnership: 'mismatch',
+          runStatus: null,
+          deliveryStartedAt: null,
+          dispatchedConfigHash: null,
+          deliveryResolution: null,
+          reason: 'Dispatch claim COMMIT acknowledgement was lost; locked verification found run missing.',
+        };
+        internalClaimCommitEvidence.set(result, evidence);
+        return result;
+      }
+
+      const sameSchedule =
+        row.schedule_id === evidence.expectedScheduleId &&
+        Number(row.schedule_version) === evidence.expectedScheduleVersion;
+
+      if (
+        sameSchedule &&
+        row.status === 'planning' &&
+        row.delivery_started_at === null &&
+        row.delivery == null &&
+        row.delivery_resolution == null
+      ) {
+        const result: Extract<ClaimGenericDigestDispatchResult, { status: 'commit_uncertain' }> = {
+          status: 'commit_uncertain',
+          committedState: 'rolled_back',
+          committedMarkerPresent: false,
+          claimOwnership: 'none',
+          runStatus: row.status,
+          deliveryStartedAt: null,
+          dispatchedConfigHash: row.dispatched_config_hash,
+          deliveryResolution: row.delivery_resolution,
+          reason: 'Dispatch claim COMMIT acknowledgement was lost; locked verification confirmed no delivery marker was committed.',
+        };
+        internalClaimCommitEvidence.set(result, evidence);
+        return result;
+      }
+
+      if (
+        sameSchedule &&
+        row.status === 'planning' &&
+        row.delivery == null &&
+        row.delivery_resolution == null &&
+        row.delivery_started_at !== null &&
+        row.marker_matches === true &&
+        row.dispatched_config_hash === evidence.expectedConfigHash &&
+        row.row_xmin === evidence.claimXmin
+      ) {
+        const result: Extract<ClaimGenericDigestDispatchResult, { status: 'commit_uncertain' }> = {
+          status: 'commit_uncertain',
+          committedState: 'committed',
+          committedMarkerPresent: true,
+          claimOwnership: 'matched',
+          runStatus: row.status,
+          deliveryStartedAt: row.delivery_started_at,
+          dispatchedConfigHash: row.dispatched_config_hash,
+          deliveryResolution: row.delivery_resolution,
+          reason: 'Dispatch claim COMMIT acknowledgement was lost; locked verification confirmed this claim committed durably.',
+        };
+        internalClaimCommitEvidence.set(result, evidence);
+        return result;
+      }
+
+      // Different xmin, different marker/worker, already has delivery receipt,
+      // already resolved, or already moved out of planning. Never overwrite.
+      const result: Extract<ClaimGenericDigestDispatchResult, { status: 'commit_uncertain' }> = {
+        status: 'commit_uncertain',
+        committedState: row.delivery_started_at !== null ? 'committed' : 'rolled_back',
+        committedMarkerPresent: row.delivery_started_at !== null,
+        claimOwnership: 'mismatch',
+        runStatus: row.status,
+        deliveryStartedAt: row.delivery_started_at,
+        dispatchedConfigHash: row.dispatched_config_hash,
+        deliveryResolution: row.delivery_resolution,
+        reason: 'Dispatch claim COMMIT acknowledgement was lost; locked verification detected another state or worker.',
+      };
+      internalClaimCommitEvidence.set(result, evidence);
+      return result;
+    } catch (verifyErr) {
+      if (client) {
+        try {
+          await client.query('ROLLBACK');
+        } catch (rbErr) {
+          if (!connectionErr) {
+            connectionErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+          }
+        }
+        const errToRelease =
+          connectionErr ??
+          (verifyErr instanceof DigestLockLinkageChangedError
+            ? undefined
+            : verifyErr instanceof Error
+              ? verifyErr
+              : new Error(String(verifyErr)));
+        releaseClient(errToRelease);
+      }
+
+      if (verifyErr instanceof DigestLockLinkageChangedError && attempt < maxLinkageAttempts) {
+        continue;
+      }
+
+      const result: Extract<ClaimGenericDigestDispatchResult, { status: 'commit_uncertain' }> = {
+        status: 'commit_uncertain',
+        committedState: 'unverifiable',
+        committedMarkerPresent: false,
+        claimOwnership: 'unknown',
+        runStatus: null,
+        deliveryStartedAt: null,
+        dispatchedConfigHash: null,
+        deliveryResolution: null,
+        reason: 'Dispatch claim COMMIT acknowledgement was lost and fresh locked verification failed.',
+      };
+      internalClaimCommitEvidence.set(result, evidence);
+      return result;
+    } finally {
+      releaseClient(connectionErr);
+    }
+  }
+
+  const result: Extract<ClaimGenericDigestDispatchResult, { status: 'commit_uncertain' }> = {
+    status: 'commit_uncertain',
+    committedState: 'unverifiable',
+    committedMarkerPresent: false,
+    claimOwnership: 'unknown',
+    runStatus: null,
+    deliveryStartedAt: null,
+    dispatchedConfigHash: null,
+    deliveryResolution: null,
+    reason: 'Dispatch claim COMMIT acknowledgement was lost and fresh locked verification exceeded linkage retries.',
+  };
+  internalClaimCommitEvidence.set(result, evidence);
+  return result;
 }
 
 /**
@@ -286,6 +499,7 @@ export async function claimGenericDigestDispatch(
 
     let updateSucceeded = false;
     let commitAttempted = false;
+    let claimEvidence: InternalClaimCommitEvidence | undefined;
 
     try {
       await client.query('BEGIN');
@@ -416,6 +630,7 @@ export async function claimGenericDigestDispatch(
         schedule_version: number;
         dispatched_config_hash: string;
         delivery_started_at: string;
+        claim_xmin: string;
       }>(
         `UPDATE schedule_runs
             SET delivery_started_at = $4,
@@ -431,7 +646,8 @@ export async function claimGenericDigestDispatch(
          RETURNING id,
                    schedule_version,
                    dispatched_config_hash,
-                   delivery_started_at::text AS delivery_started_at`,
+                   delivery_started_at::text AS delivery_started_at,
+                   xmin::text AS claim_xmin`,
         [
           locked.run.id,
           locked.schedule.id,
@@ -453,6 +669,13 @@ export async function claimGenericDigestDispatch(
 
       updateSucceeded = true;
       const claimedRow = updated.rows[0];
+      claimEvidence = {
+        expectedScheduleId: locked.schedule.id,
+        expectedScheduleVersion: Number(claimedRow.schedule_version),
+        expectedConfigHash: claimedRow.dispatched_config_hash,
+        expectedDeliveryStartedAt: claimedRow.delivery_started_at,
+        claimXmin: claimedRow.claim_xmin,
+      };
       commitAttempted = true;
       await client.query('COMMIT');
       releaseClient(connectionErr);
@@ -473,7 +696,7 @@ export async function claimGenericDigestDispatch(
         // verify persisted DB state on a fresh connection.
         const commitErr = error instanceof Error ? error : new Error(String(error));
         releaseClient(commitErr);
-        return verifyAmbiguousClaimCommit(input.pool, input.runId, commitErr);
+        return verifyAmbiguousClaimCommit(input.pool, input.runId, claimEvidence);
       }
 
       try {
@@ -523,7 +746,9 @@ export async function failGenericDigestRunBeforeDispatch(
   }
 
   return withDigestLockRetry(input.pool, async (client) => {
-    const locked = await lockDigestRunWithContext(client, input.runId, { lockRunConv: false });
+    const locked = await lockDigestRunWithContext(client, input.runId, {
+      lockRunConv: input.lockRunConv ?? Boolean(input.afterUpdate),
+    });
     if (!locked) {
       return { updated: false };
     }
@@ -562,6 +787,9 @@ export async function failGenericDigestRunBeforeDispatch(
     );
 
     const updated = (res.rowCount ?? 0) === 1;
+    if (updated && input.afterUpdate) {
+      await input.afterUpdate(client, { run: locked.run, schedule: locked.schedule });
+    }
     return {
       updated,
       currentStatus: updated ? input.status : run.status,
@@ -901,6 +1129,7 @@ export async function completeGenericDigestDelivery(
 
     let updateSucceeded = false;
     let commitAttempted = false;
+    let claimEvidence: InternalClaimCommitEvidence | undefined;
 
     try {
       await client.query('BEGIN');
@@ -1089,6 +1318,7 @@ export async function markGenericDigestNeedsAttention(
 
     let updateSucceeded = false;
     let commitAttempted = false;
+    let claimEvidence: InternalClaimCommitEvidence | undefined;
 
     try {
       await client.query('BEGIN');

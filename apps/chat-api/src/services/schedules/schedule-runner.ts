@@ -58,6 +58,12 @@ import { TELEGRAM_DELIVERY_UNKNOWN, type DigestRunInput, type DigestRunOutcome }
 import { SLACK_DIGEST_DELIVERY_UNKNOWN, type SlackDigestRunInput, type SlackDigestRunOutcome } from './slack-digest-runner.js';
 import { assertDigestScheduleLiveScopeAndAuth } from './digest-scope-guard.js';
 import {
+  failGenericDigestRunBeforeDispatch,
+  getInternalClaimCommitEvidence,
+  markGenericDigestNeedsAttention,
+  verifyAmbiguousClaimCommit,
+} from './delivery-recovery.js';
+import {
   GenericDigestLostClaimError,
   GenericDigestPreDispatchError,
   GenericDigestUncertainDeliveryError,
@@ -195,6 +201,8 @@ async function inTransaction<T>(pool: pg.Pool, work: (client: pg.PoolClient) => 
 }
 
 const RECONCILE_BATCH_SIZE = 100;
+const CLAIM_COMMIT_VERIFY_MAX_RETRIES = 3;
+const CLAIM_COMMIT_VERIFY_BACKOFF_MS = 25;
 
 function classifyReconcileUnknownDeliveryError(run: RunRow, schedule: ScheduleRow): string {
   const hash = typeof run.dispatched_config_hash === 'string' ? run.dispatched_config_hash : '';
@@ -1159,6 +1167,118 @@ export class ScheduleRunner {
     });
   }
 
+  private async reconcileUncertainClaimCommit(
+    runId: string,
+    started: StartedScheduleRun,
+    error: GenericDigestUncertainDeliveryError,
+  ): Promise<void> {
+    const commitContext = error.commitContext;
+    if (!commitContext || commitContext.stage !== 'claim') return;
+
+    const { pool } = this.options;
+    let outcome = commitContext.claimResult;
+
+    if (outcome.committedState === 'unverifiable') {
+      const evidence = getInternalClaimCommitEvidence(outcome);
+      for (let attempt = 1; attempt <= CLAIM_COMMIT_VERIFY_MAX_RETRIES; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, CLAIM_COMMIT_VERIFY_BACKOFF_MS * attempt));
+        outcome = await verifyAmbiguousClaimCommit(pool, runId, evidence);
+        if (outcome.committedState !== 'unverifiable') {
+          break;
+        }
+      }
+    }
+
+    if (outcome.committedState === 'unverifiable' || outcome.claimOwnership === 'unknown') {
+      console.warn(
+        `[schedules] claim commit outcome remains unverifiable for run ${runId}; leaving for startup reconciliation`,
+      );
+      return;
+    }
+
+    if (outcome.claimOwnership === 'mismatch') {
+      // Another worker won, receipt already persisted, or run already resolved. Never overwrite or emit.
+      return;
+    }
+
+    if (outcome.committedState === 'rolled_back' && outcome.claimOwnership === 'none') {
+      try {
+        const failRes = await failGenericDigestRunBeforeDispatch({
+          pool,
+          runId,
+          status: 'interrupted',
+          error: INTERRUPTED,
+          expectedScheduleId: commitContext.expectedScheduleId,
+          expectedScheduleVersion: commitContext.expectedScheduleVersion,
+          now: this.now(),
+          lockRunConv: true,
+          afterUpdate: async (client, locked) => {
+            const targetConvId = locked.run.conv_id ?? started.convId;
+            await this.messages.createMessage(
+              targetConvId,
+              'system',
+              `Lỗi: ${INTERRUPTED}`,
+              { type: 'planning_error', replyToMessageId: started.messageId },
+              client,
+            );
+          },
+        });
+        if (failRes.updated) {
+          this.send(started.convId, 'error', {
+            conversationId: started.convId,
+            message: INTERRUPTED,
+            replyToMessageId: started.messageId,
+          });
+        }
+      } catch {
+        console.warn(
+          `[schedules] failed to finalize rolled-back claim for run ${runId}; leaving for startup reconciliation`,
+        );
+      }
+      return;
+    }
+
+    if (outcome.committedState === 'committed' && outcome.claimOwnership === 'matched') {
+      const expectedDeliveryStartedAt =
+        commitContext.expectedDeliveryStartedAt ?? outcome.deliveryStartedAt;
+      if (!expectedDeliveryStartedAt) {
+        console.warn(
+          `[schedules] missing claim marker timestamp for run ${runId}; leaving for startup reconciliation`,
+        );
+        return;
+      }
+      try {
+        const markRes = await markGenericDigestNeedsAttention({
+          pool,
+          runId,
+          expectedScheduleId: commitContext.expectedScheduleId,
+          expectedScheduleVersion: commitContext.expectedScheduleVersion,
+          expectedDispatchedConfigHash: commitContext.expectedConfigHash,
+          expectedDeliveryStartedAt,
+          reason: 'commit_uncertain',
+          now: this.now(),
+        });
+        if (markRes.status === 'marked') {
+          this.send(started.convId, 'error', {
+            conversationId: started.convId,
+            message: markRes.error,
+            replyToMessageId: started.messageId,
+          });
+          return;
+        }
+        if (markRes.status === 'commit_uncertain') {
+          console.warn(
+            `[schedules] needs_attention commit uncertain for run ${runId}; leaving for startup reconciliation`,
+          );
+        }
+      } catch {
+        console.warn(
+          `[schedules] failed to mark committed uncertain claim as needs_attention for run ${runId}; leaving for startup reconciliation`,
+        );
+      }
+    }
+  }
+
   private async executeGenericDigestOne(runId: string, started: StartedScheduleRun): Promise<void> {
     const { pool } = this.options;
     let genericRunner: RunGenericDigest | undefined;
@@ -1221,8 +1341,24 @@ export class ScheduleRunner {
         return;
       }
       if (error instanceof GenericDigestUncertainDeliveryError) {
+        if (error.reasonCode === 'commit_uncertain' && error.commitContext?.stage === 'claim') {
+          await this.reconcileUncertainClaimCommit(runId, started, error);
+          return;
+        }
         if (error.reasonCode === 'commit_uncertain') {
-          // Commit acknowledgement was lost; best-effort reconcile under H-13 lock without
+          if (
+            error.commitContext?.stage === 'complete_delivery' &&
+            error.commitContext.committedState === 'committed'
+          ) {
+            // Receipt was durably committed as digest_sent; never emit a false error.
+            this.send(started.convId, 'agent_state', {
+              conversationId: started.convId,
+              state: 'idle',
+              replyToMessageId: started.messageId,
+            });
+            return;
+          }
+          // Post-HTTP commit acknowledgement was lost; best-effort reconcile under H-13 lock without
           // ever clearing `delivery_started_at`. If DB is still unreachable, startup reconciliation handles it.
           try {
             await withDigestLockRetry(pool, async (client) => {
@@ -1251,10 +1387,10 @@ export class ScheduleRunner {
               }
             });
           } catch (reconcileError) {
-            console.error(
-              '[schedules] best-effort commit_uncertain reconcile failed:',
-              reconcileError instanceof Error ? reconcileError.message : reconcileError,
+            console.warn(
+              `[schedules] best-effort post-delivery commit_uncertain reconcile failed for run ${runId}; leaving for startup reconciliation`,
             );
+            void reconcileError;
           }
         }
         // For non-`commit_uncertain` reasons, T7 already persisted `needs_attention` and recorded the system error message.

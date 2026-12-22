@@ -18,8 +18,10 @@ import {
   claimGenericDigestDispatch,
   completeGenericDigestDelivery,
   failGenericDigestRunBeforeDispatch,
+  getInternalClaimCommitEvidence,
   markGenericDigestNeedsAttention,
   validateDeliveryReceipt,
+  type ClaimGenericDigestDispatchResult,
   type GenericDigestUnknownReasonCode,
   type PreDispatchFailureStatus,
 } from './delivery-recovery.js';
@@ -121,6 +123,20 @@ export class GenericDigestPreDispatchError extends Error {
   }
 }
 
+export type GenericDigestCommitUncertaintyContext =
+  | {
+      stage: 'claim';
+      claimResult: Extract<ClaimGenericDigestDispatchResult, { status: 'commit_uncertain' }>;
+      expectedScheduleId: string;
+      expectedScheduleVersion: number;
+      expectedConfigHash: string;
+      expectedDeliveryStartedAt?: string;
+    }
+  | {
+      stage: 'complete_delivery' | 'needs_attention';
+      committedState: 'committed' | 'rolled_back' | 'unverifiable';
+    };
+
 export class GenericDigestUncertainDeliveryError extends Error {
   readonly code = 'GENERIC_DIGEST_DELIVERY_UNCERTAIN';
 
@@ -129,6 +145,7 @@ export class GenericDigestUncertainDeliveryError extends Error {
     readonly reasonCode: GenericDigestUnknownReasonCode,
     readonly reason: string,
     readonly cause?: unknown,
+    readonly commitContext?: GenericDigestCommitUncertaintyContext,
   ) {
     super(reason);
     this.name = 'GenericDigestUncertainDeliveryError';
@@ -962,10 +979,22 @@ export async function runGenericDigest(
     throw new GenericDigestLostClaimError(runId, claim.reason);
   }
   if (claim.status === 'commit_uncertain') {
+    const evidence = getInternalClaimCommitEvidence(claim);
     throw new GenericDigestUncertainDeliveryError(
       runId,
       'commit_uncertain',
       safeUncertainReason('commit_uncertain'),
+      undefined,
+      {
+        stage: 'claim',
+        claimResult: claim,
+        expectedScheduleId: scheduleId,
+        expectedScheduleVersion: runScheduleVersion,
+        expectedConfigHash: approvedConfigHash,
+        ...(evidence?.expectedDeliveryStartedAt
+          ? { expectedDeliveryStartedAt: evidence.expectedDeliveryStartedAt }
+          : {}),
+      },
     );
   }
   if (claim.status === 'aborted') {
@@ -1066,6 +1095,22 @@ export async function runGenericDigest(
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       signal.throwIfAborted();
       const client = await pool.connect();
+      let connectionErr: Error | undefined;
+      const onError = (err: unknown) => {
+        connectionErr = err instanceof Error ? err : new Error(String(err));
+      };
+      (client as { on?: (ev: string, fn: (err: unknown) => void) => void }).on?.('error', onError);
+
+      let released = false;
+      const releaseClient = (err?: Error) => {
+        if (released) return;
+        released = true;
+        (
+          client as { removeListener?: (ev: string, fn: (err: unknown) => void) => void }
+        ).removeListener?.('error', onError);
+        client.release(err);
+      };
+
       try {
         await client.query('BEGIN');
         await client.query("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s';");
@@ -1159,16 +1204,24 @@ export async function runGenericDigest(
         }
 
         await client.query('COMMIT');
+        releaseClient(connectionErr);
         verifiedInTx = true;
         break;
       } catch (err) {
-        await client.query('ROLLBACK').catch(() => undefined);
+        try {
+          await client.query('ROLLBACK');
+        } catch (rbErr) {
+          if (!connectionErr) {
+            connectionErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+          }
+        }
+        releaseClient(connectionErr);
         if (err instanceof DigestLockLinkageChangedError && attempt < maxAttempts) {
           continue;
         }
         throw err;
       } finally {
-        client.release();
+        releaseClient(connectionErr);
       }
     }
 
@@ -1198,17 +1251,22 @@ export async function runGenericDigest(
       runId,
       finalReasonCode,
       safeUncertainReason(finalReasonCode),
+      undefined,
+      markRes.status === 'commit_uncertain'
+        ? { stage: 'needs_attention', committedState: markRes.committedState }
+        : undefined,
     );
   }
 
-  // Call deliver() strictly ONCE.
+  // Call deliver() strictly ONCE. Pass a separate clone so a destination
+  // cannot mutate the closure's snapshot reference.
   let rawReceipt: DeliveryReceipt;
   try {
     rawReceipt = await activeDestPlugin.digestDestination!.deliver({
       userId,
       workspaceMode,
       workspaceId,
-      config: claimedSnapshot,
+      config: structuredClone(claimedSnapshot),
       renderedText,
       sourceResults,
       signal,
@@ -1238,6 +1296,9 @@ export async function runGenericDigest(
       finalReasonCode,
       safeUncertainReason(finalReasonCode),
       err,
+      markRes.status === 'commit_uncertain'
+        ? { stage: 'needs_attention', committedState: markRes.committedState }
+        : undefined,
     );
   }
 
@@ -1264,6 +1325,10 @@ export async function runGenericDigest(
       runId,
       finalReasonCode,
       safeUncertainReason(finalReasonCode),
+      undefined,
+      markRes.status === 'commit_uncertain'
+        ? { stage: 'needs_attention', committedState: markRes.committedState }
+        : undefined,
     );
   }
 
@@ -1292,6 +1357,8 @@ export async function runGenericDigest(
       runId,
       'commit_uncertain',
       safeUncertainReason('commit_uncertain'),
+      undefined,
+      { stage: 'complete_delivery', committedState: completion.committedState },
     );
   }
   if (completion.status === 'stale_run') {
@@ -1315,6 +1382,10 @@ export async function runGenericDigest(
     runId,
     finalReasonCode,
     safeUncertainReason(finalReasonCode),
+    undefined,
+    markRes.status === 'commit_uncertain'
+      ? { stage: 'needs_attention', committedState: markRes.committedState }
+      : undefined,
   );
 }
 

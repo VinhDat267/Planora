@@ -42,7 +42,11 @@ import {
   runView,
   type RunRow,
 } from '../../src/services/schedules/run-state.js';
-import { reconcileScheduleRuns } from '../../src/services/schedules/schedule-runner.js';
+import {
+  reconcileScheduleRuns,
+  ScheduleRunner,
+  type StartedScheduleRun,
+} from '../../src/services/schedules/schedule-runner.js';
 import { CALENDAR_DELIVERY_UNKNOWN } from '../../src/services/schedules/calendar-digest-runner.js';
 import {
   buildGenericDigestCandidate,
@@ -984,10 +988,14 @@ describe('T3 · Durable generic digest dispatch authority & snapshot on PostgreS
         let deliveries = 0;
         let releasedWithError: unknown = undefined;
 
+        let claimFaulted = false;
         const doubleFaultPool = new Proxy(db.pool, {
           get(target, prop, receiver) {
             if (prop === 'connect') {
               return async () => {
+                if (claimFaulted) {
+                  throw new Error('ECONNREFUSED: DB temporarily unreachable on fresh connection');
+                }
                 const realClient = await target.connect();
                 const origQuery = realClient.query.bind(realClient) as (...args: unknown[]) => Promise<unknown>;
                 const origRelease = realClient.release.bind(realClient) as (err?: Error | boolean) => void;
@@ -999,6 +1007,7 @@ describe('T3 · Durable generic digest dispatch authority & snapshot on PostgreS
                         if (typeof args[0] === 'string' && args[0].trim().toUpperCase() === 'COMMIT') {
                           await origQuery(...args);
                           broken = true;
+                          claimFaulted = true;
                           throw new Error('ECONNRESET: lost COMMIT ACK');
                         }
                         return origQuery(...args);
@@ -4017,6 +4026,890 @@ describe('T8 · Loopback HTTP hang/timeout + restart recovery without duplicate 
       } finally {
         await srv.close();
       }
+    },
+    TEST_TIMEOUT,
+  );
+});
+
+describe('F3 P1-03: reconcile uncertain digest claim commits by durable outcome', () => {
+  let db: Db;
+  let alice: Person;
+  const F3_NOW = new Date('2026-12-21T01:00:00.000Z');
+  const F3_RECURRENCE: ScheduleRecurrence = {
+    type: 'daily',
+    time: '08:00',
+  };
+  const RAW_DB_SECRET = 'ECONNRESET: postgres://secret:pass@db-internal:5432/planora';
+
+  function makeF3Plugins(handlers: {
+    deliver: (input: Parameters<NonNullable<ServicePlugin['digestDestination']>['deliver']>[0]) => Promise<{ externalId: string; permalink?: string }>;
+  }): { registry: PluginRegistry; sourcePlugin: ServicePlugin; destPlugin: ServicePlugin } {
+    const sourcePlugin: ServicePlugin = {
+      id: 'f3_source',
+      kind: 'native',
+      displayName: 'F3 Source',
+      description: 'Test source for F3',
+      ui: { category: 'pm', iconKey: 'f3', connectMode: 'oauth2' },
+      resolveRuntime: async () => null,
+      digestSource: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        validateParams: (params) => (typeof params.boardId === 'string' && params.boardId.length > 0 ? null : 'Invalid boardId'),
+        readItems: async () => ({
+          items: [{ id: 'item-1', title: 'F3 digest item' }],
+        }),
+      },
+    };
+    const destPlugin: ServicePlugin = {
+      id: 'f3_dest',
+      kind: 'native',
+      displayName: 'F3 Destination',
+      description: 'Test destination for F3',
+      ui: { category: 'chat', iconKey: 'f3', connectMode: 'oauth2' },
+      resolveRuntime: async () => null,
+      digestDestination: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        validateTarget: (target) => (typeof target.channelId === 'string' && target.channelId.length > 0 ? null : 'Invalid channelId'),
+        deliver: handlers.deliver,
+      },
+    };
+    const registry = new PluginRegistry();
+    registry.register(sourcePlugin);
+    registry.register(destPlugin);
+    return { registry, sourcePlugin, destPlugin };
+  }
+
+  async function seedF3Run(opts?: { dueAt?: Date; trigger?: 'scheduled' | 'manual' }): Promise<{
+    scheduleId: string;
+    scheduleConvId: string;
+    runId: string;
+    runConvId: string;
+    msgId: string;
+    config: GenericDigestConfigV1;
+    configHash: string;
+    bindingResolver: GenericDigestBindingResolver;
+    started: StartedScheduleRun;
+    scheduleSvc: ScheduleService;
+  }> {
+    const getOrInsertCred = async (service: string): Promise<string> => {
+      const existing = await db.pool.query<{ id: string }>(
+        `SELECT id FROM service_credentials WHERE service = $1 AND user_id = $2 AND workspace_id IS NULL`,
+        [service, alice.id],
+      );
+      if (existing.rows[0]) return existing.rows[0].id;
+      return (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO service_credentials(service, user_id, workspace_id, config, status)
+           VALUES ($1, $2, NULL, 'v1:fixture:cipher', 'active')
+           RETURNING id`,
+          [service, alice.id],
+        )
+      ).rows[0]!.id;
+    };
+    const sourceCredId = await getOrInsertCred('f3_source');
+    const destCredId = await getOrInsertCred('f3_dest');
+
+    const srcBinding: GenericConnectionBinding = {
+      pluginId: 'f3_source',
+      bindingKey: 'native:f3_source',
+      credentialId: sourceCredId,
+      identityVersion: 1,
+      scopeHash: 'f3-src-scope',
+    };
+    const destBinding: GenericConnectionBinding = {
+      pluginId: 'f3_dest',
+      bindingKey: 'native:f3_dest',
+      credentialId: destCredId,
+      identityVersion: 1,
+      scopeHash: 'f3-dest-scope',
+    };
+    const baseConfig: Omit<GenericDigestConfigV1, 'configHash'> = {
+      version: 1,
+      workspaceMode: 'personal',
+      workspaceId: null,
+      sources: [{ pluginId: 'f3_source', binding: srcBinding, params: { boardId: 'BOARD-F3' } }],
+      destination: { pluginId: 'f3_dest', binding: destBinding, target: { channelId: 'CF30001' } },
+      includeAiSummary: false,
+    };
+    const configHash = digestHash(baseConfig, F3_RECURRENCE);
+    const config: GenericDigestConfigV1 = { ...baseConfig, configHash };
+
+    const scheduleConvId = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO conversations(user_id, workspace_mode, workspace_id)
+         VALUES ($1, 'personal', NULL)
+         RETURNING id`,
+        [alice.id],
+      )
+    ).rows[0]!.id;
+    const runConvId = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO conversations(user_id, workspace_mode, workspace_id)
+         VALUES ($1, 'personal', NULL)
+         RETURNING id`,
+        [alice.id],
+      )
+    ).rows[0]!.id;
+    const dueAt = opts?.dueAt ?? F3_NOW;
+    const trigger = opts?.trigger ?? 'scheduled';
+    const nextRunAt = new Date('2026-12-22T01:00:00.000Z');
+
+    const scheduleRow = (
+      await db.pool.query(
+        `INSERT INTO schedules(
+           user_id, conv_id, name, request, recurrence, services, status, version, next_run_at,
+           workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at
+         )
+         VALUES (
+           $1, $2, 'F3 Daily Digest', 'Tong hop F3', $3::jsonb,
+           ARRAY['f3_source', 'f3_dest'], 'active', 1, $4,
+           'personal', NULL, 'digest', $5::jsonb, $6, now()
+         )
+         RETURNING *`,
+        [alice.id, scheduleConvId, JSON.stringify(F3_RECURRENCE), nextRunAt, JSON.stringify(config), configHash],
+      )
+    ).rows[0]!;
+    await certifyScheduleFixture(db.pool, scheduleRow.id);
+
+    const runId = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO schedule_runs(schedule_id, schedule_version, trigger, due_at, status, conv_id)
+         VALUES ($1, 1, $2, $3, 'planning', $4)
+         RETURNING id`,
+        [scheduleRow.id, trigger, dueAt, runConvId],
+      )
+    ).rows[0]!.id;
+
+    const msgId = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO messages(conv_id, role, content, metadata)
+         VALUES ($1, 'user', 'run', $2::jsonb)
+         RETURNING id`,
+        [
+          runConvId,
+          JSON.stringify({
+            type: 'schedule_run',
+            scheduleId: scheduleRow.id,
+            runId,
+            name: scheduleRow.name,
+            dueAt: dueAt.toISOString(),
+            trigger,
+          }),
+        ],
+      )
+    ).rows[0]!.id;
+
+    const bindingResolver: GenericDigestBindingResolver = {
+      resolveSource: async ({ plugin, existingEntry }) => {
+        if (plugin.id !== 'f3_source') return { ok: false, reason: 'unexpected source' };
+        return {
+          ok: true,
+          binding: srcBinding,
+          params: existingEntry?.params ?? { boardId: 'BOARD-F3' },
+        };
+      },
+      resolveDestination: async ({ plugin, existingDestination }) => {
+        if (plugin.id !== 'f3_dest') return { ok: false, reason: 'unexpected destination' };
+        return {
+          ok: true,
+          binding: destBinding,
+          target: existingDestination?.target ?? { channelId: 'CF30001' },
+        };
+      },
+    };
+
+    const started: StartedScheduleRun = {
+      toPlan: {
+        runId,
+        scheduleId: scheduleRow.id,
+        scheduleVersion: 1,
+        userId: alice.id,
+        name: scheduleRow.name,
+        request: scheduleRow.request,
+        dueAt,
+        trigger,
+        services: scheduleRow.services,
+        workspaceId: null,
+        workspaceMode: 'personal',
+        timeZone: APP_TIME_ZONE,
+      },
+      convId: runConvId,
+      messageId: msgId,
+      scheduleRow,
+      kind: 'digest',
+      recurrence: F3_RECURRENCE,
+      digestConfig: config as unknown as Record<string, unknown>,
+      digestConfigHash: configHash,
+    };
+
+    const scheduleSvc = new ScheduleService({ pool: db.pool, timeZone: APP_TIME_ZONE });
+    return {
+      scheduleId: scheduleRow.id,
+      scheduleConvId,
+      runId,
+      runConvId,
+      msgId,
+      config,
+      configHash,
+      bindingResolver,
+      started,
+      scheduleSvc,
+    };
+  }
+
+  /**
+   * Proxies ONLY the client whose transaction executes the matching SQL marker
+   * (e.g. `SET delivery_started_at =`). On its COMMIT, runs `onCommit` instead.
+   * All other clients and pool queries use fresh real connections untouched.
+   */
+  function createCommitFaultPool(
+    basePool: pg.Pool,
+    options: {
+      matchSql: RegExp;
+      onCommit: (origQuery: (...args: unknown[]) => Promise<unknown>) => Promise<void>;
+      onConnectAfterFault?: (attempt: number) => Promise<pg.PoolClient> | never;
+      onQueryAfterFault?: (attempt: number) => Promise<unknown> | never;
+    },
+  ): { pool: pg.Pool; getFaultedCount: () => number } {
+    let faulted = 0;
+    let postFaultConnects = 0;
+    let postFaultQueries = 0;
+
+    const pool = new Proxy(basePool, {
+      get(target, prop, receiver) {
+        if (prop === 'query') {
+          return async (...args: unknown[]) => {
+            if (faulted > 0 && options.onQueryAfterFault) {
+              postFaultQueries += 1;
+              return options.onQueryAfterFault(postFaultQueries);
+            }
+            return (target.query as (...a: unknown[]) => Promise<unknown>).apply(target, args);
+          };
+        }
+        if (prop === 'connect') {
+          return async () => {
+            if (faulted > 0 && options.onConnectAfterFault) {
+              postFaultConnects += 1;
+              return options.onConnectAfterFault(postFaultConnects);
+            }
+            const realClient = await target.connect();
+            const origQuery = realClient.query.bind(realClient) as (...args: unknown[]) => Promise<unknown>;
+            let matchedTx = false;
+            return new Proxy(realClient, {
+              get(cTarget, cProp, cReceiver) {
+                if (cProp === 'query') {
+                  return async (...args: unknown[]) => {
+                    const sql = typeof args[0] === 'string' ? args[0] : '';
+                    if (options.matchSql.test(sql)) {
+                      const res = await origQuery(...args);
+                      matchedTx = true;
+                      return res;
+                    }
+                    if (matchedTx && sql.trim().toUpperCase() === 'COMMIT') {
+                      matchedTx = false;
+                      faulted += 1;
+                      await options.onCommit(origQuery);
+                      return undefined;
+                    }
+                    if (sql.trim().toUpperCase() === 'ROLLBACK') {
+                      matchedTx = false;
+                    }
+                    return origQuery(...args);
+                  };
+                }
+                const val = Reflect.get(cTarget, cProp, cReceiver);
+                return typeof val === 'function' ? val.bind(cTarget) : val;
+              },
+            });
+          };
+        }
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    });
+    return { pool, getFaultedCount: () => faulted };
+  }
+
+  beforeAll(async () => {
+    db = await createMigratedSchema('digest_recovery_f3');
+  }, 30_000);
+
+  beforeEach(async () => {
+    await db.pool.query(
+      'DELETE FROM schedule_runs; DELETE FROM schedules; DELETE FROM messages; DELETE FROM conversations; DELETE FROM service_credentials; DELETE FROM workspace_members; DELETE FROM workspaces;',
+    );
+    alice = await db.person('F3 Owner');
+  });
+
+  afterAll(async () => {
+    await db?.close();
+  });
+
+  it(
+    'F3.1 (RED->GREEN): lost ACK on rolled-back claim transitions run to interrupted with 0 POSTs, 1 safe message, and allows next recurring occurrence',
+    async () => {
+      const fx = await seedF3Run();
+      let rolledBack = 0;
+      let posts = 0;
+      const sseEvents: Array<{ event: string; payload: unknown }> = [];
+
+      const { registry } = makeF3Plugins({
+        deliver: async () => {
+          posts += 1;
+          return { externalId: `ext-${posts}` };
+        },
+      });
+
+      const fault = createCommitFaultPool(db.pool, {
+        matchSql: /UPDATE\s+schedule_runs[\s\S]*SET\s+delivery_started_at\s*=/i,
+        onCommit: async (origQuery) => {
+          await origQuery('ROLLBACK');
+          rolledBack += 1;
+          throw new Error(RAW_DB_SECRET);
+        },
+      });
+
+      const runner = new ScheduleRunner({
+        pool: fault.pool,
+        timeZone: APP_TIME_ZONE,
+        now: () => F3_NOW,
+        planRun: async () => {
+          throw new Error('planner must not be called');
+        },
+        recordState: (client, row, at) => fx.scheduleSvc.recordState(client, row, at),
+        emit: (_convId, event, payload) => {
+          sseEvents.push({ event, payload });
+        },
+        runGenericDigest: (runId, signal) =>
+          runGenericDigest(runId, signal, {
+            pool: fault.pool,
+            pluginRegistry: registry,
+            bindingResolver: fx.bindingResolver,
+            now: F3_NOW,
+          }),
+      });
+
+      await runner.dispatchStartedRun(fx.runId, fx.started);
+
+      expect(rolledBack).toBe(1);
+      expect(posts).toBe(0);
+
+      const row = (
+        await db.pool.query(
+          'SELECT status, delivery_started_at, delivery, dispatched_config, dispatched_config_hash, error FROM schedule_runs WHERE id = $1',
+          [fx.runId],
+        )
+      ).rows[0]!;
+      expect(row.status).toBe('interrupted');
+      expect(row.delivery_started_at).toBeNull();
+      expect(row.delivery).toBeNull();
+      expect(row.dispatched_config).toBeNull();
+      expect(row.dispatched_config_hash).toBeNull();
+      expect(String(row.error ?? '')).not.toContain('secret:pass');
+      expect(String(row.error ?? '')).not.toContain('ECONNRESET');
+
+      const errorMsgs = (
+        await db.pool.query(
+          `SELECT role, content, metadata FROM messages WHERE conv_id = $1 AND metadata->>'type' = 'planning_error' ORDER BY created_at, id`,
+          [fx.runConvId],
+        )
+      ).rows;
+      expect(errorMsgs).toHaveLength(1);
+      expect(String(errorMsgs[0]!.content)).not.toContain('secret:pass');
+      expect(String(errorMsgs[0]!.content)).not.toContain('ECONNRESET');
+      for (const evt of sseEvents) {
+        expect(JSON.stringify(evt.payload)).not.toContain('secret:pass');
+        expect(JSON.stringify(evt.payload)).not.toContain('ECONNRESET');
+      }
+
+      // Startup reconcile twice is idempotent and sends 0 extra POSTs.
+      await reconcileScheduleRuns(db.pool);
+      await reconcileScheduleRuns(db.pool);
+      expect(posts).toBe(0);
+      expect(
+        (await db.pool.query(`SELECT count(*)::int AS c FROM messages WHERE conv_id = $1 AND metadata->>'type' = 'planning_error'`, [fx.runConvId])).rows[0]!.c,
+      ).toBe(1);
+
+      // Next recurring occurrence on the same schedule runs cleanly.
+      const nextDue = new Date('2026-12-22T01:00:00.000Z');
+      const nextConvId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO conversations(user_id, workspace_mode, workspace_id) VALUES ($1, 'personal', NULL) RETURNING id`,
+          [alice.id],
+        )
+      ).rows[0]!.id;
+      const nextRunId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedule_runs(schedule_id, schedule_version, trigger, due_at, status, conv_id)
+           VALUES ($1, 1, 'scheduled', $2, 'planning', $3)
+           RETURNING id`,
+          [fx.scheduleId, nextDue, nextConvId],
+        )
+      ).rows[0]!.id;
+      const nextMsgId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO messages(conv_id, role, content, metadata)
+           VALUES ($1, 'user', 'next run', $2::jsonb)
+           RETURNING id`,
+          [nextConvId, JSON.stringify({ type: 'schedule_run', scheduleId: fx.scheduleId, runId: nextRunId, name: 'F3 Daily Digest', dueAt: nextDue.toISOString(), trigger: 'scheduled' })],
+        )
+      ).rows[0]!.id;
+      const nextRunner = new ScheduleRunner({
+        pool: db.pool,
+        timeZone: APP_TIME_ZONE,
+        now: () => nextDue,
+        planRun: async () => {
+          throw new Error('planner must not be called');
+        },
+        recordState: (client, row, at) => fx.scheduleSvc.recordState(client, row, at),
+        runGenericDigest: (runId, signal) =>
+          runGenericDigest(runId, signal, {
+            pool: db.pool,
+            pluginRegistry: registry,
+            bindingResolver: fx.bindingResolver,
+            now: nextDue,
+          }),
+      });
+      await nextRunner.dispatchStartedRun(nextRunId, {
+        ...fx.started,
+        toPlan: { ...fx.started.toPlan, runId: nextRunId, dueAt: nextDue },
+        convId: nextConvId,
+        messageId: nextMsgId,
+      });
+
+      const nextRow = (
+        await db.pool.query('SELECT status, delivery FROM schedule_runs WHERE id = $1', [nextRunId])
+      ).rows[0]!;
+      expect(nextRow.status).toBe('digest_sent');
+      expect(nextRow.delivery?.externalId).toBe('ext-1');
+      expect(posts).toBe(1);
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'F3.2: lost ACK on committed claim (matching claim_xmin) marks needs_attention with 0 POSTs, preserves marker & snapshot, and supports idempotent restart',
+    async () => {
+      const fx = await seedF3Run();
+      let posts = 0;
+
+      const { registry } = makeF3Plugins({
+        deliver: async () => {
+          posts += 1;
+          return { externalId: 'should-never-send' };
+        },
+      });
+
+      const fault = createCommitFaultPool(db.pool, {
+        matchSql: /UPDATE\s+schedule_runs[\s\S]*SET\s+delivery_started_at\s*=/i,
+        onCommit: async (origQuery) => {
+          await origQuery('COMMIT');
+          throw new Error(RAW_DB_SECRET);
+        },
+      });
+
+      const runner = new ScheduleRunner({
+        pool: fault.pool,
+        timeZone: APP_TIME_ZONE,
+        now: () => F3_NOW,
+        planRun: async () => {
+          throw new Error('planner must not be called');
+        },
+        recordState: (client, row, at) => fx.scheduleSvc.recordState(client, row, at),
+        runGenericDigest: (runId, signal) =>
+          runGenericDigest(runId, signal, {
+            pool: fault.pool,
+            pluginRegistry: registry,
+            bindingResolver: fx.bindingResolver,
+            now: F3_NOW,
+          }),
+      });
+
+      await runner.dispatchStartedRun(fx.runId, fx.started);
+
+      expect(posts).toBe(0);
+      const row = (
+        await db.pool.query(
+          'SELECT status, delivery_started_at, delivery, dispatched_config, dispatched_config_hash, error FROM schedule_runs WHERE id = $1',
+          [fx.runId],
+        )
+      ).rows[0]!;
+      expect(row.status).toBe('needs_attention');
+      expect(row.delivery_started_at).not.toBeNull();
+      expect(row.delivery).toBeNull();
+      expect(row.dispatched_config).toEqual(fx.config);
+      expect(row.dispatched_config_hash).toBe(fx.configHash);
+      expect(String(row.error ?? '')).not.toContain('secret:pass');
+      expect(String(row.error ?? '')).not.toContain('ECONNRESET');
+
+      const errorMsgs = (
+        await db.pool.query(
+          `SELECT content FROM messages WHERE conv_id = $1 AND metadata->>'type' = 'planning_error'`,
+          [fx.runConvId],
+        )
+      ).rows;
+      expect(errorMsgs).toHaveLength(1);
+      expect(String(errorMsgs[0]!.content)).not.toContain('secret:pass');
+
+      await reconcileScheduleRuns(db.pool);
+      await reconcileScheduleRuns(db.pool);
+      expect(posts).toBe(0);
+      expect(
+        (await db.pool.query(`SELECT status FROM schedule_runs WHERE id = $1`, [fx.runId])).rows[0]!.status,
+      ).toBe('needs_attention');
+      expect(
+        (await db.pool.query(`SELECT count(*)::int AS c FROM messages WHERE conv_id = $1 AND metadata->>'type' = 'planning_error'`, [fx.runConvId])).rows[0]!.c,
+      ).toBe(1);
+
+      // Simulate late manual resolution -> subsequent completion/needs_attention cannot overwrite it.
+      const manualDelivery = {
+        kind: 'digest',
+        destinationPluginId: fx.config.destination.pluginId,
+        target: fx.config.destination.target,
+        scheduleVersion: 1,
+        configHash: fx.configHash,
+        manualResolution: {
+          status: 'confirmed_sent',
+          resolvedAt: F3_NOW.toISOString(),
+          resolvedBy: alice.id,
+        },
+      };
+      await db.pool.query(
+        `UPDATE schedule_runs
+            SET status = 'digest_sent',
+                delivery = $2::jsonb,
+                delivery_resolution = 'confirmed_sent',
+                delivery_resolved_at = $3,
+                delivery_resolved_by = $4,
+                error = NULL
+          WHERE id = $1`,
+        [fx.runId, JSON.stringify(manualDelivery), F3_NOW, alice.id],
+      );
+      const lateCompletion = await completeGenericDigestDelivery({
+        pool: db.pool,
+        runId: fx.runId,
+        expectedScheduleId: fx.scheduleId,
+        expectedScheduleVersion: 1,
+        expectedDispatchedConfigHash: fx.configHash,
+        expectedDeliveryStartedAt: row.delivery_started_at,
+        receipt: { externalId: 'late-ext' },
+        now: F3_NOW,
+      });
+      expect(lateCompletion.status).toBe('stale_run');
+      expect(
+        (await db.pool.query('SELECT status, delivery_resolution FROM schedule_runs WHERE id = $1', [fx.runId])).rows[0],
+      ).toEqual({ status: 'digest_sent', delivery_resolution: 'confirmed_sent' });
+      expect(posts).toBe(0);
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'F3.3: race with fixed clock where Worker A rolls back with lost ACK and Worker B claims before A verifies -> A does not touch B, total POSTs = 1',
+    async () => {
+      const fx = await seedF3Run();
+      const bHttpGate = createBarrier();
+      let posts = 0;
+      const sseEventsA: Array<{ event: string; payload: unknown }> = [];
+
+      const { registry } = makeF3Plugins({
+        deliver: async () => {
+          await bHttpGate.wait();
+          posts += 1;
+          return { externalId: 'ext-winner-b' };
+        },
+      });
+
+      let bRunPromise: Promise<unknown> | undefined;
+
+      const faultPoolA = createCommitFaultPool(db.pool, {
+        matchSql: /UPDATE\s+schedule_runs[\s\S]*SET\s+delivery_started_at\s*=/i,
+        onCommit: async (origQuery) => {
+          await origQuery('ROLLBACK');
+          // Start Worker B with the EXACT same fixed clock before A runs verification!
+          const runnerB = new ScheduleRunner({
+            pool: db.pool,
+            timeZone: APP_TIME_ZONE,
+            now: () => F3_NOW,
+            planRun: async () => {
+              throw new Error('planner must not be called');
+            },
+            recordState: (client, row, at) => fx.scheduleSvc.recordState(client, row, at),
+            runGenericDigest: (runId, signal) =>
+              runGenericDigest(runId, signal, {
+                pool: db.pool,
+                pluginRegistry: registry,
+                bindingResolver: fx.bindingResolver,
+                now: F3_NOW,
+              }),
+          });
+          bRunPromise = runnerB.dispatchStartedRun(fx.runId, fx.started);
+          await bHttpGate.reached;
+          throw new Error(RAW_DB_SECRET);
+        },
+      });
+
+      const runnerA = new ScheduleRunner({
+        pool: faultPoolA.pool,
+        timeZone: APP_TIME_ZONE,
+        now: () => F3_NOW,
+        planRun: async () => {
+          throw new Error('planner must not be called');
+        },
+        recordState: (client, row, at) => fx.scheduleSvc.recordState(client, row, at),
+        emit: (_convId, event, payload) => {
+          sseEventsA.push({ event, payload });
+        },
+        runGenericDigest: (runId, signal) =>
+          runGenericDigest(runId, signal, {
+            pool: faultPoolA.pool,
+            pluginRegistry: registry,
+            bindingResolver: fx.bindingResolver,
+            now: F3_NOW,
+          }),
+      });
+
+      try {
+        await runnerA.dispatchStartedRun(fx.runId, fx.started);
+
+        // While B's HTTP is still blocked, A MUST NOT have modified B's run or emitted any error message.
+        const midRow = (
+          await db.pool.query('SELECT status, delivery_started_at, delivery FROM schedule_runs WHERE id = $1', [fx.runId])
+        ).rows[0]!;
+        expect(midRow.status).toBe('planning');
+        expect(midRow.delivery_started_at).not.toBeNull();
+        expect(midRow.delivery).toBeNull();
+        expect(
+          (await db.pool.query(`SELECT count(*)::int AS c FROM messages WHERE conv_id = $1 AND metadata->>'type' = 'planning_error'`, [fx.runConvId])).rows[0]!.c,
+        ).toBe(0);
+        expect(sseEventsA.filter((e) => e.event === 'error')).toHaveLength(0);
+
+        bHttpGate.release();
+        await bRunPromise;
+
+        const finalRow = (
+          await db.pool.query('SELECT status, delivery FROM schedule_runs WHERE id = $1', [fx.runId])
+        ).rows[0]!;
+        expect(finalRow.status).toBe('digest_sent');
+        expect(finalRow.delivery?.externalId).toBe('ext-winner-b');
+        expect(posts).toBe(1);
+      } finally {
+        bHttpGate.release();
+        await bRunPromise?.catch(() => undefined);
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'F3.4: unverifiable claim verification retries boundedly, leaves run untouched, logs warning with runId only, and startup reconcile twice is idempotent',
+    async () => {
+      const fx = await seedF3Run();
+      let posts = 0;
+      let verifyAttempts = 0;
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+      try {
+        const { registry } = makeF3Plugins({
+          deliver: async () => {
+            posts += 1;
+            return { externalId: 'should-never-send' };
+          },
+        });
+
+        const fault = createCommitFaultPool(db.pool, {
+          matchSql: /UPDATE\s+schedule_runs[\s\S]*SET\s+delivery_started_at\s*=/i,
+          onCommit: async (origQuery) => {
+            await origQuery('COMMIT');
+            throw new Error(RAW_DB_SECRET);
+          },
+          onConnectAfterFault: async () => {
+            verifyAttempts += 1;
+            throw new Error(RAW_DB_SECRET);
+          },
+          onQueryAfterFault: async () => {
+            verifyAttempts += 1;
+            throw new Error(RAW_DB_SECRET);
+          },
+        });
+
+        const runner = new ScheduleRunner({
+          pool: fault.pool,
+          timeZone: APP_TIME_ZONE,
+          now: () => F3_NOW,
+          planRun: async () => {
+            throw new Error('planner must not be called');
+          },
+          recordState: (client, row, at) => fx.scheduleSvc.recordState(client, row, at),
+          runGenericDigest: (runId, signal) =>
+            runGenericDigest(runId, signal, {
+              pool: fault.pool,
+              pluginRegistry: registry,
+              bindingResolver: fx.bindingResolver,
+              now: F3_NOW,
+            }),
+        });
+
+        await runner.dispatchStartedRun(fx.runId, fx.started);
+
+        expect(posts).toBe(0);
+        expect(verifyAttempts).toBeGreaterThanOrEqual(2);
+
+        const row = (
+          await db.pool.query('SELECT status, delivery_started_at, delivery FROM schedule_runs WHERE id = $1', [fx.runId])
+        ).rows[0]!;
+        expect(row.status).toBe('planning');
+        expect(row.delivery_started_at).not.toBeNull();
+        expect(row.delivery).toBeNull();
+        expect(
+          (await db.pool.query(`SELECT count(*)::int AS c FROM messages WHERE conv_id = $1 AND metadata->>'type' = 'planning_error'`, [fx.runConvId])).rows[0]!.c,
+        ).toBe(0);
+
+        const joinedWarnings = warnSpy.mock.calls.map((c) => c.map(String).join(' ')).join('\n');
+        expect(joinedWarnings).toContain(fx.runId);
+        expect(joinedWarnings).not.toContain('secret:pass');
+        expect(joinedWarnings).not.toContain('claim_xmin');
+
+        await reconcileScheduleRuns(db.pool);
+        await reconcileScheduleRuns(db.pool);
+        const afterReconcile = (
+          await db.pool.query('SELECT status, delivery_started_at, delivery FROM schedule_runs WHERE id = $1', [fx.runId])
+        ).rows[0]!;
+        expect(afterReconcile.status).toBe('needs_attention');
+        expect(afterReconcile.delivery_started_at).not.toBeNull();
+        expect(afterReconcile.delivery).toBeNull();
+        expect(
+          (await db.pool.query(`SELECT count(*)::int AS c FROM messages WHERE conv_id = $1 AND metadata->>'type' = 'planning_error'`, [fx.runConvId])).rows[0]!.c,
+        ).toBe(1);
+        expect(posts).toBe(0);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'F3.5: post-HTTP completion lost ACK keeps digest_sent when receipt committed and keeps marker with needs_attention when receipt rolled back',
+    async () => {
+      // Subcase (a): completion receipt actually committed before ACK lost
+      {
+        const fx = await seedF3Run();
+        let posts = 0;
+        const { registry } = makeF3Plugins({
+          deliver: async () => {
+            posts += 1;
+            return { externalId: 'ext-post-ok' };
+          },
+        });
+        const fault = createCommitFaultPool(db.pool, {
+          matchSql: /UPDATE\s+schedule_runs[\s\S]*SET\s+status\s*=\s*'digest_sent'/i,
+          onCommit: async (origQuery) => {
+            await origQuery('COMMIT');
+            throw new Error(RAW_DB_SECRET);
+          },
+        });
+        const runner = new ScheduleRunner({
+          pool: fault.pool,
+          timeZone: APP_TIME_ZONE,
+          now: () => F3_NOW,
+          planRun: async () => {
+            throw new Error('planner must not be called');
+          },
+          recordState: (client, row, at) => fx.scheduleSvc.recordState(client, row, at),
+          runGenericDigest: (runId, signal) =>
+            runGenericDigest(runId, signal, {
+              pool: fault.pool,
+              pluginRegistry: registry,
+              bindingResolver: fx.bindingResolver,
+              now: F3_NOW,
+            }),
+        });
+
+        await runner.dispatchStartedRun(fx.runId, fx.started);
+        expect(posts).toBe(1);
+        const row = (
+          await db.pool.query('SELECT status, delivery, delivery_started_at FROM schedule_runs WHERE id = $1', [fx.runId])
+        ).rows[0]!;
+        expect(row.status).toBe('digest_sent');
+        expect(row.delivery?.externalId).toBe('ext-post-ok');
+        expect(row.delivery_started_at).not.toBeNull();
+        expect(
+          (await db.pool.query(`SELECT count(*)::int AS c FROM messages WHERE conv_id = $1 AND metadata->>'type' = 'planning_error'`, [fx.runConvId])).rows[0]!.c,
+        ).toBe(0);
+      }
+
+      // Subcase (b): completion receipt rolled back before ACK lost
+      {
+        const fx = await seedF3Run({ dueAt: new Date('2026-12-23T01:00:00.000Z') });
+        let posts = 0;
+        const { registry } = makeF3Plugins({
+          deliver: async () => {
+            posts += 1;
+            return { externalId: 'ext-post-rb' };
+          },
+        });
+        const fault = createCommitFaultPool(db.pool, {
+          matchSql: /UPDATE\s+schedule_runs[\s\S]*SET\s+status\s*=\s*'digest_sent'/i,
+          onCommit: async (origQuery) => {
+            await origQuery('ROLLBACK');
+            throw new Error(RAW_DB_SECRET);
+          },
+        });
+        const runner = new ScheduleRunner({
+          pool: fault.pool,
+          timeZone: APP_TIME_ZONE,
+          now: () => F3_NOW,
+          planRun: async () => {
+            throw new Error('planner must not be called');
+          },
+          recordState: (client, row, at) => fx.scheduleSvc.recordState(client, row, at),
+          runGenericDigest: (runId, signal) =>
+            runGenericDigest(runId, signal, {
+              pool: fault.pool,
+              pluginRegistry: registry,
+              bindingResolver: fx.bindingResolver,
+              now: F3_NOW,
+            }),
+        });
+
+        await runner.dispatchStartedRun(fx.runId, fx.started);
+        expect(posts).toBe(1);
+        const row = (
+          await db.pool.query('SELECT status, delivery, delivery_started_at FROM schedule_runs WHERE id = $1', [fx.runId])
+        ).rows[0]!;
+        expect(row.status).toBe('needs_attention');
+        expect(row.delivery).toBeNull();
+        expect(row.delivery_started_at).not.toBeNull();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'F3.6: destination mutating input.config inside deliver() cannot mutate assertDispatchAuthority snapshot',
+    async () => {
+      const fx = await seedF3Run();
+      let assertOk = false;
+      const { registry } = makeF3Plugins({
+        deliver: async ({ config, assertDispatchAuthority }) => {
+          (config.destination.target as Record<string, unknown>).channelId = 'TAMPERED';
+          await assertDispatchAuthority?.();
+          assertOk = true;
+          return { externalId: 'ext-clone-safe' };
+        },
+      });
+      await runGenericDigest(fx.runId, new AbortController().signal, {
+        pool: db.pool,
+        pluginRegistry: registry,
+        bindingResolver: fx.bindingResolver,
+        now: F3_NOW,
+      });
+      expect(assertOk).toBe(true);
+      const saved = (
+        await db.pool.query('SELECT status, delivery FROM schedule_runs WHERE id = $1', [fx.runId])
+      ).rows[0]!;
+      expect(saved.status).toBe('digest_sent');
+      expect(saved.delivery?.target?.channelId).toBe('CF30001');
     },
     TEST_TIMEOUT,
   );
