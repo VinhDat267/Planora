@@ -1129,7 +1129,6 @@ export async function completeGenericDigestDelivery(
 
     let updateSucceeded = false;
     let commitAttempted = false;
-    let claimEvidence: InternalClaimCommitEvidence | undefined;
 
     try {
       await client.query('BEGIN');
@@ -1318,7 +1317,6 @@ export async function markGenericDigestNeedsAttention(
 
     let updateSucceeded = false;
     let commitAttempted = false;
-    let claimEvidence: InternalClaimCommitEvidence | undefined;
 
     try {
       await client.query('BEGIN');

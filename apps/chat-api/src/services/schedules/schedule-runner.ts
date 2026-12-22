@@ -1360,16 +1360,18 @@ export class ScheduleRunner {
           }
           // Post-HTTP commit acknowledgement was lost; best-effort reconcile under H-13 lock without
           // ever clearing `delivery_started_at`. If DB is still unreachable, startup reconciliation handles it.
+          let observedStatus: string | null = null;
           try {
-            await withDigestLockRetry(pool, async (client) => {
+            observedStatus = await withDigestLockRetry(pool, async (client) => {
               const locked = await lockDigestRunWithContext(client, runId);
+              if (!locked) return null;
+              const status = locked.run.status;
               if (
-                !locked ||
-                locked.run.status !== 'planning' ||
+                status !== 'planning' ||
                 locked.run.delivery_started_at == null ||
                 locked.run.delivery_resolution != null
               ) {
-                return;
+                return status;
               }
               const targetConvId = locked.run.conv_id ?? started.convId;
               const updated = await client.query(
@@ -1384,13 +1386,27 @@ export class ScheduleRunner {
                   { type: 'planning_error', replyToMessageId: started.messageId },
                   client,
                 );
+                return 'needs_attention';
               }
+              return status;
             });
           } catch (reconcileError) {
             console.warn(
               `[schedules] best-effort post-delivery commit_uncertain reconcile failed for run ${runId}; leaving for startup reconciliation`,
             );
             void reconcileError;
+          }
+          if (
+            error.commitContext?.stage === 'complete_delivery' &&
+            observedStatus === 'digest_sent'
+          ) {
+            // Locked recheck confirmed receipt was durably committed as digest_sent; never emit a false error.
+            this.send(started.convId, 'agent_state', {
+              conversationId: started.convId,
+              state: 'idle',
+              replyToMessageId: started.messageId,
+            });
+            return;
           }
         }
         // For non-`commit_uncertain` reasons, T7 already persisted `needs_attention` and recorded the system error message.

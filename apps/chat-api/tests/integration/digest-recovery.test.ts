@@ -4726,10 +4726,6 @@ describe('F3 P1-03: reconcile uncertain digest claim commits by durable outcome'
             verifyAttempts += 1;
             throw new Error(RAW_DB_SECRET);
           },
-          onQueryAfterFault: async () => {
-            verifyAttempts += 1;
-            throw new Error(RAW_DB_SECRET);
-          },
         });
 
         const runner = new ScheduleRunner({
@@ -4752,7 +4748,8 @@ describe('F3 P1-03: reconcile uncertain digest claim commits by durable outcome'
         await runner.dispatchStartedRun(fx.runId, fx.started);
 
         expect(posts).toBe(0);
-        expect(verifyAttempts).toBeGreaterThanOrEqual(2);
+        // 1 initial verification inside claimGenericDigestDispatch + 3 bounded retries in ScheduleRunner
+        expect(verifyAttempts).toBe(4);
 
         const row = (
           await db.pool.query('SELECT status, delivery_started_at, delivery FROM schedule_runs WHERE id = $1', [fx.runId])
@@ -4795,6 +4792,7 @@ describe('F3 P1-03: reconcile uncertain digest claim commits by durable outcome'
       {
         const fx = await seedF3Run();
         let posts = 0;
+        const sseEvents: Array<{ event: string; payload: unknown }> = [];
         const { registry } = makeF3Plugins({
           deliver: async () => {
             posts += 1;
@@ -4816,6 +4814,9 @@ describe('F3 P1-03: reconcile uncertain digest claim commits by durable outcome'
             throw new Error('planner must not be called');
           },
           recordState: (client, row, at) => fx.scheduleSvc.recordState(client, row, at),
+          emit: (_convId, event, payload) => {
+            sseEvents.push({ event, payload });
+          },
           runGenericDigest: (runId, signal) =>
             runGenericDigest(runId, signal, {
               pool: fault.pool,
@@ -4836,6 +4837,15 @@ describe('F3 P1-03: reconcile uncertain digest claim commits by durable outcome'
         expect(
           (await db.pool.query(`SELECT count(*)::int AS c FROM messages WHERE conv_id = $1 AND metadata->>'type' = 'planning_error'`, [fx.runConvId])).rows[0]!.c,
         ).toBe(0);
+        expect(sseEvents.filter((e) => e.event === 'error')).toHaveLength(0);
+        expect(sseEvents).toContainEqual({
+          event: 'agent_state',
+          payload: {
+            conversationId: fx.runConvId,
+            state: 'idle',
+            replyToMessageId: fx.msgId,
+          },
+        });
       }
 
       // Subcase (b): completion receipt rolled back before ACK lost
@@ -4875,11 +4885,102 @@ describe('F3 P1-03: reconcile uncertain digest claim commits by durable outcome'
         await runner.dispatchStartedRun(fx.runId, fx.started);
         expect(posts).toBe(1);
         const row = (
-          await db.pool.query('SELECT status, delivery, delivery_started_at FROM schedule_runs WHERE id = $1', [fx.runId])
+          await db.pool.query(
+            'SELECT status, delivery, delivery_started_at, dispatched_config, dispatched_config_hash, error FROM schedule_runs WHERE id = $1',
+            [fx.runId],
+          )
         ).rows[0]!;
         expect(row.status).toBe('needs_attention');
         expect(row.delivery).toBeNull();
         expect(row.delivery_started_at).not.toBeNull();
+        expect(row.dispatched_config).toEqual(fx.config);
+        expect(row.dispatched_config_hash).toBe(fx.configHash);
+        expect(String(row.error ?? '')).not.toContain('secret:pass');
+        expect(String(row.error ?? '')).not.toContain('ECONNRESET');
+
+        const msgs = (
+          await db.pool.query(
+            `SELECT content FROM messages WHERE conv_id = $1 AND metadata->>'type' = 'planning_error'`,
+            [fx.runConvId],
+          )
+        ).rows;
+        expect(msgs).toHaveLength(1);
+        expect(String(msgs[0]!.content)).not.toContain('secret:pass');
+        expect(String(msgs[0]!.content)).not.toContain('ECONNRESET');
+
+        await reconcileScheduleRuns(db.pool);
+        await reconcileScheduleRuns(db.pool);
+        expect(posts).toBe(1);
+        expect(
+          (await db.pool.query(`SELECT status FROM schedule_runs WHERE id = $1`, [fx.runId])).rows[0]!.status,
+        ).toBe('needs_attention');
+        expect(
+          (await db.pool.query(`SELECT count(*)::int AS c FROM messages WHERE conv_id = $1 AND metadata->>'type' = 'planning_error'`, [fx.runConvId])).rows[0]!.c,
+        ).toBe(1);
+      }
+
+      // Subcase (c): completion receipt actually committed as digest_sent, initial verify fails (unverifiable),
+      // locked recheck sees digest_sent -> emits agent_state: 'idle' and 0 SSE error events
+      {
+        const fx = await seedF3Run({ dueAt: new Date('2026-12-24T01:00:00.000Z') });
+        let posts = 0;
+        const sseEvents: Array<{ event: string; payload: unknown }> = [];
+        const { registry } = makeF3Plugins({
+          deliver: async () => {
+            posts += 1;
+            return { externalId: 'ext-post-unverifiable-ok' };
+          },
+        });
+        const fault = createCommitFaultPool(db.pool, {
+          matchSql: /UPDATE\s+schedule_runs[\s\S]*SET\s+status\s*=\s*'digest_sent'/i,
+          onCommit: async (origQuery) => {
+            await origQuery('COMMIT');
+            throw new Error(RAW_DB_SECRET);
+          },
+          onQueryAfterFault: async () => {
+            throw new Error(RAW_DB_SECRET);
+          },
+        });
+        const runner = new ScheduleRunner({
+          pool: fault.pool,
+          timeZone: APP_TIME_ZONE,
+          now: () => F3_NOW,
+          planRun: async () => {
+            throw new Error('planner must not be called');
+          },
+          recordState: (client, row, at) => fx.scheduleSvc.recordState(client, row, at),
+          emit: (_convId, event, payload) => {
+            sseEvents.push({ event, payload });
+          },
+          runGenericDigest: (runId, signal) =>
+            runGenericDigest(runId, signal, {
+              pool: fault.pool,
+              pluginRegistry: registry,
+              bindingResolver: fx.bindingResolver,
+              now: F3_NOW,
+            }),
+        });
+
+        await runner.dispatchStartedRun(fx.runId, fx.started);
+        expect(posts).toBe(1);
+        const row = (
+          await db.pool.query('SELECT status, delivery, delivery_started_at FROM schedule_runs WHERE id = $1', [fx.runId])
+        ).rows[0]!;
+        expect(row.status).toBe('digest_sent');
+        expect(row.delivery?.externalId).toBe('ext-post-unverifiable-ok');
+        expect(row.delivery_started_at).not.toBeNull();
+        expect(
+          (await db.pool.query(`SELECT count(*)::int AS c FROM messages WHERE conv_id = $1 AND metadata->>'type' = 'planning_error'`, [fx.runConvId])).rows[0]!.c,
+        ).toBe(0);
+        expect(sseEvents.filter((e) => e.event === 'error')).toHaveLength(0);
+        expect(sseEvents).toContainEqual({
+          event: 'agent_state',
+          payload: {
+            conversationId: fx.runConvId,
+            state: 'idle',
+            replyToMessageId: fx.msgId,
+          },
+        });
       }
     },
     TEST_TIMEOUT,
