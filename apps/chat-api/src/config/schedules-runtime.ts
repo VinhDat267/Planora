@@ -3,7 +3,10 @@ import type { CredentialRepo } from '../db/repositories/credential-repo.js';
 import type { RunCalendarDigest } from '../services/schedules/calendar-digest-runner.js';
 import { ScheduleService, type ScheduleServiceOptions } from '../services/schedules/schedule-service.js';
 import type { FetchOrgSheetsMetadataFn } from '../services/schedules/sheets-digest-candidate.js';
-import { ScheduleRunner, reconcileScheduleRuns, type ExecuteDigestRun, type ExecuteSlackDigestRun, type PlanRun } from '../services/schedules/schedule-runner.js';
+import { ScheduleRunner, reconcileScheduleRuns, type ExecuteDigestRun, type ExecuteSlackDigestRun, type PlanRun, type RunGenericDigest } from '../services/schedules/schedule-runner.js';
+import { createGenericDigestRunner, type GenericDigestRunnerDeps } from '../services/schedules/generic-digest-runner.js';
+import type { GenericDigestBindingResolver } from '../services/schedules/generic-digest-candidate.js';
+import type { PluginRegistry } from '../services/plugins/registry.js';
 import {
   SheetsDigestRunner,
   type SheetsDigestRunnerOptions,
@@ -50,8 +53,16 @@ export interface ScheduleRuntimeOptions {
   credentialRepo?: CredentialRepo;
   mysheetsEnabled?: boolean;
   emitV2?: boolean;
-  /** Feature gate for V1 generic digest creation/reauthorization (kept false until Phase 5C runner lands). */
+  /** Feature gate for creating new V1 generic digest schedules (existing V1 schedules remain manageable when false). */
   genericDigestCreateEnabled?: boolean;
+  pluginRegistry?: Pick<PluginRegistry, 'get' | 'list'>;
+  getPluginRegistry?: () => Pick<PluginRegistry, 'get' | 'list'> | undefined;
+  genericDigestBindingResolver?: GenericDigestBindingResolver;
+  getGenericDigestBindingResolver?: () => GenericDigestBindingResolver | undefined;
+  runGenericDigest?: RunGenericDigest;
+  getGenericDigestRunner?: () => RunGenericDigest | undefined;
+  summarizeGenericDigestWithAi?: GenericDigestRunnerDeps['summarizeWithAi'];
+  isGenericDigestAiSummaryAllowed?: GenericDigestRunnerDeps['isAiSummaryAllowed'];
   fetchOrgSheetsMetadata?: FetchOrgSheetsMetadataFn;
   sheetsDigestV2Mode?: SheetsDigestV2Mode;
   sheetsDigestV1CompatPolicy?: SheetsDigestV1CompatPolicy;
@@ -66,6 +77,24 @@ const notConnected: PlanRun = async () => { throw new Error('Chưa nối planner
 export function createScheduleRuntime(options: ScheduleRuntimeOptions) {
   if (!options.enabled || !options.pool) return undefined;
   const { pool, timeZone } = options;
+  const getPluginRegistry = () => options.pluginRegistry ?? options.getPluginRegistry?.();
+  const getGenericDigestBindingResolver = () =>
+    options.genericDigestBindingResolver ?? options.getGenericDigestBindingResolver?.();
+  const getGenericDigestRunner = (): RunGenericDigest | undefined => {
+    const explicit = options.runGenericDigest ?? options.getGenericDigestRunner?.();
+    if (explicit) return explicit;
+    const registry = getPluginRegistry();
+    if (!registry) return undefined;
+    const bindingResolver = getGenericDigestBindingResolver();
+    return createGenericDigestRunner({
+      pool,
+      pluginRegistry: registry,
+      ...(bindingResolver ? { bindingResolver } : {}),
+      ...(options.summarizeGenericDigestWithAi ? { summarizeWithAi: options.summarizeGenericDigestWithAi } : {}),
+      ...(options.isGenericDigestAiSummaryAllowed ? { isAiSummaryAllowed: options.isGenericDigestAiSummaryAllowed } : {}),
+      ...(options.now ? { now: options.now } : {}),
+    }).runGenericDigest;
+  };
   // Each needs the other; the arrows resolve after both exist.
   const service: ScheduleService = new ScheduleService({
     pool,
@@ -81,6 +110,8 @@ export function createScheduleRuntime(options: ScheduleRuntimeOptions) {
     mysheetsEnabled: options.mysheetsEnabled,
     emitV2: options.emitV2,
     genericDigestCreateEnabled: options.genericDigestCreateEnabled ?? false,
+    getPluginRegistry,
+    getGenericDigestBindingResolver,
     ...(options.now ? { clock: options.now } : {}),
     fetchOrgSheetsMetadata: options.fetchOrgSheetsMetadata,
     getAdapter: options.getAdapter,
@@ -115,6 +146,7 @@ export function createScheduleRuntime(options: ScheduleRuntimeOptions) {
     runTrelloDigest: options.runTrelloDigest,
     runNotionDigest: options.runNotionDigest,
     runJiraDigest: options.runJiraDigest,
+    getGenericDigestRunner,
     jiraLlmEgressEnabled: options.jiraLlmEgressEnabled ?? false,
     executeDigestRun: options.executeDigestRun,
     executeSlackDigestRun: options.executeSlackDigestRun,

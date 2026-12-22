@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import http from 'node:http';
 import type { Socket } from 'node:net';
 import type pg from 'pg';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { encryptCredentials, SlackAdapter, TelegramAdapter } from '@wap/tool-adapters';
 import type {
   GenericConnectionBinding,
@@ -14,10 +14,12 @@ import type {
   ServicePlugin,
 } from '@wap/tool-schemas';
 import {
+  buildGenericDigestCandidate,
   digestHash,
   isGenericDigestCandidate,
   type GenericDigestBindingResolver,
 } from '../../src/services/schedules/generic-digest-candidate.js';
+import { createScheduleRuntime } from '../../src/config/schedules-runtime.js';
 import {
   assertGenericDigestLocalAuthorityInTx,
   verifyApprovedGenericDigestLive,
@@ -4135,4 +4137,311 @@ describe('Phase 5.2 T9: persisted schedule kind routing & legacy bridge', () => 
       expect(msgs.at(-1)).toMatchObject({ role: 'system', metadata: { type: 'planning_error' } });
     }
   });
+});
+
+describe('Phase 5.2 T10: GENERIC_DIGEST_CREATE_ENABLED=off keeps existing V1 runnable, recoverable, and manageable on same PG DB', () => {
+  let db: Awaited<ReturnType<typeof createMigratedSchema>>;
+  let alice: Awaited<ReturnType<Awaited<ReturnType<typeof createMigratedSchema>>['person']>>;
+  const runners: ScheduleRunner[] = [];
+
+  beforeAll(async () => {
+    db = await createMigratedSchema('digest_engine_t10');
+    alice = await db.person('t10-alice@example.com');
+  });
+
+  afterAll(async () => {
+    for (const r of runners) await r.stop().catch(() => {});
+    await db?.close();
+  });
+
+  it('creates V1 while ON, then runs tick, retry_new_run, edit->refresh->confirm, and pause->reauthorize->confirm->resume via createScheduleRuntime with flag OFF and lazy getters', async () => {
+    const fixedNow = new Date('2026-12-21T01:00:30.000Z');
+    const deliveredTexts: string[] = [];
+    const plannerCalls: string[] = [];
+
+    const trelloCredId = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO service_credentials(service, user_id, workspace_id, config, status)
+         VALUES ('trello', $1, NULL, '{}'::jsonb, 'active') RETURNING id`,
+        [alice.id],
+      )
+    ).rows[0]!.id;
+    const slackCredId = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO service_credentials(service, user_id, workspace_id, config, status)
+         VALUES ('slack', $1, NULL, '{}'::jsonb, 'active') RETURNING id`,
+        [alice.id],
+      )
+    ).rows[0]!.id;
+
+    const reg = new PluginRegistry();
+    reg.register({
+      id: 'trello',
+      kind: 'native',
+      displayName: 'Trello',
+      description: 'Trello source',
+      ui: { category: 'pm', iconKey: 'trello', connectMode: 'oauth2' },
+      resolveRuntime: async () => null,
+      digestSource: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        validateParams: () => null,
+        readItems: async () => ({
+          items: [{ id: 'card-t10', title: 'T10 verified card', url: 'https://trello.com/c/t10' }],
+        }),
+      },
+    });
+    reg.register({
+      id: 'slack',
+      kind: 'native',
+      displayName: 'Slack',
+      description: 'Slack destination',
+      ui: { category: 'chat', iconKey: 'slack', connectMode: 'oauth2' },
+      resolveRuntime: async () => null,
+      digestDestination: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        validateTarget: (t) => (typeof t.channelId === 'string' && t.channelId ? null : 'Missing channelId'),
+        deliver: async ({ renderedText }) => {
+          deliveredTexts.push(renderedText);
+          return { externalId: `1700000000.000${deliveredTexts.length}` };
+        },
+      },
+    });
+
+    const resolver: GenericDigestBindingResolver = {
+      async resolveSource() {
+        return {
+          ok: true,
+          binding: {
+            pluginId: 'trello',
+            bindingKey: 'native:trello',
+            credentialId: trelloCredId,
+            identityVersion: 1,
+            scopeHash: 'scope-t10-trello',
+          },
+          params: { boardId: 'BOARD_T10' },
+        };
+      },
+      async resolveDestination() {
+        return {
+          ok: true,
+          binding: {
+            pluginId: 'slack',
+            bindingKey: 'native:slack',
+            credentialId: slackCredId,
+            identityVersion: 1,
+            scopeHash: 'scope-t10-slack',
+          },
+          target: { channelId: 'C_T10' },
+        };
+      },
+    };
+
+    const recurrence: ScheduleRecurrence = { type: 'daily', time: '08:00' };
+    const convId = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO conversations(user_id, workspace_mode) VALUES ($1, 'personal') RETURNING id`,
+        [alice.id],
+      )
+    ).rows[0]!.id;
+
+    const candidate = buildGenericDigestCandidate({
+      config: {
+        version: 1,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sources: [
+          {
+            pluginId: 'trello',
+            binding: {
+              pluginId: 'trello',
+              bindingKey: 'native:trello',
+              credentialId: trelloCredId,
+              identityVersion: 1,
+              scopeHash: 'scope-t10-trello',
+            },
+            params: { boardId: 'BOARD_T10' },
+          },
+        ],
+        destination: {
+          pluginId: 'slack',
+          binding: {
+            pluginId: 'slack',
+            bindingKey: 'native:slack',
+            credentialId: slackCredId,
+            identityVersion: 1,
+            scopeHash: 'scope-t10-slack',
+          },
+          target: { channelId: 'C_T10' },
+        },
+        includeAiSummary: false,
+      },
+      recurrence,
+      plugins: reg.list(),
+      now: fixedNow,
+      timeZone: APP_TIME_ZONE,
+    });
+    expect(candidate.canAutoDigest).toBe(true);
+    if (!candidate.canAutoDigest) return;
+
+    const proposalMsgId = (
+      await new MessageRepo(db.pool).createMessage(convId, 'assistant', 'Tạo lịch T10', {
+        type: 'schedule_proposal',
+        proposal: {
+          kind: 'schedule',
+          action: 'create',
+          name: 'Lịch T10',
+          request: 'Gửi thẻ Trello lên Slack',
+          recurrence,
+          summary: 'Tạo lịch T10',
+        },
+        scheduleId: null,
+        baseVersion: null,
+        services: ['trello', 'slack'],
+        nextRuns: [],
+        timeZone: APP_TIME_ZONE,
+        previous: null,
+        digestCandidate: candidate,
+        expiresAt: new Date(fixedNow.getTime() + 15 * 60_000).toISOString(),
+      })
+    ).id;
+
+    // 1. Create V1 schedule while flag is ON
+    const onRuntime = createScheduleRuntime({
+      enabled: true,
+      pool: db.pool,
+      timeZone: APP_TIME_ZONE,
+      genericDigestCreateEnabled: true,
+      pluginRegistry: reg,
+      genericDigestBindingResolver: resolver,
+      now: () => fixedNow,
+    })!;
+    runners.push(onRuntime.runner);
+
+    const created = await onRuntime.service.confirmProposal({
+      userId: alice.id,
+      convId,
+      messageId: proposalMsgId,
+      now: fixedNow,
+      approvalMode: 'auto_digest',
+      expectedConfigHash: candidate.configHash,
+    });
+    const scheduleId = created.schedule.id;
+    expect(created.schedule.kind).toBe('digest');
+
+    // 2. Instantiate OFF runtime with lazy getters assigned AFTER createScheduleRuntime
+    let lateRegistry: PluginRegistry | undefined;
+    let lateResolver: GenericDigestBindingResolver | undefined;
+    const offRuntime = createScheduleRuntime({
+      enabled: true,
+      pool: db.pool,
+      timeZone: APP_TIME_ZONE,
+      genericDigestCreateEnabled: false,
+      getPluginRegistry: () => lateRegistry,
+      getGenericDigestBindingResolver: () => lateResolver,
+      now: () => fixedNow,
+      planRun: async (run) => {
+        plannerCalls.push(run.scheduleId);
+        throw new Error('planner must not be called');
+      },
+    })!;
+    runners.push(offRuntime.runner);
+    lateRegistry = reg;
+    lateResolver = resolver;
+
+    // 3. Make schedule due and run via tick() -> real runGenericDigest delivers
+    await db.pool.query('UPDATE schedules SET next_run_at = $1 WHERE id = $2', ['2026-12-21T01:00:00Z', scheduleId]);
+    await offRuntime.runner.tick();
+    expect(plannerCalls).toEqual([]);
+    expect(deliveredTexts).toHaveLength(1);
+    expect(deliveredTexts[0]).toContain('T10 verified card');
+
+    // 4. Uncertain V1 delivery -> retry_new_run executes real runGenericDigest via planNow
+    const uncertainConvId = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO conversations(user_id, workspace_mode) VALUES ($1, 'personal') RETURNING id`,
+        [alice.id],
+      )
+    ).rows[0]!.id;
+    const uncertainRunId = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO schedule_runs(
+           schedule_id, schedule_version, trigger, due_at, status, conv_id,
+           delivery_started_at, dispatched_config, dispatched_config_hash, error
+         )
+         VALUES ($1, $2, 'scheduled', $3, 'needs_attention', $4, $3, $5::jsonb, $6, 'DIGEST_DELIVERY_UNKNOWN: timeout')
+         RETURNING id`,
+        [scheduleId, created.schedule.version, fixedNow, uncertainConvId, JSON.stringify(candidate.config), candidate.configHash],
+      )
+    ).rows[0]!.id;
+
+    const resolved = await offRuntime.service.resolveRunDelivery({
+      userId: alice.id,
+      runId: uncertainRunId,
+      resolution: 'retry_new_run',
+      confirmDuplicateRisk: true,
+      now: fixedNow,
+    });
+    expect(resolved.followUpRun?.id).toBeTruthy();
+    await vi.waitFor(async () => {
+      const retryRow = (await db.pool.query('SELECT status FROM schedule_runs WHERE id=$1', [resolved.followUpRun!.id])).rows[0];
+      expect(retryRow?.status).toBe('digest_sent');
+    }, { timeout: 5_000, interval: 50 });
+    expect(deliveredTexts).toHaveLength(2);
+    expect(plannerCalls).toEqual([]);
+
+    // 5. Pause -> reauthorize-preview -> refresh-preview -> confirm -> resume while flag is OFF
+    const paused1 = await offRuntime.service.setStatus({
+      userId: alice.id,
+      scheduleId,
+      action: 'pause',
+      version: created.schedule.version,
+      now: fixedNow,
+    });
+    const reauth = await offRuntime.service.createReauthorizePreview({
+      userId: alice.id,
+      scheduleId,
+      now: fixedNow,
+    });
+    const reauthCand = reauth.candidate as Extract<GenericDigestCandidate, { canAutoDigest: true }>;
+    const refreshed = await offRuntime.service.refreshGenericDigestPreview({
+      userId: alice.id,
+      convId,
+      messageId: reauth.proposalMessageId,
+      expectedConfigHash: reauthCand.configHash,
+      includeAiSummary: true,
+      focus: 'Tóm tắt ngắn',
+      now: fixedNow,
+    });
+    const refreshedCand = refreshed.metadata.digestCandidate as Extract<GenericDigestCandidate, { canAutoDigest: true }>;
+    expect(refreshedCand.configHash).not.toBe(candidate.configHash);
+
+    const confirmed = await offRuntime.service.confirmProposal({
+      userId: alice.id,
+      convId,
+      messageId: refreshed.proposalMessageId,
+      now: fixedNow,
+      approvalMode: 'auto_digest',
+      expectedConfigHash: refreshedCand.configHash,
+    });
+    expect(confirmed.schedule.id).toBe(scheduleId);
+    expect((confirmed.schedule.digest as { config?: GenericDigestConfigV1 } | undefined)?.config?.configHash).toBe(refreshedCand.configHash);
+
+    const paused2 = await offRuntime.service.setStatus({
+      userId: alice.id,
+      scheduleId,
+      action: 'pause',
+      version: confirmed.schedule.version,
+      now: fixedNow,
+    });
+    expect(paused1.schedule.status).toBe('paused');
+    const resumed = await offRuntime.service.setStatus({
+      userId: alice.id,
+      scheduleId,
+      action: 'resume',
+      version: paused2.schedule.version,
+      now: fixedNow,
+    });
+    expect(resumed.schedule.status).toBe('active');
+    expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convId])).rows[0].n).toBe(1);
+  }, 20_000);
 });

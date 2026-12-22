@@ -12,6 +12,7 @@ import {
   type GenericDigestCandidate,
   type GenericDigestConfigV1,
   type GenericDigestSourceEntry,
+  type ScheduleKind,
   type ScheduleRecurrence,
   type ServicePlugin,
 } from '@wap/tool-schemas';
@@ -22,6 +23,21 @@ export type { DigestInput, DigestPluginLookup, GenericDigestCandidate };
 export const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
 export const GENERIC_DIGEST_DISABLED_ON_SERVER =
   'Lịch tổng hợp tự động thế hệ mới (v1) chưa được bật trên máy chủ.';
+export const GENERIC_DIGEST_REGISTRY_UNAVAILABLE =
+  'Hệ thống plugin cho lịch tổng hợp tự động (v1) chưa sẵn sàng trên máy chủ.';
+
+/**
+ * Creation flag only blocks creating NEW V1 digest schedules (or converting a
+ * non-V1 schedule into V1). Existing V1 schedules (`existingKind === 'digest'`)
+ * remain editable, refreshable, reauthorizable, resumable, runnable, and
+ * recoverable even when `createEnabled` is false.
+ */
+export function canCreateOrMaintainV1(
+  createEnabled: boolean,
+  existingKind: ScheduleKind | null,
+): boolean {
+  return createEnabled || existingKind === 'digest';
+}
 
 export const MIN_ONCE_LEAD_MS = 60_000;
 export const MAX_ONCE_LEAD_MS = 365 * 24 * 3_600_000;

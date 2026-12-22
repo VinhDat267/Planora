@@ -14,6 +14,8 @@ import type {
 } from '@wap/tool-schemas';
 import type { PluginRegistry } from '../plugins/registry.js';
 import {
+  canCreateOrMaintainV1,
+  GENERIC_DIGEST_REGISTRY_UNAVAILABLE,
   resolveGenericDigestCandidate,
   type GenericDigestBindingResolver,
 } from './generic-digest-candidate.js';
@@ -670,8 +672,6 @@ export async function selectScheduleDigestCandidate(
   } = input;
 
   if (
-    genericDigestCreateEnabled !== true ||
-    !pluginRegistry ||
     (proposal.action !== 'create' && proposal.action !== 'update') ||
     !recurrence ||
     !proposal.request ||
@@ -680,7 +680,26 @@ export async function selectScheduleDigestCandidate(
     return input.legacyFallback();
   }
 
-  if (uniqueServices.length < 2) {
+  const existingKind = current?.kind ?? null;
+  if (!canCreateOrMaintainV1(genericDigestCreateEnabled === true, existingKind)) {
+    return input.legacyFallback();
+  }
+
+  if (!pluginRegistry) {
+    if (existingKind === 'digest') {
+      return {
+        services,
+        digestCandidate: {
+          kind: 'digest',
+          canAutoDigest: false,
+          disabledReason: GENERIC_DIGEST_REGISTRY_UNAVAILABLE,
+        },
+      };
+    }
+    return input.legacyFallback();
+  }
+
+  if (uniqueServices.length < 2 && existingKind !== 'digest') {
     return input.legacyFallback();
   }
 

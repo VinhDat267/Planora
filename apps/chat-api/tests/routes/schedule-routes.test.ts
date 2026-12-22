@@ -1026,5 +1026,223 @@ describe('schedule routes over HTTP and PostgreSQL', () => {
       expect('externalId' in markRes.body.run.delivery).toBe(false);
       expect(planned).toEqual([]);
     }, 15_000);
+
+    it('P2-04: when genericDigestCreateEnabled=false, HTTP routes still allow reauthorize, refresh-preview, confirm, and retry_new_run for existing V1 while blocking new V1 confirm', async () => {
+      const trelloPlugin: ServicePlugin = {
+        id: 'trello',
+        kind: 'native',
+        displayName: 'Trello',
+        description: 'Trello source',
+        ui: { category: 'pm', iconKey: 'trello', connectMode: 'oauth2' },
+        resolveRuntime: async () => null,
+        digestSource: {
+          supportedWorkspaceModes: ['personal', 'organization'],
+          validateParams: () => null,
+          readItems: async () => ({ items: [] }),
+        },
+      };
+      const slackPlugin: ServicePlugin = {
+        id: 'slack',
+        kind: 'native',
+        displayName: 'Slack',
+        description: 'Slack destination',
+        ui: { category: 'chat', iconKey: 'slack', connectMode: 'oauth2' },
+        resolveRuntime: async () => null,
+        digestDestination: {
+          supportedWorkspaceModes: ['personal', 'organization'],
+          validateTarget: (t) => (typeof t.channelId === 'string' && t.channelId ? null : 'Missing channelId'),
+          deliver: async () => ({ externalId: '1700000000.000100' }),
+        },
+      };
+      const registry = new PluginRegistry();
+      registry.register(trelloPlugin);
+      registry.register(slackPlugin);
+
+      const bindingResolver: GenericDigestBindingResolver = {
+        async resolveSource(req) {
+          return {
+            ok: true,
+            binding: {
+              pluginId: req.plugin.id,
+              bindingKey: `native:${req.plugin.id}`,
+              credentialId: 'cred-trello-off',
+              identityVersion: 1,
+              scopeHash: 'scope-trello-off',
+            },
+            params: {},
+          };
+        },
+        async resolveDestination(req) {
+          return {
+            ok: true,
+            binding: {
+              pluginId: req.plugin.id,
+              bindingKey: `native:${req.plugin.id}`,
+              credentialId: 'cred-slack-off',
+              identityVersion: 1,
+              scopeHash: 'scope-slack-off',
+            },
+            target: { channelId: 'C_OFF_1' },
+          };
+        },
+      };
+
+      const offService = new ScheduleService({
+        pool: db.pool,
+        timeZone: VN,
+        runner: { planNow: async (id) => { planned.push(id); } },
+        genericDigestCreateEnabled: false,
+        pluginRegistry: registry,
+        genericDigestBindingResolver: bindingResolver,
+        clock: () => now,
+      });
+      const offApp = createApp({
+        jwtSecret: secret,
+        userRepo: db.users,
+        pool: db.pool,
+        schedules: {
+          service: offService,
+          pool: db.pool,
+          clock: () => now,
+        },
+      } as any);
+
+      const proposal = create();
+      const candidate = buildGenericDigestCandidate({
+        config: {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [
+            {
+              pluginId: 'trello',
+              binding: {
+                pluginId: 'trello',
+                bindingKey: 'native:trello',
+                credentialId: 'cred-trello-off',
+                identityVersion: 1,
+                scopeHash: 'scope-trello-off',
+              },
+              params: {},
+            },
+          ],
+          destination: {
+            pluginId: 'slack',
+            binding: {
+              pluginId: 'slack',
+              bindingKey: 'native:slack',
+              credentialId: 'cred-slack-off',
+              identityVersion: 1,
+              scopeHash: 'scope-slack-off',
+            },
+            target: { channelId: 'C_OFF_1' },
+          },
+          includeAiSummary: false,
+        },
+        recurrence: proposal.recurrence!,
+        plugins: registry.list(),
+        now: new Date(NOW),
+        timeZone: VN,
+      });
+      expect(candidate.canAutoDigest).toBe(true);
+      if (!candidate.canAutoDigest) return;
+
+      // 1. Direct HTTP confirm of a NEW V1 proposal -> 409 DIGEST_NOT_ELIGIBLE, 0 schedules created
+      const newConvId = await conversation(alice);
+      const newMsgId = (
+        await new MessageRepo(db.pool).createMessage(newConvId, 'assistant', proposal.summary, {
+          type: 'schedule_proposal',
+          proposal,
+          scheduleId: null,
+          baseVersion: null,
+          services: ['trello', 'slack'],
+          nextRuns: [],
+          timeZone: VN,
+          previous: null,
+          digestCandidate: candidate,
+          expiresAt: new Date(NOW.getTime() + 15 * 60_000).toISOString(),
+        } satisfies ScheduleProposalMetadata)
+      ).id;
+      const blockedCreate = await request(offApp)
+        .post(`/api/conversations/${newConvId}/schedule-proposals/${newMsgId}/confirm`)
+        .set('Authorization', bearer(alice))
+        .send({ approvalMode: 'auto_digest', expectedConfigHash: candidate.configHash });
+      expect(blockedCreate.status).toBe(409);
+      expect(blockedCreate.body.error.code).toBe('DIGEST_NOT_ELIGIBLE');
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [newConvId])).rows[0].n).toBe(0);
+
+      // 2. Existing V1 schedule: reauthorize -> refresh-preview -> confirm succeeds over HTTP
+      const existingConvId = await conversation(alice);
+      const scheduleId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedules(
+             user_id, conv_id, name, request, recurrence, services, status, next_run_at,
+             workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at
+           )
+           VALUES (
+             $1, $2, 'Lịch V1 Off', 'Gửi báo cáo V1', $3::jsonb, ARRAY['trello','slack'],
+             'active', $4, 'personal', NULL, 'digest', $5::jsonb, $6, now()
+           )
+           RETURNING id`,
+          [alice.id, existingConvId, JSON.stringify(proposal.recurrence), new Date(NOW.getTime() + 86_400_000), JSON.stringify(candidate.config), candidate.configHash],
+        )
+      ).rows[0]!.id;
+
+      const reauthRes = await request(offApp)
+        .post(`/api/schedules/${scheduleId}/reauthorize-preview`)
+        .set('Authorization', bearer(alice))
+        .send({});
+      expect(reauthRes.status, JSON.stringify(reauthRes.body)).toBe(200);
+
+      const refreshRes = await request(offApp)
+        .post(`/api/conversations/${existingConvId}/schedule-proposals/${reauthRes.body.proposalMessageId}/refresh-preview`)
+        .set('Authorization', bearer(alice))
+        .send({
+          expectedConfigHash: reauthRes.body.candidate.configHash,
+          includeAiSummary: true,
+          focus: 'Chỉ mục quan trọng',
+        });
+      expect(refreshRes.status, JSON.stringify(refreshRes.body)).toBe(200);
+      const refreshedHash = refreshRes.body.metadata?.digestCandidate?.configHash;
+      expect(refreshedHash).toBeTruthy();
+      expect(refreshedHash).not.toBe(candidate.configHash);
+
+      const confirmRes = await request(offApp)
+        .post(`/api/conversations/${existingConvId}/schedule-proposals/${refreshRes.body.proposalMessageId}/confirm`)
+        .set('Authorization', bearer(alice))
+        .send({
+          approvalMode: 'auto_digest',
+          expectedConfigHash: refreshedHash,
+        });
+      expect(confirmRes.status, JSON.stringify(confirmRes.body)).toBe(200);
+      expect(confirmRes.body.schedule.id).toBe(scheduleId);
+      expect(confirmRes.body.schedule.digest?.config?.configHash).toBe(refreshedHash);
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [existingConvId])).rows[0].n).toBe(1);
+
+      // 3. Uncertain V1 delivery: retry_new_run succeeds over HTTP even when flag is OFF
+      const runConvId = await conversation(alice);
+      const updatedRow = (
+        await db.pool.query('SELECT version, digest_config, digest_config_hash FROM schedules WHERE id=$1', [scheduleId])
+      ).rows[0];
+      const runId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedule_runs(
+             schedule_id, schedule_version, trigger, due_at, status, conv_id,
+             delivery_started_at, dispatched_config, dispatched_config_hash, error
+           )
+           VALUES ($1, $2, 'scheduled', $3, 'needs_attention', $4, $3, $5::jsonb, $6, 'DIGEST_DELIVERY_UNKNOWN: uncertain')
+           RETURNING id`,
+          [scheduleId, updatedRow.version, NOW, runConvId, JSON.stringify(updatedRow.digest_config), updatedRow.digest_config_hash],
+        )
+      ).rows[0]!.id;
+
+      const retryRes = await request(offApp)
+        .post(`/api/schedule-runs/${runId}/resolve-delivery`)
+        .set('Authorization', bearer(alice))
+        .send({ resolution: 'retry_new_run', confirmDuplicateRisk: true });
+      expect(retryRes.status, JSON.stringify(retryRes.body)).toBe(200);
+      expect(retryRes.body.followUpRun?.id).toBeTruthy();
+      expect(planned).toContain(retryRes.body.followUpRun.id);
+    }, 15_000);
   });
 });

@@ -14,7 +14,9 @@ import type {
 } from '@wap/tool-schemas';
 import {
   buildGenericDigestCandidate,
+  canCreateOrMaintainV1,
   digestHash,
+  GENERIC_DIGEST_REGISTRY_UNAVAILABLE,
   type GenericDigestBindingResolver,
 } from '../../../src/services/schedules/generic-digest-candidate.js';
 import { selectScheduleDigestCandidate } from '../../../src/services/schedules/multi-source-digest-candidate.js';
@@ -4184,6 +4186,356 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
       } finally {
         vi.useRealTimers();
       }
+    }, 15_000);
+  });
+
+  describe('P2-04: GENERIC_DIGEST_CREATE_ENABLED=off blocks only new V1 creation, keeps existing V1 manageable', () => {
+    it('canCreateOrMaintainV1 allows existing digest schedules when createEnabled=false and blocks non-digest/null', () => {
+      expect(canCreateOrMaintainV1(false, null)).toBe(false);
+      expect(canCreateOrMaintainV1(false, 'plan')).toBe(false);
+      expect(canCreateOrMaintainV1(false, 'slack_digest')).toBe(false);
+      expect(canCreateOrMaintainV1(false, 'digest')).toBe(true);
+      expect(canCreateOrMaintainV1(true, null)).toBe(true);
+      expect(canCreateOrMaintainV1(true, 'plan')).toBe(true);
+      expect(canCreateOrMaintainV1(true, 'digest')).toBe(true);
+    });
+
+    it('selectScheduleDigestCandidate allows editing existing V1 when flag is off, and fails closed without fallback when pluginRegistry is missing', async () => {
+      const proposal: ScheduleResponse = {
+        kind: 'schedule',
+        action: 'update',
+        name: 'Daily digest',
+        request: 'Tóm tắt Trello và GitHub gửi lên Slack',
+        recurrence: baseRecurrence,
+        summary: 'Cập nhật lịch',
+      };
+      const existingDigestView = {
+        id: randomUUID(),
+        convId: randomUUID(),
+        name: 'Daily digest',
+        request: proposal.request!,
+        recurrence: baseRecurrence,
+        services: ['trello', 'github', 'slack'],
+        status: 'active' as const,
+        pauseReason: null,
+        nextRunAt: new Date(now.getTime() + 3_600_000).toISOString(),
+        nextRuns: [],
+        lastRun: null,
+        version: 1,
+        kind: 'digest' as const,
+        digestConfig: null,
+      };
+
+      let fallbackCalls = 0;
+      const maintained = await selectScheduleDigestCandidate({
+        genericDigestCreateEnabled: false,
+        pluginRegistry: registry,
+        genericDigestBindingResolver: bindingResolver,
+        proposal,
+        services: ['trello', 'github', 'slack'],
+        uniqueServices: ['trello', 'github', 'slack'],
+        recurrence: baseRecurrence,
+        actor: { userId: alice.id, workspaceMode: 'personal', workspaceId: null },
+        trustedScope: { workspaceMode: 'personal', workspaceId: null },
+        current: existingDigestView,
+        timeZone: APP_TIME_ZONE,
+        now,
+        legacyFallback: async () => {
+          fallbackCalls += 1;
+          return { services: ['trello', 'github', 'slack'] };
+        },
+      });
+      expect(fallbackCalls).toBe(0);
+      expect(maintained.digestCandidate).toMatchObject({ kind: 'digest', canAutoDigest: true });
+
+      // Missing pluginRegistry for existing V1 -> clear error, NEVER falls back to legacy
+      const missingReg = await selectScheduleDigestCandidate({
+        genericDigestCreateEnabled: false,
+        pluginRegistry: undefined,
+        genericDigestBindingResolver: bindingResolver,
+        proposal,
+        services: ['trello', 'github', 'slack'],
+        uniqueServices: ['trello', 'github', 'slack'],
+        recurrence: baseRecurrence,
+        actor: { userId: alice.id, workspaceMode: 'personal', workspaceId: null },
+        trustedScope: { workspaceMode: 'personal', workspaceId: null },
+        current: existingDigestView,
+        timeZone: APP_TIME_ZONE,
+        now,
+        legacyFallback: async () => {
+          fallbackCalls += 1;
+          return { services: ['trello', 'github', 'slack'] };
+        },
+      });
+      expect(fallbackCalls).toBe(0);
+      expect(missingReg.digestCandidate).toEqual({
+        kind: 'digest',
+        canAutoDigest: false,
+        disabledReason: GENERIC_DIGEST_REGISTRY_UNAVAILABLE,
+      });
+    });
+
+    it('allows edit -> refresh-preview -> confirm and pause -> reauthorize-preview -> confirm -> resume on existing V1 when flag is off, with same ID and 0 extra schedules', async () => {
+      const convId = await makeConversation(alice);
+      const { messageId: createMsgId, candidate: createCand } = await proposeV1(convId, {
+        includeAiSummary: false,
+      });
+
+      // 1. Create while flag is ON
+      const onSvc = makeService({ genericDigestCreateEnabled: true, clock: () => now });
+      const created = await onSvc.confirmProposal({
+        userId: alice.id,
+        convId,
+        messageId: createMsgId,
+        now,
+        approvalMode: 'auto_digest',
+        expectedConfigHash: createCand.configHash,
+      });
+      const scheduleId = created.schedule.id;
+      const originalHash = (created.schedule.digest as { config?: GenericDigestConfigV1 } | undefined)?.config?.configHash;
+      expect(created.schedule.kind).toBe('digest');
+      expect(originalHash).toBe(createCand.configHash);
+
+      // 2. Re-instantiate service on the SAME PostgreSQL DB with flag OFF
+      const offSvc = makeService({ genericDigestCreateEnabled: false, clock: () => now });
+
+      // 3. Edit -> refresh-preview -> confirm (toggle AI summary & focus)
+      const { messageId: editMsgId, candidate: editCand } = await proposeV1(convId, {
+        action: 'update',
+        scheduleId,
+        baseVersion: created.schedule.version,
+        includeAiSummary: false,
+      });
+      const refreshed = await offSvc.refreshGenericDigestPreview({
+        userId: alice.id,
+        convId,
+        messageId: editMsgId,
+        expectedConfigHash: editCand.configHash,
+        includeAiSummary: true,
+        focus: 'Ưu tiên thẻ quá hạn',
+        now,
+      });
+      const refreshedCand = refreshed.metadata.digestCandidate as Extract<GenericDigestCandidate, { canAutoDigest: true }>;
+      expect(refreshedCand.configHash).not.toBe(originalHash);
+
+      const edited = await offSvc.confirmProposal({
+        userId: alice.id,
+        convId,
+        messageId: refreshed.proposalMessageId,
+        now,
+        approvalMode: 'auto_digest',
+        expectedConfigHash: refreshedCand.configHash,
+      });
+      expect(edited.schedule.id).toBe(scheduleId);
+      expect(edited.schedule.kind).toBe('digest');
+      expect((edited.schedule.digest as { config?: GenericDigestConfigV1 } | undefined)?.config?.configHash).toBe(refreshedCand.configHash);
+      expect((edited.schedule.digest as { config?: GenericDigestConfigV1 } | undefined)?.config?.configHash).not.toBe(originalHash);
+      expect(edited.schedule.version).toBe(created.schedule.version + 1);
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convId])).rows[0].n).toBe(1);
+
+      // 4. Pause -> reauthorize-preview -> confirm -> resume
+      const paused = await offSvc.setStatus({
+        userId: alice.id,
+        scheduleId,
+        action: 'pause',
+        version: edited.schedule.version,
+        now,
+      });
+      expect(paused.schedule.status).toBe('paused');
+
+      const reauth = await offSvc.createReauthorizePreview({
+        userId: alice.id,
+        scheduleId,
+        now,
+      });
+      expect(reauth.candidate.canAutoDigest).toBe(true);
+      const reauthHash = (reauth.candidate as Extract<GenericDigestCandidate, { canAutoDigest: true }>).configHash;
+
+      const reauthed = await offSvc.confirmProposal({
+        userId: alice.id,
+        convId,
+        messageId: reauth.proposalMessageId,
+        now,
+        approvalMode: 'auto_digest',
+        expectedConfigHash: reauthHash,
+      });
+      expect(reauthed.schedule.id).toBe(scheduleId);
+      expect(reauthed.schedule.kind).toBe('digest');
+
+      const pausedAgain = await offSvc.setStatus({
+        userId: alice.id,
+        scheduleId,
+        action: 'pause',
+        version: reauthed.schedule.version,
+        now,
+      });
+      expect(pausedAgain.schedule.status).toBe('paused');
+      const resumed = await offSvc.setStatus({
+        userId: alice.id,
+        scheduleId,
+        action: 'resume',
+        version: pausedAgain.schedule.version,
+        now,
+      });
+      expect(resumed.schedule.id).toBe(scheduleId);
+      expect(resumed.schedule.status).toBe('active');
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convId])).rows[0].n).toBe(1);
+    }, 15_000);
+
+    it('rejects new V1 proposal created while ON, create disguised as update, plan->V1 upgrade, and missing pluginRegistry when flag is OFF', async () => {
+      const offSvc = makeService({ genericDigestCreateEnabled: false, clock: () => now });
+
+      // (a) Proposal created while flag was ON -> confirm rejected when OFF, 0 schedules created
+      const convOn = await makeConversation(alice);
+      const propOn = await proposeV1(convOn);
+      await expect(
+        offSvc.confirmProposal({
+          userId: alice.id,
+          convId: convOn,
+          messageId: propOn.messageId,
+          now,
+          approvalMode: 'auto_digest',
+          expectedConfigHash: propOn.candidate.configHash,
+        }),
+      ).rejects.toMatchObject({ code: 'DIGEST_NOT_ELIGIBLE' });
+      await expect(
+        offSvc.refreshGenericDigestPreview({
+          userId: alice.id,
+          convId: convOn,
+          messageId: propOn.messageId,
+          expectedConfigHash: propOn.candidate.configHash,
+          includeAiSummary: true,
+          now,
+        }),
+      ).rejects.toMatchObject({ code: 'DIGEST_NOT_ELIGIBLE' });
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convOn])).rows[0].n).toBe(0);
+
+      // (b) Create disguised as update (action: 'update' with non-existent scheduleId) -> rejected, 0 schedules created
+      const convDisguised = await makeConversation(alice);
+      const propDisguised = await proposeV1(convDisguised, {
+        action: 'update',
+        scheduleId: randomUUID(),
+        baseVersion: 1,
+      });
+      await expect(
+        offSvc.confirmProposal({
+          userId: alice.id,
+          convId: convDisguised,
+          messageId: propDisguised.messageId,
+          now,
+          approvalMode: 'auto_digest',
+          expectedConfigHash: propDisguised.candidate.configHash,
+        }),
+      ).rejects.toMatchObject({ code: 'DIGEST_NOT_ELIGIBLE' });
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convDisguised])).rows[0].n).toBe(0);
+
+      // (c) Upgrading an existing 'plan' schedule to V1 'digest' -> rejected, schedule stays 'plan'
+      const convPlan = await makeConversation(alice);
+      const planMsgId = (
+        await new MessageRepo(db.pool).createMessage(convPlan, 'assistant', 'Lịch plan', {
+          type: 'schedule_proposal',
+          proposal: {
+            kind: 'schedule',
+            action: 'create',
+            name: 'Plan schedule',
+            request: 'Gửi báo cáo hàng ngày',
+            recurrence: baseRecurrence,
+            summary: 'Lịch plan',
+          },
+          scheduleId: null,
+          baseVersion: null,
+          services: ['trello', 'slack'],
+          nextRuns: [],
+          previous: null,
+        } satisfies ScheduleProposalMetadata)
+      ).id;
+      const createdPlan = await offSvc.confirmProposal({
+        userId: alice.id,
+        convId: convPlan,
+        messageId: planMsgId,
+        now,
+      });
+      expect(createdPlan.schedule.kind).toBe('plan');
+
+      const propUpgrade = await proposeV1(convPlan, {
+        action: 'update',
+        scheduleId: createdPlan.schedule.id,
+        baseVersion: createdPlan.schedule.version,
+      });
+      await expect(
+        offSvc.confirmProposal({
+          userId: alice.id,
+          convId: convPlan,
+          messageId: propUpgrade.messageId,
+          now,
+          approvalMode: 'auto_digest',
+          expectedConfigHash: propUpgrade.candidate.configHash,
+        }),
+      ).rejects.toMatchObject({ code: 'DIGEST_NOT_ELIGIBLE' });
+      const planRowAfter = (
+        await db.pool.query('SELECT kind, version FROM schedules WHERE id=$1', [createdPlan.schedule.id])
+      ).rows[0];
+      expect(planRowAfter).toEqual({ kind: 'plan', version: 1 });
+
+      // (d) Missing pluginRegistry on an existing V1 schedule -> rejected cleanly with registry-unavailable reason
+      const convV1 = await makeConversation(alice);
+      const propV1 = await proposeV1(convV1);
+      const onSvc = makeService({ genericDigestCreateEnabled: true, clock: () => now });
+      const existingV1 = await onSvc.confirmProposal({
+        userId: alice.id,
+        convId: convV1,
+        messageId: propV1.messageId,
+        now,
+        approvalMode: 'auto_digest',
+        expectedConfigHash: propV1.candidate.configHash,
+      });
+      const editV1 = await proposeV1(convV1, {
+        action: 'update',
+        scheduleId: existingV1.schedule.id,
+        baseVersion: existingV1.schedule.version,
+      });
+      const noRegistrySvc = new ScheduleService({
+        pool: db.pool,
+        timeZone: APP_TIME_ZONE,
+        genericDigestCreateEnabled: false,
+        clock: () => now,
+      });
+      await expect(
+        noRegistrySvc.refreshGenericDigestPreview({
+          userId: alice.id,
+          convId: convV1,
+          messageId: editV1.messageId,
+          expectedConfigHash: editV1.candidate.configHash,
+          includeAiSummary: true,
+          now,
+        }),
+      ).rejects.toMatchObject({
+        code: 'DIGEST_NOT_ELIGIBLE',
+        message: GENERIC_DIGEST_REGISTRY_UNAVAILABLE,
+      });
+      await expect(
+        noRegistrySvc.confirmProposal({
+          userId: alice.id,
+          convId: convV1,
+          messageId: editV1.messageId,
+          now,
+          approvalMode: 'auto_digest',
+          expectedConfigHash: editV1.candidate.configHash,
+        }),
+      ).rejects.toMatchObject({
+        code: 'DIGEST_NOT_ELIGIBLE',
+        message: GENERIC_DIGEST_REGISTRY_UNAVAILABLE,
+      });
+      await expect(
+        noRegistrySvc.createReauthorizePreview({
+          userId: alice.id,
+          scheduleId: existingV1.schedule.id,
+          now,
+        }),
+      ).rejects.toMatchObject({
+        code: 'REAUTHORIZATION_NOT_READY',
+        message: GENERIC_DIGEST_REGISTRY_UNAVAILABLE,
+      });
     }, 15_000);
   });
 });

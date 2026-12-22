@@ -139,8 +139,10 @@ import type { EvaluateJiraDigestInput } from './jira-digest-candidate.js';
 import { buildConfirmedJiraDigestDelivery, isValidJiraDigestConfig } from './jira-digest-runner.js';
 import {
   buildGenericDigestCandidate,
+  canCreateOrMaintainV1,
   digestHash,
   GENERIC_DIGEST_DISABLED_ON_SERVER,
+  GENERIC_DIGEST_REGISTRY_UNAVAILABLE,
   HEX_SHA256_RE,
   isGenericDigestCandidate,
   resolveGenericDigestCandidate,
@@ -250,11 +252,13 @@ export interface ScheduleServiceOptions {
   mysheetsOAuthClientId?: string;
   mysheetsEnabled?: boolean;
   emitV2?: boolean;
-  /** Feature gate for V1 generic digest creation/reauthorization (kept false until Phase 5C runner lands). */
+  /** Feature gate for creating new V1 generic digest schedules (existing V1 schedules remain manageable when false). */
   genericDigestCreateEnabled?: boolean;
   clock?: () => Date;
   pluginRegistry?: Pick<PluginRegistry, 'get' | 'list'>;
+  getPluginRegistry?: () => Pick<PluginRegistry, 'get' | 'list'> | undefined;
   genericDigestBindingResolver?: GenericDigestBindingResolver;
+  getGenericDigestBindingResolver?: () => GenericDigestBindingResolver | undefined;
   verifyGenericDigestLocalInTx?: (
     client: pg.PoolClient,
     ctx: {
@@ -337,6 +341,17 @@ export class ScheduleService {
     this.registry = scheduleRegistry(options.pool);
     this.maxSchedules = options.maxSchedules ?? 10;
     this.clock = options.clock;
+  }
+
+  private getPluginRegistry(): Pick<PluginRegistry, 'get' | 'list'> | undefined {
+    return this.options.pluginRegistry ?? this.options.getPluginRegistry?.();
+  }
+
+  private getGenericDigestBindingResolver(): GenericDigestBindingResolver | undefined {
+    return (
+      this.options.genericDigestBindingResolver ??
+      this.options.getGenericDigestBindingResolver?.()
+    );
   }
 
   private async transaction<T>(work: (client: pg.PoolClient) => Promise<T>, staleCode:'STALE_VERSION'|'STALE_PROPOSAL'='STALE_VERSION'): Promise<T> {
@@ -628,11 +643,20 @@ export class ScheduleService {
         effectiveModePreview === 'auto_digest' &&
         (preview.proposal?.action === 'create' || preview.proposal?.action === 'update')
       ) {
-        if (!this.options.genericDigestCreateEnabled) {
+        if (
+          !canCreateOrMaintainV1(
+            Boolean(this.options.genericDigestCreateEnabled),
+            genericPreviewRow.existing_kind ?? null,
+          )
+        ) {
           throw new ScheduleConflict('DIGEST_NOT_ELIGIBLE', GENERIC_DIGEST_DISABLED_ON_SERVER);
         }
         if (typeof expectedConfigHash !== 'string' || !HEX_SHA256_RE.test(expectedConfigHash)) {
           throw new ScheduleBadRequest('INVALID_CONFIG_HASH');
+        }
+        const pluginRegistry = this.getPluginRegistry();
+        if (!alreadyApplied && !pluginRegistry) {
+          throw new ScheduleConflict('DIGEST_NOT_ELIGIBLE', GENERIC_DIGEST_REGISTRY_UNAVAILABLE);
         }
         if (
           !alreadyApplied &&
@@ -641,7 +665,7 @@ export class ScheduleService {
           genericPreviewCandidate.canAutoDigest === true &&
           preview.proposal.recurrence &&
           expectedConfigHash === genericPreviewCandidate.configHash &&
-          this.options.pluginRegistry
+          pluginRegistry
         ) {
           const trustedPreviewScope = resolveTrustedScheduleScope(genericPreviewRow);
           // Snapshot active UUID credentials BEFORE live provider calls to close TOCTOU deletion gaps.
@@ -656,8 +680,8 @@ export class ScheduleService {
             recurrence: preview.proposal.recurrence,
             request: preview.proposal.request ?? '',
             services: preview.services,
-            plugins: this.options.pluginRegistry.list(),
-            bindingResolver: this.options.genericDigestBindingResolver,
+            plugins: pluginRegistry.list(),
+            bindingResolver: this.getGenericDigestBindingResolver(),
             signal: AbortSignal.timeout(10_000),
           });
           if (live.ok) {
@@ -1095,7 +1119,14 @@ export class ScheduleService {
 
       if (wantAutoDigest && (proposal.action === 'create' || proposal.action === 'update') && !isGithubSchedule && !isTrelloSchedule && !isNotionSchedule && !isReadOnlyJiraDigestConfirm) {
         if (isGenericDigestSchedule) {
-          if (!this.options.genericDigestCreateEnabled) {
+          const lockedExistingKind: ScheduleKind | null =
+            existing && existing.user_id === userId ? (existing.kind ?? null) : null;
+          if (
+            !canCreateOrMaintainV1(
+              Boolean(this.options.genericDigestCreateEnabled),
+              lockedExistingKind,
+            )
+          ) {
             throw new ScheduleConflict('DIGEST_NOT_ELIGIBLE', GENERIC_DIGEST_DISABLED_ON_SERVER);
           }
           if (typeof expectedConfigHash !== 'string' || !HEX_SHA256_RE.test(expectedConfigHash)) {
@@ -1110,11 +1141,12 @@ export class ScheduleService {
               candidate && !candidate.canAutoDigest ? candidate.disabledReason : undefined,
             );
           }
-          if (!this.options.pluginRegistry) {
-            throw new ScheduleConflict('DIGEST_NOT_ELIGIBLE', GENERIC_DIGEST_DISABLED_ON_SERVER);
+          const pluginRegistry = this.getPluginRegistry();
+          if (!pluginRegistry) {
+            throw new ScheduleConflict('DIGEST_NOT_ELIGIBLE', GENERIC_DIGEST_REGISTRY_UNAVAILABLE);
           }
           const validated = validateGenericDigestConfigV1(candidate.config, {
-            plugins: this.options.pluginRegistry.list(),
+            plugins: pluginRegistry.list(),
           });
           if (!validated.ok) {
             throw new ScheduleConflict('AUTO_DIGEST_NOT_ALLOWED', validated.error);
@@ -2257,8 +2289,9 @@ export class ScheduleService {
     | { ok: true; verifiedHash: string; expectedCredentialIds: Set<string> }
     | { ok: false; code: 'DIGEST_PREVIEW_CHANGED' | 'REAUTHORIZATION_REQUIRED'; reason: string }
   > {
-    if (!this.options.pluginRegistry) {
-      return { ok: false, code: 'REAUTHORIZATION_REQUIRED', reason: GENERIC_DIGEST_DISABLED_ON_SERVER };
+    const pluginRegistry = this.getPluginRegistry();
+    if (!pluginRegistry) {
+      return { ok: false, code: 'REAUTHORIZATION_REQUIRED', reason: GENERIC_DIGEST_REGISTRY_UNAVAILABLE };
     }
     const live = await verifyApprovedGenericDigestLive({
       db: this.options.pool,
@@ -2275,8 +2308,8 @@ export class ScheduleService {
         digest_config_hash: input.digestConfigHash,
         digest_approved_at: input.digestApprovedAt,
       },
-      plugins: this.options.pluginRegistry.list(),
-      bindingResolver: this.options.genericDigestBindingResolver,
+      plugins: pluginRegistry.list(),
+      bindingResolver: this.getGenericDigestBindingResolver(),
       signal: AbortSignal.timeout(10_000),
     });
     if (!live.ok) {
@@ -2332,7 +2365,7 @@ export class ScheduleService {
     }
     const recordCheck = verifyApprovedGenericDigestScheduleRecord({
       schedule: row,
-      plugins: this.options.pluginRegistry?.list(),
+      plugins: this.getPluginRegistry()?.list(),
     });
     if (!recordCheck.ok) {
       throw new ScheduleConflict('REAUTHORIZATION_REQUIRED', recordCheck.reason);
@@ -2391,7 +2424,10 @@ export class ScheduleService {
         'Chỉ lịch tổng hợp v1, Google Sheets, Telegram hoặc Slack mới hỗ trợ cấp quyền lại.',
       );
     }
-    if (snap.kind === 'digest' && !this.options.genericDigestCreateEnabled) {
+    if (
+      snap.kind === 'digest' &&
+      !canCreateOrMaintainV1(Boolean(this.options.genericDigestCreateEnabled), snap.kind)
+    ) {
       throw new ScheduleConflict('DIGEST_NOT_ELIGIBLE', GENERIC_DIGEST_DISABLED_ON_SERVER);
     }
     if (snap.status === 'cancelled' || snap.status === 'completed') {
@@ -2483,11 +2519,12 @@ export class ScheduleService {
     let sheetsCandidate: SheetsDigestCandidate | null = null;
 
     if (snap.kind === 'digest') {
-      if (!this.options.pluginRegistry) {
-        throw new ScheduleConflict('REAUTHORIZATION_NOT_READY', GENERIC_DIGEST_DISABLED_ON_SERVER);
+      const pluginRegistry = this.getPluginRegistry();
+      if (!pluginRegistry) {
+        throw new ScheduleConflict('REAUTHORIZATION_NOT_READY', GENERIC_DIGEST_REGISTRY_UNAVAILABLE);
       }
       const prevValidated = validateGenericDigestConfigV1(snap.digest_config, {
-        plugins: this.options.pluginRegistry.list(),
+        plugins: pluginRegistry.list(),
       });
       if (!prevValidated.ok) {
         throw new ScheduleConflict('REAUTHORIZATION_NOT_READY', prevValidated.error);
@@ -2512,8 +2549,8 @@ export class ScheduleService {
         request: snap.request,
         services: snap.services,
         recurrence: snap.recurrence,
-        plugins: this.options.pluginRegistry.list(),
-        bindingResolver: this.options.genericDigestBindingResolver,
+        plugins: pluginRegistry.list(),
+        bindingResolver: this.getGenericDigestBindingResolver(),
         includeAiSummary: effectiveIncludeAi,
         ...(effectiveFocus !== undefined ? { focus: effectiveFocus } : {}),
         existingConfig: prevGeneric,
@@ -3181,8 +3218,16 @@ export class ScheduleService {
       throw new ScheduleNotFound();
     }
 
-    if (!this.options.genericDigestCreateEnabled || !this.options.pluginRegistry) {
+    const existingKindSnap: ScheduleKind | null =
+      snap.existing_id && snap.existing_kind ? snap.existing_kind : null;
+    if (
+      !canCreateOrMaintainV1(Boolean(this.options.genericDigestCreateEnabled), existingKindSnap)
+    ) {
       throw new ScheduleConflict('DIGEST_NOT_ELIGIBLE', GENERIC_DIGEST_DISABLED_ON_SERVER);
+    }
+    const pluginRegistry = this.getPluginRegistry();
+    if (!pluginRegistry) {
+      throw new ScheduleConflict('DIGEST_NOT_ELIGIBLE', GENERIC_DIGEST_REGISTRY_UNAVAILABLE);
     }
 
     const preview = snap.metadata;
@@ -3267,7 +3312,7 @@ export class ScheduleService {
     }
 
     const validated = validateGenericDigestConfigV1(candidate.config, {
-      plugins: this.options.pluginRegistry.list(),
+      plugins: pluginRegistry.list(),
     });
     if (!validated.ok) {
       throw new ScheduleConflict('DIGEST_PREVIEW_CHANGED', validated.error);
@@ -3321,8 +3366,8 @@ export class ScheduleService {
       recurrence: proposal.recurrence,
       request: proposal.request ?? '',
       services: preview.services,
-      plugins: this.options.pluginRegistry.list(),
-      bindingResolver: this.options.genericDigestBindingResolver,
+      plugins: pluginRegistry.list(),
+      bindingResolver: this.getGenericDigestBindingResolver(),
       signal: AbortSignal.timeout(10_000),
     });
     if (!live.ok) {
@@ -3352,7 +3397,7 @@ export class ScheduleService {
     const rebuilt = buildGenericDigestCandidate({
       config: nextConfigInput,
       recurrence: proposal.recurrence,
-      plugins: this.options.pluginRegistry.list(),
+      plugins: pluginRegistry.list(),
       now: initialNow,
       timeZone: this.options.timeZone,
     });
@@ -3444,8 +3489,15 @@ export class ScheduleService {
       const existing: ScheduleRow | undefined = checked?.row;
       const segments = [...guarded.segments, ...(checked?.segments ?? [])];
 
-      if (!this.options.genericDigestCreateEnabled || !this.options.pluginRegistry) {
+      const lockedExistingKind: ScheduleKind | null =
+        existing && existing.user_id === userId ? (existing.kind ?? null) : null;
+      if (
+        !canCreateOrMaintainV1(Boolean(this.options.genericDigestCreateEnabled), lockedExistingKind)
+      ) {
         throw new ScheduleConflict('DIGEST_NOT_ELIGIBLE', GENERIC_DIGEST_DISABLED_ON_SERVER);
+      }
+      if (!this.getPluginRegistry()) {
+        throw new ScheduleConflict('DIGEST_NOT_ELIGIBLE', GENERIC_DIGEST_REGISTRY_UNAVAILABLE);
       }
       if (guarded.row.role !== 'assistant') throw new ScheduleNotFound();
       const txMetadata = guarded.row.metadata as ScheduleProposalMetadata;
@@ -4417,11 +4469,12 @@ export class ScheduleService {
         workspace_mode: meta.workspace_mode as ScheduleRow['workspace_mode'],
         workspace_id: meta.workspace_id,
       });
-      if (!this.options.pluginRegistry) {
+      const pluginRegistry = this.getPluginRegistry();
+      if (!pluginRegistry) {
         v1LiveCheck = {
           ok: false,
           code: 'REAUTHORIZATION_REQUIRED',
-          reason: GENERIC_DIGEST_DISABLED_ON_SERVER,
+          reason: GENERIC_DIGEST_REGISTRY_UNAVAILABLE,
         };
       } else {
         const live = await verifyApprovedGenericDigestLive({
@@ -4439,8 +4492,8 @@ export class ScheduleService {
             digest_config_hash: meta.digest_config_hash,
             digest_approved_at: meta.digest_approved_at,
           },
-          plugins: this.options.pluginRegistry.list(),
-          bindingResolver: this.options.genericDigestBindingResolver,
+          plugins: pluginRegistry.list(),
+          bindingResolver: this.getGenericDigestBindingResolver(),
           expectedScheduleVersion: meta.run_schedule_version,
           dispatchedSnapshot: {
             config: meta.dispatched_config,
@@ -4470,7 +4523,7 @@ export class ScheduleService {
         resolution,
         now,
         scope,
-        plugins: this.options.pluginRegistry?.list(),
+        plugins: this.getPluginRegistry()?.list(),
         v1LiveCheck,
         verifyV1LocalInTx: this.options.verifyGenericDigestLocalInTx,
         isReauthPauseReason: (schedule) => this.isReauthPauseReason(schedule),
