@@ -2,23 +2,29 @@ import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
-import type {
-  DigestInput,
-  GenericConnectionBinding,
-  GenericDigestCandidate,
-  GenericDigestConfigV1,
-  ScheduleProposalMetadata,
-  ScheduleRecurrence,
-  ScheduleResponse,
-  ServicePlugin,
+import {
+  GMAIL_MODIFY_SCOPE,
+  validateGenericDigestConfigV1,
+  type DigestInput,
+  type GenericConnectionBinding,
+  type GenericDigestCandidate,
+  type GenericDigestConfigV1,
+  type ScheduleProposalMetadata,
+  type ScheduleRecurrence,
+  type ScheduleResponse,
+  type ScheduleView,
+  type ServicePlugin,
 } from '@wap/tool-schemas';
+import { encryptCredentials } from '@wap/tool-adapters';
 import {
   buildGenericDigestCandidate,
   canCreateOrMaintainV1,
   digestHash,
+  GENERIC_DIGEST_DISABLED_ON_SERVER,
   GENERIC_DIGEST_REGISTRY_UNAVAILABLE,
   type GenericDigestBindingResolver,
 } from '../../../src/services/schedules/generic-digest-candidate.js';
+import { LEGACY_DIGEST_KINDS } from '../../../src/services/schedules/legacy-digest-bridge.js';
 import { selectScheduleDigestCandidate } from '../../../src/services/schedules/multi-source-digest-candidate.js';
 import { ScheduleService } from '../../../src/services/schedules/schedule-service.js';
 import { PluginRegistry } from '../../../src/services/plugins/registry.js';
@@ -28,7 +34,6 @@ import { ChatService } from '../../../src/services/chat-service.js';
 import { createApp } from '../../../src/app.js';
 import { generateAccessToken } from '../../../src/auth/jwt.js';
 import { nextOccurrence } from '../../../src/services/schedules/next-occurrence.js';
-import { validateGenericDigestConfigV1 } from '@wap/tool-schemas';
 import { createMigratedSchema } from '../../helpers/gmail-test-db.js';
 
 const APP_TIME_ZONE = 'Asia/Ho_Chi_Minh';
@@ -951,8 +956,8 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
     expect(noDest.digestCandidate).toMatchObject({ kind: 'digest', canAutoDigest: false });
     expect((noDest.digestCandidate as { disabledReason?: string }).disabledReason).toMatch(/legacy_chat/);
 
-    // All unmigrated plugins -> calls legacyFallback untouched
-    let legacyCalled = false;
+    // All unmigrated plugins -> calls legacyFallback untouched (1 call)
+    let legacyCalls = 0;
     const legacy = await selectScheduleDigestCandidate({
       genericDigestCreateEnabled: true,
       pluginRegistry: new PluginRegistry(),
@@ -966,16 +971,39 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
       timeZone: APP_TIME_ZONE,
       now,
       legacyFallback: async () => {
-        legacyCalled = true;
+        legacyCalls += 1;
         return { services: ['calendar', 'slack'], digestCandidate: { canAutoDigest: false, disabledReason: 'legacy' } };
       },
     });
-    expect(legacyCalled).toBe(true);
+    expect(legacyCalls).toBe(1);
     expect(legacy.digestCandidate).toEqual({ canAutoDigest: false, disabledReason: 'legacy' });
 
-    // Disabled flag (real server default) -> calls legacyFallback and never builds V1
-    let disabledFallback = false;
-    const disabled = await selectScheduleDigestCandidate({
+    // Disabled flag with unmigrated source (only destination migrated) -> preserves legacyFallback (1 call)
+    let unmigratedOffCalls = 0;
+    const unmigratedOff = await selectScheduleDigestCandidate({
+      genericDigestCreateEnabled: false,
+      pluginRegistry: registry,
+      genericDigestBindingResolver: bindingResolver,
+      proposal: { ...proposal, request: 'Tổng hợp Gmail gửi Slack' },
+      services: ['gmail', 'slack'],
+      uniqueServices: ['gmail', 'slack'],
+      recurrence: baseRecurrence,
+      actor: { userId: alice.id, workspaceMode: 'personal', workspaceId: null },
+      trustedScope: { workspaceMode: 'personal', workspaceId: null },
+      current: null,
+      timeZone: APP_TIME_ZONE,
+      now,
+      legacyFallback: async () => {
+        unmigratedOffCalls += 1;
+        return { services: ['gmail', 'slack'], digestCandidate: { canAutoDigest: false, disabledReason: 'legacy_gmail_slack' } };
+      },
+    });
+    expect(unmigratedOffCalls).toBe(1);
+    expect(unmigratedOff.digestCandidate).toEqual({ canAutoDigest: false, disabledReason: 'legacy_gmail_slack' });
+
+    // Disabled flag with migrated sources creating new schedule -> blocks auto (0 legacyFallback calls) and explains manual option
+    let migratedOffCalls = 0;
+    const migratedOff = await selectScheduleDigestCandidate({
       genericDigestCreateEnabled: false,
       pluginRegistry: registry,
       genericDigestBindingResolver: bindingResolver,
@@ -989,12 +1017,679 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
       timeZone: APP_TIME_ZONE,
       now,
       legacyFallback: async () => {
-        disabledFallback = true;
+        migratedOffCalls += 1;
         return { services: ['trello', 'github', 'slack'] };
       },
     });
-    expect(disabledFallback).toBe(true);
-    expect(disabled.digestCandidate).toBeUndefined();
+    expect(migratedOffCalls).toBe(0);
+    expect(migratedOff.digestCandidate).toMatchObject({ kind: 'digest', canAutoDigest: false });
+    expect((migratedOff.digestCandidate as { disabledReason?: string }).disabledReason).toContain(
+      GENERIC_DIGEST_DISABLED_ON_SERVER,
+    );
+    expect((migratedOff.digestCandidate as { disabledReason?: string }).disabledReason).toMatch(/thủ công/i);
+  });
+
+  it('enforces the 7-row role-based source/destination decision matrix for selectScheduleDigestCandidate', async () => {
+    const baseProposal: ScheduleResponse = {
+      kind: 'schedule',
+      action: 'create',
+      name: 'Bản tin ma trận',
+      request: 'Tổng hợp báo cáo gửi kênh',
+      recurrence: baseRecurrence,
+      summary: 'Mỗi sáng gửi báo cáo.',
+    };
+    const makeCurrent = (kind: ScheduleView['kind']): ScheduleView => ({
+      id: randomUUID(),
+      convId: randomUUID(),
+      version: 1,
+      name: 'Existing',
+      request: 'Tổng hợp báo cáo cũ',
+      services: ['trello', 'slack'],
+      recurrence: baseRecurrence,
+      timeZone: APP_TIME_ZONE,
+      status: 'active',
+      pauseReason: null,
+      nextRuns: [NOW.toISOString()],
+      lastRun: null,
+      kind,
+      approvalMode: kind === 'plan' ? 'manual' : 'auto_digest',
+    });
+
+    const telegramDestPlugin: ServicePlugin = {
+      id: 'telegram',
+      kind: 'native',
+      displayName: 'Telegram',
+      description: 'Telegram destination',
+      ui: { category: 'chat', iconKey: 'telegram', connectMode: 'oauth2' },
+      resolveRuntime: async () => null,
+      digestDestination: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        deliver: async () => ({ externalId: 'tg-1' }),
+      },
+    };
+    const dualSlackPlugin: ServicePlugin = {
+      ...registry.get('slack')!,
+      digestSource: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        readItems: async () => ({ items: [] }),
+      },
+    };
+    const dualTelegramPlugin: ServicePlugin = {
+      ...telegramDestPlugin,
+      digestSource: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        readItems: async () => ({ items: [] }),
+      },
+    };
+    const externalPlugin: ServicePlugin = {
+      id: 'ext_crm',
+      kind: 'external',
+      displayName: 'External CRM',
+      description: 'External connector',
+      ui: { category: 'crm', iconKey: 'crm', connectMode: 'external_connector' },
+      resolveRuntime: async () => null,
+      digestSource: { readItems: async () => ({ items: [] }) },
+    };
+
+    const makeReg = (...plugins: ServicePlugin[]): PluginRegistry => {
+      const reg = new PluginRegistry();
+      for (const p of plugins) reg.register(p);
+      return reg;
+    };
+
+    const destOnlyReg = makeReg(registry.get('trello')!, registry.get('github')!, registry.get('slack')!, telegramDestPlugin);
+    const dualDestReg = makeReg(registry.get('trello')!, registry.get('github')!, dualSlackPlugin, dualTelegramPlugin);
+    const extReg = makeReg(registry.get('trello')!, registry.get('slack')!, externalPlugin);
+    const lostSourceReg = makeReg(registry.get('slack')!);
+    const lostDestReg = makeReg(registry.get('trello')!);
+
+    type MatrixCase = {
+      label: string;
+      flags: readonly boolean[];
+      pluginRegistry?: PluginRegistry;
+      services: string[];
+      current: ScheduleView | null;
+      action?: 'create' | 'update';
+      expectedFallbackCalls: 0 | 1;
+      expectCanAutoDigest?: boolean;
+      expectKind?: 'digest' | 'legacy_sentinel';
+      expectReasonPattern?: RegExp;
+    };
+
+    const cases: MatrixCase[] = [
+      // Row 1: Persisted valid legacy *_digest (all 8 kinds) -> keep legacy by kind (1 fallback)
+      ...LEGACY_DIGEST_KINDS.map(
+        (legacyKind): MatrixCase => ({
+          label: `Row 1: persisted legacy ${legacyKind}`,
+          flags: [true, false],
+          pluginRegistry: destOnlyReg,
+          services: ['trello', 'slack'],
+          current: makeCurrent(legacyKind),
+          action: 'update',
+          expectedFallbackCalls: 1,
+          expectKind: 'legacy_sentinel',
+        }),
+      ),
+
+      // Row 2: Only destination has digestDestination (or BOTH digestSource + digestDestination),
+      // tested in BOTH services orders -> evaluate legacy (1 fallback)
+      {
+        label: 'Row 2: Gmail -> Slack (dest-only plugin, [gmail, slack])',
+        flags: [true, false],
+        pluginRegistry: destOnlyReg,
+        services: ['gmail', 'slack'],
+        current: null,
+        expectedFallbackCalls: 1,
+        expectKind: 'legacy_sentinel',
+      },
+      {
+        label: 'Row 2: Gmail -> Slack (dest-only plugin, [slack, gmail])',
+        flags: [true, false],
+        pluginRegistry: destOnlyReg,
+        services: ['slack', 'gmail'],
+        current: null,
+        expectedFallbackCalls: 1,
+        expectKind: 'legacy_sentinel',
+      },
+      {
+        label: 'Row 2: Gmail -> Slack (dual-capability dest, [gmail, slack])',
+        flags: [true, false],
+        pluginRegistry: dualDestReg,
+        services: ['gmail', 'slack'],
+        current: null,
+        expectedFallbackCalls: 1,
+        expectKind: 'legacy_sentinel',
+      },
+      {
+        label: 'Row 2: Gmail -> Slack (dual-capability dest, [slack, gmail])',
+        flags: [true, false],
+        pluginRegistry: dualDestReg,
+        services: ['slack', 'gmail'],
+        current: null,
+        expectedFallbackCalls: 1,
+        expectKind: 'legacy_sentinel',
+      },
+      {
+        label: 'Row 2: Notion -> Telegram (dest-only plugin, [notion, telegram])',
+        flags: [true, false],
+        pluginRegistry: destOnlyReg,
+        services: ['notion', 'telegram'],
+        current: null,
+        expectedFallbackCalls: 1,
+        expectKind: 'legacy_sentinel',
+      },
+      {
+        label: 'Row 2: Notion -> Telegram (dest-only plugin, [telegram, notion])',
+        flags: [true, false],
+        pluginRegistry: destOnlyReg,
+        services: ['telegram', 'notion'],
+        current: null,
+        expectedFallbackCalls: 1,
+        expectKind: 'legacy_sentinel',
+      },
+      {
+        label: 'Row 2: Notion -> Telegram (dual-capability dest, [notion, telegram])',
+        flags: [true, false],
+        pluginRegistry: dualDestReg,
+        services: ['notion', 'telegram'],
+        current: null,
+        expectedFallbackCalls: 1,
+        expectKind: 'legacy_sentinel',
+      },
+      {
+        label: 'Row 2: Notion -> Telegram (dual-capability dest, [telegram, notion])',
+        flags: [true, false],
+        pluginRegistry: dualDestReg,
+        services: ['telegram', 'notion'],
+        current: null,
+        expectedFallbackCalls: 1,
+        expectKind: 'legacy_sentinel',
+      },
+
+      // Row 3: Migrated sources + destination, flag ON (both orders & dual-capability dest) -> V1 (0 fallback)
+      {
+        label: 'Row 3: Trello -> Slack (flag on, [trello, slack])',
+        flags: [true],
+        pluginRegistry: destOnlyReg,
+        services: ['trello', 'slack'],
+        current: null,
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: true,
+      },
+      {
+        label: 'Row 3: Trello -> Slack (flag on, [slack, trello])',
+        flags: [true],
+        pluginRegistry: destOnlyReg,
+        services: ['slack', 'trello'],
+        current: null,
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: true,
+      },
+      {
+        label: 'Row 3: Trello -> Slack dual dest (flag on, [slack, trello])',
+        flags: [true],
+        pluginRegistry: dualDestReg,
+        services: ['slack', 'trello'],
+        current: null,
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: true,
+      },
+
+      // Row 4: Migrated source, creating new schedule (or plan -> V1), flag OFF -> block auto (0 fallback)
+      {
+        label: 'Row 4: Trello -> Slack new schedule (flag off)',
+        flags: [false],
+        pluginRegistry: destOnlyReg,
+        services: ['trello', 'slack'],
+        current: null,
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /chưa được bật|thủ công/i,
+      },
+      {
+        label: 'Row 4: Trello -> Slack dual dest new schedule (flag off, [slack, trello])',
+        flags: [false],
+        pluginRegistry: dualDestReg,
+        services: ['slack', 'trello'],
+        current: null,
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /chưa được bật|thủ công/i,
+      },
+      {
+        label: 'Row 4: Trello -> Slack converting plan schedule (flag off)',
+        flags: [false],
+        pluginRegistry: destOnlyReg,
+        services: ['trello', 'slack'],
+        current: makeCurrent('plan'),
+        action: 'update',
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /chưa được bật|thủ công/i,
+      },
+
+      // Row 5: Persisted V1 (existingKind === 'digest'), both on & off, even if capability or registry lost -> 0 fallback
+      {
+        label: 'Row 5: persisted V1 healthy capabilities',
+        flags: [true, false],
+        pluginRegistry: destOnlyReg,
+        services: ['trello', 'slack'],
+        current: makeCurrent('digest'),
+        action: 'update',
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: true,
+      },
+      {
+        label: 'Row 5: persisted V1 lost source capability',
+        flags: [true, false],
+        pluginRegistry: lostSourceReg,
+        services: ['trello', 'slack'],
+        current: makeCurrent('digest'),
+        action: 'update',
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /trello.*digestSource/i,
+      },
+      {
+        label: 'Row 5: persisted V1 lost destination capability',
+        flags: [true, false],
+        pluginRegistry: lostDestReg,
+        services: ['trello', 'slack'],
+        current: makeCurrent('digest'),
+        action: 'update',
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /slack.*digestDestination/i,
+      },
+      {
+        label: 'Row 5: persisted V1 missing pluginRegistry',
+        flags: [true, false],
+        pluginRegistry: undefined,
+        services: ['trello', 'slack'],
+        current: makeCurrent('digest'),
+        action: 'update',
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: new RegExp(GENERIC_DIGEST_REGISTRY_UNAVAILABLE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+      },
+
+      // Row 6: Mixed sources, ambiguous destination, or missing V1 capability -> block auto (0 fallback)
+      {
+        label: 'Row 6: mixed sources [trello, gmail, slack]',
+        flags: [true, false],
+        pluginRegistry: destOnlyReg,
+        services: ['trello', 'gmail', 'slack'],
+        current: null,
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /gmail.*digestSource/i,
+      },
+      {
+        label: 'Row 6: ambiguous destination [trello, slack, telegram]',
+        flags: [true, false],
+        pluginRegistry: destOnlyReg,
+        services: ['trello', 'slack', 'telegram'],
+        current: null,
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /1 dịch vụ đích/i,
+      },
+      {
+        label: 'Row 6: ambiguous destination with unmigrated source [gmail, slack, telegram]',
+        flags: [true, false],
+        pluginRegistry: destOnlyReg,
+        services: ['gmail', 'slack', 'telegram'],
+        current: null,
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /1 dịch vụ đích/i,
+      },
+      {
+        label: 'Row 6: missing destination capability [trello, legacy_chat]',
+        flags: [true, false],
+        pluginRegistry: lostDestReg,
+        services: ['trello', 'legacy_chat'],
+        current: null,
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /legacy_chat.*digestDestination/i,
+      },
+
+      // Row 7: External connector in auto request -> block auto BEFORE fallback (0 fallback)
+      {
+        label: 'Row 7: external connector on new schedule [gmail, ext_crm, slack]',
+        flags: [true, false],
+        pluginRegistry: extReg,
+        services: ['gmail', 'ext_crm', 'slack'],
+        current: null,
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /Dịch vụ ngoài.*ext_crm/i,
+      },
+      {
+        label: 'Row 7: external connector on persisted legacy slack_digest',
+        flags: [true, false],
+        pluginRegistry: extReg,
+        services: ['gmail', 'ext_crm', 'slack'],
+        current: makeCurrent('slack_digest'),
+        action: 'update',
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /Dịch vụ ngoài.*ext_crm/i,
+      },
+      {
+        label: 'Row 7: external connector on persisted V1 digest',
+        flags: [true, false],
+        pluginRegistry: extReg,
+        services: ['trello', 'ext_crm', 'slack'],
+        current: makeCurrent('digest'),
+        action: 'update',
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /Dịch vụ ngoài.*ext_crm/i,
+      },
+    ];
+
+    for (const testCase of cases) {
+      for (const flag of testCase.flags) {
+        let fallbackCalls = 0;
+        const result = await selectScheduleDigestCandidate({
+          genericDigestCreateEnabled: flag,
+          pluginRegistry: testCase.pluginRegistry,
+          genericDigestBindingResolver: bindingResolver,
+          proposal: { ...baseProposal, action: testCase.action ?? 'create' },
+          services: testCase.services,
+          uniqueServices: [...new Set(testCase.services)],
+          recurrence: baseRecurrence,
+          actor: { userId: alice.id, workspaceMode: 'personal', workspaceId: null },
+          trustedScope: { workspaceMode: 'personal', workspaceId: null },
+          current: testCase.current,
+          timeZone: APP_TIME_ZONE,
+          now,
+          legacyFallback: async () => {
+            fallbackCalls += 1;
+            return {
+              services: testCase.services,
+              digestCandidate: { canAutoDigest: false, disabledReason: 'legacy_sentinel' },
+            };
+          },
+        });
+
+        expect(fallbackCalls, `${testCase.label} [flag=${flag}] fallbackCalls`).toBe(testCase.expectedFallbackCalls);
+        if (testCase.expectKind === 'legacy_sentinel') {
+          expect(result.digestCandidate, `${testCase.label} [flag=${flag}]`).toEqual({
+            canAutoDigest: false,
+            disabledReason: 'legacy_sentinel',
+          });
+        } else {
+          expect(result.digestCandidate, `${testCase.label} [flag=${flag}]`).toMatchObject({
+            kind: 'digest',
+            canAutoDigest: testCase.expectCanAutoDigest,
+          });
+          if (testCase.expectReasonPattern) {
+            expect(
+              (result.digestCandidate as { disabledReason?: string }).disabledReason,
+              `${testCase.label} [flag=${flag}] disabledReason`,
+            ).toMatch(testCase.expectReasonPattern);
+          }
+        }
+      }
+    }
+  });
+
+  it('preserves legacy Gmail->Slack and Notion->Telegram proposals in ChatService.prepareProposal when only destinations migrate, and keeps manual plan path for blocked auto', async () => {
+    const encryptionKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const gmailClientId = 'test-gmail-client-id';
+    const gmailCredId = randomUUID();
+    const slackCredId = randomUUID();
+
+    await db.pool.query(
+      `INSERT INTO service_credentials (id, service, user_id, workspace_id, config, status)
+       VALUES ($1, 'gmail', $2, NULL, $3, 'active'),
+              ($4, 'slack', $2, NULL, $5, 'active')`,
+      [
+        gmailCredId,
+        alice.id,
+        encryptCredentials(
+          {
+            email: alice.email,
+            oauthClientId: gmailClientId,
+            refreshToken: 'refresh-token-1',
+            scopes: [GMAIL_MODIFY_SCOPE],
+          },
+          encryptionKey,
+        ),
+        slackCredId,
+        encryptCredentials({ token: 'xoxb-test' }, encryptionKey),
+      ],
+    );
+
+    // Destination plugins that declare BOTH digestSource and digestDestination
+    const destOnlyAndDualRegistry = new PluginRegistry();
+    destOnlyAndDualRegistry.register(registry.get('trello')!);
+    destOnlyAndDualRegistry.register({
+      ...registry.get('slack')!,
+      digestSource: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        readItems: async () => ({ items: [] }),
+      },
+    });
+    destOnlyAndDualRegistry.register({
+      id: 'telegram',
+      kind: 'native',
+      displayName: 'Telegram',
+      description: 'Telegram destination',
+      ui: { category: 'chat', iconKey: 'telegram', connectMode: 'oauth2' },
+      resolveRuntime: async () => null,
+      digestSource: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        readItems: async () => ({ items: [] }),
+      },
+      digestDestination: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        deliver: async () => ({ externalId: 'tg-2' }),
+      },
+    });
+
+    const svc = makeService({ pluginRegistry: destOnlyAndDualRegistry });
+    const buildChat = (genericDigestCreateEnabled: boolean, routedServices: string[]) =>
+      new ChatService({
+        msgRepo: new MessageRepo(db.pool),
+        convRepo: {} as any,
+        planRepo: {} as any,
+        planner: {
+          routeSchedule: async () => ({ services: routedServices, unavailable: [] }),
+        } as any,
+        eventEmitter: { emit: () => undefined },
+        pluginRegistry: destOnlyAndDualRegistry,
+        getAdapter: async (serviceName: string) => {
+          if (serviceName === 'slack') {
+            return {
+              execute: async (tool: string) => {
+                if (tool === 'slack.search_channels') {
+                  return [{ id: 'C12345', name: 'eng' }];
+                }
+                return {};
+              },
+            };
+          }
+          return null;
+        },
+        telegramConnection: async () => ({
+          status: 'connected' as const,
+          connection: {
+            telegramUserId: '998877',
+            chatId: '998877',
+            chatTitle: 'Alice DM',
+            botToken: 'bot-token',
+          } as any,
+          selectedChats: [{ chatId: '998877', title: 'Alice DM', type: 'private' as const }],
+        }),
+        notionDigestSources: {
+          prepare: async () => ({
+            version: 1 as const,
+            ownerId: alice.id,
+            credentialId: randomUUID(),
+            appId: 'notion-app-1',
+            workspaceId: 'notion-ws-1',
+            workspaceName: 'Alice Notion',
+            actorId: 'notion-actor-1',
+            botId: 'notion-bot-1',
+            identityVersion: 1,
+            databases: [
+              {
+                databaseId: '11111111-1111-4111-8111-111111111111',
+                dataSourceId: '22222222-2222-4222-8222-222222222222',
+                title: 'Tasks DB',
+              },
+            ],
+          }),
+        } as any,
+        schedules: {
+          repo: svc.repo,
+          pool: db.pool,
+          timeZone: APP_TIME_ZONE,
+          now: () => now,
+          encryptionKey,
+          gmailOAuthClientId: gmailClientId,
+          genericDigestCreateEnabled,
+          genericDigestBindingResolver: bindingResolver,
+        },
+      });
+
+    for (const flag of [false, true]) {
+      // 1. Gmail -> Slack preserves legacy Slack digest candidate (params + destination)
+      const gmailSlackChat = buildChat(flag, ['gmail', 'slack']);
+      const gmailSlackMeta = await (gmailSlackChat as any).prepareProposal(
+        {
+          kind: 'schedule',
+          action: 'create',
+          name: 'Bản tin Gmail Slack',
+          request: 'Tổng hợp email chưa đọc từ Gmail gửi vào kênh #eng trên Slack',
+          recurrence: baseRecurrence,
+          summary: 'Mỗi sáng gửi email chưa đọc lên #eng.',
+        },
+        { userId: alice.id, workspaceMode: 'personal', workspaceId: null },
+        null,
+        ['Tổng hợp email chưa đọc từ Gmail gửi vào kênh #eng trên Slack'],
+        { workspace_mode: 'personal', workspace_id: null },
+      );
+      expect(gmailSlackMeta.type).toBe('schedule_proposal');
+      expect(gmailSlackMeta.digestCandidate?.canAutoDigest).toBe(true);
+      expect(gmailSlackMeta.digestCandidate?.kind).toBeUndefined();
+      expect(gmailSlackMeta.digestCandidate?.config?.destination).toBe('slack');
+      expect(gmailSlackMeta.digestCandidate?.config?.channelId).toBe('C12345');
+      expect(gmailSlackMeta.digestCandidate?.config?.sources).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            service: 'gmail',
+            args: expect.objectContaining({ query: expect.stringContaining('in:inbox') }),
+            binding: expect.objectContaining({ credentialId: gmailCredId, email: alice.email }),
+          }),
+        ]),
+      );
+
+      // 2. Notion -> Telegram preserves legacy Telegram digest candidate (params + destination)
+      const notionTgChat = buildChat(flag, ['notion', 'telegram']);
+      const notionTgMeta = await (notionTgChat as any).prepareProposal(
+        {
+          kind: 'schedule',
+          action: 'create',
+          name: 'Bản tin Notion Telegram',
+          request: 'Tổng hợp bảng Tasks DB trên Notion gửi Telegram',
+          recurrence: baseRecurrence,
+          summary: 'Mỗi sáng gửi Notion qua Telegram.',
+        },
+        { userId: alice.id, workspaceMode: 'personal', workspaceId: null },
+        null,
+        ['Tổng hợp bảng Tasks DB trên Notion gửi Telegram'],
+        { workspace_mode: 'personal', workspace_id: null },
+      );
+      expect(notionTgMeta.type).toBe('schedule_proposal');
+      expect(notionTgMeta.digestCandidate?.canAutoDigest).toBe(true);
+      expect(notionTgMeta.digestCandidate?.kind).toBeUndefined();
+      expect(notionTgMeta.digestCandidate?.config?.chatId).toBe('998877');
+      expect(notionTgMeta.digestCandidate?.config?.sources).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            service: 'notion',
+            notionBinding: expect.objectContaining({
+              version: 1,
+              databases: expect.arrayContaining([
+                expect.objectContaining({ databaseId: '11111111-1111-4111-8111-111111111111', title: 'Tasks DB' }),
+              ]),
+            }),
+          }),
+        ]),
+      );
+    }
+
+    // 3. Blocked auto request (migrated source with flag OFF) is NEVER silently converted to another auto schedule,
+    //    and manual plan path still works when explicitly chosen.
+    const blockedChat = buildChat(false, ['trello', 'slack']);
+    const blockedMeta = await (blockedChat as any).prepareProposal(
+      {
+        kind: 'schedule',
+        action: 'create',
+        name: 'Bản tin Trello Slack',
+        request: 'Tổng hợp Trello gửi Slack',
+        recurrence: baseRecurrence,
+        summary: 'Mỗi sáng gửi Trello lên Slack.',
+      },
+      { userId: alice.id, workspaceMode: 'personal', workspaceId: null },
+      null,
+      ['Tổng hợp Trello gửi Slack'],
+      { workspace_mode: 'personal', workspace_id: null },
+    );
+    expect(blockedMeta.type).toBe('schedule_proposal');
+    expect(blockedMeta.digestCandidate).toMatchObject({ kind: 'digest', canAutoDigest: false });
+    expect(blockedMeta.digestCandidate.disabledReason).toContain(GENERIC_DIGEST_DISABLED_ON_SERVER);
+
+    const convId = await makeConversation(alice);
+    const propMsg = await new MessageRepo(db.pool).createMessage(
+      convId,
+      'assistant',
+      blockedMeta.proposal.summary,
+      blockedMeta,
+    );
+    const app = buildApp(makeService({ genericDigestCreateEnabled: false, pluginRegistry: destOnlyAndDualRegistry }));
+
+    // Attempting auto_digest on blocked proposal fails closed (409) and creates 0 schedules
+    const autoRes = await apiFor(app, alice).post(
+      `/api/conversations/${convId}/schedule-proposals/${propMsg.id}/confirm`,
+      { approvalMode: 'auto_digest' },
+    );
+    expect(autoRes.status).toBe(409);
+    expect(autoRes.body.error?.code).toBe('DIGEST_NOT_ELIGIBLE');
+    expect(
+      (await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convId])).rows[0].n,
+    ).toBe(0);
+
+    // Explicitly choosing manual creates a 'plan' schedule
+    const manualRes = await apiFor(app, alice).post(
+      `/api/conversations/${convId}/schedule-proposals/${propMsg.id}/confirm`,
+      { approvalMode: 'manual' },
+    );
+    expect(manualRes.status).toBe(200);
+    expect(manualRes.body.schedule.kind).toBe('plan');
+    expect(manualRes.body.schedule.approvalMode).toBe('manual');
   });
 
   it('refuses creating kind=digest when genericDigestCreateEnabled is disabled (real server default)', async () => {
