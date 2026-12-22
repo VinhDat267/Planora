@@ -583,5 +583,200 @@ describe('ScheduleRunner on PostgreSQL', () => {
       expect(v1After.version).toBe(v1Sched.version);
       expect(v1After.digest_config).toEqual(v1Cfg);
     });
+
+    it('resolves getGenericDigestRunner (resolved, undefined, throwing) and never auto-pauses active V1 schedules when runner is unavailable', async () => {
+      const { config, hash } = makeValidGenericConfig();
+      const convId = (await db.pool.query('INSERT INTO conversations(user_id) VALUES($1) RETURNING id', [owner.id])).rows[0].id as string;
+      const s = (
+        await db.pool.query(
+          `INSERT INTO schedules(user_id,conv_id,name,request,recurrence,services,status,next_run_at,kind,digest_config,digest_config_hash,digest_approved_at)
+           VALUES($1,$2,'V1 Getter Test','Báo cáo GitHub lên Slack',$3,'{github,slack}','active',$4,'digest',$5,$6,now()) RETURNING *`,
+          [owner.id, convId, JSON.stringify(daily), '2026-10-25T01:00:00.000Z', JSON.stringify(config), hash],
+        )
+      ).rows[0];
+      await certifyScheduleFixture(db.pool, s.id);
+
+      // (a) undefined across 3 consecutive scheduled ticks -> digest_failed, 0 planner calls, schedule stays active (no auto-pause)
+      const undefinedRunner = runner({ getGenericDigestRunner: () => undefined });
+      for (const day of [25, 26, 27]) {
+        now = new Date(`2026-10-${day}T01:00:30.000Z`);
+        await undefinedRunner.tick();
+      }
+      expect(calls).toHaveLength(0);
+      const runsAfterUndefined = await runs(s.id);
+      expect(runsAfterUndefined).toHaveLength(3);
+      expect(runsAfterUndefined.every((r) => r.status === 'digest_failed' && r.error === 'Bộ chạy bản tin tổng hợp chưa sẵn sàng trên máy chủ.')).toBe(true);
+      expect((await scheduleRow(s.id)).status).toBe('active');
+
+      // (b) throwing getter -> fails closed atomically without rejecting planNow and without auto-pausing
+      const throwingRunId = (
+        await db.pool.query(
+          "INSERT INTO schedule_runs(schedule_id,schedule_version,trigger,due_at,status) VALUES($1,1,'manual',$2,'planning') RETURNING id",
+          [s.id, now],
+        )
+      ).rows[0].id as string;
+      await runner({
+        getGenericDigestRunner: () => {
+          throw new Error('registry getter boom');
+        },
+      }).planNow(throwingRunId);
+      const throwingRun = (await db.pool.query('SELECT status, error, conv_id FROM schedule_runs WHERE id=$1', [throwingRunId])).rows[0];
+      expect(throwingRun).toMatchObject({
+        status: 'digest_failed',
+        error: 'Bộ chạy bản tin tổng hợp chưa sẵn sàng trên máy chủ.',
+      });
+      expect((await messages(throwingRun.conv_id)).at(-1)).toMatchObject({ role: 'system', metadata: { type: 'planning_error' } });
+      expect((await scheduleRow(s.id)).status).toBe('active');
+
+      // (c) resolved getter -> invokes generic runner and completes cleanly
+      let getterHits = 0;
+      const resolvedRunId = (
+        await db.pool.query(
+          "INSERT INTO schedule_runs(schedule_id,schedule_version,trigger,due_at,status) VALUES($1,1,'manual',$2,'planning') RETURNING id",
+          [s.id, now],
+        )
+      ).rows[0].id as string;
+      await runner({
+        getGenericDigestRunner: () => async (runId) => {
+          getterHits += 1;
+          await db.pool.query(
+            "UPDATE schedule_runs SET status='digest_sent', delivery=$2::jsonb, updated_at=now() WHERE id=$1",
+            [runId, JSON.stringify({ externalId: '1700000000.001001' })],
+          );
+          return { externalId: '1700000000.001001' };
+        },
+      }).planNow(resolvedRunId);
+      expect(getterHits).toBe(1);
+      expect((await db.pool.query('SELECT status FROM schedule_runs WHERE id=$1', [resolvedRunId])).rows[0].status).toBe('digest_sent');
+      expect(calls).toHaveLength(0);
+    });
+
+    it('fails closed at router boundary on digestConfigHash mismatch or missing digest_approved_at', async () => {
+      const { config, hash } = makeValidGenericConfig();
+
+      const seedV1 = async (name: string) => {
+        const convId = (await db.pool.query('INSERT INTO conversations(user_id) VALUES($1) RETURNING id', [owner.id])).rows[0].id as string;
+        const s = (
+          await db.pool.query(
+            `INSERT INTO schedules(user_id,conv_id,name,request,recurrence,services,status,next_run_at,kind,digest_config,digest_config_hash,digest_approved_at)
+             VALUES($1,$2,$3,'Báo cáo GitHub',$4,'{github,slack}','active',$5,'digest',$6,$7,now()) RETURNING *`,
+            [owner.id, convId, name, JSON.stringify(daily), '2026-10-25T01:00:00.000Z', JSON.stringify(config), hash],
+          )
+        ).rows[0];
+        await certifyScheduleFixture(db.pool, s.id);
+        const runConvId = (await db.pool.query('INSERT INTO conversations(user_id) VALUES($1) RETURNING id', [owner.id])).rows[0].id as string;
+        const runId = (
+          await db.pool.query(
+            "INSERT INTO schedule_runs(schedule_id,schedule_version,trigger,due_at,status,conv_id) VALUES($1,1,'manual',$2,'planning',$3) RETURNING id",
+            [s.id, now, runConvId],
+          )
+        ).rows[0].id as string;
+        const msgId = (
+          await db.pool.query(
+            "INSERT INTO messages(conv_id,role,content,metadata) VALUES($1,'user','run',$2) RETURNING id",
+            [runConvId, JSON.stringify({ type: 'schedule_run', scheduleId: s.id, runId, name, dueAt: now.toISOString(), trigger: 'manual' })],
+          )
+        ).rows[0].id as string;
+        return { s, runConvId, runId, msgId };
+      };
+
+      let genericCalls = 0;
+      const r = runner({
+        runGenericDigest: async () => {
+          genericCalls += 1;
+          return { externalId: 'should-never-run' };
+        },
+      });
+
+      // (a) digestConfigHash mismatch
+      const badHash = await seedV1('V1 Bad Hash');
+      await r.dispatchStartedRun(badHash.runId, {
+        toPlan: {
+          runId: badHash.runId,
+          scheduleId: badHash.s.id,
+          scheduleVersion: 1,
+          userId: owner.id,
+          name: badHash.s.name,
+          request: badHash.s.request,
+          dueAt: now,
+          trigger: 'manual',
+          services: badHash.s.services,
+          workspaceId: null,
+          workspaceMode: 'personal',
+          timeZone: VN,
+        },
+        convId: badHash.runConvId,
+        messageId: badHash.msgId,
+        scheduleRow: badHash.s,
+        kind: 'digest',
+        recurrence: daily,
+        digestConfig: config as unknown as Record<string, unknown>,
+        digestConfigHash: 'f'.repeat(64),
+      });
+      expect((await db.pool.query('SELECT status FROM schedule_runs WHERE id=$1', [badHash.runId])).rows[0].status).toBe('blocked');
+      expect((await scheduleRow(badHash.s.id)).status).toBe('paused');
+
+      // (b) missing digest_approved_at
+      const unapproved = await seedV1('V1 Unapproved');
+      await r.dispatchStartedRun(unapproved.runId, {
+        toPlan: {
+          runId: unapproved.runId,
+          scheduleId: unapproved.s.id,
+          scheduleVersion: 1,
+          userId: owner.id,
+          name: unapproved.s.name,
+          request: unapproved.s.request,
+          dueAt: now,
+          trigger: 'manual',
+          services: unapproved.s.services,
+          workspaceId: null,
+          workspaceMode: 'personal',
+          timeZone: VN,
+        },
+        convId: unapproved.runConvId,
+        messageId: unapproved.msgId,
+        scheduleRow: { ...unapproved.s, digest_approved_at: null },
+        kind: 'digest',
+        recurrence: daily,
+        digestConfig: config as unknown as Record<string, unknown>,
+        digestConfigHash: hash,
+      });
+      expect((await db.pool.query('SELECT status FROM schedule_runs WHERE id=$1', [unapproved.runId])).rows[0].status).toBe('blocked');
+      expect((await scheduleRow(unapproved.s.id)).status).toBe('paused');
+      expect(genericCalls).toBe(0);
+      expect(calls).toHaveLength(0);
+    });
+
+    it('fails closed for unconfigured calendar_digest runner (LEGACY_DIGEST_UNAVAILABLE) without auto-pausing', async () => {
+      const calCredId = (
+        await db.pool.query(
+          `INSERT INTO service_credentials(id,service,user_id,workspace_id,config,status)
+           VALUES($1,'mycalendar',$2,NULL,'{}','active') RETURNING id`,
+          [randomUUID(), owner.id],
+        )
+      ).rows[0].id as string;
+      const convId = (await db.pool.query('INSERT INTO conversations(user_id) VALUES($1) RETURNING id', [owner.id])).rows[0].id as string;
+      const calCfg = { credentialId: calCredId, source: 'mycalendar', version: 1, calendars: [] };
+      const s = (
+        await db.pool.query(
+          `INSERT INTO schedules(user_id,conv_id,name,request,recurrence,services,status,next_run_at,kind,digest_config,digest_config_hash,digest_approved_at)
+           VALUES($1,$2,'Calendar Legacy','Báo cáo lịch',$3,'{calendar,slack}','active',$4,'calendar_digest',$5,$6,now()) RETURNING *`,
+          [owner.id, convId, JSON.stringify(daily), '2026-10-25T01:00:00.000Z', JSON.stringify(calCfg), 'd'.repeat(64)],
+        )
+      ).rows[0];
+      await certifyScheduleFixture(db.pool, s.id);
+
+      const unconfigured = runner({ runDigest: undefined });
+      for (const day of [25, 26, 27]) {
+        now = new Date(`2026-10-${day}T01:00:30.000Z`);
+        await unconfigured.tick();
+      }
+
+      expect(calls).toHaveLength(0);
+      const calRuns = await runs(s.id);
+      expect(calRuns).toHaveLength(3);
+      expect(calRuns.every((r) => r.status === 'digest_failed' && r.error === 'Bộ chạy bản tin cho dịch vụ này chưa sẵn sàng trên máy chủ.')).toBe(true);
+      expect((await scheduleRow(s.id)).status).toBe('active');
+    });
   });
 });

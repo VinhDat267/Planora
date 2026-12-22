@@ -57,7 +57,6 @@ import { NOTION_DELIVERY_UNKNOWN, type NotionDigestRunOutcome, type RunNotionDig
 import { TELEGRAM_DELIVERY_UNKNOWN, type DigestRunInput, type DigestRunOutcome } from './telegram-digest-runner.js';
 import { SLACK_DIGEST_DELIVERY_UNKNOWN, type SlackDigestRunInput, type SlackDigestRunOutcome } from './slack-digest-runner.js';
 import { assertDigestScheduleLiveScopeAndAuth } from './digest-scope-guard.js';
-import { failGenericDigestRunBeforeDispatch } from './delivery-recovery.js';
 import {
   GenericDigestLostClaimError,
   GenericDigestPreDispatchError,
@@ -87,6 +86,11 @@ export interface PreparedRun {
   afterCommit(): void;
 }
 export type PlanRun = (run: RunToPlan, convId: string, signal: AbortSignal) => Promise<PreparedRun>;
+/**
+ * Executes a V1 generic digest run end-to-end.
+ * Implementations MUST honor `signal` across all I/O (source reads, AI summary, and delivery)
+ * so `ScheduleRunner.stop()` and timeouts terminate promptly without stranding shutdown.
+ */
 export type RunGenericDigest = (runId: string, signal: AbortSignal) => Promise<DeliveryReceipt>;
 export type ExecuteDigestRun = (run: DigestRunInput, signal: AbortSignal) => Promise<DigestRunOutcome>;
 export type ExecuteSlackDigestRun = (run: SlackDigestRunInput, signal: AbortSignal) => Promise<SlackDigestRunOutcome>;
@@ -908,6 +912,10 @@ export class ScheduleRunner {
         await this.executeDigestRun(runId, started);
       },
       calendar_digest: async () => {
+        if (!this.options.runDigest) {
+          await this.failUnconfiguredLegacyDigest(runId, started);
+          return;
+        }
         await this.runDigestOne({
           ...started,
           digestConfig: started.digestConfig as CalendarDigestConfig | null,
@@ -1060,51 +1068,115 @@ export class ScheduleRunner {
     }
   }
 
+  private async failGenericDigestPreDispatchAtomic(
+    runId: string,
+    started: StartedScheduleRun,
+    status: 'digest_failed' | 'blocked' | 'interrupted',
+    reason: string,
+    options: { pauseOnBlocked: boolean },
+  ): Promise<void> {
+    const { pool } = this.options;
+    const now = this.now();
+    const outcome = await withDigestLockRetry(pool, async (client) => {
+      const changes: ScheduleChange[] = [];
+      const locked = await lockDigestRunWithContext(client, runId);
+      if (
+        !locked ||
+        locked.run.schedule_id !== started.toPlan.scheduleId ||
+        locked.run.schedule_version !== started.toPlan.scheduleVersion ||
+        locked.run.status !== 'planning' ||
+        locked.run.delivery_started_at != null ||
+        locked.run.delivery_resolution != null
+      ) {
+        return { updated: false, changes };
+      }
+      const updated = await client.query(
+        `UPDATE schedule_runs
+            SET status = $2,
+                error = $3,
+                delivery = NULL,
+                updated_at = $4
+          WHERE id = $1
+            AND status = 'planning'
+            AND delivery_started_at IS NULL
+            AND delivery_resolution IS NULL`,
+        [runId, status, reason, now],
+      );
+      if (updated.rowCount !== 1) {
+        return { updated: false, changes };
+      }
+      const targetConvId = locked.run.conv_id ?? started.convId;
+      await this.messages.createMessage(
+        targetConvId,
+        'system',
+        `Lỗi: ${reason}`,
+        { type: 'planning_error', replyToMessageId: started.messageId },
+        client,
+      );
+      if (
+        options.pauseOnBlocked &&
+        status === 'blocked' &&
+        locked.schedule.status === 'active' &&
+        locked.schedule.version === started.toPlan.scheduleVersion
+      ) {
+        const paused = await this.pause(client, locked.schedule.id, reason);
+        changes.push(await this.options.recordState(client, paused, now));
+      }
+      return { updated: true, changes };
+    });
+    if (!outcome.updated) return;
+    this.announce(outcome.changes);
+    this.send(started.convId, 'error', {
+      conversationId: started.convId,
+      message: reason,
+      replyToMessageId: started.messageId,
+    });
+  }
+
   private async executeGenericDigestOne(runId: string, started: StartedScheduleRun): Promise<void> {
     const { pool } = this.options;
-    const genericRunner = this.options.runGenericDigest ?? this.options.getGenericDigestRunner?.();
+    let genericRunner: RunGenericDigest | undefined;
+    try {
+      genericRunner = this.options.runGenericDigest ?? this.options.getGenericDigestRunner?.();
+    } catch (error) {
+      console.error(
+        '[schedules] resolving generic digest runner failed:',
+        error instanceof Error ? error.message : error,
+      );
+      genericRunner = undefined;
+    }
 
-    // Fail closed before any read or delivery when runner/registry is missing.
+    // Fail closed atomically before any read or delivery when runner/registry is missing (never auto-pause user schedules).
     if (!genericRunner) {
-      const failed = await failGenericDigestRunBeforeDispatch({
-        pool,
-        runId,
-        status: 'digest_failed',
-        error: GENERIC_DIGEST_UNAVAILABLE,
-        expectedScheduleId: started.toPlan.scheduleId,
-        expectedScheduleVersion: started.toPlan.scheduleVersion,
-        now: this.now,
+      await this.failGenericDigestPreDispatchAtomic(runId, started, 'digest_failed', GENERIC_DIGEST_UNAVAILABLE, {
+        pauseOnBlocked: false,
       });
-      if (failed.updated) {
-        await this.recordGenericDigestPostFailure(runId, started, 'digest_failed', GENERIC_DIGEST_UNAVAILABLE);
-      }
       return;
     }
 
-    // Fail closed before any read or delivery when persisted V1 config or approval metadata is invalid.
+    // Fail closed atomically before any read or delivery when persisted V1 config, hash, or approval metadata is invalid.
     const configValidation = validateGenericDigestConfigV1(started.digestConfig);
     if (
       !configValidation.ok ||
       !started.digestConfigHash ||
+      configValidation.value.configHash !== started.digestConfigHash ||
       started.scheduleRow.digest_approved_at == null
     ) {
-      const failed = await failGenericDigestRunBeforeDispatch({
-        pool,
-        runId,
-        status: 'blocked',
-        error: GENERIC_DIGEST_CONFIG_INVALID,
-        expectedScheduleId: started.toPlan.scheduleId,
-        expectedScheduleVersion: started.toPlan.scheduleVersion,
-        now: this.now,
+      await this.failGenericDigestPreDispatchAtomic(runId, started, 'blocked', GENERIC_DIGEST_CONFIG_INVALID, {
+        pauseOnBlocked: true,
       });
-      if (failed.updated) {
-        await this.recordGenericDigestPostFailure(runId, started, 'blocked', GENERIC_DIGEST_CONFIG_INVALID);
-      }
       return;
     }
 
     const controller = new AbortController();
     this.current = controller;
+    if (this.stopping) {
+      this.current = null;
+      await this.failGenericDigestPreDispatchAtomic(runId, started, 'interrupted', STOPPED, {
+        pauseOnBlocked: false,
+      });
+      return;
+    }
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
@@ -1123,7 +1195,43 @@ export class ScheduleRunner {
         return;
       }
       if (error instanceof GenericDigestUncertainDeliveryError) {
-        // T7 already persisted `needs_attention` and recorded the system error message.
+        if (error.reasonCode === 'commit_uncertain') {
+          // Commit acknowledgement was lost; best-effort reconcile under H-13 lock without
+          // ever clearing `delivery_started_at`. If DB is still unreachable, startup reconciliation handles it.
+          try {
+            await withDigestLockRetry(pool, async (client) => {
+              const locked = await lockDigestRunWithContext(client, runId);
+              if (
+                !locked ||
+                locked.run.status !== 'planning' ||
+                locked.run.delivery_started_at == null ||
+                locked.run.delivery_resolution != null
+              ) {
+                return;
+              }
+              const targetConvId = locked.run.conv_id ?? started.convId;
+              const updated = await client.query(
+                "UPDATE schedule_runs SET status='needs_attention', error=$2, updated_at=now() WHERE id=$1 AND status='planning' AND delivery_started_at IS NOT NULL AND delivery_resolution IS NULL",
+                [runId, DIGEST_DELIVERY_UNKNOWN_MESSAGE],
+              );
+              if (updated.rowCount === 1) {
+                await this.messages.createMessage(
+                  targetConvId,
+                  'system',
+                  `Lỗi: ${DIGEST_DELIVERY_UNKNOWN_MESSAGE}`,
+                  { type: 'planning_error', replyToMessageId: started.messageId },
+                  client,
+                );
+              }
+            });
+          } catch (reconcileError) {
+            console.error(
+              '[schedules] best-effort commit_uncertain reconcile failed:',
+              reconcileError instanceof Error ? reconcileError.message : reconcileError,
+            );
+          }
+        }
+        // For non-`commit_uncertain` reasons, T7 already persisted `needs_attention` and recorded the system error message.
         this.send(started.convId, 'error', {
           conversationId: started.convId,
           message: error.reason,

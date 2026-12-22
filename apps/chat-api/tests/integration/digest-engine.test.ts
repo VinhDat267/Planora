@@ -3642,10 +3642,21 @@ describe('Phase 5.2 T9: persisted schedule kind routing & legacy bridge', () => 
     expect(v1Run.status).toBe('digest_sent');
     expect(v1Run.delivery).toMatchObject({ externalId: '1734656400.000900' });
 
-    // Confirm all legacy schedule rows also kept their original ID, kind, and version.
+    // Confirm all legacy schedule rows also kept their original ID, kind, version, digest_config, and digest_config_hash.
     for (const s of [sheetsSched, calendarSched, githubSched, trelloSched, notionSched, myjiraSched, telegramSched, slackSched]) {
-      const latest = (await db.pool.query<ScheduleRow>('SELECT id, kind, version FROM schedules WHERE id = $1', [s.id])).rows[0]!;
-      expect(latest).toEqual({ id: s.id, kind: s.kind, version: s.version });
+      const latest = (
+        await db.pool.query<ScheduleRow>(
+          'SELECT id, kind, version, digest_config, digest_config_hash FROM schedules WHERE id = $1',
+          [s.id],
+        )
+      ).rows[0]!;
+      expect(latest).toEqual({
+        id: s.id,
+        kind: s.kind,
+        version: s.version,
+        digest_config: s.digest_config,
+        digest_config_hash: s.digest_config_hash,
+      });
     }
   });
 
@@ -3926,6 +3937,202 @@ describe('Phase 5.2 T9: persisted schedule kind routing & legacy bridge', () => 
       const runRow = (await db.pool.query('SELECT status, delivery_started_at FROM schedule_runs WHERE id=$1', [runId])).rows[0];
       expect(runRow.status).toBe('needs_attention');
       expect(runRow.delivery_started_at).not.toBeNull();
+    }
+  });
+
+  it('T9-4: handles pre-dispatch stop() race, commit_uncertain best-effort reconcile, and unexpected errors before vs after delivery_started_at', async () => {
+    const trCredId = await createPersonalCred('trello');
+    const slackCredId = await createPersonalCred('slack');
+
+    const v1Base: Omit<GenericDigestConfigV1, 'configHash'> = {
+      version: 1,
+      workspaceMode: 'personal',
+      workspaceId: null,
+      sources: [
+        {
+          pluginId: 'trello',
+          binding: { pluginId: 'trello', bindingKey: 'native:trello', credentialId: trCredId, identityVersion: 1 },
+          params: { boardId: 'BOARD1' },
+        },
+      ],
+      destination: {
+        pluginId: 'slack',
+        binding: { pluginId: 'slack', bindingKey: 'native:slack', credentialId: slackCredId, identityVersion: 1 },
+        target: { channelId: 'C12345' },
+      },
+      includeAiSummary: false,
+    };
+    const v1Hash = digestHash(v1Base, BASE_RECURRENCE);
+    const v1Config: GenericDigestConfigV1 = { ...v1Base, configHash: v1Hash };
+    const v1Sched = await seedScheduleRow({
+      name: 'V1 T9-4 Hardening',
+      kind: 'digest',
+      services: ['trello', 'slack'],
+      dueAtIso: '2026-12-21T01:00:00.000Z',
+      digestConfig: v1Config as unknown as Record<string, unknown>,
+      digestConfigHash: v1Hash,
+    });
+    const scheduleSvc = new ScheduleService({ pool: db.pool, timeZone: APP_TIME_ZONE });
+
+    const seedManualRun = async (): Promise<{ runId: string; convId: string; msgId: string; started: StartedScheduleRun }> => {
+      const runConvId = await createConv();
+      const runId = (
+        await db.pool.query(
+          "INSERT INTO schedule_runs(schedule_id,schedule_version,trigger,due_at,status,conv_id) VALUES($1,1,'manual',$2,'planning',$3) RETURNING id",
+          [v1Sched.id, NOW, runConvId],
+        )
+      ).rows[0].id as string;
+      const msgId = (
+        await db.pool.query(
+          "INSERT INTO messages(conv_id,role,content,metadata) VALUES($1,'user','run',$2) RETURNING id",
+          [runConvId, JSON.stringify({ type: 'schedule_run', scheduleId: v1Sched.id, runId, name: v1Sched.name, dueAt: NOW.toISOString(), trigger: 'manual' })],
+        )
+      ).rows[0].id as string;
+      return {
+        runId,
+        convId: runConvId,
+        msgId,
+        started: {
+          toPlan: {
+            runId,
+            scheduleId: v1Sched.id,
+            scheduleVersion: 1,
+            userId: alice.id,
+            name: v1Sched.name,
+            request: v1Sched.request,
+            dueAt: NOW,
+            trigger: 'manual',
+            services: v1Sched.services,
+            workspaceId: null,
+            workspaceMode: 'personal',
+            timeZone: APP_TIME_ZONE,
+          },
+          convId: runConvId,
+          messageId: msgId,
+          scheduleRow: v1Sched,
+          kind: 'digest',
+          recurrence: BASE_RECURRENCE,
+          digestConfig: v1Config as unknown as Record<string, unknown>,
+          digestConfigHash: v1Hash,
+        },
+      };
+    };
+
+    // (a) stop() racing before executeGenericDigestOne starts -> interrupted with 0 reads/deliveries
+    {
+      let runnerCalls = 0;
+      const r = new ScheduleRunner({
+        pool: db.pool,
+        timeZone: APP_TIME_ZONE,
+        now: () => new Date('2026-12-21T01:00:30.000Z'),
+        planRun: async () => {
+          throw new Error('planner must not be called');
+        },
+        recordState: (client, row, at) => scheduleSvc.recordState(client, row, at),
+        runGenericDigest: async () => {
+          runnerCalls += 1;
+          return { externalId: 'should-never-run' };
+        },
+      });
+      runners.push(r);
+
+      const { runId, convId, started } = await seedManualRun();
+      await r.stop();
+      await r.dispatchStartedRun(runId, started);
+
+      expect(runnerCalls).toBe(0);
+      const runRow = (await db.pool.query('SELECT status, error, delivery_started_at FROM schedule_runs WHERE id=$1', [runId])).rows[0];
+      expect(runRow).toMatchObject({
+        status: 'interrupted',
+        error: 'Máy chủ dừng khi đang lập kế hoạch.',
+        delivery_started_at: null,
+      });
+      const msgs = (await db.pool.query('SELECT role, content, metadata FROM messages WHERE conv_id=$1 ORDER BY created_at, id', [convId])).rows;
+      expect(msgs.at(-1)).toMatchObject({ role: 'system', metadata: { type: 'planning_error' } });
+    }
+
+    // (b) GenericDigestUncertainDeliveryError with commit_uncertain reconciles planning+delivery_started_at to needs_attention
+    {
+      const { runId, convId, started } = await seedManualRun();
+      const r = new ScheduleRunner({
+        pool: db.pool,
+        timeZone: APP_TIME_ZONE,
+        now: () => new Date('2026-12-21T01:00:30.000Z'),
+        planRun: async () => {
+          throw new Error('planner must not be called');
+        },
+        recordState: (client, row, at) => scheduleSvc.recordState(client, row, at),
+        runGenericDigest: async (id) => {
+          await db.pool.query('UPDATE schedule_runs SET delivery_started_at = now() WHERE id = $1', [id]);
+          throw new GenericDigestUncertainDeliveryError(
+            id,
+            'commit_uncertain',
+            'Database commit acknowledgement was lost for digest delivery state.',
+          );
+        },
+      });
+      runners.push(r);
+
+      await r.dispatchStartedRun(runId, started);
+
+      const runRow = (await db.pool.query('SELECT status, delivery_started_at FROM schedule_runs WHERE id=$1', [runId])).rows[0];
+      expect(runRow.status).toBe('needs_attention');
+      expect(runRow.delivery_started_at).not.toBeNull();
+      const msgs = (await db.pool.query('SELECT role, content, metadata FROM messages WHERE conv_id=$1 ORDER BY created_at, id', [convId])).rows;
+      expect(msgs.at(-1)).toMatchObject({ role: 'system', metadata: { type: 'planning_error' } });
+    }
+
+    // (c) Unexpected non-typed error BEFORE delivery_started_at -> digest_failed
+    {
+      const { runId, convId, started } = await seedManualRun();
+      const r = new ScheduleRunner({
+        pool: db.pool,
+        timeZone: APP_TIME_ZONE,
+        now: () => new Date('2026-12-21T01:00:30.000Z'),
+        planRun: async () => {
+          throw new Error('planner must not be called');
+        },
+        recordState: (client, row, at) => scheduleSvc.recordState(client, row, at),
+        runGenericDigest: async () => {
+          throw new Error('unexpected pre-dispatch crash');
+        },
+      });
+      runners.push(r);
+
+      await r.dispatchStartedRun(runId, started);
+
+      const runRow = (await db.pool.query('SELECT status, delivery_started_at FROM schedule_runs WHERE id=$1', [runId])).rows[0];
+      expect(runRow.status).toBe('digest_failed');
+      expect(runRow.delivery_started_at).toBeNull();
+      const msgs = (await db.pool.query('SELECT role, content, metadata FROM messages WHERE conv_id=$1 ORDER BY created_at, id', [convId])).rows;
+      expect(msgs.at(-1)).toMatchObject({ role: 'system', metadata: { type: 'planning_error' } });
+    }
+
+    // (d) Unexpected non-typed error AFTER delivery_started_at -> needs_attention (marker preserved)
+    {
+      const { runId, convId, started } = await seedManualRun();
+      const r = new ScheduleRunner({
+        pool: db.pool,
+        timeZone: APP_TIME_ZONE,
+        now: () => new Date('2026-12-21T01:00:30.000Z'),
+        planRun: async () => {
+          throw new Error('planner must not be called');
+        },
+        recordState: (client, row, at) => scheduleSvc.recordState(client, row, at),
+        runGenericDigest: async (id) => {
+          await db.pool.query('UPDATE schedule_runs SET delivery_started_at = now() WHERE id = $1', [id]);
+          throw new Error('unexpected post-dispatch crash');
+        },
+      });
+      runners.push(r);
+
+      await r.dispatchStartedRun(runId, started);
+
+      const runRow = (await db.pool.query('SELECT status, delivery_started_at FROM schedule_runs WHERE id=$1', [runId])).rows[0];
+      expect(runRow.status).toBe('needs_attention');
+      expect(runRow.delivery_started_at).not.toBeNull();
+      const msgs = (await db.pool.query('SELECT role, content, metadata FROM messages WHERE conv_id=$1 ORDER BY created_at, id', [convId])).rows;
+      expect(msgs.at(-1)).toMatchObject({ role: 'system', metadata: { type: 'planning_error' } });
     }
   });
 });
