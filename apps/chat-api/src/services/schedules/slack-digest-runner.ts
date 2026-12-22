@@ -198,6 +198,10 @@ export function createSlackDigestDestinationCapability(
           : new Error('Slack digest delivery aborted before dispatch.');
       }
 
+      if (typeof ctx.assertDispatchAuthority !== 'function') {
+        throw new Error('Slack digest delivery requires assertDispatchAuthority guard.');
+      }
+
       const rawText = typeof ctx.renderedText === 'string' ? ctx.renderedText : '';
       const codepointLength = Array.from(rawText).length;
       if (rawText.trim().length === 0 || codepointLength < 1 || codepointLength > maxChars) {
@@ -302,6 +306,7 @@ export function createSlackDigestDestinationCapability(
         if (live.config !== verifiedCred.config) {
           throw new Error('Kết nối hoặc phạm vi Slack vừa thay đổi ngay trước khi gửi.');
         }
+        await ctx.assertDispatchAuthority();
         if (ctx.signal.aborted) {
           throw ctx.signal.reason instanceof Error
             ? ctx.signal.reason

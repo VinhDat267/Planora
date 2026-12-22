@@ -216,6 +216,7 @@ export interface DigestDeliverContext {
   renderedText: string;
   sourceResults: DigestSourceReadResult[];
   signal: AbortSignal;
+  assertDispatchAuthority: () => Promise<void>;
 }
 
 export interface DigestDestinationCapability {

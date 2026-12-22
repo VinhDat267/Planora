@@ -203,6 +203,10 @@ export function createTelegramDigestDestinationCapability(
           : new Error('Telegram digest delivery aborted before dispatch.');
       }
 
+      if (typeof ctx.assertDispatchAuthority !== 'function') {
+        throw new Error('Telegram digest delivery requires assertDispatchAuthority guard.');
+      }
+
       if (ctx.workspaceMode !== 'personal') {
         throw new Error('Telegram digest destination only supports personal workspace mode.');
       }
@@ -325,6 +329,7 @@ export function createTelegramDigestDestinationCapability(
             throw new Error('Bạn không còn là thành viên của nhóm Telegram nhận báo cáo.');
           }
         }
+        await ctx.assertDispatchAuthority();
         if (ctx.signal.aborted) {
           throw ctx.signal.reason instanceof Error
             ? ctx.signal.reason

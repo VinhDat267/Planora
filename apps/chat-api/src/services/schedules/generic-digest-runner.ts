@@ -9,7 +9,11 @@ import type {
   ServicePlugin,
 } from '@wap/tool-schemas';
 import { isUuid } from '../../db/repositories/uuid.js';
-import { isScheduleRunStatusEligible } from './digest-locks.js';
+import {
+  isScheduleRunStatusEligible,
+  DigestLockLinkageChangedError,
+  lockDigestRunWithContext,
+} from './digest-locks.js';
 import {
   claimGenericDigestDispatch,
   completeGenericDigestDelivery,
@@ -20,7 +24,9 @@ import {
   type PreDispatchFailureStatus,
 } from './delivery-recovery.js';
 import {
+  assertGenericDigestLocalAuthorityInTx,
   verifyApprovedGenericDigestLive,
+  verifyApprovedGenericDigestScheduleRecord,
   verifyGenericDigestSourceLive,
   type GenericDigestAuthorityScheduleRecord,
   type GenericDigestWorkspaceContextRecord,
@@ -973,6 +979,205 @@ export async function runGenericDigest(
   }
 
   const claimed = claim as Extract<typeof claim, { status: 'claimed' }>;
+  const claimedScheduleId = claimed.scheduleId;
+  const claimedScheduleVersion = claimed.scheduleVersion;
+  const claimedConfigHash = claimed.dispatchedConfigHash;
+  const claimedDeliveryStartedAt = claimed.deliveryStartedAt;
+  const claimedSnapshot = structuredClone(claimed.dispatchedConfig);
+  const initialExpectedCredentialIds = new Set(expectedCredentialIds);
+
+  // Per-run dispatch authority guard invoked by destination adapters immediately
+  // before the outbound HTTP write (never serialized, never shared across runs,
+  // never calls claimGenericDigestDispatch again, and always releases DB locks before HTTP).
+  const assertDispatchAuthority = async (): Promise<void> => {
+    signal.throwIfAborted();
+
+    const freshBeforeDispatch = await reloadScheduleAndConversation(pool, claimedScheduleId);
+    if (!freshBeforeDispatch) {
+      throw new Error('Lịch tổng hợp không còn tồn tại ngay trước khi gửi.');
+    }
+
+    const dispatchEligible = await isScheduleRunStatusEligible(
+      pool,
+      {
+        id: claimedScheduleId,
+        status: freshBeforeDispatch.schedule_status,
+        version: Number(freshBeforeDispatch.schedule_current_version),
+        recurrence: freshBeforeDispatch.recurrence,
+        kind: (freshBeforeDispatch.kind as 'plan' | 'digest' | null) ?? undefined,
+      },
+      {
+        id: runId,
+        schedule_version: claimedScheduleVersion,
+        trigger: row.trigger,
+      },
+    );
+    if (!dispatchEligible) {
+      throw new Error(
+        `Lịch đã đổi trạng thái ('${freshBeforeDispatch.schedule_status}') hoặc phiên bản ngay trước khi gửi.`,
+      );
+    }
+
+    if (freshBeforeDispatch.user_id !== userId || freshBeforeDispatch.conv_user_id !== userId) {
+      throw new Error('Chủ sở hữu lịch hoặc hội thoại đã thay đổi ngay trước khi gửi.');
+    }
+
+    const actorBeforeDispatch = await checkActorAndMembershipActive(
+      pool,
+      userId,
+      workspaceMode,
+      workspaceId,
+    );
+    if (!actorBeforeDispatch.ok) {
+      throw new Error(actorBeforeDispatch.reason);
+    }
+
+    const dispatchRecords = toAuthorityRecords(freshBeforeDispatch);
+    const liveBeforeDispatch = await verifyApprovedGenericDigestLive({
+      db: pool,
+      userId,
+      schedule: dispatchRecords.scheduleRecord,
+      scheduleConv: dispatchRecords.scheduleConv,
+      plugins: claimPluginLookup,
+      bindingResolver,
+      expectedScheduleVersion: claimedScheduleVersion,
+      expectedConfigHash: claimedConfigHash,
+      expectedCredentialIds: initialExpectedCredentialIds,
+      dispatchedSnapshot: {
+        config: claimedSnapshot,
+        configHash: claimedConfigHash,
+      },
+      signal,
+    });
+    if (!liveBeforeDispatch.ok) {
+      throw new Error(liveBeforeDispatch.reason);
+    }
+
+    const dispatchCredIds = new Set(initialExpectedCredentialIds);
+    unionInto(
+      dispatchCredIds,
+      (liveBeforeDispatch as Extract<typeof liveBeforeDispatch, { ok: true }>).expectedCredentialIds,
+    );
+
+    signal.throwIfAborted();
+
+    const maxAttempts = 3;
+    let verifiedInTx = false;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      signal.throwIfAborted();
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s';");
+
+        const locked = await lockDigestRunWithContext(client, runId, {
+          lockRunConv: false,
+          afterScheduleLock: async ({ scheduleConv, schedule }) => {
+            signal.throwIfAborted();
+            if (
+              schedule.id !== claimedScheduleId ||
+              schedule.user_id !== userId ||
+              scheduleConv.user_id !== userId
+            ) {
+              throw new Error('Chủ sở hữu hoặc lịch tổng hợp đã thay đổi ngay trước khi gửi.');
+            }
+            const recordCheck = verifyApprovedGenericDigestScheduleRecord({
+              schedule,
+              scheduleConv,
+              plugins: claimPluginLookup,
+              expectedScheduleVersion: claimedScheduleVersion,
+              expectedConfigHash: claimedConfigHash,
+              dispatchedSnapshot: {
+                config: claimedSnapshot,
+                configHash: claimedConfigHash,
+              },
+            });
+            if (!recordCheck.ok) {
+              throw new Error(recordCheck.reason);
+            }
+            const localAuth = await assertGenericDigestLocalAuthorityInTx(client, {
+              userId,
+              workspaceMode: recordCheck.workspaceMode,
+              workspaceId: recordCheck.workspaceId,
+              config: recordCheck.config,
+              expectedCredentialIds: dispatchCredIds,
+              verifyLocalInTx: deps.verifyLocalInTx,
+            });
+            if (!localAuth.ok) {
+              throw new Error(localAuth.reason);
+            }
+          },
+        });
+
+        if (!locked) {
+          throw new Error('Lượt chạy tổng hợp không còn tồn tại ngay trước khi gửi.');
+        }
+        if (
+          locked.run.status !== 'planning' ||
+          locked.run.delivery_resolution != null ||
+          locked.run.schedule_id !== claimedScheduleId ||
+          Number(locked.run.schedule_version) !== claimedScheduleVersion
+        ) {
+          throw new Error('Trạng thái lượt chạy tổng hợp đã thay đổi ngay trước khi gửi.');
+        }
+
+        const snapRes = await client.query<{
+          marker_matches: boolean;
+          dispatched_config: unknown;
+          dispatched_config_hash: string | null;
+        }>(
+          `SELECT (delivery_started_at = $2::timestamptz) AS marker_matches,
+                  dispatched_config,
+                  dispatched_config_hash
+             FROM schedule_runs
+            WHERE id = $1`,
+          [runId, claimedDeliveryStartedAt],
+        );
+        const snapRow = snapRes.rows[0];
+        if (!snapRow || !snapRow.marker_matches || snapRow.dispatched_config_hash !== claimedConfigHash) {
+          throw new Error('Mốc claim hoặc bản chụp cấu hình đã thay đổi ngay trước khi gửi.');
+        }
+
+        const snapRecordCheck = verifyApprovedGenericDigestScheduleRecord({
+          schedule: locked.schedule,
+          scheduleConv: locked.scheduleConv,
+          plugins: claimPluginLookup,
+          expectedScheduleVersion: claimedScheduleVersion,
+          expectedConfigHash: claimedConfigHash,
+          dispatchedSnapshot: {
+            config: snapRow.dispatched_config,
+            configHash: snapRow.dispatched_config_hash,
+          },
+        });
+        if (!snapRecordCheck.ok) {
+          throw new Error(snapRecordCheck.reason);
+        }
+
+        const lockedEligible = await isScheduleRunStatusEligible(client, locked.schedule, locked.run);
+        if (!lockedEligible) {
+          throw new Error('Lịch không còn đủ điều kiện thực thi ngay trước khi gửi.');
+        }
+
+        await client.query('COMMIT');
+        verifiedInTx = true;
+        break;
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        if (err instanceof DigestLockLinkageChangedError && attempt < maxAttempts) {
+          continue;
+        }
+        throw err;
+      } finally {
+        client.release();
+      }
+    }
+
+    if (!verifiedInTx) {
+      throw new Error('Không thể xác minh trạng thái lượt chạy tổng hợp ngay trước khi gửi.');
+    }
+
+    signal.throwIfAborted();
+  };
 
   // Durable dispatch marker is committed and DB TX is closed.
   // If signal aborted concurrently with claim commit, NEVER clear the marker and NEVER call deliver().
@@ -1003,10 +1208,11 @@ export async function runGenericDigest(
       userId,
       workspaceMode,
       workspaceId,
-      config: claimed.dispatchedConfig,
+      config: claimedSnapshot,
       renderedText,
       sourceResults,
       signal,
+      assertDispatchAuthority,
     });
   } catch (err) {
     const reasonCode: GenericDigestUnknownReasonCode = signal.aborted

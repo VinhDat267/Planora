@@ -333,7 +333,10 @@ export function verifyApprovedGenericDigestScheduleRecord(
         reason: 'Dispatched digest snapshot hash does not match current approved schedule.',
       };
     }
-    const snapValidated = validateGenericDigestConfigV1(snap.config);
+    const snapValidated = validateGenericDigestConfigV1(
+      snap.config,
+      plugins !== undefined ? { plugins } : undefined,
+    );
     if (!snapValidated.ok || snapValidated.value.configHash !== snap.configHash) {
       return {
         ok: false,
@@ -637,6 +640,7 @@ export interface VerifyApprovedGenericDigestLiveInput {
   bindingResolver?: GenericDigestBindingResolver;
   expectedScheduleVersion?: number;
   expectedConfigHash?: string;
+  expectedCredentialIds?: ReadonlySet<string>;
   dispatchedSnapshot?: {
     config: unknown;
     configHash: string | null | undefined;
@@ -696,6 +700,22 @@ export async function verifyApprovedGenericDigestLive(
     input.db,
     recordCheck.config,
   );
+  if (input.expectedCredentialIds) {
+    for (const id of input.expectedCredentialIds) {
+      if (typeof id === 'string' && isUuid(id)) {
+        expectedCredentialIds.add(id.toLowerCase());
+      }
+    }
+  }
+
+  if (input.signal?.aborted) {
+    return {
+      ok: false,
+      code: 'ABORTED',
+      legacyCode: 'REAUTHORIZATION_REQUIRED',
+      reason: 'Yêu cầu xác minh quyền lịch tổng hợp tự động đã bị hủy.',
+    };
+  }
 
   const live = await verifyGenericDigestLiveAuthority({
     userId: input.userId,
@@ -709,6 +729,14 @@ export async function verifyApprovedGenericDigestLive(
     bindingResolver: input.bindingResolver,
     signal: input.signal,
   });
+  if (input.signal?.aborted) {
+    return {
+      ok: false,
+      code: 'ABORTED',
+      legacyCode: 'REAUTHORIZATION_REQUIRED',
+      reason: 'Yêu cầu xác minh quyền lịch tổng hợp tự động đã bị hủy.',
+    };
+  }
   if (!live.ok) {
     return {
       ok: false,
