@@ -438,6 +438,7 @@ export interface TelegramDigestRunnerOptions {
 
 interface TelegramEgressOptions {
   delivery?: 'claim' | 'recheck';
+  onClaimRowUpdated?: (deliveryStartedAt: string) => void;
 }
 
 export class TelegramDigestRunner {
@@ -1025,6 +1026,9 @@ export class TelegramDigestRunner {
             return { kind: 'outcome', outcome: { status: 'discarded' } };
           }
           claimedDeliveryStartedAt = claimed.rows[0]?.delivery_started_at;
+          if (claimedDeliveryStartedAt) {
+            options?.onClaimRowUpdated?.(claimedDeliveryStartedAt);
+          }
         }
 
         throwIfAbortedOrExpired();
@@ -1616,7 +1620,16 @@ export class TelegramDigestRunner {
               claimSignal,
               sendDeadlineAt,
               async () => typeof (this.options.pool as pg.Pool | undefined)?.connect === 'function',
-              { delivery: recheck ? 'recheck' : 'claim' },
+              {
+                delivery: recheck ? 'recheck' : 'claim',
+                ...(!recheck
+                  ? {
+                      onClaimRowUpdated: (ts: string) => {
+                        claimedDeliveryStartedAt = ts;
+                      },
+                    }
+                  : {}),
+              },
             );
             if (claim.kind === 'outcome') {
               preventedOutcome = claim.outcome;

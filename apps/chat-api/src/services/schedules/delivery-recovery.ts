@@ -25,9 +25,8 @@ import {
   type VerifyGenericDigestLocalInTxFn,
 } from './generic-digest-authority.js';
 import { digestHash, HEX_SHA256_RE } from './generic-digest-candidate.js';
+import { DIGEST_DELIVERY_UNKNOWN, DIGEST_DELIVERY_UNKNOWN_MESSAGE } from './digest-constants.js';
 import {
-  DIGEST_DELIVERY_UNKNOWN,
-  DIGEST_DELIVERY_UNKNOWN_MESSAGE,
   isGenericDigestDispatchedSnapshot,
   isValidGenericDigestSnapshotForRetry,
   matchesDispatchedDigestConfig,

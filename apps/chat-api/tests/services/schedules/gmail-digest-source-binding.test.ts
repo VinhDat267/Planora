@@ -1566,18 +1566,19 @@ describe('GMAIL-G2 A1 — Bounded Gmail Source Binding & PostgreSQL Egress Autho
         const schedLockIdx = sqls.findIndex((s) => /FROM schedules\b.*FOR UPDATE.*NOWAIT/i.test(s));
         const runLockIdx = sqls.findIndex((s) => /FROM schedule_runs\b.*FOR UPDATE.*NOWAIT/i.test(s));
 
-        expect(userLockIdx, `${txChannel} must lock users FOR SHARE NOWAIT`).toBeGreaterThanOrEqual(0);
+        // Canonical H-13 lock order: conversations(schedule.conv_id) -> schedules -> users -> service_credentials -> schedule_runs
+        expect(convLockIdx, `${txChannel} must lock conversations FOR UPDATE NOWAIT`).toBeGreaterThanOrEqual(0);
+        expect(schedLockIdx, `${txChannel} must lock schedules FOR UPDATE NOWAIT`).toBeGreaterThan(
+          convLockIdx,
+        );
+        expect(userLockIdx, `${txChannel} must lock users FOR SHARE NOWAIT`).toBeGreaterThan(
+          schedLockIdx,
+        );
         expect(gmailCredLockIdx, `${txChannel} must lock gmail service_credentials FOR SHARE NOWAIT`).toBeGreaterThan(
           userLockIdx,
         );
-        expect(convLockIdx, `${txChannel} must lock conversations FOR UPDATE NOWAIT`).toBeGreaterThan(
-          gmailCredLockIdx,
-        );
-        expect(schedLockIdx, `${txChannel} must lock schedules FOR UPDATE NOWAIT`).toBeGreaterThanOrEqual(
-          convLockIdx,
-        );
         expect(runLockIdx, `${txChannel} must lock schedule_runs FOR UPDATE NOWAIT`).toBeGreaterThan(
-          schedLockIdx,
+          gmailCredLockIdx,
         );
       }
     });

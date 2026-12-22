@@ -25,10 +25,9 @@ import { isValidJiraDigestConfig, JIRA_READ_UNAVAILABLE_PREFIX, MYJIRA_DELIVERY_
 import { NOTION_DELIVERY_UNKNOWN } from './notion-digest-runner.js';
 import { TELEGRAM_DELIVERY_UNKNOWN } from './telegram-digest-runner.js';
 import { TRELLO_DELIVERY_UNKNOWN, TRELLO_READ_UNAVAILABLE_PREFIX } from './trello-digest-runner.js';
+import { DIGEST_DELIVERY_UNKNOWN, DIGEST_DELIVERY_UNKNOWN_MESSAGE } from './digest-constants.js';
 
-export const DIGEST_DELIVERY_UNKNOWN = 'DIGEST_DELIVERY_UNKNOWN';
-export const DIGEST_DELIVERY_UNKNOWN_MESSAGE =
-  `${DIGEST_DELIVERY_UNKNOWN}: Đã bắt đầu gửi bản tin nhưng chưa nhận được xác nhận hoàn tất. Hệ thống tạm dừng tự động gửi lại để tránh trùng lặp.`;
+export { DIGEST_DELIVERY_UNKNOWN, DIGEST_DELIVERY_UNKNOWN_MESSAGE };
 
 export type { GenericDigestDelivery };
 
