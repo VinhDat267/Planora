@@ -1255,6 +1255,108 @@ describe('T2 · Serialized schedule mutations, due run creation, and barrier rac
   );
 
   it(
+    'T2.1b (F2/P1-02): recordState failure on once schedule B preserves committed run A, continues to C, and runs B only after error clears',
+    async () => {
+      const dueA = new Date('2026-11-02T01:00:00.000Z'); // 08:00 VN
+      const dueB = new Date('2026-11-02T01:01:00.000Z'); // 08:01 VN
+      const dueC = new Date('2026-11-02T01:02:00.000Z'); // 08:02 VN
+      const now = new Date('2026-11-02T01:02:10.000Z'); // All 3 due simultaneously within LATE_MS
+
+      const schedA = await seedPlanSchedule({
+        name: 'Schedule A (daily 08:00)',
+        recurrence: { type: 'daily', time: '08:00' },
+        nextRunAt: dueA,
+      });
+      const schedB = await seedPlanSchedule({
+        name: 'Schedule B (once 08:01)',
+        recurrence: { type: 'once', date: '2026-11-02', time: '08:01' },
+        nextRunAt: dueB,
+      });
+      const schedC = await seedPlanSchedule({
+        name: 'Schedule C (daily 08:02)',
+        recurrence: { type: 'daily', time: '08:02' },
+        nextRunAt: dueC,
+      });
+
+      const svc = new ScheduleService({ pool: db.pool, timeZone: TZ });
+      let failB = true;
+      const plannedScheduleIds: string[] = [];
+      const runner = new ScheduleRunner({
+        pool: db.pool,
+        timeZone: TZ,
+        now: () => now,
+        recordState: async (client, row, at) => {
+          if (failB && row.id === schedB.schedule.id && row.status === 'completed') {
+            throw new Error('injected recordState failure for B');
+          }
+          return svc.recordState(client, row, at);
+        },
+        planRun: async (run) => {
+          plannedScheduleIds.push(run.scheduleId);
+          return {
+            persist: async () => ({ state: 'needs_attention' }),
+            afterCommit() {},
+          };
+        },
+      });
+      runners.push(runner);
+
+      // Tick #1: B fails inside recordState when transitioning to completed.
+      await expect(runner.tick()).rejects.toThrow('injected recordState failure for B');
+
+      const runsAfterTick1 = async (scheduleId: string) =>
+        (
+          await db.pool.query<{ status: string; conv_id: string | null }>(
+            'SELECT status, conv_id FROM schedule_runs WHERE schedule_id = $1 ORDER BY created_at, id',
+            [scheduleId],
+          )
+        ).rows;
+      const schedAfter = async (scheduleId: string) =>
+        (
+          await db.pool.query<{ status: string; next_run_at: Date | null }>(
+            'SELECT status, next_run_at FROM schedules WHERE id = $1',
+            [scheduleId],
+          )
+        ).rows[0]!;
+
+      // B rolled back cleanly with 0 committed runs and remains active/due.
+      expect(await runsAfterTick1(schedB.schedule.id)).toEqual([]);
+      const bAfter1 = await schedAfter(schedB.schedule.id);
+      expect(bAfter1.status).toBe('active');
+      expect(new Date(bAfter1.next_run_at!).toISOString()).toBe(dueB.toISOString());
+
+      // A advanced and MUST have been drained/planned (not stuck at planning with conv_id=NULL).
+      const aAfter1 = await schedAfter(schedA.schedule.id);
+      expect(new Date(aAfter1.next_run_at!).toISOString()).toBe('2026-11-03T01:00:00.000Z');
+      const aRuns1 = await runsAfterTick1(schedA.schedule.id);
+      expect(aRuns1).toHaveLength(1);
+      expect(aRuns1[0]!.status).toBe('needs_attention');
+      expect(aRuns1[0]!.conv_id).not.toBeNull();
+
+      // C was NOT starved by B's failure and ran once.
+      const cRuns1 = await runsAfterTick1(schedC.schedule.id);
+      expect(cRuns1).toHaveLength(1);
+      expect(cRuns1[0]!.status).toBe('needs_attention');
+      expect(cRuns1[0]!.conv_id).not.toBeNull();
+      expect(plannedScheduleIds).toEqual([schedA.schedule.id, schedC.schedule.id]);
+
+      // Tick #2: clear error for B; B commits and runs once while A and C do not rerun.
+      failB = false;
+      await expect(runner.tick()).resolves.toBeUndefined();
+
+      expect(plannedScheduleIds).toEqual([schedA.schedule.id, schedC.schedule.id, schedB.schedule.id]);
+      const bRuns2 = await runsAfterTick1(schedB.schedule.id);
+      expect(bRuns2).toHaveLength(1);
+      expect(bRuns2[0]!.status).toBe('needs_attention');
+      expect(bRuns2[0]!.conv_id).not.toBeNull();
+      expect(await schedAfter(schedB.schedule.id)).toEqual({ status: 'completed', next_run_at: null });
+      expect(await runsAfterTick1(schedA.schedule.id)).toHaveLength(1);
+      expect(await runsAfterTick1(schedC.schedule.id)).toHaveLength(1);
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
     'T2.2: tick skips a locked first due schedule (conv or schedule held) without blocking and still creates the due run for the second schedule',
     async () => {
       const now = new Date('2026-11-02T01:00:30.000Z');

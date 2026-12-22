@@ -217,6 +217,140 @@ describe('ScheduleRunner on PostgreSQL', () => {
       expect(await scheduleRow(s.id)).toMatchObject({ status: 'paused', pause_reason: '3 lượt liền không được duyệt', version: 2 });
       expect(events).toEqual(['schedule_updated']);
     });
+
+    it('drains committed run A when fetching a subsequent scan page throws', async () => {
+      // Seed 6 due schedules: page 1 returns 5 (A is blocked/skipped -> cursor advances to page 2).
+      // Actually make A valid and the other 4 paused-by-3-expired so toPlan.length (1) < DUE_PER_TICK (5)
+      // and tick() fetches page 2, where we inject a scan query failure.
+      const sA = await schedule('2026-10-25T01:00:00.000Z');
+      for (let i = 1; i <= 4; i++) {
+        const sSkip = await schedule(`2026-10-25T01:00:0${i}.000Z`);
+        for (const day of [22, 23, 24]) {
+          const convId = (await db.pool.query('INSERT INTO conversations(user_id) VALUES($1) RETURNING id', [owner.id])).rows[0].id;
+          const planId = (await db.pool.query("INSERT INTO plans(conv_id,plan_json,plan_hash,expires_at) VALUES($1,'{}','h',$2) RETURNING id",
+            [convId, `2026-10-${day}T01:30:00.000Z`])).rows[0].id;
+          await db.pool.query(`INSERT INTO schedule_runs(schedule_id,schedule_version,trigger,due_at,status,conv_id,plan_id,created_at)
+            VALUES($1,1,'scheduled',$2,'planned',$3,$4,$2)`, [sSkip.id, `2026-10-${day}T01:00:00.000Z`, convId, planId]);
+        }
+      }
+      await schedule('2026-10-25T01:00:05.000Z'); // ensures a 6th due row exists
+
+      let scanCalls = 0;
+      const wrappedPool = new Proxy(db.pool, {
+        get(target, prop, receiver) {
+          if (prop !== 'connect') return Reflect.get(target, prop, receiver);
+          return async () => {
+            const client = await target.connect();
+            return new Proxy(client, {
+              get(cTarget, cProp, cReceiver) {
+                if (cProp !== 'query') {
+                  const value = Reflect.get(cTarget, cProp, cReceiver);
+                  return typeof value === 'function' ? value.bind(cTarget) : value;
+                }
+                return (...args: unknown[]) => {
+                  const sql = typeof args[0] === 'string' ? args[0] : '';
+                  if (sql.includes('cursor_at')) {
+                    scanCalls++;
+                    if (scanCalls === 2) {
+                      return Promise.reject(new Error('page 2 scan query failed'));
+                    }
+                  }
+                  return (cTarget.query as (...a: unknown[]) => unknown)(...args);
+                };
+              },
+            });
+          };
+        },
+      });
+
+      const events: string[] = [];
+      await expect(runner({ pool: wrappedPool, emit: (_conv, event) => { events.push(event); } }).tick())
+        .rejects.toThrow('page 2 scan query failed');
+
+      // Already-committed run A must still be planned once and paused state changes announced.
+      expect(calls.map((c) => c.scheduleId)).toEqual([sA.id]);
+      const aRuns = await runs(sA.id);
+      expect(aRuns).toHaveLength(1);
+      expect(aRuns[0]).toMatchObject({ status: 'planned' });
+      expect(aRuns[0].conv_id).not.toBeNull();
+      expect(events).toHaveLength(4);
+    });
+
+    it('isolates a rejected planNow(A) so committed sibling C still runs once', async () => {
+      const sA = await schedule('2026-10-25T01:00:00.000Z');
+      const sC = await schedule('2026-10-25T01:00:01.000Z');
+      const r = runner();
+      const origPlanNow = r.planNow.bind(r);
+      const runOrder: string[] = [];
+      let callCount = 0;
+      r.planNow = async (runId: string) => {
+        callCount++;
+        runOrder.push(runId);
+        if (callCount === 1) {
+          throw new Error('planNow exploded for A');
+        }
+        return origPlanNow(runId);
+      };
+
+      await expect(r.tick()).rejects.toThrow('planNow exploded for A');
+
+      const [runA] = await runs(sA.id);
+      const [runC] = await runs(sC.id);
+      expect(runOrder).toEqual([runA.id, runC.id]);
+      expect(runC).toMatchObject({ status: 'planned' });
+      expect(calls.map((c) => c.scheduleId)).toEqual([sC.id]);
+    });
+
+    it('does not retry a failing candidate inside the same tick when cursor advances across pages', async () => {
+      const sA = await schedule('2026-10-25T01:00:00.000Z');
+      const sFail = await schedule('2026-10-25T01:00:01.000Z', { type: 'once', date: '2026-10-25', time: '08:00' });
+      await schedule('2026-10-25T01:00:02.000Z');
+      await schedule('2026-10-25T01:00:03.000Z');
+      await schedule('2026-10-25T01:00:04.000Z');
+      const sPage2 = await schedule('2026-10-25T01:00:05.000Z');
+
+      let failAttempts = 0;
+      const r = runner({
+        recordState: async (client, row, at) => {
+          if (row.id === sFail.id && row.status === 'completed') {
+            failAttempts++;
+            throw new Error('once B failed');
+          }
+          return service.recordState(client, row, at);
+        },
+      });
+
+      await expect(r.tick()).rejects.toThrow('once B failed');
+
+      // sFail was attempted strictly once in this tick (not retried immediately on page 2).
+      expect(failAttempts).toBe(1);
+      expect(await runs(sFail.id)).toHaveLength(0);
+      // sA and the other 4 valid schedules (including sPage2) were all planned once.
+      expect(calls.map((c) => c.scheduleId)).toContain(sA.id);
+      expect(calls.map((c) => c.scheduleId)).toContain(sPage2.id);
+      expect(calls).toHaveLength(5);
+    });
+
+    it('does not start new deliveries after stop() even when candidates already committed', async () => {
+      const sA = await schedule('2026-10-25T01:00:00.000Z');
+      const sB = await schedule('2026-10-25T01:00:01.000Z', { type: 'once', date: '2026-10-25', time: '08:00' });
+      const r = runner({
+        recordState: async (client, row, at) => {
+          if (row.id === sB.id && row.status === 'completed') {
+            void r.stop();
+            throw new Error('stopped during B');
+          }
+          return service.recordState(client, row, at);
+        },
+      });
+
+      await expect(r.tick()).rejects.toThrow('stopped during B');
+
+      // A's planning row stays committed for startup recovery, and NO new delivery starts after stop().
+      const [runA] = await runs(sA.id);
+      expect(runA).toMatchObject({ status: 'planning', conv_id: null });
+      expect(calls).toHaveLength(0);
+    });
   });
 
   describe('planning a run', () => {

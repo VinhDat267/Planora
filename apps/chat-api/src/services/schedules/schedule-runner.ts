@@ -423,50 +423,66 @@ export class ScheduleRunner {
     const { timeZone } = this.options;
     const toPlan: string[] = [];
     const changes: ScheduleChange[] = [];
+    const errors: unknown[] = [];
     // Read only bounded candidate IDs first. Each candidate runs in its own TX,
     // acquires Slack source prelocks, then acquires H-13 locks via
-    // lockDigestSchedule(skipLocked: true). Busy/changed rows roll back cleanly
-    // so later due candidates in the queue are never blocked.
-    let inspected = 0;
-    while (!this.stopping && toPlan.length < DUE_PER_TICK && inspected < SCAN_CAP) {
-      const scan = await this.options.pool.connect();
-      let candidates: Array<{ id: string; cursor_at: string }>;
-      try {
-        candidates = await this.schedules.findDueCandidateIds(now, DUE_PER_TICK, this.scanCursor, scan);
-      } finally {
-        scan.release();
+    // lockDigestSchedule(skipLocked: true). Busy/changed/failing rows roll back
+    // cleanly so later due candidates in the queue are never blocked or starved.
+    try {
+      let inspected = 0;
+      while (!this.stopping && toPlan.length < DUE_PER_TICK && inspected < SCAN_CAP) {
+        const scan = await this.options.pool.connect();
+        let candidates: Array<{ id: string; cursor_at: string }>;
+        try {
+          candidates = await this.schedules.findDueCandidateIds(now, DUE_PER_TICK, this.scanCursor, scan);
+        } finally {
+          scan.release();
+        }
+        if (!candidates.length) {
+          this.scanCursor = null;
+          break;
+        }
+        let last: { id: string; cursor_at: string } | null = null;
+        for (const candidate of candidates) {
+          if (this.stopping || toPlan.length >= DUE_PER_TICK || inspected >= SCAN_CAP) break;
+          inspected++;
+          last = candidate;
+          try {
+            const committed = await this.claimDueScheduleCandidate(candidate.id, now, timeZone);
+            changes.push(...committed.changes);
+            if (committed.runId) toPlan.push(committed.runId);
+          } catch (error) {
+            errors.push(error);
+          }
+        }
+        this.scanCursor =
+          last && candidates.length === DUE_PER_TICK && toPlan.length < DUE_PER_TICK && inspected < SCAN_CAP
+            ? { at: last.cursor_at, id: last.id }
+            : null;
+        if (this.scanCursor === null) break;
       }
-      if (!candidates.length) {
-        this.scanCursor = null;
-        break;
+    } catch (error) {
+      errors.push(error);
+    } finally {
+      this.announce(changes);
+      for (const runId of toPlan) {
+        if (this.stopping) break;
+        try {
+          await this.planNow(runId);
+        } catch (error) {
+          errors.push(error);
+        }
       }
-      let last: { id: string; cursor_at: string } | null = null;
-      for (const candidate of candidates) {
-        if (this.stopping || toPlan.length >= DUE_PER_TICK) break;
-        inspected++;
-        last = candidate;
-        const committed = await this.claimDueScheduleCandidate(candidate.id, now, timeZone, toPlan);
-        changes.push(...committed);
-      }
-      this.scanCursor =
-        last && candidates.length === DUE_PER_TICK && toPlan.length < DUE_PER_TICK
-          ? { at: last.cursor_at, id: last.id }
-          : null;
-      if (this.scanCursor === null) break;
     }
-    this.announce(changes);
-    for (const runId of toPlan) {
-      if (this.stopping) break;
-      await this.planNow(runId);
-    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, 'Schedule tick encountered multiple errors.');
   }
 
   private async claimDueScheduleCandidate(
     candidateId: string,
     now: Date,
     timeZone: string,
-    toPlan: string[],
-  ): Promise<ScheduleChange[]> {
+  ): Promise<{ changes: ScheduleChange[]; runId?: string }> {
     const client = await this.options.pool.connect();
     let connectionErr: Error | undefined;
     const onError = (err: unknown) => {
@@ -479,13 +495,13 @@ export class ScheduleRunner {
       const state = await captureScheduleArtifact(client, this.registry, 'schedules', candidateId);
       if (!state) {
         await client.query('ROLLBACK');
-        return [];
+        return { changes: [] };
       }
       await prelockScheduleArtifacts(client, this.registry, [state]);
       const locked = await lockDigestSchedule(client, candidateId, { skipLocked: true });
       if (!locked) {
         await client.query('ROLLBACK');
-        return [];
+        return { changes: [] };
       }
       const row = locked.schedule;
       if (
@@ -496,20 +512,20 @@ export class ScheduleRunner {
         new Date(row.next_run_at).getTime() > now.getTime()
       ) {
         await client.query('ROLLBACK');
-        return [];
+        return { changes: [] };
       }
       const checked = await guardScheduleArtifact(client, this.registry, state, 'planning', 'UPDATE');
       if (!checked.allowed) {
         if (checked.source) await this.pause(client, row.id, 'slack_source_invalidated');
         await client.query('COMMIT');
-        return candidateChanges;
+        return { changes: candidateChanges };
       }
       const segments = checked.segments;
       tagScheduleContext(row, segments);
       // A run started by hand is still planning; look again next tick.
       if ((await client.query("SELECT 1 FROM schedule_runs WHERE schedule_id=$1 AND status='planning'", [row.id])).rowCount) {
         await client.query('ROLLBACK');
-        return [];
+        return { changes: [] };
       }
       const ownerStatus = (
         await client.query<{ status: string }>('SELECT status FROM users WHERE id = $1', [row.user_id])
@@ -530,7 +546,7 @@ export class ScheduleRunner {
           await this.options.recordState(client, tagScheduleContext(await this.pause(client, row.id, BLOCKED), segments), now),
         );
         await client.query('COMMIT');
-        return candidateChanges;
+        return { changes: candidateChanges };
       }
       if (now.getTime() - dueAt.getTime() > LATE_MS) {
         // Missed while the server was off: one row for all of them, no write is ever replayed.
@@ -546,7 +562,7 @@ export class ScheduleRunner {
           candidateChanges.push(await this.options.recordState(client, tagScheduleContext(moved, segments), now));
         }
         await client.query('COMMIT');
-        return candidateChanges;
+        return { changes: candidateChanges };
       }
       if (
         usesUnapprovedPlanPausePolicy(row.kind) &&
@@ -556,14 +572,14 @@ export class ScheduleRunner {
           await this.options.recordState(client, tagScheduleContext(await this.pause(client, row.id, UNAPPROVED), segments), now),
         );
         await client.query('COMMIT');
-        return candidateChanges;
+        return { changes: candidateChanges };
       }
       if (usesPreRunThreeFailurePausePolicy(row.kind) && (await this.lastThreeDigestFailed(client, row.id))) {
         candidateChanges.push(
           await this.options.recordState(client, tagScheduleContext(await this.pause(client, row.id, DIGEST_FAILED_3X), segments), now),
         );
         await client.query('COMMIT');
-        return candidateChanges;
+        return { changes: candidateChanges };
       }
       const inserted = await this.insertRun(client, row, dueAt, 'planning');
       const moved = await this.advance(
@@ -575,8 +591,8 @@ export class ScheduleRunner {
         candidateChanges.push(await this.options.recordState(client, tagScheduleContext(moved, segments), now));
       }
       await client.query('COMMIT');
-      if (inserted.rowCount) toPlan.push(inserted.rows[0].id);
-      return candidateChanges;
+      const runId = inserted.rowCount ? (inserted.rows[0]?.id as string | undefined) : undefined;
+      return { changes: candidateChanges, ...(runId ? { runId } : {}) };
     } catch (error) {
       try {
         await client.query('ROLLBACK');
@@ -589,7 +605,7 @@ export class ScheduleRunner {
         error instanceof DigestLockLinkageChangedError ||
         (error instanceof Error && error.message === 'SLACK_SCHEDULE_CHANGED')
       ) {
-        return [];
+        return { changes: [] };
       }
       throw error;
     } finally {
