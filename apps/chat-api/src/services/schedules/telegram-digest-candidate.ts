@@ -304,38 +304,61 @@ const TELEGRAM_GROUP_QUOTE_PAIRS: ReadonlyMap<string, string> = new Map([
   ['`', '`'],
 ]);
 
-const TELEGRAM_GROUP_AMBIGUITY_RE =
-  /(?:\b(?:va|hoac|hay)\s+(?:nhom|group|kenh|channel)\b|,\s*(?:nhom|group|kenh|channel)\b|\b(?:vao|den|toi|sang|qua|tren|cho|tai|into|to)\s+(?:cac|nhieu|hai|ba|all|both|multiple)\s+(?:nhom|group|kenh|channel)s?\b)/i;
+const TELEGRAM_GROUP_DEST_PREP_PATTERN =
+  '(?:(?:doi|chuyen)(?:\\s+(?:sang|thanh))?|(?:gui|day)(?:\\s+(?:vao|den|toi|sang|qua|tren|cho|tai|len|ve))?|(?:vao|den|toi|sang|qua|tren|cho|tai|len|ve)|into|to|in)';
+const TELEGRAM_GROUP_NOUN_PATTERN = '(?:nhom|group|kenh|channel)';
 
 const TELEGRAM_GROUP_CUE_PATTERNS: readonly RegExp[] = [
-  /(?:^|[\s,.;:!?()[\]"'“”‘’«»`\-–—])((?:(?:doi|chuyen)\s+sang|(?:gui|day)(?:\s+(?:vao|den|toi|sang|qua|tren|cho|tai))?|(?:vao|den|toi|sang|qua|tren|cho|tai)|into|to|in)\s+(?:nhom|group|kenh|channel))(?![a-z0-9_])/gi,
-  /(?:^|[\s,.;:!?()[\]"'“”‘’«»`\-–—])((?:nhom|group)\s+telegram)(?![a-z0-9_])/gi,
-  /(?:^|[\s,:;])((?:nhom|group|kenh|channel)\s*[:=])/gi,
-  /(?:telegram\s*[:,\-–—]\s*)((?:nhom|group|kenh|channel))(?![a-z0-9_])/gi,
-  /^((?:nhom|group|kenh|channel))(?=\s+["'“‘«`])/gi,
+  new RegExp(
+    `(?:^|[\\s,.;:!?()[\\]"'“”‘’«»\\\`\\-–—])(${TELEGRAM_GROUP_DEST_PREP_PATTERN}\\s+(?:telegram(?:\\s*[:,\\-–—]\\s*|\\s+))?${TELEGRAM_GROUP_NOUN_PATTERN})(?![a-z0-9_])`,
+    'gi',
+  ),
+  new RegExp(
+    `(?:^|[\\s,.;:!?()[\\]"'“”‘’«»\\\`\\-–—])(${TELEGRAM_GROUP_NOUN_PATTERN})(?=\\s+telegram(?![a-z0-9_]))`,
+    'gi',
+  ),
+  new RegExp(`(?:^|[\\s,:;])(${TELEGRAM_GROUP_NOUN_PATTERN}\\s*[:=])`, 'gi'),
+  new RegExp(`telegram\\s*[:,\\-–—]\\s*(${TELEGRAM_GROUP_NOUN_PATTERN})(?![a-z0-9_])`, 'gi'),
+  new RegExp(`^(${TELEGRAM_GROUP_NOUN_PATTERN})(?=\\s+["'“‘«\\\`])`, 'gi'),
+  new RegExp(`(?:^|\\s)(\\(\\s*${TELEGRAM_GROUP_NOUN_PATTERN})(?![a-z0-9_])`, 'gi'),
 ];
 
-const TELEGRAM_UNQUOTED_ACCENTED_CUTOFFS: readonly RegExp[] = [
-  /(?:^|\s)(?:mỗi|hằng|vào\s+lúc|lúc|định\s+kỳ|để|với|gồm|khi|theo|tóm\s+tắt|tổng\s+hợp|báo\s+cáo|tự\s+động|hôm\s+nay|ngày\s+mai|thứ\s+[2-7]|chủ\s+nhật)(?![\p{L}\p{N}_])/iu,
-  /(?:^|\s)hàng\s+(?:ngày|tuần|tháng|năm|giờ|sáng|chiều|tối|trưa|đêm|thứ|chủ)(?![\p{L}\p{N}_])/iu,
-  /(?:^|\s)(?:sáng|chiều|tối|trưa|đêm)\s+(?:nay|mai|ngày|thứ|chủ|lúc|\d)(?![\p{L}\p{N}_])/iu,
-  /(?:^|\s)từ\s+(?:\d|hôm|ngày|thứ|chủ|sáng|chiều|tối|trưa|đêm|nay|tuần|tháng)(?![\p{L}\p{N}_])/iu,
+const TELEGRAM_TRAILING_SUFFIX_TOKENS: readonly RegExp[] = [
+  /^(?:trên|qua|bằng|ở|tren|qua|bang|o)\s+telegram(?![\p{L}\p{N}_])/iu,
+  /^(?:(?:có|co)\s+)?chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}(?![\p{L}\p{N}_])/iu,
+  /^\(\s*-?\d{5,}\s*\)/,
+  /^-\d{5,}(?![\p{L}\p{N}_])/u,
+  /^(?:mỗi|hằng|moi)\s+(?:ngày|tuần|tháng|năm|giờ|sáng|chiều|tối|trưa|đêm|thứ\s+[2-7]|chủ\s+nhật|ngay|tuan|thang|nam|gio|sang|chieu|toi|trua|dem|thu\s+[2-7]|chu\s+nhat)(?![\p{L}\p{N}_])/iu,
+  /^(?:hàng|hang)\s+(?:ngày|tuần|tháng|năm|giờ|sáng|chiều|tối|trưa|đêm|thứ\s+[2-7]|chủ\s+nhật|ngay|tuan|thang|nam|gio|sang|chieu|toi|trua|dem|thu\s+[2-7]|chu\s+nhat)(?![\p{L}\p{N}_])/iu,
+  /^(?:định\s+kỳ|dinh\s+ky|hôm\s+nay|hom\s+nay|ngày\s+mai|ngay\s+mai)(?![\p{L}\p{N}_])/iu,
+  /^(?:(?:vào|vao)\s+)?(?:lúc|luc)\s+(?:[01]?\d|2[0-3])(?:\s*(?:h(?:\d{2})?|giờ|gio|:)\s*\d{0,2})?(?:\s*(?:sáng|chiều|tối|trưa|đêm|sang|chieu|toi|trua|dem|am|pm))?(?![\p{L}\p{N}_])/iu,
+  /^(?:[01]?\d|2[0-3])\s*(?:h(?:\d{2})?|giờ|gio)(?:\s*(?:sáng|chiều|tối|trưa|đêm|sang|chieu|toi|trua|dem|am|pm))?(?![\p{L}\p{N}_])/iu,
+  /^(?:[01]?\d|2[0-3])\s*:\s*[0-5]\d(?:\s*(?:sáng|chiều|tối|trưa|đêm|sang|chieu|toi|trua|dem|am|pm))?(?![\p{L}\p{N}_])/iu,
+  /^(?:sáng|chiều|tối|trưa|đêm|sang|chieu|toi|trua|dem)\s+(?:nay|mai)(?![\p{L}\p{N}_])/iu,
+  /^(?:từ|tu)\s+(?:hôm\s+nay|hom\s+nay|ngày\s+mai|ngay\s+mai|thứ\s+[2-7]|thu\s+[2-7]|chủ\s+nhật|chu\s+nhat|(?:[01]?\d|2[0-3])(?::\d{2}|h\d{0,2}))(?![\p{L}\p{N}_])/iu,
+  /^(?:every\s+(?:day|morning|afternoon|evening|night|week|month|weekday|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|each\s+(?:day|morning|week|month)|daily|weekly|monthly|at\s+(?:[01]?\d|2[0-3])(?::[0-5]\d)?(?:\s*(?:am|pm))?|on\s+(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?))(?![\p{L}\p{N}_])/iu,
 ];
 
-const TELEGRAM_UNQUOTED_FOLDED_CUTOFFS: readonly RegExp[] = [
-  /(?:^|\s)(?:co\s+)?chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}(?![a-z0-9_])/i,
-  /(?:^|\s)\(\s*-?\d{5,}\s*\)/i,
-  /\s-\d{5,}(?![a-z0-9_])/i,
-  /(?:^|\s)(?:tren|qua|bang|o)\s+telegram(?![a-z0-9_])/i,
-  /[,;!\n\[]|\.{2,}|\.(?=$|\s)|\?(?=$|\s)/,
-  /(?:^|\s)\(\s*(?:-?\d{5,}|(?:moi|hang|luc|tu|khi|neu|de|every|daily|weekly|monthly|at\s+\d|chat)\b)/i,
-  /(?:^|\s)(?:moi|hang)\s+(?:ngay|tuan|thang|nam|gio|sang|chieu|toi|trua|dem|thu|chu)(?![a-z0-9_])/i,
-  /(?:^|\s)(?:vao\s+luc|luc|dinh\s+ky|tom\s+tat|tong\s+hop|bao\s+cao|tu\s+dong|hom\s+nay|ngay\s+mai|thu\s+[2-7]|chu\s+nhat|every|daily|weekly|monthly|each|at\s+\d|on\s+(?:mon|tue|wed|thu|fri|sat|sun))(?![a-z0-9_])/i,
-  /(?:^|\s)(?:sang|chieu|toi|trua|dem)\s+(?:nay|mai|ngay|thu|chu|luc|\d)(?![a-z0-9_])/i,
-  /(?:^|\s)tu\s+(?:\d|hom|ngay|thu|chu|sang|chieu|toi|trua|dem|nay|tuan|thang)(?![a-z0-9_])/i,
-  /(?:^|\s)(?:de|voi|gom|khi|theo)\s+(?:tom|tong|bao|xem|theo|gui|nhan|doc|cap|loc|cac|nhung|tat|chi|noi|dung|ngay|gio|lich|the|card|issue)(?![a-z0-9_])/i,
-  /(?:^|\s)(?:gui\s+(?:vao|len|den|toi|qua|sang)|(?:va|roi)\s+(?:gui|tom|tong|bao|tao|cap))(?![a-z0-9_])/i,
-  /(?:^|\s)(?:\d{1,2}\s*(?:h(?:\d{1,2})?|gio)(?![a-z0-9_])|\d{1,2}:\d{2}(?![a-z0-9_]))/i,
+const TELEGRAM_UNQUOTED_STRICT_CUTOFFS: readonly RegExp[] = [
+  /(?:^|\s)(?:(?:có|co)\s+)?chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}(?![\p{L}\p{N}_])/iu,
+  /(?:^|\s)\(\s*-?\d{5,}\s*\)/,
+  /\s-\d{5,}(?![\p{L}\p{N}_])/u,
+  /(?:^|\s)(?:trên|qua|bằng|ở|tren|qua|bang|o)\s+telegram(?![\p{L}\p{N}_])/iu,
+  /\.{2,}|\n/,
+  /(?:^|\s)(?:mỗi|hằng|moi)\s+(?:ngày|tuần|tháng|năm|giờ|sáng|chiều|tối|trưa|đêm|thứ\s+[2-7]|chủ\s+nhật|ngay|tuan|thang|nam|gio|sang|chieu|toi|trua|dem|thu\s+[2-7]|chu\s+nhat)(?![\p{L}\p{N}_])/u,
+  /(?:^|\s)(?:mỗi|hằng)(?![\p{L}\p{N}_])/u,
+  /(?:^|\s)(?:hàng|hang)\s+(?:ngày|tuần|tháng|năm|giờ|sáng|chiều|tối|trưa|đêm|thứ\s+[2-7]|chủ\s+nhật|ngay|tuan|thang|nam|gio|sang|chieu|toi|trua|dem|thu\s+[2-7]|chu\s+nhat)(?![\p{L}\p{N}_])/u,
+  /(?:^|\s)(?:vào\s+lúc|vao\s+luc|định\s+kỳ|dinh\s+ky|hôm\s+nay|hom\s+nay|ngày\s+mai|ngay\s+mai)(?![\p{L}\p{N}_])/u,
+  /(?:^|\s)lúc\s+(?:[01]?\d|2[0-3]|sáng|chiều|tối|trưa|đêm)(?![\p{L}\p{N}_])/u,
+  /(?:^|\s)luc\s+(?:[01]?\d|2[0-3])(?![\p{L}\p{N}_])/u,
+  /(?:^|\s)(?:sáng|chiều|tối|trưa|đêm)\s+(?:nay|mai|ngày|lúc\s+\d)(?![\p{L}\p{N}_])/u,
+  /(?:^|\s)từ\s+(?:\d|hôm|ngày|sáng|chiều|tối|trưa|đêm|nay|tuần|tháng)(?![\p{L}\p{N}_])/u,
+  /(?:^|\s)tu\s+(?:\d|hom|ngay|sang|chieu|toi|trua|dem|nay|tuan|thang)(?![\p{L}\p{N}_])/u,
+  /(?:^|\s)(?:để|với|gồm|khi|theo)\s+(?:tóm\s+tắt|tổng\s+hợp|báo\s+cáo|xem|theo\s+dõi|gửi|nhận|đọc|cập\s+nhật|lọc|các\s+|những\s+|tất\s+cả|nội\s+dung)(?![\p{L}\p{N}_])/u,
+  /(?:^|\s)(?:thứ\s+[2-7]|chủ\s+nhật)\s+(?:hàng\s+tuần|hằng\s+tuần|mỗi\s+tuần|lúc\s+\d)(?![\p{L}\p{N}_])/u,
+  /(?:^|\s)(?:gửi\s+(?:vào|lên|đến|tới|qua|sáng)|(?:và|rồi)\s+(?:gửi|tóm|tổng|báo|tạo|cập))(?![\p{L}\p{N}_])/u,
+  /(?:^|\s)(?:(?:[01]?\d|2[0-3])\s*(?:h\d{2}|giờ|gio)|(?:[01]?\d|2[0-3]):[0-5]\d|(?:[01]?\d|2[0-3])\s*h\s+(?:sáng|chiều|tối|trưa|đêm))(?![\p{L}\p{N}_])/u,
+  /(?:^|\s)(?:every\s+(?:day|morning|afternoon|evening|night|week|month|weekday|mon|tue|wed|thu|fri|sat|sun)|each\s+(?:day|morning|week|month)|daily|weekly|monthly|at\s+(?:[01]?\d|2[0-3])(?::[0-5]\d)?(?:\s*(?:am|pm))?|on\s+(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?))(?![\p{L}\p{N}_])/u,
 ];
 
 const TELEGRAM_GROUP_PLACEHOLDER_RE =
@@ -343,6 +366,50 @@ const TELEGRAM_GROUP_PLACEHOLDER_RE =
 
 function normalizeTelegramGroupTitle(title: string): string {
   return foldVietnamese(title).replace(/\s+/g, ' ').trim();
+}
+
+function hasAdditionalGroupCue(folded: string): boolean {
+  if (
+    /\b(?:va|hoac|hay)\s+(?:nhom|group|kenh|channel)\b/i.test(folded) ||
+    /\b(?:vao|den|toi|sang|qua|tren|cho|tai|len|ve|into|to)\s+(?:cac|nhieu|hai|ba|all|both|multiple)\s+(?:nhom|group|kenh|channel)s?\b/i.test(
+      folded,
+    )
+  ) {
+    return true;
+  }
+  for (const match of folded.matchAll(/,\s*(?:nhom|group|kenh|channel)\b/gi)) {
+    const before = folded.slice(0, match.index ?? 0);
+    if (!/(?:^|[\s(])telegram\s*$/i.test(before)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isPureTrailingScheduleOrPlatformSuffix(raw: string): boolean {
+  let rem = raw.trim();
+  if (!rem) return true;
+  let consumedAny = false;
+  while (rem.length > 0) {
+    let matched = false;
+    for (const re of TELEGRAM_TRAILING_SUFFIX_TOKENS) {
+      const m = re.exec(rem);
+      if (m) {
+        consumedAny = true;
+        matched = true;
+        rem = rem.slice(m[0].length).trimStart();
+        if (rem.startsWith(',') || rem.startsWith(';')) {
+          const afterSep = rem.slice(1).trimStart();
+          if (!afterSep) return false;
+          rem = afterSep;
+        }
+        break;
+      }
+    }
+    if (!matched) break;
+  }
+  if (!consumedAny) return false;
+  return rem === '' || /^[.!?]$/.test(rem);
 }
 
 function mapTextWithOffsets(
@@ -372,13 +439,10 @@ function foldWithOffsets(normalized: string): { folded: string; origStart: numbe
   return { folded: text, origStart };
 }
 
-function lowerWithOffsets(normalized: string): { lowered: string; origStart: number[] } {
-  const { text, origStart } = mapTextWithOffsets(normalized, (ch) => ch.toLowerCase());
-  return { lowered: text, origStart };
-}
-
-function findDestinationGroupCues(folded: string): Array<{ start: number; end: number; nounPos: number }> {
-  const rawCues: Array<{ start: number; end: number; nounPos: number }> = [];
+function findDestinationGroupCues(
+  folded: string,
+): Array<{ start: number; end: number; nounPos: number; inParens: boolean }> {
+  const rawCues: Array<{ start: number; end: number; nounPos: number; inParens: boolean }> = [];
   const nounRe = /\b(?:nhom|group|kenh|channel)\b/i;
 
   for (const pattern of TELEGRAM_GROUP_CUE_PATTERNS) {
@@ -392,12 +456,17 @@ function findDestinationGroupCues(folded: string): Array<{ start: number; end: n
       const end = start + captured.length;
       const nounMatch = nounRe.exec(captured);
       const nounPos = start + (nounMatch ? nounMatch.index : 0);
-      rawCues.push({ start, end, nounPos });
+      rawCues.push({
+        start,
+        end,
+        nounPos,
+        inParens: captured.trimStart().startsWith('('),
+      });
     }
   }
 
   rawCues.sort((a, b) => a.nounPos - b.nounPos || a.start - b.start || b.end - a.end);
-  const deduped: Array<{ start: number; end: number; nounPos: number }> = [];
+  const deduped: Array<{ start: number; end: number; nounPos: number; inParens: boolean }> = [];
   for (const cue of rawCues) {
     const prev = deduped[deduped.length - 1];
     if (prev && (cue.nounPos === prev.nounPos || cue.start < prev.end)) {
@@ -417,10 +486,23 @@ function skipLeadingCueModifiers(
 
   if (!TELEGRAM_GROUP_QUOTE_PAIRS.has(rest[0] ?? '')) {
     const { folded: foldedInitial, origStart: initialOrigStart } = foldWithOffsets(rest);
-    const tgMatch = /^telegram(?=$|[\s:="'“‘«`\-–—.,;!?()[\]])/i.exec(foldedInitial);
+    const tgMatch = /^telegram(?=$|\s*[:=\-–—.,;!?()[\]"'“‘«`]|(?:\s+(?:(?:co\s+)?ten(?:\s+la)?|la|named|called|moi|hang|luc|vao\s+luc|dinh\s+ky|every|daily|weekly|monthly|at\s+\d|(?:co\s+)?chat(?:\s*id)?\s*[:=#]?\s*-?\d{5,}|-\d{5,}))(?![a-z0-9_]))/i.exec(
+      foldedInitial,
+    );
     if (tgMatch) {
       const origCut = initialOrigStart[tgMatch[0].length] ?? rest.length;
-      rest = rest.slice(origCut).trimStart();
+      const afterTg = rest.slice(origCut).trimStart();
+      // Only treat `telegram` as a platform modifier when followed by end/punct/separator/quote/ID/schedule/connector, not a title word like `Telegram Ops`.
+      if (
+        afterTg === '' ||
+        /^[:=\-–—.,;!?()[\]"'“‘«`]/.test(afterTg) ||
+        TELEGRAM_TRAILING_SUFFIX_TOKENS.some((re) => re.test(afterTg)) ||
+        /^(?:(?:co\s+)?ten(?:\s+la)?|la|named|called)(?=$|[\s:="'“‘«`\-–—])/i.test(
+          foldVietnamese(afterTg),
+        )
+      ) {
+        rest = afterTg;
+      }
     }
   }
 
@@ -433,12 +515,16 @@ function skipLeadingCueModifiers(
       rest = rest.slice(sepMatch[0].length).trimStart();
       continue;
     }
-    const { folded, origStart } = foldWithOffsets(rest);
-    const wordMatch = /^(?:(?:co\s+)?ten\s+la|(?:co\s+)?ten|la|named|called)(?=$|[\s:="'“‘«`\-–—])/i.exec(folded);
+    const wordMatch =
+      /^(?:(?:có\s+)?tên\s+là|(?:có\s+)?tên|là|(?:co\s+)?ten\s+la|(?:co\s+)?ten|la|named|called)(?=$|[\s:="'“‘«`\-–—])/.exec(
+        rest,
+      ) ??
+      /^(?:(?:có\s+)?tên\s+là|(?:có\s+)?tên|là|(?:co\s+)?ten\s+la|(?:co\s+)?ten|la|named|called)(?=\s*[:="'“‘«`])/i.exec(
+        rest,
+      );
     if (wordMatch) {
       hadConnector = true;
-      const origCut = origStart[wordMatch[0].length] ?? rest.length;
-      rest = rest.slice(origCut).trimStart();
+      rest = rest.slice(wordMatch[0].length).trimStart();
       continue;
     }
     break;
@@ -447,13 +533,39 @@ function skipLeadingCueModifiers(
   return { rest, hadConnector };
 }
 
+function findMatchingQuoteIndex(rest: string, openQuote: string, closeQuote: string): number {
+  if (closeQuote !== "'") {
+    return rest.indexOf(closeQuote, 1);
+  }
+  for (let idx = 1; idx < rest.length; idx += 1) {
+    if (rest[idx] !== "'") continue;
+    const prev = rest[idx - 1] ?? '';
+    const next = rest[idx + 1] ?? '';
+    if (/[\p{L}\p{N}]/u.test(prev) && /[\p{L}\p{N}]/u.test(next)) {
+      continue;
+    }
+    return idx;
+  }
+  return -1;
+}
+
+function isValidPostQuoteRemainder(afterQuote: string): boolean {
+  const trimmed = afterQuote.trim();
+  if (!trimmed || /^[.!?]$/.test(trimmed)) return true;
+  if (/^[,;]/.test(trimmed)) {
+    const afterPunct = trimmed.slice(1).trim();
+    return afterPunct.length > 0 && isPureTrailingScheduleOrPlatformSuffix(afterPunct);
+  }
+  return isPureTrailingScheduleOrPlatformSuffix(trimmed);
+}
+
 function extractQuotedGroupIntent(rest: string): TelegramGroupIntent | null {
   const openQuote = rest[0];
   if (!openQuote) return null;
   const closeQuote = TELEGRAM_GROUP_QUOTE_PAIRS.get(openQuote);
   if (!closeQuote) return null;
 
-  const closeIdx = rest.indexOf(closeQuote, 1);
+  const closeIdx = findMatchingQuoteIndex(rest, openQuote, closeQuote);
   if (closeIdx === -1) {
     return { kind: 'ambiguous' };
   }
@@ -461,11 +573,182 @@ function extractQuotedGroupIntent(rest: string): TelegramGroupIntent | null {
   if (!inner || !/[\p{L}\p{N}]/u.test(inner)) {
     return { kind: 'ambiguous' };
   }
-  const afterFolded = foldVietnamese(rest.slice(closeIdx + 1));
-  if (/^(?:va|hoac|hay)\s+["'“‘«`]/.test(afterFolded) || /^,\s*["'“‘«`]/.test(afterFolded)) {
+  if (!isValidPostQuoteRemainder(rest.slice(closeIdx + 1))) {
     return { kind: 'ambiguous' };
   }
   return { kind: 'named', title: inner };
+}
+
+function findParenthesizedGroupEnd(tail: string): number {
+  let activeQuote: string | null = null;
+  for (let i = 0; i < tail.length; i += 1) {
+    const ch = tail[i]!;
+    if (activeQuote) {
+      if (ch === activeQuote) {
+        if (activeQuote === "'") {
+          const prev = tail[i - 1] ?? '';
+          const next = tail[i + 1] ?? '';
+          if (/[\p{L}\p{N}]/u.test(prev) && /[\p{L}\p{N}]/u.test(next)) continue;
+        }
+        activeQuote = null;
+      }
+      continue;
+    }
+    const closeQ = TELEGRAM_GROUP_QUOTE_PAIRS.get(ch);
+    if (closeQ) {
+      activeQuote = closeQ;
+      continue;
+    }
+    if (ch === ')') return i;
+  }
+  return -1;
+}
+
+function findUnquotedCutoff(rest: string): { origCut: number; cutStartedAtZero: boolean } {
+  let origCut = rest.length;
+  let cutStartedAtZero = false;
+
+  const consider = (idx: number) => {
+    if (idx < origCut) {
+      origCut = idx;
+      cutStartedAtZero = idx === 0;
+    }
+  };
+
+  for (const cutoffRe of TELEGRAM_UNQUOTED_STRICT_CUTOFFS) {
+    const m = cutoffRe.exec(rest);
+    if (m) consider(m.index);
+  }
+
+  // Punctuation (comma, semicolon, sentence-end period, !, ?) only truncates when followed by empty, schedule/platform/ID, or explicit clause verb.
+  for (const m of rest.matchAll(/[,;!?]|\.(?=$|\s)/g)) {
+    const idx = m.index ?? 0;
+    const after = rest.slice(idx + 1).trim();
+    if (
+      after === '' ||
+      isPureTrailingScheduleOrPlatformSuffix(after) ||
+      /^(?:gửi|để|tóm\s+tắt|tổng\s+hợp|báo\s+cáo|lấy|đọc)\b/iu.test(after)
+    ) {
+      consider(idx);
+      break;
+    }
+  }
+
+  // Parenthesized suffix: only strip standalone numeric chatId or explicit schedule/ID notes, not title qualifiers like (Daily) or (EU).
+  for (const m of rest.matchAll(/(?:^|\s)\(([^()]*)\)/g)) {
+    const idx = m.index ?? 0;
+    const inner = (m[1] ?? '').trim();
+    if (
+      /^-?\d{5,}$/.test(inner) ||
+      /^(?:mỗi|hằng|hàng\s+(?:ngày|tuần|tháng)|vào\s+lúc|lúc\s+\d|định\s+kỳ|every\s+|at\s+\d|chat\s*(?:id)?\b)/iu.test(
+        inner,
+      )
+    ) {
+      consider(idx);
+      break;
+    }
+  }
+
+  return { origCut, cutStartedAtZero };
+}
+
+function parseGroupTail(
+  rawTail: string,
+  cueIncludedSeparator: boolean,
+  allowLeadingId: boolean,
+): TelegramGroupIntent {
+  const { rest, hadConnector } = skipLeadingCueModifiers(rawTail, cueIncludedSeparator);
+
+  if (!rest) {
+    return hadConnector ? { kind: 'ambiguous' } : { kind: 'generic' };
+  }
+
+  if (allowLeadingId) {
+    const idMatch =
+      /^(?:-\d{5,}|(?:có|co)\s+chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}|chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}|\(\s*-?\d{5,}\s*\))(?=$|[\s,.;:!?()[\]])/i.exec(
+        rest,
+      );
+    if (idMatch) {
+      const afterId = rest.slice(idMatch[0].length);
+      const trimmedAfter = afterId.trim();
+      if (!trimmedAfter || /^[.,;!?]$/.test(trimmedAfter)) {
+        return { kind: 'generic' };
+      }
+      if (/^[,;]/.test(trimmedAfter)) {
+        const afterPunct = trimmedAfter.slice(1).trim();
+        if (afterPunct && isPureTrailingScheduleOrPlatformSuffix(afterPunct)) {
+          return { kind: 'generic' };
+        }
+        return parseGroupTail(afterPunct, true, false);
+      }
+      if (isPureTrailingScheduleOrPlatformSuffix(trimmedAfter)) {
+        return { kind: 'generic' };
+      }
+      if (trimmedAfter.startsWith('(')) {
+        const closeParen = findParenthesizedGroupEnd(trimmedAfter.slice(1));
+        if (closeParen === -1) return { kind: 'ambiguous' };
+        const inside = trimmedAfter.slice(1, 1 + closeParen).trim();
+        const afterParen = trimmedAfter.slice(2 + closeParen).trim();
+        if (
+          afterParen &&
+          !/^[.!?]$/.test(afterParen) &&
+          !isPureTrailingScheduleOrPlatformSuffix(afterParen.replace(/^[,;\s]+/, ''))
+        ) {
+          return { kind: 'ambiguous' };
+        }
+        if (!inside || !/[\p{L}\p{N}]/u.test(inside)) return { kind: 'ambiguous' };
+        if (isPureTrailingScheduleOrPlatformSuffix(inside)) return { kind: 'generic' };
+        return parseGroupTail(inside, false, false);
+      }
+      return parseGroupTail(trimmedAfter, false, false);
+    }
+  }
+
+  if (/^[.,;!?]$/.test(rest.trim())) {
+    return hadConnector ? { kind: 'ambiguous' } : { kind: 'generic' };
+  }
+  if (/^[.,;!?]/.test(rest)) {
+    return { kind: 'ambiguous' };
+  }
+
+  const quoted = extractQuotedGroupIntent(rest);
+  if (quoted) return quoted;
+
+  if (
+    /^(?:\?{2,}|\.{2,}|[*_]{2,}|<[^>]*>|\[[^\]]*\]|\([^)]*\)|["'“”‘’«»`])/.test(rest)
+  ) {
+    return { kind: 'ambiguous' };
+  }
+
+  if (!hadConnector && isPureTrailingScheduleOrPlatformSuffix(rest)) {
+    return { kind: 'generic' };
+  }
+
+  const { origCut, cutStartedAtZero } = findUnquotedCutoff(rest);
+  const beforeCut = rest.slice(0, origCut);
+  const cleaned = beforeCut
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[-:–—"'“”‘’«»`]+|[-:–—"'“”‘’«»`]+$/g, '')
+    .trim();
+
+  if (!cleaned) {
+    if (hadConnector) return { kind: 'ambiguous' };
+    if (cutStartedAtZero && isPureTrailingScheduleOrPlatformSuffix(rest)) {
+      return { kind: 'generic' };
+    }
+    return { kind: 'ambiguous' };
+  }
+
+  if (!/[\p{L}\p{N}]/u.test(cleaned)) {
+    return { kind: 'ambiguous' };
+  }
+
+  if (/["“”«»`]/.test(beforeCut) || TELEGRAM_GROUP_PLACEHOLDER_RE.test(normalizeTelegramGroupTitle(cleaned))) {
+    return { kind: 'ambiguous' };
+  }
+
+  return { kind: 'named', title: cleaned };
 }
 
 /**
@@ -481,7 +764,7 @@ export function parseTelegramGroupIntent(request: string): TelegramGroupIntent {
   if (!normalized) return { kind: 'none' };
 
   const { folded, origStart } = foldWithOffsets(normalized);
-  if (TELEGRAM_GROUP_AMBIGUITY_RE.test(folded)) {
+  if (hasAdditionalGroupCue(folded)) {
     return { kind: 'ambiguous' };
   }
 
@@ -489,10 +772,10 @@ export function parseTelegramGroupIntent(request: string): TelegramGroupIntent {
   if (
     cues.length === 0 &&
     /^(?:nhom|group|kenh|channel)(?![a-z0-9_])/i.test(folded) &&
-    !/\b(?:tong\s+hop|tom\s+tat|bao\s+cao|doc|lay|gui|vao|den|toi|sang|qua)\b/i.test(folded)
+    !/\b(?:tong\s+hop|tom\s+tat|bao\s+cao|doc|lay|gui|vao|den|toi|sang|qua|len|ve)\b/i.test(folded)
   ) {
     const m = /^(?:nhom|group|kenh|channel)/i.exec(folded)!;
-    cues = [{ start: 0, end: m[0].length, nounPos: 0 }];
+    cues = [{ start: 0, end: m[0].length, nounPos: 0, inParens: false }];
   }
 
   if (cues.length === 0) return { kind: 'none' };
@@ -502,80 +785,22 @@ export function parseTelegramGroupIntent(request: string): TelegramGroupIntent {
   const cueText = folded.slice(cue.start, cue.end);
   const cueIncludedSeparator = /[:=]\s*$/.test(cueText);
   const rawTail = normalized.slice(origStart[cue.end] ?? normalized.length);
-  const { rest, hadConnector } = skipLeadingCueModifiers(rawTail, cueIncludedSeparator);
 
-  if (!rest) {
-    return hadConnector ? { kind: 'ambiguous' } : { kind: 'generic' };
-  }
-
-  const quoted = extractQuotedGroupIntent(rest);
-  if (quoted) return quoted;
-
-  const { folded: foldedRest, origStart: restOrigStart } = foldWithOffsets(rest);
-
-  if (
-    /^(?:-\d{5,}|(?:co\s+)?chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}|\(\s*-?\d{5,}\s*\))(?=$|[\s,.;:!?()[\]])/i.test(
-      foldedRest,
-    )
-  ) {
-    return { kind: 'generic' };
-  }
-
-  if (
-    /^(?:\?{2,}|\.{2,}|[*_]{2,}|<[^>]*>|\[[^\]]*\]|\([^)]*\)|["'“”‘’«»`])/.test(rest)
-  ) {
-    return { kind: 'ambiguous' };
-  }
-
-  const { lowered: lowerRest, origStart: lowerOrigStart } = lowerWithOffsets(rest);
-  let origCut = rest.length;
-  let cutStartedAtZero = false;
-  for (const cutoffRe of TELEGRAM_UNQUOTED_ACCENTED_CUTOFFS) {
-    const m = cutoffRe.exec(lowerRest);
-    if (m) {
-      const candidateCut = lowerOrigStart[m.index] ?? rest.length;
-      if (candidateCut < origCut) {
-        origCut = candidateCut;
-        if (m.index === 0) cutStartedAtZero = true;
-      }
+  if (cue.inParens) {
+    const closeIdx = findParenthesizedGroupEnd(rawTail);
+    if (closeIdx === -1) return { kind: 'ambiguous' };
+    const afterParen = rawTail.slice(closeIdx + 1).trim();
+    if (
+      afterParen &&
+      !/^[.!?]$/.test(afterParen) &&
+      !isPureTrailingScheduleOrPlatformSuffix(afterParen.replace(/^[,;\s]+/, ''))
+    ) {
+      return { kind: 'ambiguous' };
     }
-  }
-  for (const cutoffRe of TELEGRAM_UNQUOTED_FOLDED_CUTOFFS) {
-    const m = cutoffRe.exec(foldedRest);
-    if (m) {
-      const candidateCut = restOrigStart[m.index] ?? rest.length;
-      if (candidateCut < origCut) {
-        origCut = candidateCut;
-        if (m.index === 0) cutStartedAtZero = true;
-      }
-    }
+    return parseGroupTail(rawTail.slice(0, closeIdx), cueIncludedSeparator, true);
   }
 
-  const beforeCut = rest.slice(0, origCut);
-  const cleaned = beforeCut
-    .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/^[-:–—"'“”‘’«»`]+|[-:–—"'“”‘’«»`]+$/g, '')
-    .trim();
-
-  if (!cleaned) {
-    if (hadConnector) return { kind: 'ambiguous' };
-    // Pure schedule/platform/chat-id starter or single trailing sentence punctuation -> generic cue.
-    if (cutStartedAtZero || /^[,.;!?]$/.test(rest.trim())) {
-      return { kind: 'generic' };
-    }
-    return { kind: 'ambiguous' };
-  }
-
-  if (!/[\p{L}\p{N}]/u.test(cleaned)) {
-    return { kind: 'ambiguous' };
-  }
-
-  if (/["“”«»`]/.test(beforeCut) || TELEGRAM_GROUP_PLACEHOLDER_RE.test(normalizeTelegramGroupTitle(cleaned))) {
-    return { kind: 'ambiguous' };
-  }
-
-  return { kind: 'named', title: cleaned };
+  return parseGroupTail(rawTail, cueIncludedSeparator, true);
 }
 
 function extractExplicitTelegramChatIds(request: string): string[] {
@@ -754,9 +979,7 @@ export function createTelegramDigestTargetResolver(
       foldedRequest.includes('rieng') ||
       foldedRequest.includes('cho toi');
 
-    const mentionsAdditionalGroup =
-      /\b(?:va|hoac)\s+(?:nhom|group|kenh|channel)\b/i.test(foldedRequest) ||
-      /,\s*(?:nhom|group|kenh|channel)\b/i.test(foldedRequest);
+    const mentionsAdditionalGroup = hasAdditionalGroupCue(foldedRequest);
 
     if (groupIntent.kind === 'ambiguous') {
       return {
@@ -790,19 +1013,19 @@ export function createTelegramDigestTargetResolver(
       }
       if (groupIntent.kind === 'named') {
         const expectedTitle = normalizeTelegramGroupTitle(groupIntent.title);
-        const matchedChat = verifiedChats.find((c) => c.chatId === explicitId);
-        const titleMatchesInVerified = verifiedChats.filter(
+        const matchedGroup = selectedGroups.find((c) => c.chatId === explicitId);
+        const groupTitleMatches = selectedGroups.filter(
           (c) => normalizeTelegramGroupTitle(c.title) === expectedTitle,
         );
         if (
           !explicitId.startsWith('-') ||
-          !matchedChat ||
-          normalizeTelegramGroupTitle(matchedChat.title) !== expectedTitle ||
-          titleMatchesInVerified.length !== 1
+          !matchedGroup ||
+          normalizeTelegramGroupTitle(matchedGroup.title) !== expectedTitle ||
+          groupTitleMatches.length !== 1
         ) {
           return {
             ok: false,
-            reason: `Tên nhóm '${groupIntent.title}' và chatId '${explicitId}' không khớp hoặc không duy nhất trong danh sách được phép.`,
+            reason: `Tên nhóm '${groupIntent.title}' và chatId '${explicitId}' không khớp hoặc không duy nhất trong danh sách nhóm được phép.`,
           };
         }
       }

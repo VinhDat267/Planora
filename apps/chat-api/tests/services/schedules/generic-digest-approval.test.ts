@@ -5601,9 +5601,48 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
       expect(parseTelegramGroupIntent('Gửi vào nhóm Alpha và sang nhóm Beta')).toEqual({ kind: 'ambiguous' });
       expect(parseTelegramGroupIntent('Gửi vào chat -100777888999 và nhóm Alpha Ops')).toEqual({ kind: 'ambiguous' });
       expect(parseTelegramGroupIntent('Gửi vào nhóm [tên nhóm]')).toEqual({ kind: 'ambiguous' });
+
+      // Review round 2 regression cases: leading ID + conflicting name, missing cues, punctuation/schedule bypasses, cutoff/quote hardening
+      expect(parseTelegramGroupIntent('Gửi vào nhóm -100888999000 (Beta Finance)')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm -100888999000 tên Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm chatId -100888999000 (Beta Finance)')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm -100888999000 (Alpha Ops)')).toEqual({ kind: 'named', title: 'Alpha Ops' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm -100888999000 (mỗi sáng)')).toEqual({ kind: 'generic' });
+
+      expect(parseTelegramGroupIntent('Gửi lên nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi về nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Đổi nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Chuyển nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Đổi thành nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi vào Telegram nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi qua Telegram nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Đổi sang Telegram nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi qua Telegram, nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello (nhóm Beta Finance)')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello (2026)')).toEqual({ kind: 'none' });
+
+      expect(parseTelegramGroupIntent('Gửi vào nhóm; Beta Finance')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm, Beta Finance')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm. Beta Finance')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm mỗi sáng tên Beta Finance')).toEqual({ kind: 'ambiguous' });
+
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Alpha Ops Báo Cáo')).toEqual({ kind: 'named', title: 'Alpha Ops Báo Cáo' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Alpha Ops (Daily)')).toEqual({ kind: 'named', title: 'Alpha Ops (Daily)' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Alpha Ops 24h')).toEqual({ kind: 'named', title: 'Alpha Ops 24h' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Alpha Ops, EU')).toEqual({ kind: 'named', title: 'Alpha Ops, EU' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Alpha Ops. Finance')).toEqual({ kind: 'named', title: 'Alpha Ops. Finance' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Alpha Ops Thứ 2')).toEqual({ kind: 'named', title: 'Alpha Ops Thứ 2' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Báo Cáo Hàng Tuần')).toEqual({ kind: 'named', title: 'Báo Cáo Hàng Tuần' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Alpha Lực Lượng')).toEqual({ kind: 'named', title: 'Alpha Lực Lượng' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Telegram Ops')).toEqual({ kind: 'named', title: 'Telegram Ops' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm La Liga')).toEqual({ kind: 'named', title: 'La Liga' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Tên Lửa')).toEqual({ kind: 'named', title: 'Tên Lửa' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm "Alpha Ops" EU')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent("Gửi vào nhóm 'O'Reilly Ops' mỗi sáng")).toEqual({ kind: 'named', title: "O'Reilly Ops" });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Anh Sang mỗi sáng')).toEqual({ kind: 'named', title: 'Anh Sang' });
     });
 
-    it('rejects ambiguous, duplicate-title, and Vietnamese diacritic-sensitive edge cases cleanly', async () => {
+    it('rejects ambiguous, duplicate-title, private/group title collision, and Vietnamese diacritic-sensitive edge cases cleanly', async () => {
       const resolver = makeResolver([
         { chatId: '700001', title: 'Private', type: 'private' },
         { chatId: '-100888999000', title: 'Ánh Sáng', type: 'supergroup' },
@@ -5623,6 +5662,10 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
         ok: true,
         target: { chatId: '-100888999000' },
       });
+      expect(await resolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm Anh Sang mỗi sáng' })).toEqual({
+        ok: true,
+        target: { chatId: '-100888999000' },
+      });
       expect(await resolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm Đầu Tư mỗi sáng' })).toEqual({
         ok: true,
         target: { chatId: '-100888999001' },
@@ -5630,6 +5673,32 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
       expect((await resolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm “Ánh Sáng' })).ok).toBe(false);
       expect((await resolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm ???' })).ok).toBe(false);
       expect((await resolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm 700001' })).ok).toBe(false);
+
+      // Ambiguity when both Ánh Sáng and Anh Sang exist under folded comparison -> requires exact chatId
+      const diacriticDupResolver = makeResolver([
+        { chatId: '700001', title: 'Private', type: 'private' },
+        { chatId: '-100888999000', title: 'Ánh Sáng', type: 'supergroup' },
+        { chatId: '-100888999002', title: 'Anh Sang', type: 'supergroup' },
+      ]);
+      expect((await diacriticDupResolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm Ánh Sáng mỗi sáng' })).ok).toBe(false);
+      expect(await diacriticDupResolver({ ...baseCtx, request: 'Gửi bản tin vào chat -100888999000' })).toEqual({
+        ok: true,
+        target: { chatId: '-100888999000' },
+      });
+
+      // Explicit group ID + unique group title in selectedGroups succeeds even if private chat shares that title,
+      // while name-only without ID still rejects due to verifiedChats collision.
+      const privateCollisionResolver = makeResolver([
+        { chatId: '700001', title: 'Alpha Ops', type: 'private' },
+        { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' },
+      ]);
+      expect((await privateCollisionResolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm Alpha Ops' })).ok).toBe(false);
+      expect(
+        await privateCollisionResolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm Alpha Ops (-100888999000)' }),
+      ).toEqual({
+        ok: true,
+        target: { chatId: '-100888999000' },
+      });
     });
   });
 });

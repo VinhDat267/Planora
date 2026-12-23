@@ -7872,12 +7872,38 @@ describe('F7 · P2-01: reject unmatched explicit Telegram digest group names', (
         timeZone: APP_TIME_ZONE,
       };
 
-      // Row 1, 3, 4, 6 (mismatch/partial/source-name/ID+name conflict) -> ALL must reject (canAutoDigest=false)
+      // Row 1, 3, 4, 6 (mismatch/partial/source-name/ID+name conflict/cues/cutoffs) -> ALL must reject (canAutoDigest=false)
       for (const badRequest of [
         'Gửi bản tin Trello vào nhóm Beta Finance mỗi sáng',
         'Gửi bản tin Trello vào nhóm Alpha Ops EU mỗi sáng',
         'Tổng hợp dự án Alpha Ops gửi vào nhóm Beta Finance',
         'Gửi bản tin Trello vào nhóm Beta Finance (-100888999000)',
+        'Gửi bản tin Trello vào nhóm -100888999000 (Beta Finance)',
+        'Gửi bản tin Trello vào nhóm -100888999000 tên Beta Finance',
+        'Gửi bản tin Trello vào nhóm chatId -100888999000 (Beta Finance)',
+        'Gửi bản tin Trello lên nhóm Beta Finance mỗi sáng',
+        'Đổi nhóm Beta Finance',
+        'Chuyển nhóm Beta Finance',
+        'Gửi bản tin Trello vào Telegram nhóm Beta Finance',
+        'Gửi bản tin Trello qua Telegram, nhóm Beta Finance',
+        'Gửi bản tin Trello (nhóm Beta Finance)',
+        'Gửi bản tin Trello vào nhóm; Beta Finance',
+        'Gửi bản tin Trello vào nhóm, Beta Finance',
+        'Gửi bản tin Trello vào nhóm. Beta Finance',
+        'Gửi bản tin Trello vào nhóm mỗi sáng tên Beta Finance',
+        'Gửi bản tin Trello vào nhóm Alpha Ops Báo Cáo',
+        'Gửi bản tin Trello vào nhóm Alpha Ops (Daily)',
+        'Gửi bản tin Trello vào nhóm Alpha Ops 24h',
+        'Gửi bản tin Trello vào nhóm Alpha Ops, EU',
+        'Gửi bản tin Trello vào nhóm Alpha Ops. Finance',
+        'Gửi bản tin Trello vào nhóm Alpha Ops Thứ 2',
+        'Gửi bản tin Trello vào nhóm Báo Cáo Hàng Tuần',
+        'Gửi bản tin Trello vào nhóm Alpha Lực Lượng',
+        'Gửi bản tin Trello vào nhóm Telegram Ops',
+        'Gửi bản tin Trello vào nhóm La Liga',
+        'Gửi bản tin Trello vào nhóm Tên Lửa',
+        'Gửi bản tin Trello vào nhóm "Alpha Ops" EU',
+        "Gửi bản tin Trello vào nhóm 'O'Reilly Ops'",
         'Gửi vào chat -100888999000 và nhóm Alpha Ops',
         'Gửi cho tôi vào nhóm Không Tồn Tại',
       ]) {
@@ -7973,13 +7999,25 @@ describe('F7 · P2-01: reject unmatched explicit Telegram digest group names', (
       if (!genericGroup.canAutoDigest) return;
       expect(genericGroup.config.destination.target).toEqual({ chatId: '-100888999000' });
 
-      // Row 2: Edit pinned Alpha Ops with unmatched group 'Đổi sang nhóm Beta Finance' -> blocked
-      const rejectedEdit = await resolveGenericDigestCandidate({
-        ...baseReq,
-        request: 'Đổi sang nhóm Beta Finance',
-        existingConfig: genericGroup.config,
-      });
-      expect(rejectedEdit.canAutoDigest, JSON.stringify(rejectedEdit)).toBe(false);
+      // Row 2: Edit pinned Alpha Ops with unmatched group across all destination cues -> blocked
+      for (const badEditRequest of [
+        'Đổi sang nhóm Beta Finance',
+        'Đổi nhóm Beta Finance',
+        'Chuyển nhóm Beta Finance',
+        'Đổi thành nhóm Beta Finance',
+        'Gửi lên nhóm Beta Finance',
+        'Gửi về nhóm Beta Finance',
+        'Đổi sang Telegram nhóm Beta Finance',
+        'Gửi qua Telegram, nhóm Beta Finance',
+        'Gửi (nhóm Beta Finance)',
+      ]) {
+        const rejectedEdit = await resolveGenericDigestCandidate({
+          ...baseReq,
+          request: badEditRequest,
+          existingConfig: genericGroup.config,
+        });
+        expect(rejectedEdit.canAutoDigest, `${badEditRequest} -> ${JSON.stringify(rejectedEdit)}`).toBe(false);
+      }
 
       // Row 7b: Edit time only while default chat list order changes (e.g. Beta Ops added first) -> keeps pinned -100888999000
       const multiChats = [
