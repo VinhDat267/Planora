@@ -305,7 +305,7 @@ const TELEGRAM_GROUP_QUOTE_PAIRS: ReadonlyMap<string, string> = new Map([
 ]);
 
 const TELEGRAM_GROUP_DEST_PREP_PATTERN =
-  '(?:(?:doi|chuyen)(?:\\s+(?:sang|thanh))?|(?:gui|day)(?:\\s+(?:vao|den|toi|sang|qua|tren|cho|tai|len|ve))?|(?:vao|den|toi|sang|qua|tren|cho|tai|len|ve)|into|to|in)';
+  '(?:(?:doi|chuyen|cap\\s+nhat|sua)(?:\\s+(?:sang|thanh))?(?:\\s+ten)?|(?:gui|day)(?:\\s+(?:vao|den|toi|sang|qua|tren|cho|tai|len|ve))?|(?:vao|den|toi|sang|qua|tren|cho|tai|len|ve)|into|to|in)';
 const TELEGRAM_GROUP_NOUN_PATTERN = '(?:nhom|group|kenh|channel)';
 
 const TELEGRAM_GROUP_CUE_PATTERNS: readonly RegExp[] = [
@@ -320,13 +320,14 @@ const TELEGRAM_GROUP_CUE_PATTERNS: readonly RegExp[] = [
   new RegExp(`(?:^|[\\s,:;])(${TELEGRAM_GROUP_NOUN_PATTERN}\\s*[:=])`, 'gi'),
   new RegExp(`telegram\\s*[:,\\-–—]\\s*(${TELEGRAM_GROUP_NOUN_PATTERN})(?![a-z0-9_])`, 'gi'),
   new RegExp(`^(${TELEGRAM_GROUP_NOUN_PATTERN})(?=\\s+["'“‘«\\\`])`, 'gi'),
-  new RegExp(`(?:^|\\s)(\\(\\s*${TELEGRAM_GROUP_NOUN_PATTERN})(?![a-z0-9_])`, 'gi'),
+  new RegExp(`(\\(\\s*${TELEGRAM_GROUP_NOUN_PATTERN})(?![a-z0-9_])`, 'gi'),
 ];
 
 const TELEGRAM_TRAILING_SUFFIX_TOKENS: readonly RegExp[] = [
   /^(?:trên|qua|bằng|ở|tren|qua|bang|o)\s+telegram(?![\p{L}\p{N}_])/iu,
   /^(?:(?:có|co)\s+)?chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}(?![\p{L}\p{N}_])/iu,
-  /^\(\s*-?\d{5,}\s*\)/,
+  /^\(\s*-\d{5,}\s*\)/,
+  /^\(\s*(?:(?:có|co)\s+)?chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}\s*\)/iu,
   /^-\d{5,}(?![\p{L}\p{N}_])/u,
   /^(?:mỗi|hằng|moi)\s+(?:ngày|tuần|tháng|năm|giờ|sáng|chiều|tối|trưa|đêm|thứ\s+[2-7]|chủ\s+nhật|ngay|tuan|thang|nam|gio|sang|chieu|toi|trua|dem|thu\s+[2-7]|chu\s+nhat)(?![\p{L}\p{N}_])/iu,
   /^(?:hàng|hang)\s+(?:ngày|tuần|tháng|năm|giờ|sáng|chiều|tối|trưa|đêm|thứ\s+[2-7]|chủ\s+nhật|ngay|tuan|thang|nam|gio|sang|chieu|toi|trua|dem|thu\s+[2-7]|chu\s+nhat)(?![\p{L}\p{N}_])/iu,
@@ -341,7 +342,7 @@ const TELEGRAM_TRAILING_SUFFIX_TOKENS: readonly RegExp[] = [
 
 const TELEGRAM_UNQUOTED_STRICT_CUTOFFS: readonly RegExp[] = [
   /(?:^|\s)(?:(?:có|co)\s+)?chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}(?![\p{L}\p{N}_])/iu,
-  /(?:^|\s)\(\s*-?\d{5,}\s*\)/,
+  /(?:^|\s)\(\s*-\d{5,}\s*\)/,
   /\s-\d{5,}(?![\p{L}\p{N}_])/u,
   /(?:^|\s)(?:trên|qua|bằng|ở|tren|qua|bang|o)\s+telegram(?![\p{L}\p{N}_])/iu,
   /\.{2,}|\n/,
@@ -639,7 +640,7 @@ function findUnquotedCutoff(rest: string): { origCut: number; cutStartedAtZero: 
     const idx = m.index ?? 0;
     const inner = (m[1] ?? '').trim();
     if (
-      /^-?\d{5,}$/.test(inner) ||
+      /^-\d{5,}$/.test(inner) ||
       /^(?:mỗi|hằng|hàng\s+(?:ngày|tuần|tháng)|vào\s+lúc|lúc\s+\d|định\s+kỳ|every\s+|at\s+\d|chat\s*(?:id)?\b)/iu.test(
         inner,
       )
@@ -665,7 +666,7 @@ function parseGroupTail(
 
   if (allowLeadingId) {
     const idMatch =
-      /^(?:-\d{5,}|(?:có|co)\s+chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}|chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}|\(\s*-?\d{5,}\s*\))(?=$|[\s,.;:!?()[\]])/i.exec(
+      /^(?:-\d{5,}|(?:có|co)\s+chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}|chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}|\(\s*-\d{5,}\s*\))(?=$|[\s,.;:!?()[\]])/i.exec(
         rest,
       );
     if (idMatch) {

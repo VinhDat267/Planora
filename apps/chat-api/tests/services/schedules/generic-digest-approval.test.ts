@@ -5638,6 +5638,14 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
       expect(parseTelegramGroupIntent('Gửi vào nhóm La Liga')).toEqual({ kind: 'named', title: 'La Liga' });
       expect(parseTelegramGroupIntent('Gửi vào nhóm Tên Lửa')).toEqual({ kind: 'named', title: 'Tên Lửa' });
       expect(parseTelegramGroupIntent('Gửi vào nhóm "Alpha Ops" EU')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi bản tin vào nhóm "Alpha Ops" (700001)')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi bản tin vào nhóm Alpha Ops (700001)')).toEqual({ kind: 'named', title: 'Alpha Ops (700001)' });
+      expect(parseTelegramGroupIntent('Gửi bản tin vào nhóm Alpha Ops (20260)')).toEqual({ kind: 'named', title: 'Alpha Ops (20260)' });
+      expect(parseTelegramGroupIntent('Đổi sang tên nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Chuyển sang tên nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Cập nhật nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Sửa nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello(nhóm Beta Finance)')).toEqual({ kind: 'named', title: 'Beta Finance' });
       expect(parseTelegramGroupIntent("Gửi vào nhóm 'O'Reilly Ops' mỗi sáng")).toEqual({ kind: 'named', title: "O'Reilly Ops" });
       expect(parseTelegramGroupIntent('Gửi vào nhóm Anh Sang mỗi sáng')).toEqual({ kind: 'named', title: 'Anh Sang' });
     });
@@ -5673,6 +5681,11 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
       expect((await resolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm “Ánh Sáng' })).ok).toBe(false);
       expect((await resolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm ???' })).ok).toBe(false);
       expect((await resolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm 700001' })).ok).toBe(false);
+
+      const alphaResolver = makeResolver();
+      expect((await alphaResolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm Alpha Ops (700001)' })).ok).toBe(false);
+      expect((await alphaResolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm "Alpha Ops" (700001)' })).ok).toBe(false);
+      expect((await alphaResolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm Alpha Ops (20260)' })).ok).toBe(false);
 
       // Ambiguity when both Ánh Sáng and Anh Sang exist under folded comparison -> requires exact chatId
       const diacriticDupResolver = makeResolver([
