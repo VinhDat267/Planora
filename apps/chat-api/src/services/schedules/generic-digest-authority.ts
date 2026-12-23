@@ -490,6 +490,7 @@ export async function verifyGenericDigestSourceLive(
         plugin,
         request: input.request,
         services: input.services,
+        purpose: 'verify',
         existingEntry: entry,
         signal: input.signal,
       })
@@ -599,6 +600,7 @@ export async function verifyGenericDigestDestinationLive(
         plugin: destPlugin,
         request: input.request,
         services: input.services,
+        purpose: 'verify',
         existingDestination: destination,
         signal: input.signal,
       })

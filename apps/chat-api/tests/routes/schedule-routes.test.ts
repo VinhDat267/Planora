@@ -6,7 +6,13 @@ import type { ScheduleProposalMetadata, ScheduleResponse, ServicePlugin } from '
 import { createApp } from '../../src/app.js';
 import { generateAccessToken } from '../../src/auth/jwt.js';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
-import { buildGenericDigestCandidate, type GenericDigestBindingResolver } from '../../src/services/schedules/generic-digest-candidate.js';
+import {
+  buildGenericDigestCandidate,
+  resolveGenericDigestCandidate,
+  type GenericDigestBindingResolver,
+} from '../../src/services/schedules/generic-digest-candidate.js';
+import { wireServerGenericDigestRuntime } from '../../src/config/schedules-runtime.js';
+import { encryptCredentials } from '@wap/tool-adapters';
 import { ScheduleService } from '../../src/services/schedules/schedule-service.js';
 import { createMigratedSchema } from '../helpers/gmail-test-db.js';
 import {MessageRepo} from '../../src/db/repositories/message-repo.js';
@@ -1456,6 +1462,174 @@ describe('schedule routes over HTTP and PostgreSQL', () => {
           channelId: 'C_SNAP_ORIG',
         },
       });
+    }, 15_000);
+
+    it('F4 · P2-04: real wireServerGenericDigestRuntime resolver enforces pinned target verification on HTTP reauthorize while flag is off', async () => {
+      const encKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+      const alice = await db.person('F4 Route Alice');
+      const credId = randomUUID();
+      await db.pool.query(
+        `INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status)
+         VALUES ($1, 'telegram', $2, NULL, $3, 'active')`,
+        [
+          credId,
+          alice.id,
+          encryptCredentials(
+            {
+              telegramUserId: '500001',
+              username: 'route_alice',
+              selectedChats: [
+                { chatId: '500001', title: 'Private', type: 'private' },
+                { chatId: '-100555666777', title: 'Ops Team', type: 'supergroup' },
+              ],
+            },
+            encKey,
+          ),
+        ],
+      );
+
+      let allowGroup = true;
+      const wired = wireServerGenericDigestRuntime({
+        pool: db.pool,
+        encryptionKey: encKey,
+        telegramConnection: async () => ({
+          status: 'connected',
+          selectedChats: allowGroup
+            ? [
+                { chatId: '500001', title: 'Private', type: 'private' },
+                { chatId: '-100555666777', title: 'Ops Team', type: 'supergroup' },
+              ]
+            : [{ chatId: '500001', title: 'Private', type: 'private' }],
+          connection: {
+            credentialId: credId,
+            telegramUserId: '500001',
+            username: 'route_alice',
+            chatIds: allowGroup ? ['-100555666777', '500001'] : ['500001'],
+          },
+        }),
+      });
+
+      const registry = new PluginRegistry();
+      registry.register({
+        id: 'trello',
+        kind: 'native',
+        displayName: 'Trello',
+        description: 'Trello source',
+        ui: { category: 'pm', iconKey: 'trello', connectMode: 'oauth2' },
+        resolveRuntime: async () => ({
+          pluginId: 'trello',
+          tools: [],
+          bindings: {
+            'native:trello': {
+              pluginId: 'trello',
+              bindingKey: 'native:trello',
+              credentialId: 'cred-trello-f4-route',
+              identityVersion: 1,
+              scopeHash: 'scope-trello-f4-route',
+            },
+          },
+          toolBindings: {},
+          createAdapter: async () => {
+            throw new Error('not used');
+          },
+        }),
+        digestSource: {
+          supportedWorkspaceModes: ['personal'],
+          validateParams: () => null,
+          readItems: async () => ({ items: [] }),
+        },
+      });
+      registry.register({
+        id: 'telegram',
+        kind: 'native',
+        displayName: 'Telegram',
+        description: 'Telegram destination',
+        ui: { category: 'chat', iconKey: 'telegram', connectMode: 'oauth2' },
+        resolveRuntime: async () => ({
+          pluginId: 'telegram',
+          tools: [],
+          bindings: {
+            'native:telegram': {
+              pluginId: 'telegram',
+              bindingKey: 'native:telegram',
+              credentialId: credId,
+              identityVersion: 1,
+              scopeHash: 'scope-tg-f4-route',
+            },
+          },
+          toolBindings: {},
+          createAdapter: async () => {
+            throw new Error('not used');
+          },
+        }),
+        digestDestination: wired.digestDestinations.get('telegram')!,
+      });
+
+      const resolved = await resolveGenericDigestCandidate({
+        userId: alice.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'telegram',
+        request: 'Gửi bản tin Trello vào nhóm Ops Team',
+        services: ['trello', 'telegram'],
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins: registry.list(),
+        bindingResolver: wired.bindingResolver,
+        includeAiSummary: false,
+        timeZone: VN,
+      });
+      expect(resolved.canAutoDigest).toBe(true);
+      if (!resolved.canAutoDigest) return;
+      expect(resolved.config.destination.target).toEqual({ chatId: '-100555666777' });
+
+      const convId = await conversation(alice);
+      const scheduleId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedules(
+             user_id, conv_id, name, request, recurrence, services, status, next_run_at,
+             workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at
+           )
+           VALUES (
+             $1, $2, 'Lịch TG F4', 'Gửi bản tin Trello vào nhóm Ops Team',
+             '{"type":"daily","time":"08:00"}'::jsonb, ARRAY['trello','telegram'],
+             'paused', NULL, 'personal', NULL, 'digest', $3::jsonb, $4, now()
+           )
+           RETURNING id`,
+          [alice.id, convId, JSON.stringify(resolved.config), resolved.configHash],
+        )
+      ).rows[0]!.id;
+
+      const svc = new ScheduleService({
+        pool: db.pool,
+        timeZone: VN,
+        pluginRegistry: registry,
+        genericDigestCreateEnabled: false,
+        genericDigestBindingResolver: wired.bindingResolver,
+        clock: () => new Date(NOW),
+      });
+      const routeApp = createApp({
+        jwtSecret: secret,
+        userRepo: db.users,
+        schedules: { service: svc, clock: () => new Date(NOW), emit: () => {} },
+      } as any);
+
+      // With pinned group still allowed -> reauthorize-preview succeeds even with create flag OFF.
+      const okRes = await request(routeApp)
+        .post(`/api/schedules/${scheduleId}/reauthorize-preview`)
+        .set('Authorization', bearer(alice))
+        .send({});
+      expect(okRes.status, JSON.stringify(okRes.body)).toBe(200);
+      expect(okRes.body.candidate.config.destination.target).toEqual({ chatId: '-100555666777' });
+
+      // Remove pinned group -> verify MUST fail closed (never falls back to private chat 500001).
+      allowGroup = false;
+      const deniedRes = await request(routeApp)
+        .post(`/api/schedules/${scheduleId}/reauthorize-preview`)
+        .set('Authorization', bearer(alice))
+        .send({});
+      expect(deniedRes.status).toBe(409);
+      expect(deniedRes.body.code).toBe('REAUTHORIZATION_NOT_READY');
     }, 15_000);
   });
 });

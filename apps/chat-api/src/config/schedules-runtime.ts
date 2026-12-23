@@ -1,11 +1,23 @@
 import type pg from 'pg';
+import type { DigestDestinationCapability } from '@wap/tool-schemas';
 import type { CredentialRepo } from '../db/repositories/credential-repo.js';
+import type { AdapterContext } from '../services/adapter-factory.js';
+import type { TelegramBotClient } from '../services/telegram/bot-client.js';
+import type { TelegramConnectionLookupResult } from '../services/telegram/connection-reference.js';
 import type { RunCalendarDigest } from '../services/schedules/calendar-digest-runner.js';
 import { ScheduleService, type ScheduleServiceOptions } from '../services/schedules/schedule-service.js';
 import type { FetchOrgSheetsMetadataFn } from '../services/schedules/sheets-digest-candidate.js';
 import { ScheduleRunner, reconcileScheduleRuns, type ExecuteDigestRun, type ExecuteSlackDigestRun, type PlanRun, type RunGenericDigest } from '../services/schedules/schedule-runner.js';
 import { createGenericDigestRunner, type GenericDigestRunnerDeps } from '../services/schedules/generic-digest-runner.js';
+import {
+  createGenericDigestBindingResolver,
+  type GenericDigestTargetResolver,
+} from '../services/schedules/generic-digest-binding-resolver.js';
 import type { GenericDigestBindingResolver } from '../services/schedules/generic-digest-candidate.js';
+import { createSlackDigestTargetResolver } from '../services/schedules/slack-digest-candidate.js';
+import { createSlackDigestDestinationCapability } from '../services/schedules/slack-digest-runner.js';
+import { createTelegramDigestTargetResolver } from '../services/schedules/telegram-digest-candidate.js';
+import { createTelegramDigestDestinationCapability } from '../services/schedules/telegram-digest-runner.js';
 import type { PluginRegistry } from '../services/plugins/registry.js';
 import {
   SheetsDigestRunner,
@@ -17,6 +29,94 @@ import type { RunGithubDigest } from '../services/schedules/github-digest-runner
 import type { RunTrelloDigest } from '../services/schedules/trello-digest-runner.js';
 import type { RunNotionDigest } from '../services/schedules/notion-digest-runner.js';
 import type { RunJiraDigestExecutorFn } from '../services/schedules/jira-digest-runner.js';
+
+export interface ServerGenericDigestRuntimeWiringInput {
+  pool: pg.Pool | null;
+  credentialRepo?: CredentialRepo;
+  encryptionKey: string;
+  adapterFactory?: {
+    getAdapterForService(serviceName: string, context?: AdapterContext): Promise<any> | any;
+  };
+  telegramConnection?: (userId: string) => Promise<TelegramConnectionLookupResult>;
+  telegramBotClient?: Pick<TelegramBotClient, 'getChatMember'>;
+  telegramBotToken?: string;
+  telegramBaseUrl?: string;
+  telegramFetchFn?: typeof fetch;
+  slackBaseUrl?: string;
+  slackFetchFn?: typeof fetch;
+  slackMaxPages?: number;
+}
+
+/**
+ * Shared composition helper used by `server.ts` and config tests to wire both
+ * real V1 `DigestDestinationCapability` instances and the live
+ * `GenericDigestBindingResolver` from the same server dependencies.
+ */
+export function wireServerGenericDigestRuntime(
+  input: ServerGenericDigestRuntimeWiringInput,
+): {
+  digestDestinations: Map<string, DigestDestinationCapability>;
+  bindingResolver: GenericDigestBindingResolver | undefined;
+} {
+  const digestDestinations = new Map<string, DigestDestinationCapability>();
+  const destinationTargetResolvers = new Map<string, GenericDigestTargetResolver>();
+
+  if (input.pool) {
+    digestDestinations.set(
+      'slack',
+      createSlackDigestDestinationCapability({
+        pool: input.pool,
+        encryptionKey: input.encryptionKey,
+        ...(input.adapterFactory ? { adapterFactory: input.adapterFactory } : {}),
+        ...(input.slackBaseUrl ? { baseUrl: input.slackBaseUrl } : {}),
+        ...(input.slackFetchFn ? { fetchFn: input.slackFetchFn } : {}),
+      }),
+    );
+    destinationTargetResolvers.set(
+      'slack',
+      createSlackDigestTargetResolver({
+        pool: input.pool,
+        encryptionKey: input.encryptionKey,
+        ...(input.adapterFactory ? { adapterFactory: input.adapterFactory } : {}),
+        ...(input.slackBaseUrl ? { baseUrl: input.slackBaseUrl } : {}),
+        ...(input.slackFetchFn ? { fetchFn: input.slackFetchFn } : {}),
+        ...(input.slackMaxPages !== undefined ? { maxPages: input.slackMaxPages } : {}),
+      }),
+    );
+  }
+
+  if (input.pool || input.credentialRepo) {
+    digestDestinations.set(
+      'telegram',
+      createTelegramDigestDestinationCapability({
+        ...(input.pool ? { pool: input.pool } : {}),
+        ...(input.credentialRepo ? { credentialRepo: input.credentialRepo } : {}),
+        encryptionKey: input.encryptionKey,
+        ...(input.adapterFactory ? { adapterFactory: input.adapterFactory } : {}),
+        ...(input.telegramBotClient ? { botClient: input.telegramBotClient } : {}),
+        ...(input.telegramBotToken ? { botToken: input.telegramBotToken } : {}),
+        ...(input.telegramBaseUrl ? { baseUrl: input.telegramBaseUrl } : {}),
+        ...(input.telegramFetchFn ? { fetchFn: input.telegramFetchFn } : {}),
+      }),
+    );
+  }
+
+  if (input.pool) {
+    destinationTargetResolvers.set(
+      'telegram',
+      createTelegramDigestTargetResolver({
+        pool: input.pool,
+        ...(input.telegramConnection ? { telegramConnection: input.telegramConnection } : {}),
+      }),
+    );
+  }
+
+  const bindingResolver = input.pool
+    ? createGenericDigestBindingResolver({ destinationTargetResolvers })
+    : undefined;
+
+  return { digestDestinations, bindingResolver };
+}
 
 export function isSheetsDigestEmitV2Enabled(options?: { emitV2?: boolean }): boolean {
   if (typeof options?.emitV2 === 'boolean') return options.emitV2;

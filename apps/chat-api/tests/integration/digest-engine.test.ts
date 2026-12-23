@@ -17,9 +17,13 @@ import {
   buildGenericDigestCandidate,
   digestHash,
   isGenericDigestCandidate,
+  resolveGenericDigestCandidate,
   type GenericDigestBindingResolver,
 } from '../../src/services/schedules/generic-digest-candidate.js';
-import { createScheduleRuntime } from '../../src/config/schedules-runtime.js';
+import {
+  createScheduleRuntime,
+  wireServerGenericDigestRuntime,
+} from '../../src/config/schedules-runtime.js';
 import {
   assertGenericDigestLocalAuthorityInTx,
   verifyApprovedGenericDigestLive,
@@ -5168,5 +5172,748 @@ describe('Phase 5.2 T10: GENERIC_DIGEST_CREATE_ENABLED=off keeps existing V1 run
     });
     expect(resumed.schedule.status).toBe('active');
     expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convId])).rows[0].n).toBe(1);
+  }, 20_000);
+});
+
+describe('F4 · P2-04: real genericDigestBindingResolver end-to-end (Slack & Telegram)', () => {
+  const F4_ENC_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+  type Db = Awaited<ReturnType<typeof createMigratedSchema>>;
+  type Person = Awaited<ReturnType<Db['person']>>;
+
+  let db: Db;
+  let alice: Person;
+
+  beforeAll(async () => {
+    db = await createMigratedSchema('f4_real_resolver_e2e');
+    alice = await db.person('F4 Alice');
+  });
+
+  afterAll(async () => {
+    await db.close();
+  });
+
+  async function startMockSlackServer(options: {
+    pages: Array<{ channels: Array<{ id: string; name: string; is_private?: boolean; is_member?: boolean }>; nextCursor?: string }>;
+    infoById: Record<string, { id: string; name: string; is_archived?: boolean }>;
+    posts: Array<{ channel: string; text: string }>;
+  }) {
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        res.setHeader('Content-Type', 'application/json');
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+        if (url.pathname.endsWith('/conversations.list')) {
+          const cursor = url.searchParams.get('cursor') ?? '';
+          const idx = cursor ? Number(cursor.replace('p', '')) : 0;
+          const page = options.pages[idx] ?? { channels: [], nextCursor: '' };
+          res.end(JSON.stringify({
+            ok: true,
+            channels: page.channels,
+            response_metadata: { next_cursor: page.nextCursor ?? '' },
+          }));
+          return;
+        }
+        if (url.pathname.endsWith('/conversations.info')) {
+          const chId = url.searchParams.get('channel') ?? '';
+          const info = options.infoById[chId];
+          if (info) {
+            res.end(JSON.stringify({ ok: true, channel: info }));
+          } else {
+            res.end(JSON.stringify({ ok: false, error: 'channel_not_found' }));
+          }
+          return;
+        }
+        if (url.pathname.endsWith('/chat.postMessage')) {
+          const parsed = JSON.parse(body || '{}');
+          options.posts.push({ channel: String(parsed.channel), text: String(parsed.text) });
+          res.end(JSON.stringify({ ok: true, channel: parsed.channel, ts: '1700000001.000202' }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end(JSON.stringify({ ok: false, error: 'not_found' }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    return {
+      baseUrl: `http://127.0.0.1:${addr.port}`,
+      close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+  }
+
+  async function startMockTelegramServer(posts: Array<{ chat_id: string; text: string }>) {
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        res.setHeader('Content-Type', 'application/json');
+        if ((req.url ?? '').includes('/getChat')) {
+          const parsed = JSON.parse(body || '{}');
+          const id = Number(parsed.chat_id);
+          res.end(JSON.stringify({ ok: true, result: { id, type: id < 0 ? 'supergroup' : 'private', title: 'Alpha Ops' } }));
+          return;
+        }
+        if ((req.url ?? '').includes('/sendMessage')) {
+          const parsed = JSON.parse(body || '{}');
+          const id = Number(parsed.chat_id);
+          posts.push({ chat_id: String(parsed.chat_id), text: String(parsed.text) });
+          res.end(JSON.stringify({ ok: true, result: { message_id: 901, date: 1734656400, chat: { id, type: id < 0 ? 'supergroup' : 'private' } } }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end(JSON.stringify({ ok: false, error: 'not_found' }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    return {
+      baseUrl: `http://127.0.0.1:${addr.port}`,
+      close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+  }
+
+  function makeNativeSourcePlugin(id = 'trello'): ServicePlugin {
+    return {
+      id,
+      kind: 'native',
+      displayName: 'Trello',
+      description: 'Native source fixture',
+      ui: { category: 'pm', iconKey: id, connectMode: 'oauth2' },
+      resolveRuntime: async () => ({
+        pluginId: id,
+        tools: [],
+        bindings: {
+          [`native:${id}`]: {
+            pluginId: id,
+            bindingKey: `native:${id}`,
+            credentialId: `cred-${id}-f4`,
+            identityVersion: 1,
+            scopeHash: `scope-${id}-f4`,
+          },
+        },
+        toolBindings: {},
+        createAdapter: async () => {
+          throw new Error('not used');
+        },
+      }),
+      digestSource: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        validateParams: () => null,
+        readItems: async () => ({ items: [{ id: 't1', title: 'F4 card item' }] }),
+      },
+    };
+  }
+
+  async function saveProposalMessage(
+    convId: string,
+    requestText: string,
+    services: string[],
+    recurrence: ScheduleRecurrence,
+    candidate: GenericDigestCandidate,
+    now: Date,
+  ): Promise<string> {
+    const metadata: ScheduleProposalMetadata = {
+      type: 'schedule_proposal',
+      proposal: {
+        kind: 'schedule',
+        action: 'create',
+        name: 'F4 Digest',
+        request: requestText,
+        recurrence,
+        summary: 'Tóm tắt F4',
+      },
+      services,
+      nextRuns: [],
+      timeZone: APP_TIME_ZONE,
+      scheduleId: null,
+      baseVersion: null,
+      previous: null,
+      digestCandidate: candidate,
+      expiresAt: new Date(now.getTime() + 15 * 60_000).toISOString(),
+    };
+    const msg = await new MessageRepo(db.pool).createMessage(
+      convId,
+      'assistant',
+      'Xác nhận lịch tổng hợp',
+      metadata,
+    );
+    return msg.id;
+  }
+
+  it('Slack preview -> confirm -> tick matches pinned ID, editing changes hash, flag off preserves existing verify, and F1 revokes cleanly', async () => {
+    const owner = await db.person('F4 Slack Owner');
+    const slackPosts: Array<{ channel: string; text: string }> = [];
+    const srv = await startMockSlackServer({
+      pages: [
+        {
+          channels: [
+            { id: 'C11111111', name: 'general', is_private: false, is_member: true },
+            { id: 'C22222222', name: 'ops', is_private: false, is_member: true },
+          ],
+        },
+      ],
+      infoById: {
+        C11111111: { id: 'C11111111', name: 'general', is_archived: false },
+        C22222222: { id: 'C22222222', name: 'ops', is_archived: false },
+      },
+      posts: slackPosts,
+    });
+    try {
+      const credId = randomUUID();
+      const allowedChannels = ['C11111111', 'C22222222'];
+      await db.pool.query(
+        `INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status)
+         VALUES ($1, 'slack', $2, NULL, $3, 'active')`,
+        [credId, owner.id, encryptCredentials({ botToken: 'xoxb-f4-e2e', allowedScope: { channels: allowedChannels } }, F4_ENC_KEY)],
+      );
+
+      const wired = wireServerGenericDigestRuntime({
+        pool: db.pool,
+        encryptionKey: F4_ENC_KEY,
+        slackBaseUrl: srv.baseUrl,
+        slackFetchFn: globalThis.fetch,
+      });
+
+      const reg = new PluginRegistry();
+      reg.register(makeNativeSourcePlugin('trello'));
+      reg.register({
+        id: 'slack',
+        kind: 'native',
+        displayName: 'Slack',
+        description: 'Slack destination',
+        ui: { category: 'chat', iconKey: 'slack', connectMode: 'oauth2' },
+        resolveRuntime: async () => ({
+          pluginId: 'slack',
+          tools: [],
+          bindings: {
+            'native:slack': {
+              pluginId: 'slack',
+              bindingKey: 'native:slack',
+              credentialId: credId,
+              identityVersion: 1,
+              scopeHash: 'scope-slack-f4-e2e',
+            },
+          },
+          toolBindings: {},
+          createAdapter: async () => {
+            throw new Error('not used');
+          },
+        }),
+        digestDestination: wired.digestDestinations.get('slack')!,
+      });
+
+      const fixedNow = new Date('2026-12-22T00:59:00.000Z');
+      const tickNow = new Date('2026-12-22T01:01:00.000Z');
+      const recurrence: ScheduleRecurrence = { type: 'daily', time: '08:00' };
+      const convId = (await db.pool.query('INSERT INTO conversations(user_id, workspace_mode) VALUES($1, $2) RETURNING id', [owner.id, 'personal'])).rows[0].id as string;
+
+      // 1. Preview #general
+      const previewGeneral = await resolveGenericDigestCandidate({
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'slack',
+        request: 'Gửi bản tin Trello lên #general mỗi sáng',
+        services: ['trello', 'slack'],
+        recurrence,
+        plugins: reg.list(),
+        bindingResolver: wired.bindingResolver,
+        includeAiSummary: false,
+        now: fixedNow,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(previewGeneral.canAutoDigest, JSON.stringify(previewGeneral)).toBe(true);
+      if (!previewGeneral.canAutoDigest) return;
+      expect(previewGeneral.config.destination.target).toEqual({ channelId: 'C11111111' });
+
+      // 2. Editing destination to #ops produces new preview & new configHash
+      const previewOps = await resolveGenericDigestCandidate({
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'slack',
+        request: 'Đổi sang gửi bản tin Trello lên #ops mỗi sáng',
+        services: ['trello', 'slack'],
+        recurrence,
+        plugins: reg.list(),
+        bindingResolver: wired.bindingResolver,
+        existingConfig: previewGeneral.config,
+        includeAiSummary: false,
+        now: fixedNow,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(previewOps.canAutoDigest, JSON.stringify(previewOps)).toBe(true);
+      if (!previewOps.canAutoDigest) return;
+      expect(previewOps.config.destination.target).toEqual({ channelId: 'C22222222' });
+      expect(previewOps.configHash).not.toBe(previewGeneral.configHash);
+
+      // 3. Editing without specifying a destination keeps pinned C11111111 (never silently swaps to another default)
+      const editNoDest = await resolveGenericDigestCandidate({
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'slack',
+        request: 'Đổi giờ gửi bản tin Trello mỗi sáng',
+        services: ['trello', 'slack'],
+        recurrence: { type: 'daily', time: '09:00' },
+        plugins: reg.list(),
+        bindingResolver: wired.bindingResolver,
+        existingConfig: previewGeneral.config,
+        includeAiSummary: false,
+        now: fixedNow,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(editNoDest.canAutoDigest, JSON.stringify(editNoDest)).toBe(true);
+      if (editNoDest.canAutoDigest) {
+        expect(editNoDest.config.destination.target).toEqual({ channelId: 'C11111111' });
+      }
+
+      // 4. Confirm previewGeneral and tick -> 1 POST to exact C11111111, snapshot matches preview & hash
+      const msgId = await saveProposalMessage(convId, 'Gửi bản tin Trello lên #general mỗi sáng', ['trello', 'slack'], recurrence, previewGeneral, fixedNow);
+      const runtime = createScheduleRuntime({
+        enabled: true,
+        pool: db.pool,
+        timeZone: APP_TIME_ZONE,
+        genericDigestCreateEnabled: true,
+        now: () => tickNow,
+        getPluginRegistry: () => reg,
+        getGenericDigestBindingResolver: () => wired.bindingResolver,
+      })!;
+
+      const confirmed = await runtime.service.confirmProposal({
+        userId: owner.id,
+        convId,
+        messageId: msgId,
+        now: fixedNow,
+        approvalMode: 'auto_digest',
+        expectedConfigHash: previewGeneral.configHash,
+      });
+      await certifyScheduleFixture(db.pool, confirmed.schedule.id);
+      await db.pool.query(`UPDATE schedules SET next_run_at = $2 WHERE id = $1`, [confirmed.schedule.id, new Date('2026-12-22T01:00:00.000Z')]);
+
+      await runtime.runner.tick();
+      expect(slackPosts).toHaveLength(1);
+      expect(slackPosts[0]!.channel).toBe('C11111111');
+      const runRow = (await db.pool.query<{ status: string; dispatched_config: GenericDigestConfigV1; dispatched_config_hash: string }>(
+        `SELECT status, dispatched_config, dispatched_config_hash FROM schedule_runs WHERE schedule_id = $1`,
+        [confirmed.schedule.id],
+      )).rows[0]!;
+      expect(runRow.status).toBe('digest_sent');
+      expect(runRow.dispatched_config_hash).toBe(previewGeneral.configHash);
+      expect(runRow.dispatched_config.destination.target).toEqual({ channelId: 'C11111111' });
+
+      // 5. Flag OFF blocks new creation while existing V1 schedule still verifies pinned old target
+      const offRuntime = createScheduleRuntime({
+        enabled: true,
+        pool: db.pool,
+        timeZone: APP_TIME_ZONE,
+        genericDigestCreateEnabled: false,
+        now: () => fixedNow,
+        getPluginRegistry: () => reg,
+        getGenericDigestBindingResolver: () => wired.bindingResolver,
+      })!;
+      const newConvId = (await db.pool.query('INSERT INTO conversations(user_id, workspace_mode) VALUES($1, $2) RETURNING id', [owner.id, 'personal'])).rows[0].id as string;
+      const newMsgId = await saveProposalMessage(newConvId, 'Gửi bản tin Trello lên #ops mỗi sáng', ['trello', 'slack'], recurrence, previewOps, fixedNow);
+      await expect(
+        offRuntime.service.confirmProposal({
+          userId: owner.id,
+          convId: newConvId,
+          messageId: newMsgId,
+          now: fixedNow,
+          approvalMode: 'auto_digest',
+          expectedConfigHash: previewOps.configHash,
+        }),
+      ).rejects.toMatchObject({ code: 'DIGEST_NOT_ELIGIBLE' });
+
+      const reauthOk = await offRuntime.service.createReauthorizePreview({
+        userId: owner.id,
+        scheduleId: confirmed.schedule.id,
+        now: fixedNow,
+      });
+      expect(reauthOk.candidate.canAutoDigest).toBe(true);
+
+      // 6. F1 + real resolver: narrowing allowlist removes C11111111 -> 0 additional POSTs & fails closed
+      await db.pool.query(
+        `UPDATE service_credentials SET config = $2 WHERE id = $1`,
+        [credId, encryptCredentials({ botToken: 'xoxb-f4-e2e', allowedScope: { channels: ['C22222222'] } }, F4_ENC_KEY)],
+      );
+      await db.pool.query(`UPDATE schedules SET next_run_at = $2 WHERE id = $1`, [confirmed.schedule.id, new Date('2026-12-22T01:00:30.000Z')]);
+      await runtime.runner.tick();
+      expect(slackPosts).toHaveLength(1); // still 1 total (0 new POSTs)
+      await expect(
+        offRuntime.service.createReauthorizePreview({
+          userId: owner.id,
+          scheduleId: confirmed.schedule.id,
+          now: fixedNow,
+        }),
+      ).rejects.toMatchObject({ code: 'REAUTHORIZATION_NOT_READY' });
+
+      await runtime.runner.stop();
+      await offRuntime.runner.stop();
+    } finally {
+      await srv.close();
+    }
+  }, 20_000);
+
+  it('Telegram preview -> confirm -> tick matches pinned chatId, and changing default chat never swaps approved target', async () => {
+    const owner = await db.person('F4 TG Owner');
+    const tgPosts: Array<{ chat_id: string; text: string }> = [];
+    const tgSrv = await startMockTelegramServer(tgPosts);
+    try {
+      const credId = randomUUID();
+      const chats = [
+        { chatId: '700001', title: 'Private', type: 'private' as const },
+        { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' as const },
+      ];
+      await db.pool.query(
+        `INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status)
+         VALUES ($1, 'telegram', $2, NULL, $3, 'active')`,
+        [credId, owner.id, encryptCredentials({ telegramUserId: '700001', username: 'f4tg', selectedChats: chats }, F4_ENC_KEY)],
+      );
+
+      let currentChats = [...chats];
+      const wired = wireServerGenericDigestRuntime({
+        pool: db.pool,
+        encryptionKey: F4_ENC_KEY,
+        telegramBaseUrl: tgSrv.baseUrl,
+        telegramBotToken: '123456:f4_tg_e2e_bot_token_12345',
+        telegramBotClient: { getChatMember: async () => true },
+        telegramConnection: async () => ({
+          status: 'connected',
+          selectedChats: currentChats,
+          connection: {
+            credentialId: credId,
+            telegramUserId: '700001',
+            username: 'f4tg',
+            chatIds: currentChats.map((c) => c.chatId).sort(),
+          },
+        }),
+      });
+
+      const reg = new PluginRegistry();
+      reg.register(makeNativeSourcePlugin('trello'));
+      reg.register({
+        id: 'telegram',
+        kind: 'native',
+        displayName: 'Telegram',
+        description: 'Telegram destination',
+        ui: { category: 'chat', iconKey: 'telegram', connectMode: 'oauth2' },
+        resolveRuntime: async () => ({
+          pluginId: 'telegram',
+          tools: [],
+          bindings: {
+            'native:telegram': {
+              pluginId: 'telegram',
+              bindingKey: 'native:telegram',
+              credentialId: credId,
+              identityVersion: 1,
+              scopeHash: 'scope-tg-f4-e2e',
+            },
+          },
+          toolBindings: {},
+          createAdapter: async () => {
+            throw new Error('not used');
+          },
+        }),
+        digestDestination: wired.digestDestinations.get('telegram')!,
+      });
+
+      const fixedNow = new Date('2026-12-22T00:59:00.000Z');
+      const tickNow = new Date('2026-12-22T01:01:00.000Z');
+      const recurrence: ScheduleRecurrence = { type: 'daily', time: '08:00' };
+      const convId = (await db.pool.query('INSERT INTO conversations(user_id, workspace_mode) VALUES($1, $2) RETURNING id', [owner.id, 'personal'])).rows[0].id as string;
+
+      const previewGroup = await resolveGenericDigestCandidate({
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'telegram',
+        request: 'Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng',
+        services: ['trello', 'telegram'],
+        recurrence,
+        plugins: reg.list(),
+        bindingResolver: wired.bindingResolver,
+        includeAiSummary: false,
+        now: fixedNow,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(previewGroup.canAutoDigest, JSON.stringify(previewGroup)).toBe(true);
+      if (!previewGroup.canAutoDigest) return;
+      expect(previewGroup.config.destination.target).toEqual({ chatId: '-100888999000' });
+
+      const msgId = await saveProposalMessage(convId, 'Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng', ['trello', 'telegram'], recurrence, previewGroup, fixedNow);
+      const runtime = createScheduleRuntime({
+        enabled: true,
+        pool: db.pool,
+        timeZone: APP_TIME_ZONE,
+        genericDigestCreateEnabled: true,
+        now: () => tickNow,
+        getPluginRegistry: () => reg,
+        getGenericDigestBindingResolver: () => wired.bindingResolver,
+      })!;
+
+      const confirmed = await runtime.service.confirmProposal({
+        userId: owner.id,
+        convId,
+        messageId: msgId,
+        now: fixedNow,
+        approvalMode: 'auto_digest',
+        expectedConfigHash: previewGroup.configHash,
+      });
+      await certifyScheduleFixture(db.pool, confirmed.schedule.id);
+      await db.pool.query(`UPDATE schedules SET next_run_at = $2 WHERE id = $1`, [confirmed.schedule.id, new Date('2026-12-22T01:00:00.000Z')]);
+
+      await runtime.runner.tick();
+      expect(tgPosts).toHaveLength(1);
+      expect(tgPosts[0]!.chat_id).toBe('-100888999000');
+      const runRow = (await db.pool.query<{ status: string; dispatched_config: GenericDigestConfigV1; dispatched_config_hash: string }>(
+        `SELECT status, dispatched_config, dispatched_config_hash FROM schedule_runs WHERE schedule_id = $1`,
+        [confirmed.schedule.id],
+      )).rows[0]!;
+      expect(runRow.status).toBe('digest_sent');
+      expect(runRow.dispatched_config_hash).toBe(previewGroup.configHash);
+      expect(runRow.dispatched_config.destination.target).toEqual({ chatId: '-100888999000' });
+
+      // Remove Alpha Ops from selectedChats -> must NOT swap to Private 700001 (0 new POSTs)
+      currentChats = [{ chatId: '700001', title: 'Private', type: 'private' }];
+      await db.pool.query(
+        `UPDATE service_credentials SET config = $2 WHERE id = $1`,
+        [credId, encryptCredentials({ telegramUserId: '700001', username: 'f4tg', selectedChats: currentChats }, F4_ENC_KEY)],
+      );
+      await db.pool.query(`UPDATE schedules SET next_run_at = $2 WHERE id = $1`, [confirmed.schedule.id, new Date('2026-12-22T01:00:30.000Z')]);
+      await runtime.runner.tick();
+      expect(tgPosts).toHaveLength(1); // still 1 total
+      await runtime.runner.stop();
+    } finally {
+      await tgSrv.close();
+    }
+  }, 20_000);
+
+  it('rejects out-of-scope IDs, duplicate names, incomplete pagination without exact match, and ambiguous requests; preserves legacy pairs and blocks external connectors', async () => {
+    const owner = await db.person('F4 Neg Owner');
+    const slackPosts: Array<{ channel: string; text: string }> = [];
+    const srv = await startMockSlackServer({
+      pages: [
+        {
+          channels: [
+            { id: 'C10000001', name: 'general', is_private: false, is_member: true },
+            { id: 'C10000002', name: 'dup', is_private: false, is_member: true },
+            { id: 'C10000003', name: 'dup', is_private: true, is_member: true },
+          ],
+          nextCursor: 'p1',
+        },
+        {
+          channels: [{ id: 'C10000004', name: 'page2-target', is_private: false, is_member: true }],
+          nextCursor: '',
+        },
+      ],
+      infoById: {
+        C10000001: { id: 'C10000001', name: 'general', is_archived: false },
+        C10000002: { id: 'C10000002', name: 'dup', is_archived: false },
+        C10000003: { id: 'C10000003', name: 'dup', is_archived: false },
+        C10000004: { id: 'C10000004', name: 'page2-target', is_archived: false },
+        C99999999: { id: 'C99999999', name: 'secret', is_archived: false },
+      },
+      posts: slackPosts,
+    });
+    try {
+      const slackCredId = randomUUID();
+      await db.pool.query(
+        `INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status)
+         VALUES ($1, 'slack', $2, NULL, $3, 'active')`,
+        [
+          slackCredId,
+          owner.id,
+          encryptCredentials(
+            { botToken: 'xoxb-f4-neg', allowedScope: { channels: ['C10000001', 'C10000002', 'C10000003', 'C10000004'] } },
+            F4_ENC_KEY,
+          ),
+        ],
+      );
+      const tgCredId = randomUUID();
+      const dupTgChats = [
+        { chatId: '800001', title: 'Private', type: 'private' as const },
+        { chatId: '-100111222333', title: 'Team Chat', type: 'supergroup' as const },
+        { chatId: '-100444555666', title: 'Team Chat', type: 'supergroup' as const },
+      ];
+      await db.pool.query(
+        `INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status)
+         VALUES ($1, 'telegram', $2, NULL, $3, 'active')`,
+        [tgCredId, owner.id, encryptCredentials({ telegramUserId: '800001', username: 'neg_tg', selectedChats: dupTgChats }, F4_ENC_KEY)],
+      );
+
+      // maxPages: 1 forces incomplete pagination before page2-target
+      const wired = wireServerGenericDigestRuntime({
+        pool: db.pool,
+        encryptionKey: F4_ENC_KEY,
+        slackBaseUrl: srv.baseUrl,
+        slackFetchFn: globalThis.fetch,
+        slackMaxPages: 1,
+        telegramConnection: async () => ({
+          status: 'connected',
+          selectedChats: dupTgChats,
+          connection: {
+            credentialId: tgCredId,
+            telegramUserId: '800001',
+            username: 'neg_tg',
+            chatIds: dupTgChats.map((c) => c.chatId).sort(),
+          },
+        }),
+      });
+
+      const reg = new PluginRegistry();
+      reg.register(makeNativeSourcePlugin('trello'));
+      reg.register({
+        id: 'slack',
+        kind: 'native',
+        displayName: 'Slack',
+        description: 'Slack destination',
+        ui: { category: 'chat', iconKey: 'slack', connectMode: 'oauth2' },
+        resolveRuntime: async () => ({
+          pluginId: 'slack',
+          tools: [],
+          bindings: {
+            'native:slack': {
+              pluginId: 'slack',
+              bindingKey: 'native:slack',
+              credentialId: slackCredId,
+              identityVersion: 1,
+              scopeHash: 'scope-slack-neg',
+            },
+          },
+          toolBindings: {},
+          createAdapter: async () => {
+            throw new Error('not used');
+          },
+        }),
+        digestDestination: wired.digestDestinations.get('slack')!,
+      });
+      reg.register({
+        id: 'telegram',
+        kind: 'native',
+        displayName: 'Telegram',
+        description: 'Telegram destination',
+        ui: { category: 'chat', iconKey: 'telegram', connectMode: 'oauth2' },
+        resolveRuntime: async () => ({
+          pluginId: 'telegram',
+          tools: [],
+          bindings: {
+            'native:telegram': {
+              pluginId: 'telegram',
+              bindingKey: 'native:telegram',
+              credentialId: tgCredId,
+              identityVersion: 1,
+              scopeHash: 'scope-tg-neg',
+            },
+          },
+          toolBindings: {},
+          createAdapter: async () => {
+            throw new Error('not used');
+          },
+        }),
+        digestDestination: wired.digestDestinations.get('telegram')!,
+      });
+      reg.register({
+        id: 'ext_feed',
+        kind: 'external',
+        displayName: 'External Feed',
+        description: 'External',
+        ui: { category: 'crm', iconKey: 'crm', connectMode: 'external_connector' },
+        resolveRuntime: async () => null,
+        digestSource: { readItems: async () => ({ items: [] }) },
+      });
+
+      const baseReq = {
+        userId: owner.id,
+        workspaceMode: 'personal' as const,
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        recurrence: { type: 'daily' as const, time: '08:00' },
+        plugins: reg.list(),
+        bindingResolver: wired.bindingResolver,
+        includeAiSummary: false,
+        timeZone: APP_TIME_ZONE,
+      };
+
+      // Slack negative cases
+      expect((await resolveGenericDigestCandidate({ ...baseReq, destinationPluginId: 'slack', request: 'Gửi vào kênh #C99999999', services: ['trello', 'slack'] })).canAutoDigest).toBe(false);
+      expect((await resolveGenericDigestCandidate({ ...baseReq, destinationPluginId: 'slack', request: 'Gửi vào #dup', services: ['trello', 'slack'] })).canAutoDigest).toBe(false);
+      expect((await resolveGenericDigestCandidate({ ...baseReq, destinationPluginId: 'slack', request: 'Gửi vào #page2-target', services: ['trello', 'slack'] })).canAutoDigest).toBe(false);
+      expect((await resolveGenericDigestCandidate({ ...baseReq, destinationPluginId: 'slack', request: 'Gửi vào #general hoặc #dup', services: ['trello', 'slack'] })).canAutoDigest).toBe(false);
+      expect((await resolveGenericDigestCandidate({ ...baseReq, destinationPluginId: 'slack', request: 'Gửi bản tin Trello lên Slack', services: ['trello', 'slack'] })).canAutoDigest).toBe(false);
+
+      // Telegram negative cases
+      expect((await resolveGenericDigestCandidate({ ...baseReq, destinationPluginId: 'telegram', request: 'Gửi vào chat -100999888777', services: ['trello', 'telegram'] })).canAutoDigest).toBe(false);
+      expect((await resolveGenericDigestCandidate({ ...baseReq, destinationPluginId: 'telegram', request: 'Gửi vào nhóm Team Chat', services: ['trello', 'telegram'] })).canAutoDigest).toBe(false);
+      expect((await resolveGenericDigestCandidate({ ...baseReq, destinationPluginId: 'telegram', request: 'Gửi vào telegram của tôi', services: ['trello', 'telegram'] })).canAutoDigest).toBe(true);
+      expect((await resolveGenericDigestCandidate({ ...baseReq, destinationPluginId: 'telegram', request: 'Gửi bản tin Trello qua telegram', services: ['trello', 'telegram'] })).canAutoDigest).toBe(false);
+      expect((await resolveGenericDigestCandidate({ ...baseReq, destinationPluginId: 'telegram', request: 'Gửi cho tôi và nhóm Team Chat', services: ['trello', 'telegram'] })).canAutoDigest).toBe(false);
+
+      expect(slackPosts).toHaveLength(0);
+
+      // Legacy pairs (Gmail -> Slack, Notion -> Telegram) preserve legacyFallback (1 call each)
+      const proposal: ScheduleResponse = {
+        kind: 'schedule',
+        action: 'create',
+        name: 'Legacy',
+        request: 'Gửi bản tin',
+        recurrence: { type: 'daily', time: '08:00' },
+        summary: 'Legacy',
+      };
+      for (const pair of [['gmail', 'slack'], ['notion', 'telegram']] as const) {
+        let fallbackCalls = 0;
+        await selectScheduleDigestCandidate({
+          genericDigestCreateEnabled: true,
+          pluginRegistry: reg,
+          genericDigestBindingResolver: wired.bindingResolver,
+          proposal,
+          services: [...pair],
+          uniqueServices: [...pair],
+          recurrence: proposal.recurrence,
+          actor: { userId: owner.id, workspaceMode: 'personal', workspaceId: null },
+          trustedScope: { workspaceMode: 'personal', workspaceId: null },
+          current: null,
+          timeZone: APP_TIME_ZONE,
+          now: NOW,
+          legacyFallback: async () => {
+            fallbackCalls += 1;
+            return { services: [...pair], digestCandidate: { canAutoDigest: false, disabledReason: 'legacy' } };
+          },
+        });
+        expect(fallbackCalls).toBe(1);
+      }
+
+      // External connector blocked (0 legacyFallback calls)
+      let extFallbackCalls = 0;
+      const extRes = await selectScheduleDigestCandidate({
+        genericDigestCreateEnabled: true,
+        pluginRegistry: reg,
+        genericDigestBindingResolver: wired.bindingResolver,
+        proposal,
+        services: ['ext_feed', 'slack'],
+        uniqueServices: ['ext_feed', 'slack'],
+        recurrence: proposal.recurrence,
+        actor: { userId: owner.id, workspaceMode: 'personal', workspaceId: null },
+        trustedScope: { workspaceMode: 'personal', workspaceId: null },
+        current: null,
+        timeZone: APP_TIME_ZONE,
+        now: NOW,
+        legacyFallback: async () => {
+          extFallbackCalls += 1;
+          return { services: ['ext_feed', 'slack'] };
+        },
+      });
+      expect(extFallbackCalls).toBe(0);
+      expect(extRes.digestCandidate).toMatchObject({ kind: 'digest', canAutoDigest: false });
+    } finally {
+      await srv.close();
+    }
   }, 20_000);
 });

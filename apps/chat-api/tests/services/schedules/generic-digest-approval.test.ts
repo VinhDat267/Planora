@@ -22,8 +22,12 @@ import {
   digestHash,
   GENERIC_DIGEST_DISABLED_ON_SERVER,
   GENERIC_DIGEST_REGISTRY_UNAVAILABLE,
+  resolveGenericDigestCandidate,
+  verifyGenericDigestLiveAuthority,
+  type GenericDigestBindingPurpose,
   type GenericDigestBindingResolver,
 } from '../../../src/services/schedules/generic-digest-candidate.js';
+import { createGenericDigestBindingResolver } from '../../../src/services/schedules/generic-digest-binding-resolver.js';
 import { LEGACY_DIGEST_KINDS } from '../../../src/services/schedules/legacy-digest-bridge.js';
 import { selectScheduleDigestCandidate } from '../../../src/services/schedules/multi-source-digest-candidate.js';
 import { ScheduleService } from '../../../src/services/schedules/schedule-service.js';
@@ -5232,5 +5236,225 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
         message: GENERIC_DIGEST_REGISTRY_UNAVAILABLE,
       });
     }, 15_000);
+
+    it('F4 · P2-04: passes explicit purpose select vs verify, preserves pinned source params, and blocks target swaps on verify', async () => {
+      const seenPurposes: Array<{ role: 'source' | 'destination'; purpose?: GenericDigestBindingPurpose }> = [];
+      const srcPlugin: ServicePlugin = {
+        id: 'github',
+        kind: 'native',
+        displayName: 'GitHub',
+        description: 'GitHub source',
+        ui: { category: 'dev', iconKey: 'github', connectMode: 'oauth2' },
+        resolveRuntime: async () => ({
+          pluginId: 'github',
+          tools: [],
+          bindings: {
+            'native:github': {
+              pluginId: 'github',
+              bindingKey: 'native:github',
+              credentialId: 'cred-gh-f4',
+              identityVersion: 1,
+              scopeHash: 'scope-gh-f4',
+            },
+          },
+          toolBindings: {},
+          createAdapter: async () => {
+            throw new Error('not used');
+          },
+        }),
+        digestSource: {
+          supportedWorkspaceModes: ['personal'],
+          validateParams: (params) =>
+            typeof params.repo === 'string' && /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(params.repo)
+              ? null
+              : 'GitHub source requires explicit repo',
+          readItems: async () => ({ items: [] }),
+        },
+      };
+      const destPlugin: ServicePlugin = {
+        id: 'slack',
+        kind: 'native',
+        displayName: 'Slack',
+        description: 'Slack destination',
+        ui: { category: 'chat', iconKey: 'slack', connectMode: 'oauth2' },
+        resolveRuntime: async () => ({
+          pluginId: 'slack',
+          tools: [],
+          bindings: {
+            'native:slack': {
+              pluginId: 'slack',
+              bindingKey: 'native:slack',
+              credentialId: 'cred-sl-f4',
+              identityVersion: 1,
+              scopeHash: 'scope-sl-f4',
+            },
+          },
+          toolBindings: {},
+          createAdapter: async () => {
+            throw new Error('not used');
+          },
+        }),
+        digestDestination: {
+          supportedWorkspaceModes: ['personal'],
+          validateTarget: (target) =>
+            typeof target.channelId === 'string' && /^C[A-Z0-9]+$/.test(target.channelId)
+              ? null
+              : 'Slack destination requires a non-empty channelId string.',
+          deliver: async () => ({ externalId: 'ts-1' }),
+        },
+      };
+
+      const plugins = [srcPlugin, destPlugin];
+
+      // 1. Default createGenericDigestBindingResolver never auto-selects pilot repos/boards.
+      const defaultResolver = createGenericDigestBindingResolver({
+        destinationTargetResolvers: new Map([
+          [
+            'slack',
+            async (ctx) => {
+              seenPurposes.push({ role: 'destination', purpose: ctx.purpose });
+              return { ok: true, target: { channelId: ctx.purpose === 'verify' ? 'C_OTHER' : 'C01234567' } };
+            },
+          ],
+        ]),
+      });
+
+      const noAutoRepo = await resolveGenericDigestCandidate({
+        userId: 'user-1',
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['github'],
+        destinationPluginId: 'slack',
+        request: 'Gửi bản tin GitHub vào #general',
+        services: ['github', 'slack'],
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins,
+        bindingResolver: defaultResolver,
+        includeAiSummary: false,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(noAutoRepo).toEqual({
+        kind: 'digest',
+        canAutoDigest: false,
+        disabledReason: 'GitHub source requires explicit repo',
+      });
+
+      // 2. When verify returns a different target than pinned, createGenericDigestBindingResolver fails closed.
+      const approved = buildGenericDigestCandidate({
+        config: {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [
+            {
+              pluginId: 'github',
+              binding: {
+                pluginId: 'github',
+                bindingKey: 'native:github',
+                credentialId: 'cred-gh-f4',
+                identityVersion: 1,
+                scopeHash: 'scope-gh-f4',
+              },
+              params: { repo: 'acme/api' },
+            },
+          ],
+          destination: {
+            pluginId: 'slack',
+            binding: {
+              pluginId: 'slack',
+              bindingKey: 'native:slack',
+              credentialId: 'cred-sl-f4',
+              identityVersion: 1,
+              scopeHash: 'scope-sl-f4',
+            },
+            target: { channelId: 'C01234567' },
+          },
+          includeAiSummary: false,
+        },
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(approved.canAutoDigest).toBe(true);
+      if (!approved.canAutoDigest) return;
+
+      seenPurposes.length = 0;
+      const swappedVerify = await verifyGenericDigestLiveAuthority({
+        userId: 'user-1',
+        workspaceMode: 'personal',
+        workspaceId: null,
+        config: approved.config,
+        recurrence: { type: 'daily', time: '08:00' },
+        request: 'Gửi bản tin GitHub vào #general',
+        services: ['github', 'slack'],
+        plugins,
+        bindingResolver: defaultResolver,
+      });
+      expect(swappedVerify.ok).toBe(false);
+      expect(seenPurposes).toEqual([{ role: 'destination', purpose: 'verify' }]);
+
+      // 3. Verify explicit purpose propagation for select vs preserveParamsAndTarget=true (verify).
+      const spyCalls: Array<{ role: 'source' | 'destination'; purpose?: GenericDigestBindingPurpose }> = [];
+      const spyResolver: GenericDigestBindingResolver = {
+        async resolveSource(ctx) {
+          spyCalls.push({ role: 'source', purpose: ctx.purpose });
+          return {
+            ok: true,
+            binding: approved.config.sources[0]!.binding,
+            params: ctx.existingEntry?.params ?? { repo: 'acme/api' },
+          };
+        },
+        async resolveDestination(ctx) {
+          spyCalls.push({ role: 'destination', purpose: ctx.purpose });
+          return {
+            ok: true,
+            binding: approved.config.destination.binding,
+            target: ctx.existingDestination?.target ?? { channelId: 'C01234567' },
+          };
+        },
+      };
+
+      await resolveGenericDigestCandidate({
+        userId: 'user-1',
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['github'],
+        destinationPluginId: 'slack',
+        request: 'Gửi bản tin GitHub vào #general',
+        services: ['github', 'slack'],
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins,
+        bindingResolver: spyResolver,
+        includeAiSummary: false,
+        preserveParamsAndTarget: false,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(spyCalls).toEqual([
+        { role: 'source', purpose: 'select' },
+        { role: 'destination', purpose: 'select' },
+      ]);
+
+      spyCalls.length = 0;
+      await resolveGenericDigestCandidate({
+        userId: 'user-1',
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['github'],
+        destinationPluginId: 'slack',
+        request: 'Gửi bản tin GitHub vào #other',
+        services: ['github', 'slack'],
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins,
+        bindingResolver: spyResolver,
+        existingConfig: approved.config,
+        includeAiSummary: false,
+        preserveParamsAndTarget: true,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(spyCalls).toEqual([
+        { role: 'source', purpose: 'verify' },
+        { role: 'destination', purpose: 'verify' },
+      ]);
+    });
   });
 });

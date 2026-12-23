@@ -82,6 +82,8 @@ export type GenericDigestBindingResolution =
   | GenericDigestLiveBindingResult
   | GenericDigestLiveBindingDenied;
 
+export type GenericDigestBindingPurpose = 'select' | 'verify';
+
 export interface GenericDigestSourceBindingContext {
   userId: string;
   workspaceMode: 'personal' | 'organization';
@@ -89,6 +91,7 @@ export interface GenericDigestSourceBindingContext {
   plugin: ServicePlugin;
   request: string;
   services: readonly string[];
+  purpose?: GenericDigestBindingPurpose;
   existingEntry?: GenericDigestSourceEntry;
   signal?: AbortSignal;
 }
@@ -100,6 +103,7 @@ export interface GenericDigestDestinationBindingContext {
   plugin: ServicePlugin;
   request: string;
   services: readonly string[];
+  purpose?: GenericDigestBindingPurpose;
   existingDestination?: GenericDigestConfigV1['destination'];
   signal?: AbortSignal;
 }
@@ -288,6 +292,8 @@ export async function resolveGenericDigestCandidate(
     }
 
     const existingEntry = input.existingConfig?.sources.find((s) => s.pluginId === pluginId);
+    const bindingPurpose: GenericDigestBindingPurpose =
+      input.preserveParamsAndTarget === true ? 'verify' : 'select';
     const bindingRes = input.bindingResolver
       ? await input.bindingResolver.resolveSource({
           userId: input.userId,
@@ -296,6 +302,7 @@ export async function resolveGenericDigestCandidate(
           plugin,
           request: input.request,
           services: input.services,
+          purpose: bindingPurpose,
           ...(existingEntry ? { existingEntry } : {}),
           signal: input.signal,
         })
@@ -354,6 +361,8 @@ export async function resolveGenericDigestCandidate(
     input.existingConfig?.destination.pluginId === input.destinationPluginId
       ? input.existingConfig.destination
       : undefined;
+  const destBindingPurpose: GenericDigestBindingPurpose =
+    input.preserveParamsAndTarget === true ? 'verify' : 'select';
   const destBindingRes = input.bindingResolver
     ? await input.bindingResolver.resolveDestination({
         userId: input.userId,
@@ -362,6 +371,7 @@ export async function resolveGenericDigestCandidate(
         plugin: destPlugin,
         request: input.request,
         services: input.services,
+        purpose: destBindingPurpose,
         ...(existingDestination ? { existingDestination } : {}),
         signal: input.signal,
       })
@@ -477,6 +487,7 @@ export async function verifyGenericDigestLiveAuthority(
           plugin,
           request: input.request,
           services: input.services,
+          purpose: 'verify',
           existingEntry: entry,
           signal: input.signal,
         })
@@ -518,6 +529,7 @@ export async function verifyGenericDigestLiveAuthority(
         plugin: destPlugin,
         request: input.request,
         services: input.services,
+        purpose: 'verify',
         existingDestination: cfg.destination,
         signal: input.signal,
       })

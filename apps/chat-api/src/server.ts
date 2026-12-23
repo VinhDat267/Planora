@@ -23,7 +23,11 @@ import { SSEManager } from './sse/sse-manager.js';
 import { ChatService } from './services/chat-service.js';
 import { ExecutionService } from './services/execution-service.js';
 import { reconcileInterruptedExecutions } from './services/startup-reconciliation.js';
-import { createScheduleRuntime, isSheetsDigestEmitV2Enabled } from './config/schedules-runtime.js';
+import {
+  createScheduleRuntime,
+  isSheetsDigestEmitV2Enabled,
+  wireServerGenericDigestRuntime,
+} from './config/schedules-runtime.js';
 import { evaluateCalendarDigestCandidate } from './services/schedules/calendar-digest-candidate.js';
 import {
   createCalendarDigestExecutor,
@@ -43,10 +47,7 @@ import {
 import type { JiraConnectionLookupResult, JiraDigestProjectItem } from './services/schedules/jira-digest-candidate.js';
 import { NotionDigestSourceAuthority, NotionDigestSourceDenied } from './services/notion/digest-source-authority.js';
 import { createNotionDigestRunner, type RunNotionDigest } from './services/schedules/notion-digest-runner.js';
-import { createSlackDigestDestinationCapability } from './services/schedules/slack-digest-runner.js';
-import { createTelegramDigestDestinationCapability } from './services/schedules/telegram-digest-runner.js';
 import type { GenericDigestBindingResolver } from './services/schedules/generic-digest-candidate.js';
-import type { DigestDestinationCapability } from '@wap/tool-schemas';
 import { AdapterFactory, PostgresSheetsAppendLeaseStore, type AdapterContext } from './services/adapter-factory.js';
 import { GmailConnectionRepo } from './db/repositories/gmail-connection-repo.js';
 import { SlackConnectionRepo } from './db/repositories/slack-connection-repo.js';
@@ -910,37 +911,24 @@ async function bootstrap() {
         })
       : undefined;
 
-  const digestDestinations = new Map<string, DigestDestinationCapability>();
-  if (pool) {
-    digestDestinations.set(
-      'slack',
-      createSlackDigestDestinationCapability({
-        pool,
-        encryptionKey: env.ENCRYPTION_KEY,
-        adapterFactory: {
-          getAdapterForService: (serviceName, context) =>
-            (gatherAdapterFactory ?? realAdapterFactory).getAdapterForService(serviceName, context),
-        },
-      }),
-    );
-  }
-  if (pool || credRepo) {
-    digestDestinations.set(
-      'telegram',
-      createTelegramDigestDestinationCapability({
-        ...(pool ? { pool } : {}),
-        credentialRepo: credRepo,
-        encryptionKey: env.ENCRYPTION_KEY,
-        adapterFactory: {
-          getAdapterForService: (serviceName, context) =>
-            (gatherAdapterFactory ?? realAdapterFactory).getAdapterForService(serviceName, context),
-        },
-        ...(telegramBotClient ? { botClient: telegramBotClient } : {}),
-        ...(env.TELEGRAM_BOT?.botToken ? { botToken: env.TELEGRAM_BOT.botToken } : {}),
-        ...(env.TELEGRAM_BOT?.apiBaseUrl ? { baseUrl: env.TELEGRAM_BOT.apiBaseUrl } : {}),
-      }),
-    );
-  }
+  const lazyDigestAdapterFactory = {
+    getAdapterForService: (serviceName: string, context?: AdapterContext) =>
+      (gatherAdapterFactory ?? realAdapterFactory).getAdapterForService(serviceName, context),
+  };
+  const { digestDestinations, bindingResolver } = wireServerGenericDigestRuntime({
+    pool,
+    credentialRepo: credRepo,
+    encryptionKey: env.ENCRYPTION_KEY,
+    adapterFactory: lazyDigestAdapterFactory,
+    telegramConnection,
+    telegramBotClient,
+    telegramBotToken: env.TELEGRAM_BOT?.botToken,
+    telegramBaseUrl: env.TELEGRAM_BOT?.apiBaseUrl,
+    ...(env.RUNTIME_MODE === 'live'
+      ? { slackBaseUrl: 'https://slack.com/api', slackFetchFn: globalThis.fetch }
+      : {}),
+  });
+  genericDigestBindingResolver = bindingResolver;
 
   pluginRegistry = createPluginRegistry({
     ...(externalConnectorHost ? { externalConnectorHost } : {}),

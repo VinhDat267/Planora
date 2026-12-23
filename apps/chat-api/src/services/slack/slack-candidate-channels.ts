@@ -21,10 +21,13 @@ export async function listSlackCandidateChannels(
   fetchFn: typeof fetch,
   baseUrl = 'https://slack.com/api',
   signal: AbortSignal = AbortSignal.timeout(10_000),
+  maxPages = MAX_PAGES,
 ): Promise<SlackCandidateResult> {
   const channels: SlackCandidateChannel[] = [];
+  const seenCursors = new Set<string>();
+  const pageLimit = Math.max(1, Math.floor(maxPages));
   let cursor = '';
-  for (let page = 0; page < MAX_PAGES; page++) {
+  for (let page = 0; page < pageLimit; page++) {
     const url = `${baseUrl}/conversations.list?types=public_channel,private_channel&exclude_archived=true&limit=200${
       cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''
     }`;
@@ -49,8 +52,11 @@ export async function listSlackCandidateChannels(
       if (typeof ch?.id !== 'string' || typeof ch?.name !== 'string') continue;
       channels.push({ id: ch.id, name: ch.name, isPrivate: ch.is_private === true, isMember: ch.is_member === true });
     }
-    cursor = typeof body?.response_metadata?.next_cursor === 'string' ? body.response_metadata.next_cursor : '';
-    if (!cursor) return { ok: true, channels: sortChannels(channels), truncated: false };
+    const nextCursor = typeof body?.response_metadata?.next_cursor === 'string' ? body.response_metadata.next_cursor : '';
+    if (!nextCursor) return { ok: true, channels: sortChannels(channels), truncated: false };
+    if (seenCursors.has(nextCursor)) return { ok: true, channels: sortChannels(channels), truncated: true };
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
   }
   return { ok: true, channels: sortChannels(channels), truncated: true };
 }
