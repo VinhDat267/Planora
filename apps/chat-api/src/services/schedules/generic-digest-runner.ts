@@ -13,6 +13,7 @@ import {
   isScheduleRunStatusEligible,
   DigestLockLinkageChangedError,
   lockDigestRunWithContext,
+  withDigestLockRetry,
 } from './digest-locks.js';
 import {
   claimGenericDigestDispatch,
@@ -651,6 +652,13 @@ export async function runGenericDigest(
   const workspaceMode = approved.workspaceMode;
   const workspaceId = approved.workspaceId;
   const expectedCredentialIds = new Set<string>(approved.expectedCredentialIds);
+  const preCapturedCredentialVersions: ReadonlyMap<string, string> | null =
+    approvedConfig.includeAiSummary
+      ? await snapshotCredentialVersions(
+          pool,
+          extractGenericDigestCredentialIds(approvedConfig, expectedCredentialIds),
+        )
+      : null;
 
   // Step 2: Read sources strictly in `config.sources` order (zero TX open).
   const sourceResults: DigestSourceReadResult[] = [];
@@ -838,6 +846,7 @@ export async function runGenericDigest(
       bindingResolver,
       expectedScheduleVersion: runScheduleVersion,
       expectedConfigHash: approvedConfigHash,
+      expectedCredentialIds,
       signal,
     });
     if (!liveBeforeAi.ok) {
@@ -850,6 +859,151 @@ export async function runGenericDigest(
       expectedCredentialIds,
       (liveBeforeAi as Extract<typeof liveBeforeAi, { ok: true }>).expectedCredentialIds,
     );
+
+    // Final short H-13 + 5A locked revalidation after all pre-AI network calls finish.
+    // Exits TX and releases DB client completely before calling stop(...) or summarizeWithAi.
+    type BeforeAiOutcome = 'ok' | 'blocked' | 'discarded' | 'interrupted' | 'lost_claim';
+    class BeforeAiStopError extends Error {
+      constructor(
+        readonly outcome: Exclude<BeforeAiOutcome, 'ok'>,
+        reason: string,
+      ) {
+        super(reason);
+        this.name = 'BeforeAiStopError';
+      }
+    }
+
+    let beforeAiStopReason = '';
+    const checkBeforeAi = async (): Promise<BeforeAiOutcome> => {
+      if (signal.aborted) {
+        beforeAiStopReason = 'Lượt chạy tổng hợp đã bị hủy trước khi xác minh cuối trước AI.';
+        return 'interrupted';
+      }
+      try {
+        await withDigestLockRetry(pool, async (client) => {
+          await client.query("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s';");
+          const locked = await lockDigestRunWithContext(client, runId, {
+            lockRunConv: false,
+            afterScheduleLock: async ({ scheduleConv, schedule }) => {
+              if (signal.aborted) {
+                throw new BeforeAiStopError(
+                  'interrupted',
+                  'Lượt chạy tổng hợp đã bị hủy trong lúc chờ khóa trước AI.',
+                );
+              }
+              if (schedule.id !== scheduleId) {
+                throw new BeforeAiStopError(
+                  'discarded',
+                  'Lịch tổng hợp của lượt chạy đã thay đổi trước khi tóm tắt AI.',
+                );
+              }
+              if (schedule.user_id !== userId || scheduleConv.user_id !== userId) {
+                throw new BeforeAiStopError(
+                  'blocked',
+                  'Chủ sở hữu lịch hoặc hội thoại đã thay đổi trước khi tóm tắt AI.',
+                );
+              }
+              const recordCheck = verifyApprovedGenericDigestScheduleRecord({
+                schedule,
+                scheduleConv,
+                plugins: aiPluginLookup,
+                expectedScheduleVersion: runScheduleVersion,
+                expectedConfigHash: approvedConfigHash,
+              });
+              if (!recordCheck.ok) {
+                throw new BeforeAiStopError(
+                  recordCheck.code === 'VERSION_MISMATCH' ? 'discarded' : 'blocked',
+                  recordCheck.reason,
+                );
+              }
+              const localAuth = await assertGenericDigestLocalAuthorityInTx(client, {
+                userId,
+                workspaceMode: recordCheck.workspaceMode,
+                workspaceId: recordCheck.workspaceId,
+                config: recordCheck.config,
+                expectedCredentialIds,
+                expectedCredentialVersions: preCapturedCredentialVersions!,
+                verifyLocalInTx: deps.verifyLocalInTx,
+              });
+              if (!localAuth.ok) {
+                throw new BeforeAiStopError('blocked', localAuth.reason);
+              }
+              if (signal.aborted) {
+                throw new BeforeAiStopError(
+                  'interrupted',
+                  'Lượt chạy tổng hợp đã bị hủy sau khi xác minh quyền trước AI.',
+                );
+              }
+            },
+          });
+          if (!locked) {
+            throw new BeforeAiStopError(
+              'discarded',
+              'Lượt chạy tổng hợp không còn tồn tại trước khi tóm tắt AI.',
+            );
+          }
+          if (
+            locked.run.status !== 'planning' ||
+            locked.run.delivery_started_at != null ||
+            locked.run.delivery != null ||
+            locked.run.delivery_resolution != null
+          ) {
+            throw new BeforeAiStopError(
+              'lost_claim',
+              `Run '${runId}' was already claimed or finalized before AI summarization (status=${locked.run.status}).`,
+            );
+          }
+          if (
+            locked.run.schedule_id !== scheduleId ||
+            Number(locked.run.schedule_version) !== runScheduleVersion
+          ) {
+            throw new BeforeAiStopError(
+              'discarded',
+              'Lịch hoặc phiên bản của lượt chạy đã thay đổi trước khi tóm tắt AI.',
+            );
+          }
+          const lockedEligible = await isScheduleRunStatusEligible(
+            client,
+            locked.schedule,
+            locked.run,
+          );
+          if (!lockedEligible) {
+            throw new BeforeAiStopError(
+              'discarded',
+              `Lịch không còn đủ điều kiện thực thi ('${locked.schedule.status}') trước khi tóm tắt AI.`,
+            );
+          }
+          if (signal.aborted) {
+            throw new BeforeAiStopError(
+              'interrupted',
+              'Lượt chạy tổng hợp đã bị hủy ngay trước khi hoàn tất xác minh trước AI.',
+            );
+          }
+        });
+        return 'ok';
+      } catch (err) {
+        if (err instanceof BeforeAiStopError) {
+          beforeAiStopReason = err.message;
+          return err.outcome;
+        }
+        if (signal.aborted) {
+          beforeAiStopReason = 'Lượt chạy tổng hợp đã bị hủy trong lúc xác minh quyền trước AI.';
+          return 'interrupted';
+        }
+        throw err;
+      }
+    };
+
+    const beforeAiOutcome = await checkBeforeAi();
+    if (beforeAiOutcome === 'lost_claim') {
+      throw new GenericDigestLostClaimError(runId, beforeAiStopReason);
+    }
+    if (beforeAiOutcome !== 'ok') {
+      await stop(beforeAiOutcome, beforeAiStopReason);
+    }
+    if (signal.aborted) {
+      await stop('interrupted', 'Lượt chạy tổng hợp đã bị hủy ngay trước khi tóm tắt AI.');
+    }
 
     let aiSummary: string;
     try {
@@ -927,12 +1081,14 @@ export async function runGenericDigest(
     await stop('blocked', actorBeforeClaim.reason);
   }
 
-  const pinnedCredentialVersions = new Map(
-    await snapshotCredentialVersions(
-      pool,
-      extractGenericDigestCredentialIds(approvedConfig, expectedCredentialIds),
-    ),
-  );
+  const pinnedCredentialVersions =
+    preCapturedCredentialVersions ??
+    new Map(
+      await snapshotCredentialVersions(
+        pool,
+        extractGenericDigestCredentialIds(approvedConfig, expectedCredentialIds),
+      ),
+    );
 
   const claimRecords = toAuthorityRecords(claimScheduleRow);
   const claimPluginLookup = toPluginLookup(deps.pluginRegistry);

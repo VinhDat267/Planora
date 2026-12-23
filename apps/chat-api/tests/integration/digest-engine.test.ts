@@ -46,6 +46,7 @@ import {
   GenericDigestPreDispatchError,
   GenericDigestUncertainDeliveryError,
   runGenericDigest,
+  type GenericDigestRunnerDeps,
 } from '../../src/services/schedules/generic-digest-runner.js';
 import { createSlackDigestDestinationCapability } from '../../src/services/schedules/slack-digest-runner.js';
 import { createTelegramDigestDestinationCapability } from '../../src/services/schedules/telegram-digest-runner.js';
@@ -6540,8 +6541,10 @@ describe('F5 · P1-01: reject credential changes during final digest verificatio
   async function startF5MockSlackServer(options: {
     posts: Array<{ channel: string; text: string }>;
     getActiveScheduleId: () => string;
+    onPreClaimInfo?: (preClaimCallIndex: number) => Promise<void>;
     onPostClaimInfo?: (postClaimCallIndex: number) => Promise<void>;
   }) {
+    let preClaimInfoCalls = 0;
     let postClaimInfoCalls = 0;
     const infoById: Record<string, { id: string; name: string; is_archived: boolean }> = {
       C11111111: { id: 'C11111111', name: 'general', is_archived: false },
@@ -6583,6 +6586,11 @@ describe('F5 · P1-01: reject credential changes during final digest verificatio
                   if (options.onPostClaimInfo) {
                     await options.onPostClaimInfo(postClaimInfoCalls);
                   }
+                } else {
+                  preClaimInfoCalls += 1;
+                  if (options.onPreClaimInfo) {
+                    await options.onPreClaimInfo(preClaimInfoCalls);
+                  }
                 }
               }
               const info = infoById[chId];
@@ -6612,6 +6620,10 @@ describe('F5 · P1-01: reject credential changes during final digest verificatio
     const addr = server.address() as { port: number };
     return {
       baseUrl: `http://127.0.0.1:${addr.port}`,
+      getPreClaimInfoCalls: () => preClaimInfoCalls,
+      resetPreClaimInfoCalls: () => {
+        preClaimInfoCalls = 0;
+      },
       getPostClaimInfoCalls: () => postClaimInfoCalls,
       resetPostClaimInfoCalls: () => {
         postClaimInfoCalls = 0;
@@ -6620,7 +6632,12 @@ describe('F5 · P1-01: reject credential changes during final digest verificatio
     };
   }
 
-  function makeLivePgRegistry(wired: ReturnType<typeof wireServerGenericDigestRuntime>): PluginRegistry {
+  function makeLivePgRegistry(
+    wired: ReturnType<typeof wireServerGenericDigestRuntime>,
+    options: { sampleTitle?: string; workspaceId?: string | null } = {},
+  ): PluginRegistry {
+    const sampleTitle = options.sampleTitle ?? 'F5 card item';
+    const expectedWorkspaceId = options.workspaceId ?? null;
     const reg = new PluginRegistry();
     reg.register({
       id: 'trello',
@@ -6634,11 +6651,11 @@ describe('F5 · P1-01: reject credential changes during final digest verificatio
              FROM service_credentials
             WHERE service = 'trello'
               AND user_id = $1
-              AND workspace_id IS NULL
+              AND workspace_id IS NOT DISTINCT FROM $2
               AND status = 'active'
             ORDER BY created_at DESC
             LIMIT 1`,
-          [ctx.userId],
+          [ctx.userId, expectedWorkspaceId],
         );
         const row = res.rows[0];
         if (!row) return null;
@@ -6667,7 +6684,7 @@ describe('F5 · P1-01: reject credential changes during final digest verificatio
       digestSource: {
         supportedWorkspaceModes: ['personal', 'organization'],
         validateParams: () => null,
-        readItems: async () => ({ items: [{ id: 'card-f5', title: 'F5 card item' }] }),
+        readItems: async () => ({ items: [{ id: 'card-f5', title: sampleTitle }] }),
       },
     });
     reg.register({
@@ -6681,12 +6698,12 @@ describe('F5 · P1-01: reject credential changes during final digest verificatio
           `SELECT id, config
              FROM service_credentials
             WHERE service = 'slack'
-              AND user_id = $1
-              AND workspace_id IS NULL
+              AND ($2::uuid IS NULL AND user_id = $1 AND workspace_id IS NULL
+                   OR $2::uuid IS NOT NULL AND user_id IS NULL AND workspace_id = $2::uuid)
               AND status = 'active'
             ORDER BY created_at DESC
             LIMIT 1`,
-          [ctx.userId],
+          [ctx.userId, expectedWorkspaceId],
         );
         const row = res.rows[0];
         if (!row) return null;
@@ -6725,33 +6742,58 @@ describe('F5 · P1-01: reject credential changes during final digest verificatio
     reg: PluginRegistry;
     fixedNow: Date;
     tickNow: Date;
+    includeAiSummary?: boolean;
+    isGenericDigestAiSummaryAllowed?: GenericDigestRunnerDeps['isAiSummaryAllowed'];
+    summarizeGenericDigestWithAi?: GenericDigestRunnerDeps['summarizeWithAi'];
+    workspaceMode?: 'personal' | 'organization';
+    workspaceId?: string | null;
   }) {
     const owner = await db.person(opts.label);
+    const workspaceMode = opts.workspaceMode ?? 'personal';
+    const workspaceId = workspaceMode === 'organization' ? (opts.workspaceId ?? null) : null;
+    if (workspaceMode === 'organization' && workspaceId) {
+      await db.pool.query(
+        `INSERT INTO workspace_members(workspace_id, user_id, role, status)
+         VALUES ($1, $2, 'member', 'active')
+         ON CONFLICT (workspace_id, user_id) DO UPDATE SET status = 'active'`,
+        [workspaceId, owner.id],
+      );
+    }
     const srcCredId = randomUUID();
     const slackCredId = randomUUID();
     await db.pool.query(
       `INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status)
-       VALUES ($1, 'trello', $2, NULL, $3, 'active')`,
-      [srcCredId, owner.id, encryptCredentials({ accessToken: 't-f5', allowedScope: { boards: opts.boards } }, F5_ENC_KEY)],
+       VALUES ($1, 'trello', $2, $3, $4, 'active')`,
+      [
+        srcCredId,
+        owner.id,
+        workspaceId,
+        encryptCredentials({ accessToken: 't-f5', allowedScope: { boards: opts.boards } }, F5_ENC_KEY),
+      ],
     );
     await db.pool.query(
       `INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status)
-       VALUES ($1, 'slack', $2, NULL, $3, 'active')`,
-      [slackCredId, owner.id, encryptCredentials({ botToken: 'xoxb-f5', allowedScope: { channels: opts.channels } }, F5_ENC_KEY)],
+       VALUES ($1, 'slack', $2, $3, $4, 'active')`,
+      [
+        slackCredId,
+        workspaceMode === 'organization' ? null : owner.id,
+        workspaceId,
+        encryptCredentials({ botToken: 'xoxb-f5', allowedScope: { channels: opts.channels } }, F5_ENC_KEY),
+      ],
     );
 
     const recurrence: ScheduleRecurrence = { type: 'daily', time: '08:00' };
     const convId = (
       await db.pool.query(
-        'INSERT INTO conversations(user_id, workspace_mode) VALUES($1, $2) RETURNING id',
-        [owner.id, 'personal'],
+        'INSERT INTO conversations(user_id, workspace_mode, workspace_id) VALUES($1, $2, $3) RETURNING id',
+        [owner.id, workspaceMode, workspaceId],
       )
     ).rows[0].id as string;
 
     const preview = await resolveGenericDigestCandidate({
       userId: owner.id,
-      workspaceMode: 'personal',
-      workspaceId: null,
+      workspaceMode,
+      workspaceId,
       sourcePluginIds: ['trello'],
       destinationPluginId: 'slack',
       request: 'Gửi bản tin Trello lên #general mỗi sáng',
@@ -6759,7 +6801,7 @@ describe('F5 · P1-01: reject credential changes during final digest verificatio
       recurrence,
       plugins: opts.reg.list(),
       bindingResolver: opts.wired.bindingResolver,
-      includeAiSummary: false,
+      includeAiSummary: opts.includeAiSummary ?? false,
       now: opts.fixedNow,
       timeZone: APP_TIME_ZONE,
     });
@@ -6802,6 +6844,12 @@ describe('F5 · P1-01: reject credential changes during final digest verificatio
       now: () => opts.tickNow,
       getPluginRegistry: () => opts.reg,
       getGenericDigestBindingResolver: () => opts.wired.bindingResolver,
+      ...(opts.isGenericDigestAiSummaryAllowed
+        ? { isGenericDigestAiSummaryAllowed: opts.isGenericDigestAiSummaryAllowed }
+        : {}),
+      ...(opts.summarizeGenericDigestWithAi
+        ? { summarizeGenericDigestWithAi: opts.summarizeGenericDigestWithAi }
+        : {}),
     })!;
 
     const confirmed = await runtime.service.confirmProposal({
@@ -6820,6 +6868,7 @@ describe('F5 · P1-01: reject credential changes during final digest verificatio
 
     return {
       owner,
+      convId,
       srcCredId,
       slackCredId,
       scheduleId: confirmed.schedule.id,
@@ -7703,6 +7752,1082 @@ describe('F5 · P1-01: reject credential changes during final digest verificatio
       await new Promise<void>((resolve) => tgSrv.close(() => resolve()));
     }
   }, 25_000);
+
+  describe('F8 · P1: revalidate digest permissions before AI summarization', () => {
+    it('blocks AI call when source scope narrows ALPHA -> BETA during pre-AI Slack conversations.info', async () => {
+      const fixedNow = new Date('2026-12-22T00:59:00.000Z');
+      const tickNow = new Date('2026-12-22T01:01:00.000Z');
+      const alphaSample = 'ALPHA board confidential card';
+      const slackPosts: Array<{ channel: string; text: string }> = [];
+      let activeScheduleId = '';
+      let enteredAiPhase = false;
+      let barrierRan = false;
+      let updates = 0;
+      let aiCalls = 0;
+      let receivedOldData = false;
+
+      const srv = await startF5MockSlackServer({
+        posts: slackPosts,
+        getActiveScheduleId: () => activeScheduleId,
+        onPreClaimInfo: async () => {
+          if (!enteredAiPhase || barrierRan) return;
+          barrierRan = true;
+          const tx = await db.pool.connect();
+          try {
+            await tx.query('BEGIN');
+            const upd = await tx.query(
+              `UPDATE service_credentials SET config = $2 WHERE id = $1 AND status = 'active'`,
+              [
+                fx.srcCredId,
+                encryptCredentials({ accessToken: 't-f5', allowedScope: { boards: ['BETA'] } }, F5_ENC_KEY),
+              ],
+            );
+            updates = upd.rowCount ?? 0;
+            await tx.query('COMMIT');
+          } finally {
+            await tx.query('ROLLBACK').catch(() => undefined);
+            tx.release();
+          }
+        },
+      });
+
+      const wired = wireServerGenericDigestRuntime({
+        pool: db.pool,
+        encryptionKey: F5_ENC_KEY,
+        slackBaseUrl: srv.baseUrl,
+        slackFetchFn: globalThis.fetch,
+      });
+      const reg = makeLivePgRegistry(wired, { sampleTitle: alphaSample });
+      const fx = await seedAndConfirmF5SlackSchedule({
+        label: 'F8 Source Narrow Pre-AI',
+        boards: ['ALPHA'],
+        channels: ['C11111111'],
+        wired,
+        reg,
+        fixedNow,
+        tickNow,
+        includeAiSummary: true,
+        isGenericDigestAiSummaryAllowed: () => {
+          enteredAiPhase = true;
+          return true;
+        },
+        summarizeGenericDigestWithAi: async (input) => {
+          aiCalls += 1;
+          if (input.renderedText.includes(alphaSample)) {
+            receivedOldData = true;
+          }
+          return 'Tóm tắt AI không được phép chạy';
+        },
+      });
+      activeScheduleId = fx.scheduleId;
+
+      try {
+        try {
+          await fx.runtime.runner.tick();
+          const saved = (
+            await db.pool.query<{
+              status: string;
+              delivery_started_at: string | null;
+              delivery: unknown;
+            }>(
+              `SELECT status, delivery_started_at::text AS delivery_started_at, delivery
+                 FROM schedule_runs
+                WHERE schedule_id = $1`,
+              [fx.scheduleId],
+            )
+          ).rows[0]!;
+
+          expect(enteredAiPhase).toBe(true);
+          expect(barrierRan).toBe(true);
+          expect(updates).toBe(1);
+          expect([aiCalls, receivedOldData, slackPosts.length]).toEqual([0, false, 0]);
+          expect(saved).toMatchObject({ status: 'blocked', delivery_started_at: null, delivery: null });
+        } finally {
+          await fx.runtime.runner.stop();
+        }
+      } finally {
+        await srv.close();
+      }
+    }, 20_000);
+
+    function createBoundedDeferred() {
+      let resolve!: () => void;
+      let reject!: (err: unknown) => void;
+      const promise = new Promise<void>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return {
+        promise,
+        resolve,
+        reject,
+        wait: (ms = 5_000, label = 'barrier timeout') =>
+          new Promise<void>((res, rej) => {
+            const timer = setTimeout(() => rej(new Error(label)), ms);
+            promise.then(
+              () => {
+                clearTimeout(timer);
+                res();
+              },
+              (err) => {
+                clearTimeout(timer);
+                rej(err);
+              },
+            );
+          }),
+      };
+    }
+
+    async function waitUntil(
+      predicate: () => Promise<boolean>,
+      timeoutMs = 5_000,
+      label = 'waitUntil timeout',
+    ): Promise<void> {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (await predicate()) return;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      throw new Error(label);
+    }
+
+    async function seedPlanningRun(scheduleId: string, version = 1): Promise<string> {
+      const res = await db.pool.query<{ id: string }>(
+        `INSERT INTO schedule_runs (schedule_id, schedule_version, trigger, due_at, status)
+         VALUES ($1, $2, 'scheduled', $3, 'planning')
+         RETURNING id`,
+        [scheduleId, version, new Date('2026-12-22T01:00:00.000Z')],
+      );
+      return res.rows[0]!.id;
+    }
+
+    it('blocks AI call when destination scope narrows, credential is deleted, or org membership is disabled during pre-AI check', async () => {
+      const fixedNow = new Date('2026-12-22T00:59:00.000Z');
+      const tickNow = new Date('2026-12-22T01:01:00.000Z');
+      const alphaSample = 'ALPHA board private payload';
+      const slackPosts: Array<{ channel: string; text: string }> = [];
+      let activeScheduleId = '';
+      let enteredAiPhase = false;
+      let onInfoAction: (() => Promise<void>) | undefined;
+
+      const srv = await startF5MockSlackServer({
+        posts: slackPosts,
+        getActiveScheduleId: () => activeScheduleId,
+        onPreClaimInfo: async () => {
+          if (!enteredAiPhase || !onInfoAction) return;
+          const action = onInfoAction;
+          onInfoAction = undefined;
+          await action();
+        },
+      });
+
+      try {
+        const wired = wireServerGenericDigestRuntime({
+          pool: db.pool,
+          encryptionKey: F5_ENC_KEY,
+          slackBaseUrl: srv.baseUrl,
+          slackFetchFn: globalThis.fetch,
+        });
+
+        // (a) Destination Slack allowlist narrowed C11111111 -> C22222222 during pre-AI conversations.info
+        {
+          let aiCalls = 0;
+          let updates = 0;
+          enteredAiPhase = false;
+          const reg = makeLivePgRegistry(wired, { sampleTitle: alphaSample });
+          const fx = await seedAndConfirmF5SlackSchedule({
+            label: 'F8 Dest Narrow Pre-AI',
+            boards: ['ALPHA'],
+            channels: ['C11111111'],
+            wired,
+            reg,
+            fixedNow,
+            tickNow,
+            includeAiSummary: true,
+            isGenericDigestAiSummaryAllowed: () => {
+              enteredAiPhase = true;
+              return true;
+            },
+            summarizeGenericDigestWithAi: async () => {
+              aiCalls += 1;
+              return 'should not run';
+            },
+          });
+          activeScheduleId = fx.scheduleId;
+          onInfoAction = async () => {
+            const tx = await db.pool.connect();
+            try {
+              await tx.query('BEGIN');
+              const upd = await tx.query(
+                `UPDATE service_credentials SET config = $2 WHERE id = $1 AND status = 'active'`,
+                [
+                  fx.slackCredId,
+                  encryptCredentials({ botToken: 'xoxb-f5', allowedScope: { channels: ['C22222222'] } }, F5_ENC_KEY),
+                ],
+              );
+              updates = upd.rowCount ?? 0;
+              await tx.query('COMMIT');
+            } finally {
+              await tx.query('ROLLBACK').catch(() => undefined);
+              tx.release();
+            }
+          };
+          try {
+            await fx.runtime.runner.tick();
+            const saved = (
+              await db.pool.query<{ status: string; delivery_started_at: string | null; delivery: unknown }>(
+                `SELECT status, delivery_started_at::text AS delivery_started_at, delivery
+                   FROM schedule_runs WHERE schedule_id = $1`,
+                [fx.scheduleId],
+              )
+            ).rows[0]!;
+            expect(updates).toBe(1);
+            expect([aiCalls, slackPosts.length]).toEqual([0, 0]);
+            expect(saved).toMatchObject({ status: 'blocked', delivery_started_at: null, delivery: null });
+          } finally {
+            await fx.runtime.runner.stop();
+          }
+        }
+
+        // (b) Source credential deleted during pre-AI conversations.info
+        {
+          let aiCalls = 0;
+          let deleted = 0;
+          enteredAiPhase = false;
+          const reg = makeLivePgRegistry(wired, { sampleTitle: alphaSample });
+          const fx = await seedAndConfirmF5SlackSchedule({
+            label: 'F8 Cred Deleted Pre-AI',
+            boards: ['ALPHA'],
+            channels: ['C11111111'],
+            wired,
+            reg,
+            fixedNow,
+            tickNow,
+            includeAiSummary: true,
+            isGenericDigestAiSummaryAllowed: () => {
+              enteredAiPhase = true;
+              return true;
+            },
+            summarizeGenericDigestWithAi: async () => {
+              aiCalls += 1;
+              return 'should not run';
+            },
+          });
+          activeScheduleId = fx.scheduleId;
+          onInfoAction = async () => {
+            const del = await db.pool.query(`DELETE FROM service_credentials WHERE id = $1`, [fx.srcCredId]);
+            deleted = del.rowCount ?? 0;
+          };
+          try {
+            await fx.runtime.runner.tick();
+            const saved = (
+              await db.pool.query<{ status: string; delivery_started_at: string | null; delivery: unknown }>(
+                `SELECT status, delivery_started_at::text AS delivery_started_at, delivery
+                   FROM schedule_runs WHERE schedule_id = $1`,
+                [fx.scheduleId],
+              )
+            ).rows[0]!;
+            expect(deleted).toBe(1);
+            expect([aiCalls, slackPosts.length]).toEqual([0, 0]);
+            expect(saved).toMatchObject({ status: 'blocked', delivery_started_at: null, delivery: null });
+          } finally {
+            await fx.runtime.runner.stop();
+          }
+        }
+
+        // (c) Organization membership disabled during pre-AI conversations.info
+        {
+          const wsId = randomUUID();
+          const wsCreator = await db.person('F8 Org Creator');
+          await db.pool.query(
+            `INSERT INTO workspaces (id, name, invite_code, created_by) VALUES ($1, 'F8 Org', $2, $3)`,
+            [wsId, `f8-${wsId.slice(0, 8)}`, wsCreator.id],
+          );
+          let aiCalls = 0;
+          let disabled = 0;
+          enteredAiPhase = false;
+          const reg = makeLivePgRegistry(wired, { sampleTitle: alphaSample, workspaceId: wsId });
+          const fx = await seedAndConfirmF5SlackSchedule({
+            label: 'F8 Org Member Disabled Pre-AI',
+            boards: ['ALPHA'],
+            channels: ['C11111111'],
+            wired,
+            reg,
+            fixedNow,
+            tickNow,
+            includeAiSummary: true,
+            workspaceMode: 'organization',
+            workspaceId: wsId,
+            isGenericDigestAiSummaryAllowed: () => {
+              enteredAiPhase = true;
+              return true;
+            },
+            summarizeGenericDigestWithAi: async () => {
+              aiCalls += 1;
+              return 'should not run';
+            },
+          });
+          activeScheduleId = fx.scheduleId;
+          onInfoAction = async () => {
+            const upd = await db.pool.query(
+              `UPDATE workspace_members SET status = 'disabled' WHERE workspace_id = $1 AND user_id = $2`,
+              [wsId, fx.owner.id],
+            );
+            disabled = upd.rowCount ?? 0;
+          };
+          try {
+            await fx.runtime.runner.tick();
+            const saved = (
+              await db.pool.query<{ status: string; delivery_started_at: string | null; delivery: unknown }>(
+                `SELECT status, delivery_started_at::text AS delivery_started_at, delivery
+                   FROM schedule_runs WHERE schedule_id = $1`,
+                [fx.scheduleId],
+              )
+            ).rows[0]!;
+            expect(disabled).toBe(1);
+            expect([aiCalls, slackPosts.length]).toEqual([0, 0]);
+            expect(saved).toMatchObject({ status: 'blocked', delivery_started_at: null, delivery: null });
+          } finally {
+            await fx.runtime.runner.stop();
+          }
+        }
+      } finally {
+        await srv.close();
+      }
+    }, 25_000);
+
+    it('blocks AI when permission changes while waiting on final lock, and stops before AI if DB verification fails', async () => {
+      const fixedNow = new Date('2026-12-22T00:59:00.000Z');
+      const tickNow = new Date('2026-12-22T01:01:00.000Z');
+      const alphaSample = 'ALPHA locked payload';
+      const slackPosts: Array<{ channel: string; text: string }> = [];
+      let activeScheduleId = '';
+      let enteredAiPhase = false;
+      const leftPreAiHttp = createBoundedDeferred();
+
+      const srv = await startF5MockSlackServer({
+        posts: slackPosts,
+        getActiveScheduleId: () => activeScheduleId,
+        onPreClaimInfo: async () => {
+          if (enteredAiPhase) {
+            leftPreAiHttp.resolve();
+          }
+        },
+      });
+
+      try {
+        const wired = wireServerGenericDigestRuntime({
+          pool: db.pool,
+          encryptionKey: F5_ENC_KEY,
+          slackBaseUrl: srv.baseUrl,
+          slackFetchFn: globalThis.fetch,
+        });
+
+        // (a) Credential updated while checkBeforeAi is waiting on service_credentials FOR SHARE
+        {
+          let aiCalls = 0;
+          const reg = makeLivePgRegistry(wired, { sampleTitle: alphaSample });
+          const fx = await seedAndConfirmF5SlackSchedule({
+            label: 'F8 Lock Wait Narrow',
+            boards: ['ALPHA'],
+            channels: ['C11111111'],
+            wired,
+            reg,
+            fixedNow,
+            tickNow,
+            includeAiSummary: true,
+          });
+          await fx.runtime.runner.stop();
+          const runId = await seedPlanningRun(fx.scheduleId, 1);
+          activeScheduleId = fx.scheduleId;
+
+          const locker = await db.pool.connect();
+          try {
+            await locker.query('BEGIN');
+            await locker.query(`SELECT id FROM service_credentials WHERE id = $1 FOR UPDATE`, [fx.srcCredId]);
+
+            const runPromise = runGenericDigest(runId, new AbortController().signal, {
+              pool: db.pool,
+              pluginRegistry: reg,
+              bindingResolver: wired.bindingResolver,
+              isAiSummaryAllowed: () => {
+                enteredAiPhase = true;
+                return true;
+              },
+              summarizeWithAi: async () => {
+                aiCalls += 1;
+                return 'must not run';
+              },
+              now: tickNow,
+            });
+
+            await leftPreAiHttp.wait(5_000, 'Timed out waiting for pre-AI Slack verification');
+            await waitUntil(async () => {
+              const res = await db.pool.query<{ n: number }>(
+                `SELECT count(*)::int AS n
+                   FROM pg_stat_activity
+                  WHERE datname = current_database()
+                    AND pid <> pg_backend_pid()
+                    AND wait_event_type = 'Lock'
+                    AND query ILIKE '%FROM service_credentials%'
+                    AND query ILIKE '%FOR SHARE%'`,
+              );
+              return (res.rows[0]?.n ?? 0) > 0;
+            }, 5_000, 'Timed out waiting for checkBeforeAi to block on service_credentials lock');
+
+            const upd = await locker.query(
+              `UPDATE service_credentials SET config = $2 WHERE id = $1 AND status = 'active'`,
+              [
+                fx.srcCredId,
+                encryptCredentials({ accessToken: 't-f5', allowedScope: { boards: ['BETA'] } }, F5_ENC_KEY),
+              ],
+            );
+            expect(upd.rowCount).toBe(1);
+            await locker.query('COMMIT');
+
+            await expect(runPromise).rejects.toSatisfy(
+              (err: unknown) => err instanceof GenericDigestPreDispatchError && err.terminalStatus === 'blocked',
+            );
+            const saved = (
+              await db.pool.query<{ status: string; delivery_started_at: string | null; delivery: unknown }>(
+                `SELECT status, delivery_started_at::text AS delivery_started_at, delivery FROM schedule_runs WHERE id = $1`,
+                [runId],
+              )
+            ).rows[0]!;
+            expect([aiCalls, slackPosts.length]).toEqual([0, 0]);
+            expect(saved).toMatchObject({ status: 'blocked', delivery_started_at: null, delivery: null });
+          } finally {
+            await locker.query('ROLLBACK').catch(() => undefined);
+            locker.release();
+          }
+        }
+
+        // (b) DB verification failure inside checkBeforeAi stops BEFORE AI (0 AI calls, 0 POSTs)
+        {
+          enteredAiPhase = false;
+          let aiCalls = 0;
+          const reg = makeLivePgRegistry(wired, { sampleTitle: alphaSample });
+          const fx = await seedAndConfirmF5SlackSchedule({
+            label: 'F8 DB Unverifiable',
+            boards: ['ALPHA'],
+            channels: ['C11111111'],
+            wired,
+            reg,
+            fixedNow,
+            tickNow,
+            includeAiSummary: true,
+          });
+          await fx.runtime.runner.stop();
+          const runId = await seedPlanningRun(fx.scheduleId, 1);
+          activeScheduleId = fx.scheduleId;
+
+          await expect(
+            runGenericDigest(runId, new AbortController().signal, {
+              pool: db.pool,
+              pluginRegistry: reg,
+              bindingResolver: wired.bindingResolver,
+              isAiSummaryAllowed: () => {
+                enteredAiPhase = true;
+                return true;
+              },
+              verifyLocalInTx: async () => {
+                throw new Error('simulated DB read failure during checkBeforeAi');
+              },
+              summarizeWithAi: async () => {
+                aiCalls += 1;
+                return 'must not run';
+              },
+              now: tickNow,
+            }),
+          ).rejects.toThrow('simulated DB read failure during checkBeforeAi');
+
+          expect([aiCalls, slackPosts.length]).toEqual([0, 0]);
+        }
+      } finally {
+        await srv.close();
+      }
+    }, 25_000);
+
+    it('throws GenericDigestLostClaimError with 0 AI calls and does not overwrite Worker B when Worker B claims before A final pre-AI check', async () => {
+      const fixedNow = new Date('2026-12-22T00:59:00.000Z');
+      const tickNow = new Date('2026-12-22T01:01:00.000Z');
+      const slackPosts: Array<{ channel: string; text: string }> = [];
+      let activeScheduleId = '';
+      let enteredAiPhase = false;
+      let barrierRan = false;
+      let workerBClaimedAt = '';
+      let workerBAiCalls = 0;
+      let workerAAiCalls = 0;
+
+      const srv = await startF5MockSlackServer({
+        posts: slackPosts,
+        getActiveScheduleId: () => activeScheduleId,
+        onPreClaimInfo: async () => {
+          if (!enteredAiPhase || barrierRan) return;
+          barrierRan = true;
+          const workerBClaim = await claimGenericDigestDispatch({
+            pool: db.pool,
+            runId,
+            expectedScheduleId: fx.scheduleId,
+            expectedScheduleVersion: 1,
+            expectedConfigHash: fx.preview.configHash,
+            plugins: reg.list(),
+            now: new Date('2026-12-22T01:01:05.000Z'),
+          });
+          expect(workerBClaim.status).toBe('claimed');
+          if (workerBClaim.status === 'claimed') {
+            workerBClaimedAt = workerBClaim.deliveryStartedAt;
+          }
+          workerBAiCalls += 0;
+        },
+      });
+
+      const wired = wireServerGenericDigestRuntime({
+        pool: db.pool,
+        encryptionKey: F5_ENC_KEY,
+        slackBaseUrl: srv.baseUrl,
+        slackFetchFn: globalThis.fetch,
+      });
+      const reg = makeLivePgRegistry(wired, { sampleTitle: 'ALPHA race card' });
+      const fx = await seedAndConfirmF5SlackSchedule({
+        label: 'F8 Worker B Wins Claim',
+        boards: ['ALPHA'],
+        channels: ['C11111111'],
+        wired,
+        reg,
+        fixedNow,
+        tickNow,
+        includeAiSummary: true,
+      });
+      await fx.runtime.runner.stop();
+      const runId = await seedPlanningRun(fx.scheduleId, 1);
+      activeScheduleId = fx.scheduleId;
+
+      try {
+        await expect(
+          runGenericDigest(runId, new AbortController().signal, {
+            pool: db.pool,
+            pluginRegistry: reg,
+            bindingResolver: wired.bindingResolver,
+            isAiSummaryAllowed: () => {
+              enteredAiPhase = true;
+              return true;
+            },
+            summarizeWithAi: async () => {
+              workerAAiCalls += 1;
+              return 'worker A must not run AI';
+            },
+            now: tickNow,
+          }),
+        ).rejects.toBeInstanceOf(GenericDigestLostClaimError);
+
+        const saved = (
+          await db.pool.query<{
+            status: string;
+            delivery_started_at: string | null;
+            dispatched_config_hash: string | null;
+            error: string | null;
+          }>(
+            `SELECT status, delivery_started_at::text AS delivery_started_at, dispatched_config_hash, error
+               FROM schedule_runs WHERE id = $1`,
+            [runId],
+          )
+        ).rows[0]!;
+
+        expect(barrierRan).toBe(true);
+        expect([workerAAiCalls, workerBAiCalls, slackPosts.length]).toEqual([0, 0, 0]);
+        expect(saved.status).toBe('planning');
+        expect(saved.delivery_started_at).toBe(workerBClaimedAt);
+        expect(saved.dispatched_config_hash).toBe(fx.preview.configHash);
+        expect(saved.error).toBeNull();
+      } finally {
+        await srv.close();
+      }
+    }, 20_000);
+
+    it('handles AbortSignal before AI (interrupted), policy denial (blocked), and schedule pause/version change (discarded)', async () => {
+      const fixedNow = new Date('2026-12-22T00:59:00.000Z');
+      const tickNow = new Date('2026-12-22T01:01:00.000Z');
+      const slackPosts: Array<{ channel: string; text: string }> = [];
+      let activeScheduleId = '';
+      let enteredAiPhase = false;
+      let onInfoAction: (() => Promise<void>) | undefined;
+
+      const srv = await startF5MockSlackServer({
+        posts: slackPosts,
+        getActiveScheduleId: () => activeScheduleId,
+        onPreClaimInfo: async () => {
+          if (!enteredAiPhase || !onInfoAction) return;
+          const action = onInfoAction;
+          onInfoAction = undefined;
+          await action();
+        },
+      });
+
+      try {
+        const wired = wireServerGenericDigestRuntime({
+          pool: db.pool,
+          encryptionKey: F5_ENC_KEY,
+          slackBaseUrl: srv.baseUrl,
+          slackFetchFn: globalThis.fetch,
+        });
+        const reg = makeLivePgRegistry(wired, { sampleTitle: 'ALPHA state card' });
+
+        // (a) AbortSignal aborted during pre-AI verification -> interrupted, 0 AI, 0 POSTs
+        {
+          enteredAiPhase = false;
+          let aiCalls = 0;
+          const controller = new AbortController();
+          const fx = await seedAndConfirmF5SlackSchedule({
+            label: 'F8 Abort Before AI',
+            boards: ['ALPHA'],
+            channels: ['C11111111'],
+            wired,
+            reg,
+            fixedNow,
+            tickNow,
+            includeAiSummary: true,
+          });
+          await fx.runtime.runner.stop();
+          const runId = await seedPlanningRun(fx.scheduleId, 1);
+          activeScheduleId = fx.scheduleId;
+          onInfoAction = async () => {
+            controller.abort(new Error('operator cancelled before AI'));
+          };
+
+          await expect(
+            runGenericDigest(runId, controller.signal, {
+              pool: db.pool,
+              pluginRegistry: reg,
+              bindingResolver: wired.bindingResolver,
+              isAiSummaryAllowed: () => {
+                enteredAiPhase = true;
+                return true;
+              },
+              summarizeWithAi: async () => {
+                aiCalls += 1;
+                return 'must not run';
+              },
+              now: tickNow,
+            }),
+          ).rejects.toSatisfy(
+            (err: unknown) =>
+              err instanceof GenericDigestPreDispatchError && err.terminalStatus === 'interrupted',
+          );
+          const saved = (
+            await db.pool.query<{ status: string; delivery_started_at: string | null; delivery: unknown }>(
+              `SELECT status, delivery_started_at::text AS delivery_started_at, delivery FROM schedule_runs WHERE id = $1`,
+              [runId],
+            )
+          ).rows[0]!;
+          expect([aiCalls, slackPosts.length]).toEqual([0, 0]);
+          expect(saved).toMatchObject({ status: 'interrupted', delivery_started_at: null, delivery: null });
+        }
+
+        // (b) AI enabled but policy denies -> blocked, 0 AI, 0 POSTs
+        {
+          enteredAiPhase = false;
+          let aiCalls = 0;
+          const fx = await seedAndConfirmF5SlackSchedule({
+            label: 'F8 Policy Denied',
+            boards: ['ALPHA'],
+            channels: ['C11111111'],
+            wired,
+            reg,
+            fixedNow,
+            tickNow,
+            includeAiSummary: true,
+            isGenericDigestAiSummaryAllowed: () => false,
+            summarizeGenericDigestWithAi: async () => {
+              aiCalls += 1;
+              return 'must not run';
+            },
+          });
+          activeScheduleId = fx.scheduleId;
+          try {
+            await fx.runtime.runner.tick();
+            const saved = (
+              await db.pool.query<{ status: string; delivery_started_at: string | null; delivery: unknown }>(
+                `SELECT status, delivery_started_at::text AS delivery_started_at, delivery FROM schedule_runs WHERE schedule_id = $1`,
+                [fx.scheduleId],
+              )
+            ).rows[0]!;
+            expect([aiCalls, slackPosts.length]).toEqual([0, 0]);
+            expect(saved).toMatchObject({ status: 'blocked', delivery_started_at: null, delivery: null });
+          } finally {
+            await fx.runtime.runner.stop();
+          }
+        }
+
+        // (c) Schedule paused during pre-AI check -> discarded, 0 AI, 0 POSTs
+        {
+          enteredAiPhase = false;
+          let aiCalls = 0;
+          const fx = await seedAndConfirmF5SlackSchedule({
+            label: 'F8 Schedule Paused Pre-AI',
+            boards: ['ALPHA'],
+            channels: ['C11111111'],
+            wired,
+            reg,
+            fixedNow,
+            tickNow,
+            includeAiSummary: true,
+            isGenericDigestAiSummaryAllowed: () => {
+              enteredAiPhase = true;
+              return true;
+            },
+            summarizeGenericDigestWithAi: async () => {
+              aiCalls += 1;
+              return 'must not run';
+            },
+          });
+          activeScheduleId = fx.scheduleId;
+          onInfoAction = async () => {
+            await db.pool.query(
+              `UPDATE schedules SET status = 'paused', next_run_at = NULL, pause_reason = 'user_paused' WHERE id = $1`,
+              [fx.scheduleId],
+            );
+          };
+          try {
+            await fx.runtime.runner.tick();
+            const saved = (
+              await db.pool.query<{ status: string; delivery_started_at: string | null; delivery: unknown; error: string | null }>(
+                `SELECT status, delivery_started_at::text AS delivery_started_at, delivery, error FROM schedule_runs WHERE schedule_id = $1`,
+                [fx.scheduleId],
+              )
+            ).rows[0]!;
+            expect([aiCalls, slackPosts.length]).toEqual([0, 0]);
+            expect(saved, `error=${saved.error}`).toMatchObject({ status: 'discarded', delivery_started_at: null, delivery: null });
+          } finally {
+            await fx.runtime.runner.stop();
+          }
+        }
+
+        // (d) Schedule version bumped during pre-AI check -> discarded, 0 AI, 0 POSTs
+        {
+          enteredAiPhase = false;
+          let aiCalls = 0;
+          const fx = await seedAndConfirmF5SlackSchedule({
+            label: 'F8 Schedule Version Pre-AI',
+            boards: ['ALPHA'],
+            channels: ['C11111111'],
+            wired,
+            reg,
+            fixedNow,
+            tickNow,
+            includeAiSummary: true,
+            isGenericDigestAiSummaryAllowed: () => {
+              enteredAiPhase = true;
+              return true;
+            },
+            summarizeGenericDigestWithAi: async () => {
+              aiCalls += 1;
+              return 'must not run';
+            },
+          });
+          activeScheduleId = fx.scheduleId;
+          onInfoAction = async () => {
+            await db.pool.query(`UPDATE schedules SET version = version + 1 WHERE id = $1`, [fx.scheduleId]);
+          };
+          try {
+            await fx.runtime.runner.tick();
+            const saved = (
+              await db.pool.query<{ status: string; delivery_started_at: string | null; delivery: unknown; error: string | null }>(
+                `SELECT status, delivery_started_at::text AS delivery_started_at, delivery, error FROM schedule_runs WHERE schedule_id = $1`,
+                [fx.scheduleId],
+              )
+            ).rows[0]!;
+            expect([aiCalls, slackPosts.length]).toEqual([0, 0]);
+            expect(saved, `error=${saved.error}`).toMatchObject({ status: 'discarded', delivery_started_at: null, delivery: null });
+          } finally {
+            await fx.runtime.runner.stop();
+          }
+        }
+      } finally {
+        await srv.close();
+      }
+    }, 25_000);
+
+    it('delivers AI-off ([0, 1]), AI-on with NOWAIT lock probe ([1, 1]), and AI-on with unrelated credential update ([1, 1])', async () => {
+      const fixedNow = new Date('2026-12-22T00:59:00.000Z');
+      const tickNow = new Date('2026-12-22T01:01:00.000Z');
+      const slackPosts: Array<{ channel: string; text: string }> = [];
+      let activeScheduleId = '';
+      let enteredAiPhase = false;
+      let onInfoAction: (() => Promise<void>) | undefined;
+
+      const srv = await startF5MockSlackServer({
+        posts: slackPosts,
+        getActiveScheduleId: () => activeScheduleId,
+        onPreClaimInfo: async () => {
+          if (!enteredAiPhase || !onInfoAction) return;
+          const action = onInfoAction;
+          onInfoAction = undefined;
+          await action();
+        },
+      });
+
+      try {
+        const wired = wireServerGenericDigestRuntime({
+          pool: db.pool,
+          encryptionKey: F5_ENC_KEY,
+          slackBaseUrl: srv.baseUrl,
+          slackFetchFn: globalThis.fetch,
+        });
+        const reg = makeLivePgRegistry(wired, { sampleTitle: 'ALPHA allowed item' });
+
+        // (a) AI off and valid -> 0 AI, 1 POST, digest_sent
+        {
+          let aiCalls = 0;
+          slackPosts.length = 0;
+          const fx = await seedAndConfirmF5SlackSchedule({
+            label: 'F8 AI Off Valid',
+            boards: ['ALPHA'],
+            channels: ['C11111111'],
+            wired,
+            reg,
+            fixedNow,
+            tickNow,
+            includeAiSummary: false,
+            summarizeGenericDigestWithAi: async () => {
+              aiCalls += 1;
+              return 'must not run';
+            },
+          });
+          activeScheduleId = fx.scheduleId;
+          try {
+            await fx.runtime.runner.tick();
+            const saved = (
+              await db.pool.query<{ status: string; delivery: { externalId?: string } | null }>(
+                `SELECT status, delivery FROM schedule_runs WHERE schedule_id = $1`,
+                [fx.scheduleId],
+              )
+            ).rows[0]!;
+            expect([aiCalls, slackPosts.length]).toEqual([0, 1]);
+            expect(saved.status).toBe('digest_sent');
+            expect(saved.delivery?.externalId).toBe('slack:C11111111:1700000001.000555');
+          } finally {
+            await fx.runtime.runner.stop();
+          }
+        }
+
+        // (b) AI on and valid -> prove NO DB TX/lock held while AI waits via FOR UPDATE NOWAIT probe -> 1 AI, 1 POST, digest_sent
+        {
+          let aiCalls = 0;
+          let noLockHeldDuringAi = false;
+          slackPosts.length = 0;
+          enteredAiPhase = false;
+          const aiEntered = createBoundedDeferred();
+          const aiRelease = createBoundedDeferred();
+
+          const fx = await seedAndConfirmF5SlackSchedule({
+            label: 'F8 AI On Valid NOWAIT',
+            boards: ['ALPHA'],
+            channels: ['C11111111'],
+            wired,
+            reg,
+            fixedNow,
+            tickNow,
+            includeAiSummary: true,
+            isGenericDigestAiSummaryAllowed: () => {
+              enteredAiPhase = true;
+              return true;
+            },
+            summarizeGenericDigestWithAi: async () => {
+              aiCalls += 1;
+              aiEntered.resolve();
+              await aiRelease.wait(5_000, 'Timed out waiting for AI fixture release');
+              return 'Tóm tắt hợp lệ F8';
+            },
+          });
+          activeScheduleId = fx.scheduleId;
+          try {
+            const tickPromise = fx.runtime.runner.tick();
+            await aiEntered.wait(5_000, 'Timed out waiting to enter AI fixture');
+
+            const probe = await db.pool.connect();
+            try {
+              await probe.query('BEGIN');
+              await probe.query(
+                `SELECT id FROM conversations WHERE id = $1 FOR UPDATE NOWAIT`,
+                [fx.convId],
+              );
+              await probe.query(
+                `SELECT id FROM schedules WHERE id = $1 FOR UPDATE NOWAIT`,
+                [fx.scheduleId],
+              );
+              await probe.query(
+                `SELECT id FROM users WHERE id = $1 FOR UPDATE NOWAIT`,
+                [fx.owner.id],
+              );
+              await probe.query(
+                `SELECT id FROM service_credentials WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE NOWAIT`,
+                [[fx.srcCredId, fx.slackCredId]],
+              );
+              await probe.query(
+                `SELECT id FROM schedule_runs WHERE schedule_id = $1 FOR UPDATE NOWAIT`,
+                [fx.scheduleId],
+              );
+              noLockHeldDuringAi = true;
+              await probe.query('ROLLBACK');
+            } finally {
+              await probe.query('ROLLBACK').catch(() => undefined);
+              probe.release();
+              aiRelease.resolve();
+            }
+
+            await tickPromise;
+            const saved = (
+              await db.pool.query<{ status: string; delivery: { externalId?: string } | null }>(
+                `SELECT status, delivery FROM schedule_runs WHERE schedule_id = $1`,
+                [fx.scheduleId],
+              )
+            ).rows[0]!;
+            expect(noLockHeldDuringAi).toBe(true);
+            expect([aiCalls, slackPosts.length]).toEqual([1, 1]);
+            expect(slackPosts[0]!.text).toContain('Tóm tắt hợp lệ F8');
+            expect(saved.status).toBe('digest_sent');
+            expect(saved.delivery?.externalId).toBe('slack:C11111111:1700000001.000555');
+          } finally {
+            aiRelease.resolve();
+            await fx.runtime.runner.stop();
+          }
+        }
+
+        // (c) AI on, only unrelated credential outside schedule updated during pre-AI check -> 1 AI, 1 POST, digest_sent
+        {
+          let aiCalls = 0;
+          let unrelatedUpdates = 0;
+          slackPosts.length = 0;
+          enteredAiPhase = false;
+          const fx = await seedAndConfirmF5SlackSchedule({
+            label: 'F8 AI On Unrelated Cred',
+            boards: ['ALPHA'],
+            channels: ['C11111111'],
+            wired,
+            reg,
+            fixedNow,
+            tickNow,
+            includeAiSummary: true,
+            isGenericDigestAiSummaryAllowed: () => {
+              enteredAiPhase = true;
+              return true;
+            },
+            summarizeGenericDigestWithAi: async () => {
+              aiCalls += 1;
+              return 'Tóm tắt hợp lệ dù credential khác đổi';
+            },
+          });
+          const unrelatedCredId = randomUUID();
+          await db.pool.query(
+            `INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status)
+             VALUES ($1, 'github', $2, NULL, $3, 'active')`,
+            [unrelatedCredId, fx.owner.id, encryptCredentials({ accessToken: 'gh-f8-1' }, F5_ENC_KEY)],
+          );
+          activeScheduleId = fx.scheduleId;
+          onInfoAction = async () => {
+            const upd = await db.pool.query(
+              `UPDATE service_credentials SET config = $2 WHERE id = $1 AND status = 'active'`,
+              [unrelatedCredId, encryptCredentials({ accessToken: 'gh-f8-2' }, F5_ENC_KEY)],
+            );
+            unrelatedUpdates = upd.rowCount ?? 0;
+          };
+          try {
+            await fx.runtime.runner.tick();
+            const saved = (
+              await db.pool.query<{ status: string; delivery: { externalId?: string } | null }>(
+                `SELECT status, delivery FROM schedule_runs WHERE schedule_id = $1`,
+                [fx.scheduleId],
+              )
+            ).rows[0]!;
+            expect(unrelatedUpdates).toBe(1);
+            expect([aiCalls, slackPosts.length]).toEqual([1, 1]);
+            expect(saved.status).toBe('digest_sent');
+            expect(saved.delivery?.externalId).toBe('slack:C11111111:1700000001.000555');
+          } finally {
+            await fx.runtime.runner.stop();
+          }
+        }
+      } finally {
+        await srv.close();
+      }
+    }, 25_000);
+
+    it('stops before destination POST when permission is revoked after AI starts and before claim (1 AI, 0 POSTs)', async () => {
+      const fixedNow = new Date('2026-12-22T00:59:00.000Z');
+      const tickNow = new Date('2026-12-22T01:01:00.000Z');
+      const slackPosts: Array<{ channel: string; text: string }> = [];
+      let activeScheduleId = '';
+      let aiCalls = 0;
+      let updates = 0;
+      const aiEntered = createBoundedDeferred();
+      const aiRelease = createBoundedDeferred();
+
+      const srv = await startF5MockSlackServer({
+        posts: slackPosts,
+        getActiveScheduleId: () => activeScheduleId,
+      });
+
+      try {
+        const wired = wireServerGenericDigestRuntime({
+          pool: db.pool,
+          encryptionKey: F5_ENC_KEY,
+          slackBaseUrl: srv.baseUrl,
+          slackFetchFn: globalThis.fetch,
+        });
+        const reg = makeLivePgRegistry(wired, { sampleTitle: 'ALPHA post-AI revoke card' });
+        const fx = await seedAndConfirmF5SlackSchedule({
+          label: 'F8 Revoke After AI Start',
+          boards: ['ALPHA'],
+          channels: ['C11111111'],
+          wired,
+          reg,
+          fixedNow,
+          tickNow,
+          includeAiSummary: true,
+          isGenericDigestAiSummaryAllowed: () => true,
+          summarizeGenericDigestWithAi: async () => {
+            aiCalls += 1;
+            aiEntered.resolve();
+            await aiRelease.wait(5_000, 'Timed out waiting to release post-AI revoke fixture');
+            return 'Báo cáo AI không được phép gửi đi';
+          },
+        });
+        activeScheduleId = fx.scheduleId;
+
+        try {
+          const tickPromise = fx.runtime.runner.tick();
+          await aiEntered.wait(5_000, 'Timed out waiting for AI fixture to start');
+          const upd = await db.pool.query(
+            `UPDATE service_credentials SET config = $2 WHERE id = $1 AND status = 'active'`,
+            [
+              fx.srcCredId,
+              encryptCredentials({ accessToken: 't-f5', allowedScope: { boards: ['BETA'] } }, F5_ENC_KEY),
+            ],
+          );
+          updates = upd.rowCount ?? 0;
+          aiRelease.resolve();
+          await tickPromise;
+
+          const saved = (
+            await db.pool.query<{ status: string; delivery_started_at: string | null; delivery: unknown }>(
+              `SELECT status, delivery_started_at::text AS delivery_started_at, delivery
+                 FROM schedule_runs WHERE schedule_id = $1`,
+              [fx.scheduleId],
+            )
+          ).rows[0]!;
+          expect(updates).toBe(1);
+          expect([aiCalls, slackPosts.length]).toEqual([1, 0]);
+          expect(saved).toMatchObject({ status: 'blocked', delivery_started_at: null, delivery: null });
+        } finally {
+          aiRelease.resolve();
+          await fx.runtime.runner.stop();
+        }
+      } finally {
+        await srv.close();
+      }
+    }, 20_000);
+  });
 });
 
 describe('F7 · P2-01: reject unmatched explicit Telegram digest group names', () => {
