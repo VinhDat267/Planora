@@ -27,6 +27,8 @@ import {
 } from './delivery-recovery.js';
 import {
   assertGenericDigestLocalAuthorityInTx,
+  extractGenericDigestCredentialIds,
+  snapshotCredentialVersions,
   verifyApprovedGenericDigestLive,
   verifyApprovedGenericDigestScheduleRecord,
   verifyGenericDigestSourceLive,
@@ -925,6 +927,13 @@ export async function runGenericDigest(
     await stop('blocked', actorBeforeClaim.reason);
   }
 
+  const pinnedCredentialVersions = new Map(
+    await snapshotCredentialVersions(
+      pool,
+      extractGenericDigestCredentialIds(approvedConfig, expectedCredentialIds),
+    ),
+  );
+
   const claimRecords = toAuthorityRecords(claimScheduleRow);
   const claimPluginLookup = toPluginLookup(deps.pluginRegistry);
   const liveBeforeClaim = await verifyApprovedGenericDigestLive({
@@ -970,6 +979,7 @@ export async function runGenericDigest(
     expectedConfigHash: approvedConfigHash,
     plugins: claimPluginLookup,
     expectedCredentialIds,
+    expectedCredentialVersions: pinnedCredentialVersions,
     verifyLocalInTx: deps.verifyLocalInTx,
     now,
     signal,
@@ -1146,6 +1156,7 @@ export async function runGenericDigest(
               workspaceId: recordCheck.workspaceId,
               config: recordCheck.config,
               expectedCredentialIds: dispatchCredIds,
+              expectedCredentialVersions: pinnedCredentialVersions,
               verifyLocalInTx: deps.verifyLocalInTx,
             });
             if (!localAuth.ok) {

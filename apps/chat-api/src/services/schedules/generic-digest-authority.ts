@@ -43,6 +43,7 @@ export type GenericDigestAuthorityErrorCode =
   | 'CREDENTIAL_INACTIVE'
   | 'CREDENTIAL_SCOPE_MISMATCH'
   | 'CREDENTIAL_SERVICE_MISMATCH'
+  | 'CREDENTIAL_VERSION_CHANGED'
   | 'LOCAL_IN_TX_DENIED';
 
 export interface GenericDigestAuthorityScheduleRecord {
@@ -69,6 +70,7 @@ export interface LockedGenericDigestCredentialRow {
   user_id: string | null;
   workspace_id: string | null;
   status: string;
+  row_version?: string;
 }
 
 export type VerifyGenericDigestLocalInTxFn = (
@@ -139,6 +141,40 @@ export async function snapshotGenericDigestCredentialIds(
     [uuidIds],
   );
   return new Set(res.rows.map((row) => row.id.toLowerCase()));
+}
+
+/**
+ * Snapshots internal PostgreSQL row versions (`xmin::text`) for existing
+ * `service_credentials` UUIDs before live provider calls so concurrent updates
+ * (including scope narrowing or token refreshes) are detected under subsequent
+ * row locks. Native non-DB bindings without a `service_credentials` row are
+ * omitted from the returned map.
+ */
+export async function snapshotCredentialVersions(
+  db: Queryable,
+  ids: readonly string[],
+): Promise<ReadonlyMap<string, string>> {
+  const normalized = new Set<string>();
+  for (const id of ids) {
+    if (typeof id === 'string' && isUuid(id)) {
+      normalized.add(id.toLowerCase());
+    }
+  }
+  const sortedIds = [...normalized].sort();
+  const versions = new Map<string, string>();
+  if (sortedIds.length === 0) return versions;
+
+  const res = await db.query<{ id: string; row_version: string }>(
+    `SELECT id, xmin::text AS row_version
+       FROM service_credentials
+      WHERE id = ANY($1::uuid[])
+      ORDER BY id ASC`,
+    [sortedIds],
+  );
+  for (const row of res.rows) {
+    versions.set(row.id.toLowerCase(), row.row_version);
+  }
+  return versions;
 }
 
 /**
@@ -774,13 +810,29 @@ export async function lockGenericDigestCredentialsInTx(
   client: pg.PoolClient,
   config: unknown,
   expectedCredentialIds?: ReadonlySet<string> | readonly string[],
+  expectedCredentialVersions?: ReadonlyMap<string, string>,
 ): Promise<Map<string, LockedGenericDigestCredentialRow>> {
-  const credIds = extractGenericDigestCredentialIds(config, expectedCredentialIds);
+  const mergedExtraIds = new Set<string>();
+  if (expectedCredentialIds) {
+    for (const id of expectedCredentialIds) {
+      if (typeof id === 'string' && isUuid(id)) {
+        mergedExtraIds.add(id.toLowerCase());
+      }
+    }
+  }
+  if (expectedCredentialVersions) {
+    for (const id of expectedCredentialVersions.keys()) {
+      if (typeof id === 'string' && isUuid(id)) {
+        mergedExtraIds.add(id.toLowerCase());
+      }
+    }
+  }
+  const credIds = extractGenericDigestCredentialIds(config, mergedExtraIds);
   const credById = new Map<string, LockedGenericDigestCredentialRow>();
   if (credIds.length === 0) return credById;
 
   const credRes = await client.query<LockedGenericDigestCredentialRow>(
-    `SELECT id, service, user_id, workspace_id, status
+    `SELECT id, service, user_id, workspace_id, status, xmin::text AS row_version
        FROM service_credentials
       WHERE id = ANY($1::uuid[])
       ORDER BY id ASC
@@ -851,6 +903,7 @@ export function verifyLockedGenericDigestCredentials(input: {
   workspaceId: string | null;
   credById: ReadonlyMap<string, LockedGenericDigestCredentialRow>;
   expectedCredentialIds?: ReadonlySet<string>;
+  expectedCredentialVersions?: ReadonlyMap<string, string>;
 }): { ok: true } | { ok: false; code: GenericDigestAuthorityErrorCode; reason: string } {
   const expectedCredSet = new Set<string>();
   if (input.expectedCredentialIds) {
@@ -922,6 +975,39 @@ export function verifyLockedGenericDigestCredentials(input: {
     if (!check.ok) return check;
   }
 
+  if (input.expectedCredentialVersions !== undefined) {
+    const normalizedExpected = new Map<string, string>();
+    for (const [id, expectedVersion] of input.expectedCredentialVersions) {
+      normalizedExpected.set(id.toLowerCase(), expectedVersion);
+    }
+    for (const [id, expectedVersion] of normalizedExpected) {
+      const row = input.credById.get(id);
+      if (!row) {
+        return {
+          ok: false,
+          code: 'CREDENTIAL_REMOVED',
+          reason: 'Kết nối đã chụp trước khi thực thi không còn tồn tại.',
+        };
+      }
+      if (!row.row_version || row.row_version !== expectedVersion) {
+        return {
+          ok: false,
+          code: 'CREDENTIAL_VERSION_CHANGED',
+          reason: 'Cấu hình hoặc trạng thái kết nối đã thay đổi sau khi xác minh quyền.',
+        };
+      }
+    }
+    for (const [lockedId] of input.credById) {
+      if (!normalizedExpected.has(lockedId)) {
+        return {
+          ok: false,
+          code: 'CREDENTIAL_VERSION_CHANGED',
+          reason: 'Phát hiện kết nối cơ sở dữ liệu mới chưa được xác minh trong lượt chạy này.',
+        };
+      }
+    }
+  }
+
   return { ok: true };
 }
 
@@ -931,6 +1017,7 @@ export interface AssertGenericDigestLocalAuthorityInTxInput {
   workspaceId: string | null;
   config: GenericDigestConfigV1;
   expectedCredentialIds?: ReadonlySet<string>;
+  expectedCredentialVersions?: ReadonlyMap<string, string>;
   verifyLocalInTx?: VerifyGenericDigestLocalInTxFn;
 }
 
@@ -991,6 +1078,7 @@ export async function assertGenericDigestLocalAuthorityInTx(
     client,
     input.config,
     input.expectedCredentialIds,
+    input.expectedCredentialVersions,
   );
   const credCheck = verifyLockedGenericDigestCredentials({
     config: input.config,
@@ -999,6 +1087,7 @@ export async function assertGenericDigestLocalAuthorityInTx(
     workspaceId: input.workspaceId,
     credById,
     expectedCredentialIds: input.expectedCredentialIds,
+    expectedCredentialVersions: input.expectedCredentialVersions,
   });
   if (!credCheck.ok) {
     return credCheck;

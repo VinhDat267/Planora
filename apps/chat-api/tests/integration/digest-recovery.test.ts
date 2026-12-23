@@ -28,6 +28,7 @@ import {
   failGenericDigestRunBeforeDispatch,
   isGenericDigestDispatchedSnapshot,
   markGenericDigestNeedsAttention,
+  snapshotCredentialVersions,
   snapshotGenericDigestCredentialIds,
 } from '../../src/services/schedules/delivery-recovery.js';
 import {
@@ -1609,6 +1610,179 @@ describe('T3 · Durable generic digest dispatch authority & snapshot on PostgreS
           (await db.pool.query('SELECT delivery_started_at FROM schedule_runs WHERE id = $1', [fx.runId]))
             .rows[0]!.delivery_started_at,
         ).toBeNull();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T3.7b (F5): pre-claim expectedCredentialVersions rejects updated, deleted, or newly appearing DB rows with authority_revoked and NULL marker; native non-DB binding succeeds',
+    async () => {
+      // (a) Row updated after snapshotCredentialVersions (keeping active status & same ID) -> authority_revoked, NULL marker
+      {
+        const fx = await seedV1DigestFixture();
+        const versions = await snapshotCredentialVersions(db.pool, [
+          fx.sourceCredAId.toUpperCase(),
+          fx.sourceCredBId,
+          fx.destCredId,
+          fx.sourceCredAId,
+          'not-a-uuid',
+        ]);
+        expect(versions.size).toBe(3);
+
+        await db.pool.query(`UPDATE service_credentials SET config = 'v1:fixture:rotated' WHERE id = $1`, [
+          fx.sourceCredAId,
+        ]);
+        const res = await claimGenericDigestDispatch({
+          pool: db.pool,
+          runId: fx.runId,
+          expectedScheduleId: fx.scheduleId,
+          expectedScheduleVersion: 1,
+          expectedConfigHash: fx.configHash,
+          plugins,
+          expectedCredentialVersions: versions,
+        });
+        expect(res.status).toBe('authority_revoked');
+        if (res.status === 'authority_revoked') {
+          expect(res.reason).not.toMatch(/xmin|row_version|v1:fixture:rotated/i);
+        }
+        expect(
+          (await db.pool.query('SELECT delivery_started_at FROM schedule_runs WHERE id = $1', [fx.runId]))
+            .rows[0]!.delivery_started_at,
+        ).toBeNull();
+      }
+
+      // (b) Row deleted after snapshotCredentialVersions (without expectedCredentialIds) -> authority_revoked, NULL marker
+      {
+        await db.pool.query('DELETE FROM service_credentials');
+        const fx = await seedV1DigestFixture();
+        const versions = await snapshotCredentialVersions(db.pool, [
+          fx.sourceCredAId,
+          fx.sourceCredBId,
+          fx.destCredId,
+        ]);
+        await db.pool.query('DELETE FROM service_credentials WHERE id = $1', [fx.destCredId]);
+        const res = await claimGenericDigestDispatch({
+          pool: db.pool,
+          runId: fx.runId,
+          expectedScheduleId: fx.scheduleId,
+          expectedScheduleVersion: 1,
+          expectedConfigHash: fx.configHash,
+          plugins,
+          expectedCredentialVersions: versions,
+        });
+        expect(res.status).toBe('authority_revoked');
+        expect(
+          (await db.pool.query('SELECT delivery_started_at FROM schedule_runs WHERE id = $1', [fx.runId]))
+            .rows[0]!.delivery_started_at,
+        ).toBeNull();
+      }
+
+      // (c) Newly appearing DB row for a binding UUID that had no PG row during snapshot -> authority_revoked, NULL marker
+      {
+        await db.pool.query('DELETE FROM service_credentials');
+        const fx = await seedV1DigestFixture({ workspaceMode: 'personal' });
+        const missingSrcUuid = randomUUID();
+        const { configHash: _omitCfgHashC, ...baseCfgC } = fx.config;
+        const updatedInputC: DigestInput = {
+          ...baseCfgC,
+          sources: [
+            {
+              ...fx.config.sources[0]!,
+              binding: { ...fx.config.sources[0]!.binding, credentialId: missingSrcUuid },
+            },
+            fx.config.sources[1]!,
+          ],
+        };
+        const candidate = buildGenericDigestCandidate({
+          config: updatedInputC,
+          recurrence: fx.recurrence,
+          plugins,
+          now: new Date('2026-12-01T00:00:00.000Z'),
+          timeZone: APP_TIME_ZONE,
+        });
+        if (!candidate.canAutoDigest) throw new Error(candidate.disabledReason);
+        await db.pool.query(
+          `UPDATE schedules SET digest_config = $2::jsonb, digest_config_hash = $3 WHERE id = $1`,
+          [fx.scheduleId, JSON.stringify(candidate.config), candidate.configHash],
+        );
+
+        await db.pool.query('DELETE FROM service_credentials WHERE id = $1', [fx.sourceCredAId]);
+        const versions = await snapshotCredentialVersions(db.pool, [
+          missingSrcUuid,
+          fx.sourceCredBId,
+          fx.destCredId,
+        ]);
+        expect(versions.has(missingSrcUuid)).toBe(false);
+        expect(versions.size).toBe(2);
+
+        await db.pool.query(
+          `INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status)
+           VALUES ($1, 'source_alpha', $2, NULL, 'v1:fixture:late-row', 'active')`,
+          [missingSrcUuid, owner.id],
+        );
+
+        const res = await claimGenericDigestDispatch({
+          pool: db.pool,
+          runId: fx.runId,
+          expectedScheduleId: fx.scheduleId,
+          expectedScheduleVersion: 1,
+          expectedConfigHash: candidate.configHash,
+          plugins,
+          expectedCredentialVersions: versions,
+        });
+        expect(res.status).toBe('authority_revoked');
+        expect(
+          (await db.pool.query('SELECT delivery_started_at FROM schedule_runs WHERE id = $1', [fx.runId]))
+            .rows[0]!.delivery_started_at,
+        ).toBeNull();
+      }
+
+      // (d) Native non-DB binding with no PG row succeeds when DB-backed rows match expectedCredentialVersions
+      {
+        await db.pool.query('DELETE FROM service_credentials');
+        const fx = await seedV1DigestFixture({ workspaceMode: 'personal' });
+        const { configHash: _omitCfgHashD, ...baseCfgD } = fx.config;
+        const nativeNonDbInput: DigestInput = {
+          ...baseCfgD,
+          sources: [
+            {
+              ...fx.config.sources[0]!,
+              binding: { ...fx.config.sources[0]!.binding, credentialId: 'native-non-db-binding' },
+            },
+            fx.config.sources[1]!,
+          ],
+        };
+        const candidate = buildGenericDigestCandidate({
+          config: nativeNonDbInput,
+          recurrence: fx.recurrence,
+          plugins,
+          now: new Date('2026-12-01T00:00:00.000Z'),
+          timeZone: APP_TIME_ZONE,
+        });
+        if (!candidate.canAutoDigest) throw new Error(candidate.disabledReason);
+        await db.pool.query(
+          `UPDATE schedules SET digest_config = $2::jsonb, digest_config_hash = $3 WHERE id = $1`,
+          [fx.scheduleId, JSON.stringify(candidate.config), candidate.configHash],
+        );
+
+        const versions = await snapshotCredentialVersions(db.pool, [
+          'native-non-db-binding',
+          fx.sourceCredBId,
+          fx.destCredId,
+        ]);
+        expect(versions.size).toBe(2);
+
+        const res = await claimGenericDigestDispatch({
+          pool: db.pool,
+          runId: fx.runId,
+          expectedScheduleId: fx.scheduleId,
+          expectedScheduleVersion: 1,
+          expectedConfigHash: candidate.configHash,
+          plugins,
+          expectedCredentialVersions: versions,
+        });
+        expect(res.status).toBe('claimed');
       }
     },
     TEST_TIMEOUT,

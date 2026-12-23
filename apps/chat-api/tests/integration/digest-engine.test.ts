@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import http from 'node:http';
 import type { Socket } from 'node:net';
 import type pg from 'pg';
@@ -24,6 +24,7 @@ import {
   createScheduleRuntime,
   wireServerGenericDigestRuntime,
 } from '../../src/config/schedules-runtime.js';
+import { CredentialRepo } from '../../src/db/repositories/credential-repo.js';
 import { TelegramBotClient } from '../../src/services/telegram/bot-client.js';
 import { TelegramUpdateRepo } from '../../src/db/repositories/telegram-update-repo.js';
 import { createTelegramConnectionLookup } from '../../src/services/telegram/connection-reference.js';
@@ -51,6 +52,7 @@ import { createTelegramDigestDestinationCapability } from '../../src/services/sc
 import { selectScheduleDigestCandidate } from '../../src/services/schedules/multi-source-digest-candidate.js';
 import { ScheduleService } from '../../src/services/schedules/schedule-service.js';
 import {
+  reconcileScheduleRuns,
   ScheduleRunner,
   type PlanRun,
   type RunToPlan,
@@ -6472,4 +6474,1192 @@ describe('F4 · P2-04: real genericDigestBindingResolver end-to-end (Slack & Tel
       await new Promise<void>((resolve) => tgMemberServer.close(() => resolve()));
     }
   }, 20_000);
+});
+
+describe('F5 · P1-01: reject credential changes during final digest verification', () => {
+  const F5_ENC_KEY = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
+  type Db = Awaited<ReturnType<typeof createMigratedSchema>>;
+
+  let db: Db;
+  let f5SourcePosts: number | undefined;
+  let f5DestinationPosts: number | undefined;
+
+  beforeAll(async () => {
+    db = await createMigratedSchema('f5_cred_version_e2e');
+  });
+
+  afterAll(async () => {
+    await db.close();
+  });
+
+  function hashScope(value: unknown): string {
+    return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  }
+
+  async function startF5MockSlackServer(options: {
+    posts: Array<{ channel: string; text: string }>;
+    getActiveScheduleId: () => string;
+    onPostClaimInfo?: (postClaimCallIndex: number) => Promise<void>;
+  }) {
+    let postClaimInfoCalls = 0;
+    const infoById: Record<string, { id: string; name: string; is_archived: boolean }> = {
+      C11111111: { id: 'C11111111', name: 'general', is_archived: false },
+      C22222222: { id: 'C22222222', name: 'ops', is_archived: false },
+    };
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        res.setHeader('Content-Type', 'application/json');
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+        if (url.pathname.endsWith('/conversations.list')) {
+          res.end(JSON.stringify({
+            ok: true,
+            channels: [
+              { id: 'C11111111', name: 'general', is_private: false, is_member: true },
+              { id: 'C22222222', name: 'ops', is_private: false, is_member: true },
+            ],
+            response_metadata: { next_cursor: '' },
+          }));
+          return;
+        }
+        if (url.pathname.endsWith('/conversations.info')) {
+          void (async () => {
+            try {
+              const chId = url.searchParams.get('channel') ?? '';
+              const activeScheduleId = options.getActiveScheduleId();
+              if (activeScheduleId) {
+                const claimedRes = await db.pool.query<{ n: number }>(
+                  `SELECT count(*)::int AS n
+                     FROM schedule_runs
+                    WHERE schedule_id = $1
+                      AND delivery_started_at IS NOT NULL`,
+                  [activeScheduleId],
+                );
+                if ((claimedRes.rows[0]?.n ?? 0) > 0) {
+                  postClaimInfoCalls += 1;
+                  if (options.onPostClaimInfo) {
+                    await options.onPostClaimInfo(postClaimInfoCalls);
+                  }
+                }
+              }
+              const info = infoById[chId];
+              if (info) {
+                res.end(JSON.stringify({ ok: true, channel: info }));
+              } else {
+                res.end(JSON.stringify({ ok: false, error: 'channel_not_found' }));
+              }
+            } catch (err) {
+              res.statusCode = 500;
+              res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+            }
+          })();
+          return;
+        }
+        if (url.pathname.endsWith('/chat.postMessage')) {
+          const parsed = JSON.parse(body || '{}');
+          options.posts.push({ channel: String(parsed.channel), text: String(parsed.text) });
+          res.end(JSON.stringify({ ok: true, channel: parsed.channel, ts: '1700000001.000555' }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end(JSON.stringify({ ok: false, error: 'not_found' }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    return {
+      baseUrl: `http://127.0.0.1:${addr.port}`,
+      getPostClaimInfoCalls: () => postClaimInfoCalls,
+      resetPostClaimInfoCalls: () => {
+        postClaimInfoCalls = 0;
+      },
+      close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+  }
+
+  function makeLivePgRegistry(wired: ReturnType<typeof wireServerGenericDigestRuntime>): PluginRegistry {
+    const reg = new PluginRegistry();
+    reg.register({
+      id: 'trello',
+      kind: 'native',
+      displayName: 'Trello',
+      description: 'Live PG-backed Trello source',
+      ui: { category: 'pm', iconKey: 'trello', connectMode: 'oauth2' },
+      resolveRuntime: async (ctx) => {
+        const res = await db.pool.query<{ id: string; config: string }>(
+          `SELECT id, config
+             FROM service_credentials
+            WHERE service = 'trello'
+              AND user_id = $1
+              AND workspace_id IS NULL
+              AND status = 'active'
+            ORDER BY created_at DESC
+            LIMIT 1`,
+          [ctx.userId],
+        );
+        const row = res.rows[0];
+        if (!row) return null;
+        const dec = decryptCredentials(row.config, F5_ENC_KEY);
+        const boards = Array.isArray(dec?.allowedScope?.boards)
+          ? dec.allowedScope.boards.map((b: unknown) => String(b)).sort()
+          : [];
+        return {
+          pluginId: 'trello',
+          tools: [],
+          bindings: {
+            'native:trello': {
+              pluginId: 'trello',
+              bindingKey: 'native:trello',
+              credentialId: row.id,
+              identityVersion: 1,
+              scopeHash: hashScope({ boards }),
+            },
+          },
+          toolBindings: {},
+          createAdapter: async () => {
+            throw new Error('not used');
+          },
+        };
+      },
+      digestSource: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        validateParams: () => null,
+        readItems: async () => ({ items: [{ id: 'card-f5', title: 'F5 card item' }] }),
+      },
+    });
+    reg.register({
+      id: 'slack',
+      kind: 'native',
+      displayName: 'Slack',
+      description: 'Live PG-backed Slack destination',
+      ui: { category: 'chat', iconKey: 'slack', connectMode: 'oauth2' },
+      resolveRuntime: async (ctx) => {
+        const res = await db.pool.query<{ id: string; config: string }>(
+          `SELECT id, config
+             FROM service_credentials
+            WHERE service = 'slack'
+              AND user_id = $1
+              AND workspace_id IS NULL
+              AND status = 'active'
+            ORDER BY created_at DESC
+            LIMIT 1`,
+          [ctx.userId],
+        );
+        const row = res.rows[0];
+        if (!row) return null;
+        const dec = decryptCredentials(row.config, F5_ENC_KEY);
+        const channels = Array.isArray(dec?.allowedScope?.channels)
+          ? dec.allowedScope.channels.map((c: unknown) => String(c)).sort()
+          : [];
+        return {
+          pluginId: 'slack',
+          tools: [],
+          bindings: {
+            'native:slack': {
+              pluginId: 'slack',
+              bindingKey: 'native:slack',
+              credentialId: row.id,
+              identityVersion: 1,
+              scopeHash: hashScope({ channels }),
+            },
+          },
+          toolBindings: {},
+          createAdapter: async () => {
+            throw new Error('not used');
+          },
+        };
+      },
+      digestDestination: wired.digestDestinations.get('slack')!,
+    });
+    return reg;
+  }
+
+  async function seedAndConfirmF5SlackSchedule(opts: {
+    label: string;
+    boards: string[];
+    channels: string[];
+    wired: ReturnType<typeof wireServerGenericDigestRuntime>;
+    reg: PluginRegistry;
+    fixedNow: Date;
+    tickNow: Date;
+  }) {
+    const owner = await db.person(opts.label);
+    const srcCredId = randomUUID();
+    const slackCredId = randomUUID();
+    await db.pool.query(
+      `INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status)
+       VALUES ($1, 'trello', $2, NULL, $3, 'active')`,
+      [srcCredId, owner.id, encryptCredentials({ accessToken: 't-f5', allowedScope: { boards: opts.boards } }, F5_ENC_KEY)],
+    );
+    await db.pool.query(
+      `INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status)
+       VALUES ($1, 'slack', $2, NULL, $3, 'active')`,
+      [slackCredId, owner.id, encryptCredentials({ botToken: 'xoxb-f5', allowedScope: { channels: opts.channels } }, F5_ENC_KEY)],
+    );
+
+    const recurrence: ScheduleRecurrence = { type: 'daily', time: '08:00' };
+    const convId = (
+      await db.pool.query(
+        'INSERT INTO conversations(user_id, workspace_mode) VALUES($1, $2) RETURNING id',
+        [owner.id, 'personal'],
+      )
+    ).rows[0].id as string;
+
+    const preview = await resolveGenericDigestCandidate({
+      userId: owner.id,
+      workspaceMode: 'personal',
+      workspaceId: null,
+      sourcePluginIds: ['trello'],
+      destinationPluginId: 'slack',
+      request: 'Gửi bản tin Trello lên #general mỗi sáng',
+      services: ['trello', 'slack'],
+      recurrence,
+      plugins: opts.reg.list(),
+      bindingResolver: opts.wired.bindingResolver,
+      includeAiSummary: false,
+      now: opts.fixedNow,
+      timeZone: APP_TIME_ZONE,
+    });
+    expect(preview.canAutoDigest, JSON.stringify(preview)).toBe(true);
+    if (!preview.canAutoDigest) {
+      throw new Error('Expected auto-digest preview');
+    }
+
+    const metadata: ScheduleProposalMetadata = {
+      type: 'schedule_proposal',
+      proposal: {
+        kind: 'schedule',
+        action: 'create',
+        name: `F5 ${opts.label}`,
+        request: 'Gửi bản tin Trello lên #general mỗi sáng',
+        recurrence,
+        summary: 'Tóm tắt F5',
+      },
+      services: ['trello', 'slack'],
+      nextRuns: [],
+      timeZone: APP_TIME_ZONE,
+      scheduleId: null,
+      baseVersion: null,
+      previous: null,
+      digestCandidate: preview,
+      expiresAt: new Date(opts.fixedNow.getTime() + 15 * 60_000).toISOString(),
+    };
+    const msg = await new MessageRepo(db.pool).createMessage(
+      convId,
+      'assistant',
+      'Xác nhận lịch tổng hợp',
+      metadata,
+    );
+
+    const runtime = createScheduleRuntime({
+      enabled: true,
+      pool: db.pool,
+      timeZone: APP_TIME_ZONE,
+      genericDigestCreateEnabled: true,
+      now: () => opts.tickNow,
+      getPluginRegistry: () => opts.reg,
+      getGenericDigestBindingResolver: () => opts.wired.bindingResolver,
+    })!;
+
+    const confirmed = await runtime.service.confirmProposal({
+      userId: owner.id,
+      convId,
+      messageId: msg.id,
+      now: opts.fixedNow,
+      approvalMode: 'auto_digest',
+      expectedConfigHash: preview.configHash,
+    });
+    await certifyScheduleFixture(db.pool, confirmed.schedule.id);
+    await db.pool.query(`UPDATE schedules SET next_run_at = $2 WHERE id = $1`, [
+      confirmed.schedule.id,
+      new Date('2026-12-22T01:00:00.000Z'),
+    ]);
+
+    return {
+      owner,
+      srcCredId,
+      slackCredId,
+      scheduleId: confirmed.schedule.id,
+      preview,
+      runtime,
+    };
+  }
+
+  it('rejects source credential scope change during 2nd post-claim conversations.info (while 1st-call F1 control already stops)', async () => {
+    const fixedNow = new Date('2026-12-22T00:59:00.000Z');
+    const tickNow = new Date('2026-12-22T01:01:00.000Z');
+    const posts: Array<{ channel: string; text: string }> = [];
+    let activeScheduleId = '';
+    let handler: ((callIdx: number) => Promise<void>) | undefined;
+
+    const srv = await startF5MockSlackServer({
+      posts,
+      getActiveScheduleId: () => activeScheduleId,
+      onPostClaimInfo: async (idx) => {
+        if (handler) await handler(idx);
+      },
+    });
+
+    try {
+      const wired = wireServerGenericDigestRuntime({
+        pool: db.pool,
+        encryptionKey: F5_ENC_KEY,
+        slackBaseUrl: srv.baseUrl,
+        slackFetchFn: globalThis.fetch,
+      });
+      const reg = makeLivePgRegistry(wired);
+
+      // Control (F1): source credential scope changes on 1st post-claim conversations.info -> already caught before POST
+      activeScheduleId = '';
+      handler = undefined;
+      let controlBarrierRan = 0;
+      let controlUpdateRows = 0;
+      const controlFx = await seedAndConfirmF5SlackSchedule({
+        label: 'F5 Control 1st Call',
+        boards: ['ALPHA'],
+        channels: ['C11111111'],
+        wired,
+        reg,
+        fixedNow,
+        tickNow,
+      });
+      try {
+        srv.resetPostClaimInfoCalls();
+        activeScheduleId = controlFx.scheduleId;
+        handler = async (callIdx) => {
+          if (callIdx !== 1) return;
+          const tx = await db.pool.connect();
+          try {
+            await tx.query('BEGIN');
+            const upd = await tx.query(
+              `UPDATE service_credentials SET config = $2 WHERE id = $1 AND status = 'active'`,
+              [
+                controlFx.srcCredId,
+                encryptCredentials({ accessToken: 't-f5', allowedScope: { boards: ['BETA'] } }, F5_ENC_KEY),
+              ],
+            );
+            controlUpdateRows = upd.rowCount ?? 0;
+            await tx.query('COMMIT');
+            controlBarrierRan += 1;
+          } finally {
+            await tx.query('ROLLBACK').catch(() => undefined);
+            tx.release();
+          }
+        };
+        await controlFx.runtime.runner.tick();
+        expect(controlBarrierRan).toBe(1);
+        expect(controlUpdateRows).toBe(1);
+        expect(posts).toHaveLength(0);
+        const controlRun = (
+          await db.pool.query<{ status: string }>(
+            'SELECT status FROM schedule_runs WHERE schedule_id = $1',
+            [controlFx.scheduleId],
+          )
+        ).rows[0]!;
+        expect(controlRun.status).toBe('needs_attention');
+      } finally {
+        await controlFx.runtime.runner.stop();
+      }
+
+      // Target bug (F5): source credential scope changes ALPHA -> BETA during 2nd post-claim conversations.info
+      activeScheduleId = '';
+      handler = undefined;
+      let sourceBarrierRan = 0;
+      let sourceUpdateRows = 0;
+      let noLockHeldDuringHttp = false;
+      const sourceFx = await seedAndConfirmF5SlackSchedule({
+        label: 'F5 Source 2nd Call',
+        boards: ['ALPHA'],
+        channels: ['C11111111'],
+        wired,
+        reg,
+        fixedNow,
+        tickNow,
+      });
+      try {
+        srv.resetPostClaimInfoCalls();
+        activeScheduleId = sourceFx.scheduleId;
+        handler = async (callIdx) => {
+          if (callIdx !== 2) return;
+          const tx = await db.pool.connect();
+          try {
+            await tx.query('BEGIN');
+            await tx.query(
+              `SELECT id FROM schedule_runs WHERE schedule_id = $1 FOR UPDATE NOWAIT`,
+              [sourceFx.scheduleId],
+            );
+            await tx.query(
+              `SELECT id FROM service_credentials WHERE id = ANY($1::uuid[]) FOR UPDATE NOWAIT`,
+              [[sourceFx.srcCredId, sourceFx.slackCredId]],
+            );
+            noLockHeldDuringHttp = true;
+            const upd = await tx.query(
+              `UPDATE service_credentials SET config = $2 WHERE id = $1 AND status = 'active'`,
+              [
+                sourceFx.srcCredId,
+                encryptCredentials({ accessToken: 't-f5', allowedScope: { boards: ['BETA'] } }, F5_ENC_KEY),
+              ],
+            );
+            sourceUpdateRows = upd.rowCount ?? 0;
+            await tx.query('COMMIT');
+            sourceBarrierRan += 1;
+          } finally {
+            await tx.query('ROLLBACK').catch(() => undefined);
+            tx.release();
+          }
+        };
+
+        await sourceFx.runtime.runner.tick();
+        const sourceRun = (
+          await db.pool.query<{
+            status: string;
+            delivery: unknown;
+            delivery_started_at: string | null;
+            dispatched_config_hash: string | null;
+            dispatched_config: unknown;
+          }>(
+            `SELECT status, delivery, delivery_started_at::text AS delivery_started_at, dispatched_config_hash, dispatched_config
+               FROM schedule_runs
+              WHERE schedule_id = $1`,
+            [sourceFx.scheduleId],
+          )
+        ).rows[0]!;
+
+        expect(sourceBarrierRan).toBe(1);
+        expect(sourceUpdateRows).toBe(1);
+        expect(noLockHeldDuringHttp).toBe(true);
+        f5SourcePosts = posts.length;
+        expect(posts, `status=${sourceRun.status}`).toHaveLength(0);
+        expect(sourceRun.status).toBe('needs_attention');
+        expect(sourceRun.delivery).toBeNull();
+        expect(sourceRun.delivery_started_at).not.toBeNull();
+        expect(sourceRun.dispatched_config_hash).toBe(sourceFx.preview.configHash);
+        expect(sourceRun.dispatched_config).not.toBeNull();
+
+        await sourceFx.runtime.runner.stop();
+        await reconcileScheduleRuns(db.pool);
+        const restarted = createScheduleRuntime({
+          enabled: true,
+          pool: db.pool,
+          timeZone: APP_TIME_ZONE,
+          genericDigestCreateEnabled: true,
+          now: () => tickNow,
+          getPluginRegistry: () => reg,
+          getGenericDigestBindingResolver: () => wired.bindingResolver,
+        })!;
+        try {
+          await restarted.runner.tick();
+          expect(posts).toHaveLength(0);
+        } finally {
+          await restarted.runner.stop();
+        }
+      } finally {
+        await sourceFx.runtime.runner.stop();
+      }
+    } finally {
+      await srv.close();
+    }
+  }, 20_000);
+
+  it('rejects Slack destination allowlist narrowing during 2nd post-claim conversations.info', async () => {
+    const fixedNow = new Date('2026-12-22T00:59:00.000Z');
+    const tickNow = new Date('2026-12-22T01:01:00.000Z');
+    const posts: Array<{ channel: string; text: string }> = [];
+    let activeScheduleId = '';
+    let destBarrierRan = 0;
+    let destUpdateRows = 0;
+    let noLockHeldDuringHttp = false;
+
+    const srv = await startF5MockSlackServer({
+      posts,
+      getActiveScheduleId: () => activeScheduleId,
+      onPostClaimInfo: async (callIdx) => {
+        if (callIdx !== 2) return;
+        const tx = await db.pool.connect();
+        try {
+          await tx.query('BEGIN');
+          await tx.query(
+            `SELECT id FROM schedule_runs WHERE schedule_id = $1 FOR UPDATE NOWAIT`,
+            [activeScheduleId],
+          );
+          await tx.query(
+            `SELECT id FROM service_credentials WHERE id = ANY($1::uuid[]) FOR UPDATE NOWAIT`,
+            [[destFx.srcCredId, destFx.slackCredId]],
+          );
+          noLockHeldDuringHttp = true;
+          const upd = await tx.query(
+            `UPDATE service_credentials SET config = $2 WHERE id = $1 AND status = 'active'`,
+            [
+              destFx.slackCredId,
+              encryptCredentials({ botToken: 'xoxb-f5', allowedScope: { channels: ['C22222222'] } }, F5_ENC_KEY),
+            ],
+          );
+          destUpdateRows = upd.rowCount ?? 0;
+          await tx.query('COMMIT');
+          destBarrierRan += 1;
+        } finally {
+          await tx.query('ROLLBACK').catch(() => undefined);
+          tx.release();
+        }
+      },
+    });
+
+    const wired = wireServerGenericDigestRuntime({
+      pool: db.pool,
+      encryptionKey: F5_ENC_KEY,
+      slackBaseUrl: srv.baseUrl,
+      slackFetchFn: globalThis.fetch,
+    });
+    const reg = makeLivePgRegistry(wired);
+    const destFx = await seedAndConfirmF5SlackSchedule({
+      label: 'F5 Dest 2nd Call',
+      boards: ['ALPHA'],
+      channels: ['C11111111'],
+      wired,
+      reg,
+      fixedNow,
+      tickNow,
+    });
+    activeScheduleId = destFx.scheduleId;
+
+    try {
+      try {
+        await destFx.runtime.runner.tick();
+        const destRun = (
+          await db.pool.query<{
+            status: string;
+            delivery: unknown;
+            delivery_started_at: string | null;
+            dispatched_config_hash: string | null;
+            dispatched_config: unknown;
+          }>(
+            `SELECT status, delivery, delivery_started_at::text AS delivery_started_at, dispatched_config_hash, dispatched_config
+               FROM schedule_runs
+              WHERE schedule_id = $1`,
+            [destFx.scheduleId],
+          )
+        ).rows[0]!;
+
+        expect(destBarrierRan).toBe(1);
+        expect(destUpdateRows).toBe(1);
+        expect(noLockHeldDuringHttp).toBe(true);
+        f5DestinationPosts = posts.length;
+        expect(posts, `status=${destRun.status}`).toHaveLength(0);
+        expect(destRun.status).toBe('needs_attention');
+        expect(destRun.delivery).toBeNull();
+        expect(destRun.delivery_started_at).not.toBeNull();
+        expect(destRun.dispatched_config_hash).toBe(destFx.preview.configHash);
+        expect(destRun.dispatched_config).not.toBeNull();
+
+        await destFx.runtime.runner.stop();
+        await reconcileScheduleRuns(db.pool);
+        const restarted = createScheduleRuntime({
+          enabled: true,
+          pool: db.pool,
+          timeZone: APP_TIME_ZONE,
+          genericDigestCreateEnabled: true,
+          now: () => tickNow,
+          getPluginRegistry: () => reg,
+          getGenericDigestBindingResolver: () => wired.bindingResolver,
+        })!;
+        try {
+          await restarted.runner.tick();
+          expect(posts).toHaveLength(0);
+        } finally {
+          await restarted.runner.stop();
+        }
+      } finally {
+        await destFx.runtime.runner.stop();
+      }
+    } finally {
+      await srv.close();
+    }
+  }, 20_000);
+
+  it('rejects token-only refresh on in-schedule credential, allows unrelated credential updates, and passes valid control ([0, 0, 1])', async () => {
+    const fixedNow = new Date('2026-12-22T00:59:00.000Z');
+    const tickNow = new Date('2026-12-22T01:01:00.000Z');
+    const posts: Array<{ channel: string; text: string }> = [];
+    let activeScheduleId = '';
+    let handler: ((callIdx: number) => Promise<void>) | undefined;
+
+    const srv = await startF5MockSlackServer({
+      posts,
+      getActiveScheduleId: () => activeScheduleId,
+      onPostClaimInfo: async (idx) => {
+        if (handler) await handler(idx);
+      },
+    });
+
+    try {
+      const wired = wireServerGenericDigestRuntime({
+        pool: db.pool,
+        encryptionKey: F5_ENC_KEY,
+        slackBaseUrl: srv.baseUrl,
+        slackFetchFn: globalThis.fetch,
+      });
+      const reg = makeLivePgRegistry(wired);
+
+      // (a) Token-only refresh UPDATE on an in-schedule credential during 2nd conversations.info -> 0 POSTs, needs_attention
+      activeScheduleId = '';
+      handler = undefined;
+      let tokenBarrierRan = 0;
+      const tokenFx = await seedAndConfirmF5SlackSchedule({
+        label: 'F5 Token Refresh',
+        boards: ['ALPHA'],
+        channels: ['C11111111'],
+        wired,
+        reg,
+        fixedNow,
+        tickNow,
+      });
+      try {
+        srv.resetPostClaimInfoCalls();
+        activeScheduleId = tokenFx.scheduleId;
+        handler = async (callIdx) => {
+          if (callIdx !== 2) return;
+          const tx = await db.pool.connect();
+          try {
+            await tx.query('BEGIN');
+            const upd = await tx.query(
+              `UPDATE service_credentials SET config = $2 WHERE id = $1 AND status = 'active'`,
+              [
+                tokenFx.srcCredId,
+                encryptCredentials({ accessToken: 't-f5-rotated-only', allowedScope: { boards: ['ALPHA'] } }, F5_ENC_KEY),
+              ],
+            );
+            expect(upd.rowCount).toBe(1);
+            await tx.query('COMMIT');
+            tokenBarrierRan += 1;
+          } finally {
+            await tx.query('ROLLBACK').catch(() => undefined);
+            tx.release();
+          }
+        };
+        await tokenFx.runtime.runner.tick();
+        const tokenRun = (
+          await db.pool.query<{ status: string; delivery: unknown; delivery_started_at: string | null; error: string | null }>(
+            'SELECT status, delivery, delivery_started_at::text AS delivery_started_at, error FROM schedule_runs WHERE schedule_id = $1',
+            [tokenFx.scheduleId],
+          )
+        ).rows[0]!;
+        expect(tokenBarrierRan).toBe(1);
+        expect(posts).toHaveLength(0);
+        expect(tokenRun.status).toBe('needs_attention');
+        expect(tokenRun.delivery).toBeNull();
+        expect(tokenRun.delivery_started_at).not.toBeNull();
+        expect(String(tokenRun.error ?? '')).not.toContain('t-f5-rotated-only');
+        expect(String(tokenRun.error ?? '')).not.toContain('row_version');
+        expect(String(tokenRun.error ?? '')).not.toContain('xmin');
+      } finally {
+        await tokenFx.runtime.runner.stop();
+      }
+
+      // (b) UPDATE on an unrelated credential outside the schedule -> NOT blocked (1 POST, digest_sent)
+      posts.length = 0;
+      activeScheduleId = '';
+      handler = undefined;
+      let unrelatedBarrierRan = 0;
+      const unrelatedFx = await seedAndConfirmF5SlackSchedule({
+        label: 'F5 Unrelated Cred Update',
+        boards: ['ALPHA'],
+        channels: ['C11111111'],
+        wired,
+        reg,
+        fixedNow,
+        tickNow,
+      });
+      const unrelatedCredId = randomUUID();
+      await db.pool.query(
+        `INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status)
+         VALUES ($1, 'github', $2, NULL, $3, 'active')`,
+        [unrelatedCredId, unrelatedFx.owner.id, encryptCredentials({ accessToken: 'gh-unused-1' }, F5_ENC_KEY)],
+      );
+      try {
+        srv.resetPostClaimInfoCalls();
+        activeScheduleId = unrelatedFx.scheduleId;
+        handler = async (callIdx) => {
+          if (callIdx !== 2) return;
+          const tx = await db.pool.connect();
+          try {
+            await tx.query('BEGIN');
+            const upd = await tx.query(
+              `UPDATE service_credentials SET config = $2 WHERE id = $1 AND status = 'active'`,
+              [unrelatedCredId, encryptCredentials({ accessToken: 'gh-unused-2' }, F5_ENC_KEY)],
+            );
+            expect(upd.rowCount).toBe(1);
+            await tx.query('COMMIT');
+            unrelatedBarrierRan += 1;
+          } finally {
+            await tx.query('ROLLBACK').catch(() => undefined);
+            tx.release();
+          }
+        };
+        await unrelatedFx.runtime.runner.tick();
+        const unrelatedRun = (
+          await db.pool.query<{ status: string; delivery: { externalId?: string } | null }>(
+            'SELECT status, delivery FROM schedule_runs WHERE schedule_id = $1',
+            [unrelatedFx.scheduleId],
+          )
+        ).rows[0]!;
+        expect(unrelatedBarrierRan).toBe(1);
+        expect(posts).toHaveLength(1);
+        expect(unrelatedRun.status).toBe('digest_sent');
+        expect(unrelatedRun.delivery?.externalId).toBe('slack:C11111111:1700000001.000555');
+      } finally {
+        await unrelatedFx.runtime.runner.stop();
+      }
+
+      // (c) Valid control -> 1 POST, 1 valid receipt, no DB row lock held while HTTP waits
+      posts.length = 0;
+      activeScheduleId = '';
+      handler = undefined;
+      let validBarrierRan = 0;
+      let validNoLockHeld = false;
+      const validFx = await seedAndConfirmF5SlackSchedule({
+        label: 'F5 Valid Control',
+        boards: ['ALPHA'],
+        channels: ['C11111111'],
+        wired,
+        reg,
+        fixedNow,
+        tickNow,
+      });
+      try {
+        srv.resetPostClaimInfoCalls();
+        activeScheduleId = validFx.scheduleId;
+        handler = async (callIdx) => {
+          if (callIdx !== 2) return;
+          const tx = await db.pool.connect();
+          try {
+            await tx.query('BEGIN');
+            await tx.query(
+              `SELECT id FROM schedule_runs WHERE schedule_id = $1 FOR UPDATE NOWAIT`,
+              [validFx.scheduleId],
+            );
+            await tx.query(
+              `SELECT id FROM service_credentials WHERE id = ANY($1::uuid[]) FOR UPDATE NOWAIT`,
+              [[validFx.srcCredId, validFx.slackCredId]],
+            );
+            validNoLockHeld = true;
+            await tx.query('ROLLBACK');
+            validBarrierRan += 1;
+          } finally {
+            await tx.query('ROLLBACK').catch(() => undefined);
+            tx.release();
+          }
+        };
+        await validFx.runtime.runner.tick();
+        const validRun = (
+          await db.pool.query<{ status: string; delivery: { externalId?: string; configHash?: string; target?: { channelId?: string } } | null }>(
+            'SELECT status, delivery FROM schedule_runs WHERE schedule_id = $1',
+            [validFx.scheduleId],
+          )
+        ).rows[0]!;
+        const validPosts = posts.length;
+        expect(validBarrierRan).toBe(1);
+        expect(validNoLockHeld).toBe(true);
+        expect(validPosts).toBe(1);
+        expect(validRun.status).toBe('digest_sent');
+        expect(validRun.delivery).toMatchObject({
+          externalId: 'slack:C11111111:1700000001.000555',
+          configHash: validFx.preview.configHash,
+          target: { channelId: 'C11111111' },
+        });
+        if (f5SourcePosts !== undefined && f5DestinationPosts !== undefined) {
+          expect([f5SourcePosts, f5DestinationPosts, validPosts]).toEqual([0, 0, 1]);
+        }
+      } finally {
+        await validFx.runtime.runner.stop();
+      }
+    } finally {
+      await srv.close();
+    }
+  }, 25_000);
+
+  it('Telegram control: rejects source or Telegram credential updates during final group check (getChatMember) and blocks pre-claim version mismatch with NULL marker', async () => {
+    const fixedNow = new Date('2026-12-22T00:59:00.000Z');
+    const tickNow = new Date('2026-12-22T01:01:00.000Z');
+    const tgPosts: Array<{ chat_id: string; text: string }> = [];
+
+    const tgSrv = http.createServer((req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        res.setHeader('Content-Type', 'application/json');
+        if ((req.url ?? '').includes('/getChat')) {
+          const parsed = JSON.parse(body || '{}');
+          const id = Number(parsed.chat_id);
+          res.end(JSON.stringify({ ok: true, result: { id, type: id < 0 ? 'supergroup' : 'private', title: 'Alpha Ops' } }));
+          return;
+        }
+        if ((req.url ?? '').includes('/sendMessage')) {
+          const parsed = JSON.parse(body || '{}');
+          tgPosts.push({ chat_id: String(parsed.chat_id), text: String(parsed.text) });
+          res.end(JSON.stringify({ ok: true, result: { message_id: 905, date: 1734656400, chat: { id: Number(parsed.chat_id), type: 'supergroup' } } }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end(JSON.stringify({ ok: false, error: 'not_found' }));
+      });
+    });
+    await new Promise<void>((resolve) => tgSrv.listen(0, '127.0.0.1', resolve));
+    const tgBaseUrl = `http://127.0.0.1:${(tgSrv.address() as { port: number }).port}`;
+
+    try {
+      let activeScheduleId = '';
+      let preClaimMemberCalls = 0;
+      let postClaimMemberCalls = 0;
+      let onPreClaimMember: ((callIdx: number) => Promise<void>) | undefined;
+      let onPostClaimMember: ((callIdx: number) => Promise<void>) | undefined;
+
+      const botClient = {
+        getChatMember: async () => {
+          if (activeScheduleId) {
+            const claimedRes = await db.pool.query<{ n: number }>(
+              `SELECT count(*)::int AS n FROM schedule_runs WHERE schedule_id = $1 AND delivery_started_at IS NOT NULL`,
+              [activeScheduleId],
+            );
+            if ((claimedRes.rows[0]?.n ?? 0) > 0) {
+              postClaimMemberCalls += 1;
+              if (onPostClaimMember) {
+                await onPostClaimMember(postClaimMemberCalls);
+              }
+            } else {
+              preClaimMemberCalls += 1;
+              if (onPreClaimMember) {
+                await onPreClaimMember(preClaimMemberCalls);
+              }
+            }
+          }
+          return true;
+        },
+      };
+
+      const wired = wireServerGenericDigestRuntime({
+        pool: db.pool,
+        encryptionKey: F5_ENC_KEY,
+        telegramBaseUrl: tgBaseUrl,
+        telegramBotToken: '123456:f5_tg_e2e_bot_token_12345',
+        telegramBotClient: botClient,
+        telegramConnection: createTelegramConnectionLookup({
+          credentialRepo: new CredentialRepo(db.pool, F5_ENC_KEY),
+          encryptionKey: F5_ENC_KEY,
+          botClient,
+        }),
+      });
+
+      const reg = new PluginRegistry();
+      const baseReg = makeLivePgRegistry(wired);
+      reg.register(baseReg.get('trello')!);
+      reg.register({
+        id: 'telegram',
+        kind: 'native',
+        displayName: 'Telegram',
+        description: 'Live PG-backed Telegram destination',
+        ui: { category: 'chat', iconKey: 'telegram', connectMode: 'oauth2' },
+        resolveRuntime: async (ctx) => {
+          const res = await db.pool.query<{ id: string; config: string }>(
+            `SELECT id, config
+               FROM service_credentials
+              WHERE service = 'telegram'
+                AND user_id = $1
+                AND workspace_id IS NULL
+                AND status = 'active'
+              ORDER BY created_at DESC
+              LIMIT 1`,
+            [ctx.userId],
+          );
+          const row = res.rows[0];
+          if (!row) return null;
+          const dec = decryptCredentials(row.config, F5_ENC_KEY);
+          const chatIds = Array.isArray(dec?.selectedChats)
+            ? dec.selectedChats.map((c: any) => String(c?.chatId ?? '')).sort()
+            : [];
+          return {
+            pluginId: 'telegram',
+            tools: [],
+            bindings: {
+              'native:telegram': {
+                pluginId: 'telegram',
+                bindingKey: 'native:telegram',
+                credentialId: row.id,
+                identityVersion: 1,
+                scopeHash: hashScope({ chatIds }),
+              },
+            },
+            toolBindings: {},
+            createAdapter: async () => {
+              throw new Error('not used');
+            },
+          };
+        },
+        digestDestination: wired.digestDestinations.get('telegram')!,
+      });
+
+      const seedTgSchedule = async (label: string) => {
+        const owner = await db.person(label);
+        const srcCredId = randomUUID();
+        const tgCredId = randomUUID();
+        const chats = [
+          { chatId: '700001', title: 'Private', type: 'private' as const },
+          { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' as const },
+        ];
+        await db.pool.query(
+          `INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status)
+           VALUES ($1, 'trello', $2, NULL, $3, 'active')`,
+          [srcCredId, owner.id, encryptCredentials({ accessToken: 't-f5-tg', allowedScope: { boards: ['ALPHA'] } }, F5_ENC_KEY)],
+        );
+        await db.pool.query(
+          `INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status)
+           VALUES ($1, 'telegram', $2, NULL, $3, 'active')`,
+          [tgCredId, owner.id, encryptCredentials({ telegramUserId: '700001', username: 'f5tg', selectedChats: chats }, F5_ENC_KEY)],
+        );
+
+        const recurrence: ScheduleRecurrence = { type: 'daily', time: '08:00' };
+        const convId = (
+          await db.pool.query('INSERT INTO conversations(user_id, workspace_mode) VALUES($1, $2) RETURNING id', [owner.id, 'personal'])
+        ).rows[0].id as string;
+        const preview = await resolveGenericDigestCandidate({
+          userId: owner.id,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sourcePluginIds: ['trello'],
+          destinationPluginId: 'telegram',
+          request: 'Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng',
+          services: ['trello', 'telegram'],
+          recurrence,
+          plugins: reg.list(),
+          bindingResolver: wired.bindingResolver,
+          includeAiSummary: false,
+          now: fixedNow,
+          timeZone: APP_TIME_ZONE,
+        });
+        expect(preview.canAutoDigest, JSON.stringify(preview)).toBe(true);
+        if (!preview.canAutoDigest) throw new Error('Expected TG auto preview');
+
+        const metadata: ScheduleProposalMetadata = {
+          type: 'schedule_proposal',
+          proposal: {
+            kind: 'schedule',
+            action: 'create',
+            name: `F5 TG ${label}`,
+            request: 'Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng',
+            recurrence,
+            summary: 'Tóm tắt F5 TG',
+          },
+          services: ['trello', 'telegram'],
+          nextRuns: [],
+          timeZone: APP_TIME_ZONE,
+          scheduleId: null,
+          baseVersion: null,
+          previous: null,
+          digestCandidate: preview,
+          expiresAt: new Date(fixedNow.getTime() + 15 * 60_000).toISOString(),
+        };
+        const msg = await new MessageRepo(db.pool).createMessage(convId, 'assistant', 'Xác nhận', metadata);
+        const runtime = createScheduleRuntime({
+          enabled: true,
+          pool: db.pool,
+          timeZone: APP_TIME_ZONE,
+          genericDigestCreateEnabled: true,
+          now: () => tickNow,
+          getPluginRegistry: () => reg,
+          getGenericDigestBindingResolver: () => wired.bindingResolver,
+        })!;
+        const confirmed = await runtime.service.confirmProposal({
+          userId: owner.id,
+          convId,
+          messageId: msg.id,
+          now: fixedNow,
+          approvalMode: 'auto_digest',
+          expectedConfigHash: preview.configHash,
+        });
+        await certifyScheduleFixture(db.pool, confirmed.schedule.id);
+        await db.pool.query(`UPDATE schedules SET next_run_at = $2 WHERE id = $1`, [
+          confirmed.schedule.id,
+          new Date('2026-12-22T01:00:00.000Z'),
+        ]);
+        return { owner, srcCredId, tgCredId, scheduleId: confirmed.schedule.id, preview, runtime };
+      };
+
+      // (a) Telegram credential updated during final getChatMember check inside assertDispatchAuthority (3rd post-claim getChatMember)
+      activeScheduleId = '';
+      onPostClaimMember = undefined;
+      const tgFx1 = await seedTgSchedule('TG Dest Update');
+      let tgBarrier1 = 0;
+      try {
+        postClaimMemberCalls = 0;
+        activeScheduleId = tgFx1.scheduleId;
+        onPostClaimMember = async (callIdx) => {
+          if (callIdx !== 3) return;
+          const tx = await db.pool.connect();
+          try {
+            await tx.query('BEGIN');
+            const upd = await tx.query(
+              `UPDATE service_credentials SET config = $2 WHERE id = $1 AND status = 'active'`,
+              [
+                tgFx1.tgCredId,
+                encryptCredentials(
+                  {
+                    telegramUserId: '700001',
+                    username: 'f5tg',
+                    selectedChats: [{ chatId: '700001', title: 'Private', type: 'private' }],
+                  },
+                  F5_ENC_KEY,
+                ),
+              ],
+            );
+            expect(upd.rowCount).toBe(1);
+            await tx.query('COMMIT');
+            tgBarrier1 += 1;
+          } finally {
+            await tx.query('ROLLBACK').catch(() => undefined);
+            tx.release();
+          }
+        };
+        await tgFx1.runtime.runner.tick();
+        const run1 = (
+          await db.pool.query<{ status: string; delivery: unknown; delivery_started_at: string | null; dispatched_config_hash: string | null; dispatched_config: unknown }>(
+            'SELECT status, delivery, delivery_started_at::text AS delivery_started_at, dispatched_config_hash, dispatched_config FROM schedule_runs WHERE schedule_id = $1',
+            [tgFx1.scheduleId],
+          )
+        ).rows[0]!;
+        expect(tgBarrier1).toBe(1);
+        expect(tgPosts).toHaveLength(0);
+        expect(run1.status).toBe('needs_attention');
+        expect(run1.delivery).toBeNull();
+        expect(run1.delivery_started_at).not.toBeNull();
+        expect(run1.dispatched_config_hash).toBe(tgFx1.preview.configHash);
+        expect(run1.dispatched_config).not.toBeNull();
+      } finally {
+        await tgFx1.runtime.runner.stop();
+      }
+
+      // (b) Source credential updated during final getChatMember check inside assertDispatchAuthority (3rd post-claim getChatMember)
+      activeScheduleId = '';
+      onPostClaimMember = undefined;
+      const tgFx2 = await seedTgSchedule('TG Source Update');
+      let tgBarrier2 = 0;
+      try {
+        postClaimMemberCalls = 0;
+        activeScheduleId = tgFx2.scheduleId;
+        onPostClaimMember = async (callIdx) => {
+          if (callIdx !== 3) return;
+          const tx = await db.pool.connect();
+          try {
+            await tx.query('BEGIN');
+            const upd = await tx.query(
+              `UPDATE service_credentials SET config = $2 WHERE id = $1 AND status = 'active'`,
+              [tgFx2.srcCredId, encryptCredentials({ accessToken: 't-f5-tg', allowedScope: { boards: ['BETA'] } }, F5_ENC_KEY)],
+            );
+            expect(upd.rowCount).toBe(1);
+            await tx.query('COMMIT');
+            tgBarrier2 += 1;
+          } finally {
+            await tx.query('ROLLBACK').catch(() => undefined);
+            tx.release();
+          }
+        };
+        await tgFx2.runtime.runner.tick();
+        const run2 = (
+          await db.pool.query<{ status: string; delivery: unknown; delivery_started_at: string | null; dispatched_config_hash: string | null }>(
+            'SELECT status, delivery, delivery_started_at::text AS delivery_started_at, dispatched_config_hash FROM schedule_runs WHERE schedule_id = $1',
+            [tgFx2.scheduleId],
+          )
+        ).rows[0]!;
+        expect(tgBarrier2).toBe(1);
+        expect(tgPosts).toHaveLength(0);
+        expect(run2.status).toBe('needs_attention');
+        expect(run2.delivery).toBeNull();
+        expect(run2.delivery_started_at).not.toBeNull();
+        expect(run2.dispatched_config_hash).toBe(tgFx2.preview.configHash);
+      } finally {
+        await tgFx2.runtime.runner.stop();
+      }
+
+      // (c) Valid Telegram group control -> 1 POST to -100888999000, digest_sent
+      activeScheduleId = '';
+      onPreClaimMember = undefined;
+      onPostClaimMember = undefined;
+      const tgFxValid = await seedTgSchedule('TG Valid Control');
+      try {
+        preClaimMemberCalls = 0;
+        postClaimMemberCalls = 0;
+        activeScheduleId = tgFxValid.scheduleId;
+        await tgFxValid.runtime.runner.tick();
+        const runValid = (
+          await db.pool.query<{ status: string; delivery: { externalId?: string } | null }>(
+            'SELECT status, delivery FROM schedule_runs WHERE schedule_id = $1',
+            [tgFxValid.scheduleId],
+          )
+        ).rows[0]!;
+        expect(tgPosts).toHaveLength(1);
+        expect(tgPosts[0]!.chat_id).toBe('-100888999000');
+        expect(runValid.status).toBe('digest_sent');
+        expect(runValid.delivery?.externalId).toBe('telegram:-100888999000:905');
+      } finally {
+        await tgFxValid.runtime.runner.stop();
+      }
+
+      // (d) Pre-claim credential update during liveBeforeClaim getChatMember -> authority_revoked -> blocked, delivery_started_at = NULL, 0 POSTs
+      activeScheduleId = '';
+      onPreClaimMember = undefined;
+      onPostClaimMember = undefined;
+      const tgFxPre = await seedTgSchedule('TG Pre-Claim Update');
+      let tgPreBarrier = 0;
+      try {
+        preClaimMemberCalls = 0;
+        postClaimMemberCalls = 0;
+        activeScheduleId = tgFxPre.scheduleId;
+        onPreClaimMember = async (callIdx) => {
+          if (callIdx !== 2) return;
+          const tx = await db.pool.connect();
+          try {
+            await tx.query('BEGIN');
+            const upd = await tx.query(
+              `UPDATE service_credentials SET config = $2 WHERE id = $1 AND status = 'active'`,
+              [
+                tgFxPre.tgCredId,
+                encryptCredentials(
+                  {
+                    telegramUserId: '700001',
+                    username: 'f5tg',
+                    selectedChats: [{ chatId: '700001', title: 'Private', type: 'private' }],
+                  },
+                  F5_ENC_KEY,
+                ),
+              ],
+            );
+            expect(upd.rowCount).toBe(1);
+            await tx.query('COMMIT');
+            tgPreBarrier += 1;
+          } finally {
+            await tx.query('ROLLBACK').catch(() => undefined);
+            tx.release();
+          }
+        };
+        await tgFxPre.runtime.runner.tick();
+        const runPre = (
+          await db.pool.query<{ status: string; delivery: unknown; delivery_started_at: string | null; dispatched_config: unknown }>(
+            'SELECT status, delivery, delivery_started_at::text AS delivery_started_at, dispatched_config FROM schedule_runs WHERE schedule_id = $1',
+            [tgFxPre.scheduleId],
+          )
+        ).rows[0]!;
+        expect(tgPreBarrier).toBe(1);
+        expect(tgPosts).toHaveLength(1); // still only the valid control POST
+        expect(runPre.status).toBe('blocked');
+        expect(runPre.delivery).toBeNull();
+        expect(runPre.delivery_started_at).toBeNull();
+        expect(runPre.dispatched_config).toBeNull();
+      } finally {
+        await tgFxPre.runtime.runner.stop();
+      }
+    } finally {
+      await new Promise<void>((resolve) => tgSrv.close(() => resolve()));
+    }
+  }, 25_000);
 });

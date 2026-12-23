@@ -18,6 +18,7 @@ import {
   assertGenericDigestLocalAuthorityInTx,
   extractGenericDigestCredentialIds,
   lockGenericDigestCredentialsInTx,
+  snapshotCredentialVersions,
   snapshotGenericDigestCredentialIds,
   verifyApprovedGenericDigestScheduleRecord,
   verifyLockedGenericDigestCredentials,
@@ -39,6 +40,7 @@ export {
   DIGEST_DELIVERY_UNKNOWN_MESSAGE,
   extractGenericDigestCredentialIds,
   isGenericDigestDispatchedSnapshot,
+  snapshotCredentialVersions,
   snapshotGenericDigestCredentialIds,
   type GenericDigestDelivery,
   type VerifyGenericDigestLocalInTxFn,
@@ -58,6 +60,7 @@ export interface ClaimGenericDigestDispatchInput {
    * locked in ascending UUID order (`ORDER BY id ASC FOR SHARE`) and verified.
    */
   expectedCredentialIds?: ReadonlySet<string> | readonly string[];
+  expectedCredentialVersions?: ReadonlyMap<string, string>;
   verifyLocalInTx?: VerifyGenericDigestLocalInTxFn;
   now?: Date | (() => Date);
   signal?: AbortSignal;
@@ -554,6 +557,9 @@ export async function claimGenericDigestDispatch(
             workspaceId: recordCheck.workspaceId,
             config: recordCheck.config,
             expectedCredentialIds: expectedCredSet,
+            ...(input.expectedCredentialVersions !== undefined
+              ? { expectedCredentialVersions: input.expectedCredentialVersions }
+              : {}),
             verifyLocalInTx: input.verifyLocalInTx,
           });
           if (!localAuthority.ok) {
