@@ -30,6 +30,10 @@ import {
 import { createGenericDigestBindingResolver } from '../../../src/services/schedules/generic-digest-binding-resolver.js';
 import { LEGACY_DIGEST_KINDS } from '../../../src/services/schedules/legacy-digest-bridge.js';
 import { selectScheduleDigestCandidate } from '../../../src/services/schedules/multi-source-digest-candidate.js';
+import {
+  createTelegramDigestTargetResolver,
+  parseTelegramGroupIntent,
+} from '../../../src/services/schedules/telegram-digest-candidate.js';
 import { ScheduleService } from '../../../src/services/schedules/schedule-service.js';
 import { PluginRegistry } from '../../../src/services/plugins/registry.js';
 import { MessageRepo } from '../../../src/db/repositories/message-repo.js';
@@ -5455,6 +5459,177 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
         { role: 'source', purpose: 'verify' },
         { role: 'destination', purpose: 'verify' },
       ]);
+    });
+  });
+
+  describe('F7 · P2-01: Telegram target resolver rejects unmatched explicit group names', () => {
+    const tgPlugin: ServicePlugin = {
+      id: 'telegram',
+      kind: 'native',
+      displayName: 'Telegram',
+      description: 'Telegram destination',
+      ui: { category: 'chat', iconKey: 'telegram', connectMode: 'oauth2' },
+      resolveRuntime: async () => null,
+      digestDestination: {
+        supportedWorkspaceModes: ['personal'],
+        validateTarget: (target) =>
+          typeof target.chatId === 'string' && /^-?\d+$/.test(target.chatId)
+            ? null
+            : 'Invalid chatId',
+        deliver: async () => ({ externalId: 'tg-1' }),
+      },
+    };
+    const tgBinding: GenericConnectionBinding = {
+      pluginId: 'telegram',
+      bindingKey: 'native:telegram',
+      credentialId: '00000000-0000-4000-8000-000000000707',
+      identityVersion: 1,
+      scopeHash: 'scope-tg-f7',
+    };
+    const makeResolver = (
+      selectedChats: Array<{ chatId: string; title: string; type: 'private' | 'group' | 'supergroup' }> = [
+        { chatId: '700001', title: 'Private', type: 'private' },
+        { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' },
+      ],
+    ) =>
+      createTelegramDigestTargetResolver({
+        telegramConnection: async () => ({
+          status: 'connected',
+          selectedChats,
+          connection: {
+            credentialId: '00000000-0000-4000-8000-000000000707',
+            telegramUserId: '700001',
+            username: 'f7_unit',
+            chatIds: selectedChats.map((c) => c.chatId),
+          },
+        }),
+      });
+
+    it('rejects unmatched explicit group names on select and edit, partial matches, source-name collisions, and conflicting ID+name', async () => {
+      const resolver = makeResolver();
+      const baseCtx = {
+        userId: 'user-f7',
+        workspaceMode: 'personal' as const,
+        workspaceId: null,
+        plugin: tgPlugin,
+        binding: tgBinding,
+        purpose: 'select' as const,
+        services: ['trello', 'telegram'],
+      };
+
+      const rejectCases = [
+        { label: 'unmatched group name', request: 'Gửi bản tin Trello vào nhóm Beta Finance mỗi sáng' },
+        { label: 'partial substring match', request: 'Gửi bản tin Trello vào nhóm Alpha Ops EU mỗi sáng' },
+        { label: 'source project name collision', request: 'Tổng hợp dự án Alpha Ops gửi vào nhóm Beta Finance' },
+        { label: 'conflicting ID and name', request: 'Gửi bản tin Trello vào nhóm Beta Finance (-100888999000)' },
+        {
+          label: 'edit pinned Alpha Ops to unmatched Beta Finance',
+          request: 'Đổi sang nhóm Beta Finance',
+          existingDestination: { pluginId: 'telegram', binding: tgBinding, target: { chatId: '-100888999000' } },
+        },
+      ];
+
+      for (const tc of rejectCases) {
+        const res = await resolver({
+          ...baseCtx,
+          request: tc.request,
+          ...(tc.existingDestination ? { existingDestination: tc.existingDestination } : {}),
+        });
+        expect(res.ok, `${tc.label}: ${JSON.stringify(res)}`).toBe(false);
+      }
+
+      // Valid quoted, matching ID+name, generic single-group cue, and edit time-only preserve pinned target
+      const quoted = await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm “Alpha Ops” mỗi sáng' });
+      expect(quoted).toEqual({ ok: true, target: { chatId: '-100888999000' } });
+
+      const matchIdName = await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm Alpha Ops (-100888999000)' });
+      expect(matchIdName).toEqual({ ok: true, target: { chatId: '-100888999000' } });
+
+      const genericCue = await resolver({ ...baseCtx, request: 'Gửi bản tin Trello gửi vào nhóm Telegram' });
+      expect(genericCue).toEqual({ ok: true, target: { chatId: '-100888999000' } });
+
+      const editTimeOnly = await resolver({
+        ...baseCtx,
+        request: 'Đổi giờ gửi lúc 9h sáng',
+        existingDestination: { pluginId: 'telegram', binding: tgBinding, target: { chatId: '-100888999000' } },
+      });
+      expect(editTimeOnly).toEqual({ ok: true, target: { chatId: '-100888999000' } });
+
+      // purpose: 'verify' only checks exact pinned chatId regardless of request text
+      const verifyOk = await resolver({
+        ...baseCtx,
+        purpose: 'verify',
+        request: 'Gửi bản tin Trello vào nhóm Beta Finance mỗi sáng',
+        existingDestination: { pluginId: 'telegram', binding: tgBinding, target: { chatId: '-100888999000' } },
+      });
+      expect(verifyOk).toEqual({ ok: true, target: { chatId: '-100888999000' } });
+    });
+
+    it('parses Telegram group intents accurately across quotes, connectors, Vietnamese names, numeric IDs, and ambiguity cues', () => {
+      expect(parseTelegramGroupIntent('Đổi giờ gửi lúc 9h sáng')).toEqual({ kind: 'none' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello qua telegram của tôi mỗi sáng')).toEqual({ kind: 'none' });
+      expect(parseTelegramGroupIntent('Gửi lịch nhóm hôm nay qua Telegram')).toEqual({ kind: 'none' });
+
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello gửi vào nhóm Telegram')).toEqual({ kind: 'generic' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm mỗi sáng')).toEqual({ kind: 'generic' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm -100888999000 mỗi sáng')).toEqual({ kind: 'generic' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm có chatId -100888999000')).toEqual({ kind: 'generic' });
+
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Beta Finance mỗi sáng')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Đổi sang nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Tổng hợp dự án Alpha Ops gửi vào nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Alpha Ops EU mỗi sáng')).toEqual({ kind: 'named', title: 'Alpha Ops EU' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Alpha Ops (EU) mỗi sáng')).toEqual({ kind: 'named', title: 'Alpha Ops (EU)' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Ánh Sáng mỗi sáng')).toEqual({ kind: 'named', title: 'Ánh Sáng' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Đầu Tư mỗi sáng')).toEqual({ kind: 'named', title: 'Đầu Tư' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Ngân Hàng mỗi sáng')).toEqual({ kind: 'named', title: 'Ngân Hàng' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Tin Tức Mới mỗi sáng')).toEqual({ kind: 'named', title: 'Tin Tức Mới' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm có tên là Đội Sản Phẩm trên Telegram')).toEqual({ kind: 'named', title: 'Đội Sản Phẩm' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Telegram: "Alpha Ops" lúc 8h')).toEqual({ kind: 'named', title: 'Alpha Ops' });
+      expect(parseTelegramGroupIntent('Gửi bản tin vào nhóm “Alpha Ops” mỗi sáng')).toEqual({ kind: 'named', title: 'Alpha Ops' });
+      expect(parseTelegramGroupIntent("Gửi bản tin vào nhóm 'Alpha Ops' mỗi sáng")).toEqual({ kind: 'named', title: 'Alpha Ops' });
+      expect(parseTelegramGroupIntent('Gửi bản tin vào nhóm ‘Alpha Ops’ mỗi sáng')).toEqual({ kind: 'named', title: 'Alpha Ops' });
+      expect(parseTelegramGroupIntent('Gửi bản tin vào nhóm «Alpha Ops» mỗi sáng')).toEqual({ kind: 'named', title: 'Alpha Ops' });
+      expect(parseTelegramGroupIntent('Gửi bản tin vào nhóm `Alpha Ops` mỗi sáng')).toEqual({ kind: 'named', title: 'Alpha Ops' });
+      expect(parseTelegramGroupIntent('Gửi bản tin vào nhóm Alpha Ops (-100888999000)')).toEqual({ kind: 'named', title: 'Alpha Ops' });
+
+      expect(parseTelegramGroupIntent('Gửi vào nhóm “Alpha Ops')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm ""')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm ???')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm tên gì đó...')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Alpha và nhóm Beta')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Alpha và sang nhóm Beta')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi vào chat -100777888999 và nhóm Alpha Ops')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm [tên nhóm]')).toEqual({ kind: 'ambiguous' });
+    });
+
+    it('rejects ambiguous, duplicate-title, and Vietnamese diacritic-sensitive edge cases cleanly', async () => {
+      const resolver = makeResolver([
+        { chatId: '700001', title: 'Private', type: 'private' },
+        { chatId: '-100888999000', title: 'Ánh Sáng', type: 'supergroup' },
+        { chatId: '-100888999001', title: 'Đầu Tư', type: 'supergroup' },
+      ]);
+      const baseCtx = {
+        userId: 'user-f7',
+        workspaceMode: 'personal' as const,
+        workspaceId: null,
+        plugin: tgPlugin,
+        binding: tgBinding,
+        purpose: 'select' as const,
+        services: ['trello', 'telegram'],
+      };
+
+      expect(await resolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm Ánh Sáng mỗi sáng' })).toEqual({
+        ok: true,
+        target: { chatId: '-100888999000' },
+      });
+      expect(await resolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm Đầu Tư mỗi sáng' })).toEqual({
+        ok: true,
+        target: { chatId: '-100888999001' },
+      });
+      expect((await resolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm “Ánh Sáng' })).ok).toBe(false);
+      expect((await resolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm ???' })).ok).toBe(false);
+      expect((await resolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm 700001' })).ok).toBe(false);
     });
   });
 });

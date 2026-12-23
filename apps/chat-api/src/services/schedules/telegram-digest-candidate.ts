@@ -289,6 +289,295 @@ export function evaluateTelegramDigestCandidate(
   };
 }
 
+export type TelegramGroupIntent =
+  | { kind: 'none' }
+  | { kind: 'generic' }
+  | { kind: 'ambiguous' }
+  | { kind: 'named'; title: string };
+
+const TELEGRAM_GROUP_QUOTE_PAIRS: ReadonlyMap<string, string> = new Map([
+  ['"', '"'],
+  ["'", "'"],
+  ['“', '”'],
+  ['‘', '’'],
+  ['«', '»'],
+  ['`', '`'],
+]);
+
+const TELEGRAM_GROUP_AMBIGUITY_RE =
+  /(?:\b(?:va|hoac|hay)\s+(?:nhom|group|kenh|channel)\b|,\s*(?:nhom|group|kenh|channel)\b|\b(?:vao|den|toi|sang|qua|tren|cho|tai|into|to)\s+(?:cac|nhieu|hai|ba|all|both|multiple)\s+(?:nhom|group|kenh|channel)s?\b)/i;
+
+const TELEGRAM_GROUP_CUE_PATTERNS: readonly RegExp[] = [
+  /(?:^|[\s,.;:!?()[\]"'“”‘’«»`\-–—])((?:(?:doi|chuyen)\s+sang|(?:gui|day)(?:\s+(?:vao|den|toi|sang|qua|tren|cho|tai))?|(?:vao|den|toi|sang|qua|tren|cho|tai)|into|to|in)\s+(?:nhom|group|kenh|channel))(?![a-z0-9_])/gi,
+  /(?:^|[\s,.;:!?()[\]"'“”‘’«»`\-–—])((?:nhom|group)\s+telegram)(?![a-z0-9_])/gi,
+  /(?:^|[\s,:;])((?:nhom|group|kenh|channel)\s*[:=])/gi,
+  /(?:telegram\s*[:,\-–—]\s*)((?:nhom|group|kenh|channel))(?![a-z0-9_])/gi,
+  /^((?:nhom|group|kenh|channel))(?=\s+["'“‘«`])/gi,
+];
+
+const TELEGRAM_UNQUOTED_ACCENTED_CUTOFFS: readonly RegExp[] = [
+  /(?:^|\s)(?:mỗi|hằng|vào\s+lúc|lúc|định\s+kỳ|để|với|gồm|khi|theo|tóm\s+tắt|tổng\s+hợp|báo\s+cáo|tự\s+động|hôm\s+nay|ngày\s+mai|thứ\s+[2-7]|chủ\s+nhật)(?![\p{L}\p{N}_])/iu,
+  /(?:^|\s)hàng\s+(?:ngày|tuần|tháng|năm|giờ|sáng|chiều|tối|trưa|đêm|thứ|chủ)(?![\p{L}\p{N}_])/iu,
+  /(?:^|\s)(?:sáng|chiều|tối|trưa|đêm)\s+(?:nay|mai|ngày|thứ|chủ|lúc|\d)(?![\p{L}\p{N}_])/iu,
+  /(?:^|\s)từ\s+(?:\d|hôm|ngày|thứ|chủ|sáng|chiều|tối|trưa|đêm|nay|tuần|tháng)(?![\p{L}\p{N}_])/iu,
+];
+
+const TELEGRAM_UNQUOTED_FOLDED_CUTOFFS: readonly RegExp[] = [
+  /(?:^|\s)(?:co\s+)?chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}(?![a-z0-9_])/i,
+  /(?:^|\s)\(\s*-?\d{5,}\s*\)/i,
+  /\s-\d{5,}(?![a-z0-9_])/i,
+  /(?:^|\s)(?:tren|qua|bang|o)\s+telegram(?![a-z0-9_])/i,
+  /[,;!\n\[]|\.{2,}|\.(?=$|\s)|\?(?=$|\s)/,
+  /(?:^|\s)\(\s*(?:-?\d{5,}|(?:moi|hang|luc|tu|khi|neu|de|every|daily|weekly|monthly|at\s+\d|chat)\b)/i,
+  /(?:^|\s)(?:moi|hang)\s+(?:ngay|tuan|thang|nam|gio|sang|chieu|toi|trua|dem|thu|chu)(?![a-z0-9_])/i,
+  /(?:^|\s)(?:vao\s+luc|luc|dinh\s+ky|tom\s+tat|tong\s+hop|bao\s+cao|tu\s+dong|hom\s+nay|ngay\s+mai|thu\s+[2-7]|chu\s+nhat|every|daily|weekly|monthly|each|at\s+\d|on\s+(?:mon|tue|wed|thu|fri|sat|sun))(?![a-z0-9_])/i,
+  /(?:^|\s)(?:sang|chieu|toi|trua|dem)\s+(?:nay|mai|ngay|thu|chu|luc|\d)(?![a-z0-9_])/i,
+  /(?:^|\s)tu\s+(?:\d|hom|ngay|thu|chu|sang|chieu|toi|trua|dem|nay|tuan|thang)(?![a-z0-9_])/i,
+  /(?:^|\s)(?:de|voi|gom|khi|theo)\s+(?:tom|tong|bao|xem|theo|gui|nhan|doc|cap|loc|cac|nhung|tat|chi|noi|dung|ngay|gio|lich|the|card|issue)(?![a-z0-9_])/i,
+  /(?:^|\s)(?:gui\s+(?:vao|len|den|toi|qua|sang)|(?:va|roi)\s+(?:gui|tom|tong|bao|tao|cap))(?![a-z0-9_])/i,
+  /(?:^|\s)(?:\d{1,2}\s*(?:h(?:\d{1,2})?|gio)(?![a-z0-9_])|\d{1,2}:\d{2}(?![a-z0-9_]))/i,
+];
+
+const TELEGRAM_GROUP_PLACEHOLDER_RE =
+  /^(?:gi\s+do|nao\s+do|nao|bat\s+ky|bat\s+cu|tuy\s+y|any|whichever|something|tbd|unknown|ten\s+nhom|group\s+name)$/;
+
+function normalizeTelegramGroupTitle(title: string): string {
+  return foldVietnamese(title).replace(/\s+/g, ' ').trim();
+}
+
+function mapTextWithOffsets(
+  normalized: string,
+  transform: (ch: string) => string,
+): { text: string; origStart: number[] } {
+  let text = '';
+  const origStart: number[] = [];
+  for (let i = 0; i < normalized.length; ) {
+    const cp = normalized.codePointAt(i)!;
+    const ch = String.fromCodePoint(cp);
+    const mapped = transform(ch);
+    for (let k = 0; k < mapped.length; k += 1) {
+      origStart.push(i);
+    }
+    text += mapped;
+    i += ch.length;
+  }
+  origStart.push(normalized.length);
+  return { text, origStart };
+}
+
+function foldWithOffsets(normalized: string): { folded: string; origStart: number[] } {
+  const { text, origStart } = mapTextWithOffsets(normalized, (ch) =>
+    ch.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/gi, 'd').toLowerCase(),
+  );
+  return { folded: text, origStart };
+}
+
+function lowerWithOffsets(normalized: string): { lowered: string; origStart: number[] } {
+  const { text, origStart } = mapTextWithOffsets(normalized, (ch) => ch.toLowerCase());
+  return { lowered: text, origStart };
+}
+
+function findDestinationGroupCues(folded: string): Array<{ start: number; end: number; nounPos: number }> {
+  const rawCues: Array<{ start: number; end: number; nounPos: number }> = [];
+  const nounRe = /\b(?:nhom|group|kenh|channel)\b/i;
+
+  for (const pattern of TELEGRAM_GROUP_CUE_PATTERNS) {
+    const re = new RegExp(pattern.source, pattern.flags);
+    for (const match of folded.matchAll(re)) {
+      const captured = match[1];
+      if (!captured || match.index === undefined) continue;
+      const capOffset = match[0].indexOf(captured);
+      if (capOffset < 0) continue;
+      const start = match.index + capOffset;
+      const end = start + captured.length;
+      const nounMatch = nounRe.exec(captured);
+      const nounPos = start + (nounMatch ? nounMatch.index : 0);
+      rawCues.push({ start, end, nounPos });
+    }
+  }
+
+  rawCues.sort((a, b) => a.nounPos - b.nounPos || a.start - b.start || b.end - a.end);
+  const deduped: Array<{ start: number; end: number; nounPos: number }> = [];
+  for (const cue of rawCues) {
+    const prev = deduped[deduped.length - 1];
+    if (prev && (cue.nounPos === prev.nounPos || cue.start < prev.end)) {
+      continue;
+    }
+    deduped.push(cue);
+  }
+  return deduped;
+}
+
+function skipLeadingCueModifiers(
+  tail: string,
+  cueIncludedSeparator: boolean,
+): { rest: string; hadConnector: boolean } {
+  let rest = tail.trimStart();
+  let hadConnector = cueIncludedSeparator;
+
+  if (!TELEGRAM_GROUP_QUOTE_PAIRS.has(rest[0] ?? '')) {
+    const { folded: foldedInitial, origStart: initialOrigStart } = foldWithOffsets(rest);
+    const tgMatch = /^telegram(?=$|[\s:="'“‘«`\-–—.,;!?()[\]])/i.exec(foldedInitial);
+    if (tgMatch) {
+      const origCut = initialOrigStart[tgMatch[0].length] ?? rest.length;
+      rest = rest.slice(origCut).trimStart();
+    }
+  }
+
+  while (rest.length > 0) {
+    const sepMatch = /^[:=\-–—]+/.exec(rest);
+    if (sepMatch) {
+      // Do not consume a negative chat ID like -100888999000 as a separator.
+      if (sepMatch[0] === '-' && /^-\d{5,}/.test(rest)) break;
+      hadConnector = true;
+      rest = rest.slice(sepMatch[0].length).trimStart();
+      continue;
+    }
+    const { folded, origStart } = foldWithOffsets(rest);
+    const wordMatch = /^(?:(?:co\s+)?ten\s+la|(?:co\s+)?ten|la|named|called)(?=$|[\s:="'“‘«`\-–—])/i.exec(folded);
+    if (wordMatch) {
+      hadConnector = true;
+      const origCut = origStart[wordMatch[0].length] ?? rest.length;
+      rest = rest.slice(origCut).trimStart();
+      continue;
+    }
+    break;
+  }
+
+  return { rest, hadConnector };
+}
+
+function extractQuotedGroupIntent(rest: string): TelegramGroupIntent | null {
+  const openQuote = rest[0];
+  if (!openQuote) return null;
+  const closeQuote = TELEGRAM_GROUP_QUOTE_PAIRS.get(openQuote);
+  if (!closeQuote) return null;
+
+  const closeIdx = rest.indexOf(closeQuote, 1);
+  if (closeIdx === -1) {
+    return { kind: 'ambiguous' };
+  }
+  const inner = rest.slice(1, closeIdx).replace(/\s+/g, ' ').trim();
+  if (!inner || !/[\p{L}\p{N}]/u.test(inner)) {
+    return { kind: 'ambiguous' };
+  }
+  const afterFolded = foldVietnamese(rest.slice(closeIdx + 1));
+  if (/^(?:va|hoac|hay)\s+["'“‘«`]/.test(afterFolded) || /^,\s*["'“‘«`]/.test(afterFolded)) {
+    return { kind: 'ambiguous' };
+  }
+  return { kind: 'named', title: inner };
+}
+
+/**
+ * Extracts explicit destination group intent from a schedule request without
+ * falling back to whole-request substring matching.
+ */
+export function parseTelegramGroupIntent(request: string): TelegramGroupIntent {
+  const normalized = request
+    .normalize('NFC')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[^\S\n]+/g, ' ')
+    .trim();
+  if (!normalized) return { kind: 'none' };
+
+  const { folded, origStart } = foldWithOffsets(normalized);
+  if (TELEGRAM_GROUP_AMBIGUITY_RE.test(folded)) {
+    return { kind: 'ambiguous' };
+  }
+
+  let cues = findDestinationGroupCues(folded);
+  if (
+    cues.length === 0 &&
+    /^(?:nhom|group|kenh|channel)(?![a-z0-9_])/i.test(folded) &&
+    !/\b(?:tong\s+hop|tom\s+tat|bao\s+cao|doc|lay|gui|vao|den|toi|sang|qua)\b/i.test(folded)
+  ) {
+    const m = /^(?:nhom|group|kenh|channel)/i.exec(folded)!;
+    cues = [{ start: 0, end: m[0].length, nounPos: 0 }];
+  }
+
+  if (cues.length === 0) return { kind: 'none' };
+  if (cues.length > 1) return { kind: 'ambiguous' };
+
+  const cue = cues[0]!;
+  const cueText = folded.slice(cue.start, cue.end);
+  const cueIncludedSeparator = /[:=]\s*$/.test(cueText);
+  const rawTail = normalized.slice(origStart[cue.end] ?? normalized.length);
+  const { rest, hadConnector } = skipLeadingCueModifiers(rawTail, cueIncludedSeparator);
+
+  if (!rest) {
+    return hadConnector ? { kind: 'ambiguous' } : { kind: 'generic' };
+  }
+
+  const quoted = extractQuotedGroupIntent(rest);
+  if (quoted) return quoted;
+
+  const { folded: foldedRest, origStart: restOrigStart } = foldWithOffsets(rest);
+
+  if (
+    /^(?:-\d{5,}|(?:co\s+)?chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}|\(\s*-?\d{5,}\s*\))(?=$|[\s,.;:!?()[\]])/i.test(
+      foldedRest,
+    )
+  ) {
+    return { kind: 'generic' };
+  }
+
+  if (
+    /^(?:\?{2,}|\.{2,}|[*_]{2,}|<[^>]*>|\[[^\]]*\]|\([^)]*\)|["'“”‘’«»`])/.test(rest)
+  ) {
+    return { kind: 'ambiguous' };
+  }
+
+  const { lowered: lowerRest, origStart: lowerOrigStart } = lowerWithOffsets(rest);
+  let origCut = rest.length;
+  let cutStartedAtZero = false;
+  for (const cutoffRe of TELEGRAM_UNQUOTED_ACCENTED_CUTOFFS) {
+    const m = cutoffRe.exec(lowerRest);
+    if (m) {
+      const candidateCut = lowerOrigStart[m.index] ?? rest.length;
+      if (candidateCut < origCut) {
+        origCut = candidateCut;
+        if (m.index === 0) cutStartedAtZero = true;
+      }
+    }
+  }
+  for (const cutoffRe of TELEGRAM_UNQUOTED_FOLDED_CUTOFFS) {
+    const m = cutoffRe.exec(foldedRest);
+    if (m) {
+      const candidateCut = restOrigStart[m.index] ?? rest.length;
+      if (candidateCut < origCut) {
+        origCut = candidateCut;
+        if (m.index === 0) cutStartedAtZero = true;
+      }
+    }
+  }
+
+  const beforeCut = rest.slice(0, origCut);
+  const cleaned = beforeCut
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[-:–—"'“”‘’«»`]+|[-:–—"'“”‘’«»`]+$/g, '')
+    .trim();
+
+  if (!cleaned) {
+    if (hadConnector) return { kind: 'ambiguous' };
+    // Pure schedule/platform/chat-id starter or single trailing sentence punctuation -> generic cue.
+    if (cutStartedAtZero || /^[,.;!?]$/.test(rest.trim())) {
+      return { kind: 'generic' };
+    }
+    return { kind: 'ambiguous' };
+  }
+
+  if (!/[\p{L}\p{N}]/u.test(cleaned)) {
+    return { kind: 'ambiguous' };
+  }
+
+  if (/["“”«»`]/.test(beforeCut) || TELEGRAM_GROUP_PLACEHOLDER_RE.test(normalizeTelegramGroupTitle(cleaned))) {
+    return { kind: 'ambiguous' };
+  }
+
+  return { kind: 'named', title: cleaned };
+}
+
 function extractExplicitTelegramChatIds(request: string): string[] {
   const ids = new Set<string>();
   const negativeMatches = request.matchAll(/(?<![\w-])(-\d{5,})(?![\w-])/g);
@@ -457,6 +746,7 @@ export function createTelegramDigestTargetResolver(
     const foldedRequest = foldVietnamese(requestText);
     const privateChat = verifiedChats.find((c) => c.chatId === telegramUserId);
     const selectedGroups = verifiedChats.filter((c) => c.chatId.startsWith('-'));
+    const groupIntent = parseTelegramGroupIntent(requestText);
 
     const mentionsPersonal =
       foldedRequest.includes('telegram cua toi') ||
@@ -464,18 +754,16 @@ export function createTelegramDigestTargetResolver(
       foldedRequest.includes('rieng') ||
       foldedRequest.includes('cho toi');
 
-    const mentionsGroupDestination =
-      /\b(?:vao|qua|tren|den|cho|tai)\s+(?:nhom|group|kenh|channel)\b/i.test(foldedRequest) ||
-      /\b(?:nhom|group)\s+telegram\b/i.test(foldedRequest);
-
     const mentionsAdditionalGroup =
       /\b(?:va|hoac)\s+(?:nhom|group|kenh|channel)\b/i.test(foldedRequest) ||
       /,\s*(?:nhom|group|kenh|channel)\b/i.test(foldedRequest);
 
-    const matchedGroups = selectedGroups.filter((c) => {
-      const foldedTitle = foldVietnamese(c.title);
-      return foldedTitle.length > 0 && foldedRequest.includes(foldedTitle);
-    });
+    if (groupIntent.kind === 'ambiguous') {
+      return {
+        ok: false,
+        reason: 'Yêu cầu nêu tên nhóm Telegram chưa rõ ràng hoặc có nhiều đích nhận. Hãy nêu chính xác tên 1 nhóm được phép hoặc chatId.',
+      };
+    }
 
     if (explicitIds.length > 1) {
       return {
@@ -488,19 +776,40 @@ export function createTelegramDigestTargetResolver(
       const explicitId = explicitIds[0]!;
       const conflictsWithPersonal =
         mentionsPersonal && (!privateChat || explicitId !== privateChat.chatId);
-      const conflictsWithGroupName = matchedGroups.some((g) => g.chatId !== explicitId);
       const conflictsWithGroupPhrase =
-        (mentionsGroupDestination && !explicitId.startsWith('-')) || mentionsAdditionalGroup;
-      if (conflictsWithPersonal || conflictsWithGroupName || conflictsWithGroupPhrase) {
+        (groupIntent.kind === 'generic' && !explicitId.startsWith('-')) || mentionsAdditionalGroup;
+      if (conflictsWithPersonal || conflictsWithGroupPhrase) {
         return {
           ok: false,
           reason: 'Yêu cầu chứa nhiều đích nhận Telegram mâu thuẫn. Hãy chỉ định duy nhất một chatId.',
         };
       }
-      return verifyExactChatId(explicitId);
+      const exactRes = verifyExactChatId(explicitId);
+      if (!exactRes.ok) {
+        return exactRes;
+      }
+      if (groupIntent.kind === 'named') {
+        const expectedTitle = normalizeTelegramGroupTitle(groupIntent.title);
+        const matchedChat = verifiedChats.find((c) => c.chatId === explicitId);
+        const titleMatchesInVerified = verifiedChats.filter(
+          (c) => normalizeTelegramGroupTitle(c.title) === expectedTitle,
+        );
+        if (
+          !explicitId.startsWith('-') ||
+          !matchedChat ||
+          normalizeTelegramGroupTitle(matchedChat.title) !== expectedTitle ||
+          titleMatchesInVerified.length !== 1
+        ) {
+          return {
+            ok: false,
+            reason: `Tên nhóm '${groupIntent.title}' và chatId '${explicitId}' không khớp hoặc không duy nhất trong danh sách được phép.`,
+          };
+        }
+      }
+      return exactRes;
     }
 
-    if (mentionsPersonal && (matchedGroups.length > 0 || mentionsGroupDestination)) {
+    if (mentionsPersonal && groupIntent.kind !== 'none') {
       return {
         ok: false,
         reason: 'Yêu cầu vừa nhắc Telegram cá nhân vừa nhắc nhóm. Hãy chọn duy nhất một cuộc trò chuyện.',
@@ -517,29 +826,49 @@ export function createTelegramDigestTargetResolver(
       };
     }
 
-    if (matchedGroups.length === 1) {
-      const chosen = matchedGroups[0]!;
-      const chosenTitle = foldVietnamese(chosen.title);
-      const duplicateTitleCount = verifiedChats.filter(
-        (c) => foldVietnamese(c.title) === chosenTitle,
-      ).length;
-      if (duplicateTitleCount > 1) {
+    if (groupIntent.kind === 'named') {
+      const expectedTitle = normalizeTelegramGroupTitle(groupIntent.title);
+      if (!expectedTitle) {
         return {
           ok: false,
-          reason: `Tên cuộc trò chuyện Telegram '${chosen.title}' bị trùng. Hãy chỉ định chính xác chatId.`,
+          reason: 'Hãy nêu rõ tên nhóm Telegram hoặc chatId hợp lệ nhận bản tin để bật chế độ tự gửi.',
         };
       }
-      return { ok: true, target: { chatId: chosen.chatId } };
-    }
-
-    if (matchedGroups.length > 1) {
+      const matches = selectedGroups.filter(
+        (c) => normalizeTelegramGroupTitle(c.title) === expectedTitle,
+      );
+      if (matches.length === 1) {
+        const chosen = matches[0]!;
+        const duplicateTitleCount = verifiedChats.filter(
+          (c) => normalizeTelegramGroupTitle(c.title) === expectedTitle,
+        ).length;
+        if (duplicateTitleCount > 1) {
+          return {
+            ok: false,
+            reason: `Tên cuộc trò chuyện Telegram '${chosen.title}' bị trùng. Hãy chỉ định chính xác chatId.`,
+          };
+        }
+        return { ok: true, target: { chatId: chosen.chatId } };
+      }
+      if (matches.length > 1) {
+        return {
+          ok: false,
+          reason: `Tên nhóm Telegram '${groupIntent.title}' bị trùng trong danh sách được phép. Hãy chỉ định chính xác chatId.`,
+        };
+      }
       return {
         ok: false,
-        reason: 'Tên nhóm Telegram bị trùng hoặc yêu cầu khớp nhiều nhóm. Hãy chỉ định chính xác chatId.',
+        reason: `Không tìm thấy nhóm Telegram '${groupIntent.title}' trong danh sách được phép. Hãy nhập đúng tên nhóm được phép hoặc chỉ định chính xác chatId.`,
       };
     }
 
-    if (mentionsGroupDestination) {
+    if (groupIntent.kind === 'generic') {
+      if (mentionsAdditionalGroup) {
+        return {
+          ok: false,
+          reason: 'Yêu cầu nhắc nhiều nhóm Telegram. Hãy chỉ định duy nhất một nhóm hoặc chatId.',
+        };
+      }
       if (selectedGroups.length === 1) {
         return { ok: true, target: { chatId: selectedGroups[0]!.chatId } };
       }
