@@ -2173,6 +2173,7 @@ export class ScheduleRunner {
 
     let outcome: DigestRunOutcome | SlackDigestRunOutcome;
     let stoppedError = false;
+    let threwOrTimedOut = false;
     try {
       const aborted = new Promise<never>((_, reject) =>
         controller.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }),
@@ -2212,6 +2213,7 @@ export class ScheduleRunner {
             );
       outcome = await Promise.race([execPromise, aborted]);
     } catch {
+      threwOrTimedOut = true;
       if (this.stopping && !timedOut) {
         stoppedError = true;
         outcome = { status: 'digest_failed', error: STOPPED };
@@ -2256,7 +2258,7 @@ export class ScheduleRunner {
         return;
       }
 
-      if (outcome.status === 'delivery_unknown' || (run.delivery_started_at != null && outcome.status !== 'digest_sent')) {
+      if (outcome.status === 'delivery_unknown' || (threwOrTimedOut && run.delivery_started_at != null)) {
         const unknownErr = outcome.status === 'delivery_unknown' ? outcome.error : unknownFallback;
         await this.messages.createMessage(
           targetConvId,
@@ -2270,6 +2272,13 @@ export class ScheduleRunner {
           [runId, unknownErr],
         );
         sseResult = { kind: 'error', error: unknownErr };
+        return;
+      }
+
+      // A non-throwing pre-dispatch failure/block from a losing worker (e.g., 55P03 NOWAIT
+      // contention while another worker claims delivery_started_at) must not overwrite
+      // the winning worker's live in-flight planning row with needs_attention.
+      if (outcome.status !== 'digest_sent' && run.delivery_started_at != null) {
         return;
       }
 
