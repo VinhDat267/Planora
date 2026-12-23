@@ -33,6 +33,7 @@ import { selectScheduleDigestCandidate } from '../../../src/services/schedules/m
 import {
   createTelegramDigestTargetResolver,
   parseTelegramGroupIntent,
+  resolveNamedGroupIntent,
 } from '../../../src/services/schedules/telegram-digest-candidate.js';
 import { ScheduleService } from '../../../src/services/schedules/schedule-service.js';
 import { PluginRegistry } from '../../../src/services/plugins/registry.js';
@@ -5711,6 +5712,233 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
       ).toEqual({
         ok: true,
         target: { chatId: '-100888999000' },
+      });
+    });
+  });
+
+  describe('F9 · P2: preserve full Telegram group names when parsing schedule suffixes', () => {
+    const tgPlugin: ServicePlugin = {
+      id: 'telegram',
+      kind: 'native',
+      displayName: 'Telegram',
+      description: 'Telegram destination',
+      ui: { category: 'chat', iconKey: 'telegram', connectMode: 'oauth2' },
+      resolveRuntime: async () => null,
+      digestDestination: {
+        supportedWorkspaceModes: ['personal'],
+        validateTarget: (target) =>
+          typeof target.chatId === 'string' && /^-?\d+$/.test(target.chatId)
+            ? null
+            : 'Invalid chatId',
+        deliver: async () => ({ externalId: 'tg-f9' }),
+      },
+    };
+    const tgBinding: GenericConnectionBinding = {
+      pluginId: 'telegram',
+      bindingKey: 'native:telegram',
+      credentialId: '00000000-0000-4000-8000-000000000909',
+      identityVersion: 1,
+      scopeHash: 'scope-tg-f9',
+    };
+    const makeResolver = (
+      selectedChats: Array<{ chatId: string; title: string; type: 'private' | 'group' | 'supergroup' }>,
+    ) =>
+      createTelegramDigestTargetResolver({
+        telegramConnection: async () => ({
+          status: 'connected',
+          selectedChats,
+          connection: {
+            credentialId: '00000000-0000-4000-8000-000000000909',
+            telegramUserId: '700001',
+            username: 'f9_unit',
+            chatIds: selectedChats.map((c) => c.chatId),
+          },
+        }),
+      });
+
+    it('matches full titles with offset-safe normalization, validates full trailing suffixes, and flags ambiguous splits', () => {
+      const bothTitles = ['Alpha Ops', 'Alpha Ops daily report'];
+      expect(resolveNamedGroupIntent('Alpha Ops daily report mỗi sáng', bothTitles)).toEqual({
+        kind: 'named',
+        title: 'Alpha Ops daily report',
+      });
+      expect(resolveNamedGroupIntent('Alpha Ops daily report mỗi sáng', [...bothTitles].reverse())).toEqual({
+        kind: 'named',
+        title: 'Alpha Ops daily report',
+      });
+      expect(resolveNamedGroupIntent('“Alpha Ops daily report” lúc 8h', bothTitles)).toEqual({
+        kind: 'named',
+        title: 'Alpha Ops daily report',
+      });
+      expect(resolveNamedGroupIntent('Alpha Ops mỗi sáng', bothTitles)).toEqual({
+        kind: 'named',
+        title: 'Alpha Ops',
+      });
+      expect(resolveNamedGroupIntent('Alpha Ops daily report mỗi sáng', ['Alpha Ops'])).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(resolveNamedGroupIntent('Alpha Ops daily report (-100888999000)', bothTitles)).toEqual({
+        kind: 'named',
+        title: 'Alpha Ops daily report',
+      });
+      expect(resolveNamedGroupIntent('Alpha Ops mỗi sáng và Beta Finance mỗi tối', bothTitles)).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(resolveNamedGroupIntent('Alpha Ops mỗi sáng, trừ nhóm Alpha Ops', bothTitles)).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(resolveNamedGroupIntent('Alpha Ops daily', ['Alpha Ops', 'Alpha Ops daily'])).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(resolveNamedGroupIntent('Alpha Ops daily mỗi sáng', ['Alpha Ops', 'Alpha Ops daily'])).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(resolveNamedGroupIntent('Alpha Ops mỗi sáng', ['Alpha Ops', 'Alpha Ops mỗi sáng'])).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(resolveNamedGroupIntent('A\u0301nh   Sa\u0301ng   daily   report   mỗi sáng', ['Ánh Sáng', 'Ánh Sáng daily report'])).toEqual({
+        kind: 'named',
+        title: 'Ánh Sáng daily report',
+      });
+      expect(resolveNamedGroupIntent('Ánh Sáng mỗi sáng', ['Ánh Sáng', 'Anh Sang'])).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(resolveNamedGroupIntent('🚀 Alpha   Ops\u0301   mỗi sáng', ['🚀 Alpha Ops'])).toEqual({
+        kind: 'named',
+        title: '🚀 Alpha Ops',
+      });
+      expect(resolveNamedGroupIntent('Beta Finance mỗi sáng', ['Alpha Ops'])).toEqual({
+        kind: 'named',
+        title: 'Beta Finance',
+      });
+
+      // Public parseTelegramGroupIntent must not silently truncate unconsumed suffixes or exclusions
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Alpha Ops daily report mỗi sáng')).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm “Alpha Ops daily report” lúc 8h')).toEqual({
+        kind: 'named',
+        title: 'Alpha Ops daily report',
+      });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng')).toEqual({
+        kind: 'named',
+        title: 'Alpha Ops',
+      });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng và Beta Finance mỗi tối')).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(parseTelegramGroupIntent('đến nhóm Alpha Ops mỗi sáng, trừ nhóm Alpha Ops')).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Alpha Ops (-100888999000) mỗi sáng và Beta Finance mỗi tối')).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm -100888999000 mỗi sáng, trừ Alpha Ops')).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm -100888999000 (Alpha Ops) mỗi sáng, trừ Alpha Ops')).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello (nhóm Alpha Ops),,')).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Alpha Ops,,')).toEqual({
+        kind: 'ambiguous',
+      });
+    });
+
+    it('enforces full F9 matrix in resolver across both orders, create/edit, chatId trailing clauses, and verify', async () => {
+      const baseCtx = {
+        userId: 'user-f9',
+        workspaceMode: 'personal' as const,
+        workspaceId: null,
+        plugin: tgPlugin,
+        binding: tgBinding,
+        purpose: 'select' as const,
+        services: ['trello', 'telegram'],
+      };
+      const existingShort = { pluginId: 'telegram', binding: tgBinding, target: { chatId: '-100888999000' } };
+
+      const shortFirst = [
+        { chatId: '700001', title: 'Private', type: 'private' as const },
+        { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' as const },
+        { chatId: '-100997711222', title: 'Alpha Ops daily report', type: 'supergroup' as const },
+      ];
+      const longFirst = [shortFirst[0]!, shortFirst[2]!, shortFirst[1]!];
+
+      for (const chats of [shortFirst, longFirst]) {
+        const resolver = makeResolver(chats);
+        expect(await resolver({ ...baseCtx, request: 'vào nhóm Alpha Ops daily report mỗi sáng' })).toEqual({
+          ok: true,
+          target: { chatId: '-100997711222' },
+        });
+        expect(await resolver({ ...baseCtx, request: 'vào nhóm Alpha Ops daily report mỗi sáng', existingDestination: existingShort })).toEqual({
+          ok: true,
+          target: { chatId: '-100997711222' },
+        });
+        expect(await resolver({ ...baseCtx, request: 'vào nhóm “Alpha Ops daily report” lúc 8h' })).toEqual({
+          ok: true,
+          target: { chatId: '-100997711222' },
+        });
+        expect(await resolver({ ...baseCtx, request: 'vào nhóm Alpha Ops mỗi sáng' })).toEqual({
+          ok: true,
+          target: { chatId: '-100888999000' },
+        });
+        expect(await resolver({ ...baseCtx, request: 'vào nhóm Alpha Ops daily report (-100997711222)' })).toEqual({
+          ok: true,
+          target: { chatId: '-100997711222' },
+        });
+        expect((await resolver({ ...baseCtx, request: 'vào nhóm Alpha Ops daily report (-100888999000)' })).ok).toBe(false);
+        expect((await resolver({ ...baseCtx, request: 'vào nhóm Alpha Ops mỗi sáng và Beta Finance mỗi tối' })).ok).toBe(false);
+        expect((await resolver({ ...baseCtx, request: 'đến nhóm Alpha Ops mỗi sáng, trừ nhóm Alpha Ops' })).ok).toBe(false);
+        expect((await resolver({ ...baseCtx, request: 'vào chat -100888999000 mỗi sáng và Beta Finance mỗi tối' })).ok).toBe(false);
+        expect((await resolver({ ...baseCtx, request: 'vào chat -100888999000 mỗi sáng, trừ Alpha Ops' })).ok).toBe(false);
+        expect(await resolver({ ...baseCtx, request: 'vào chat -100888999000 mỗi sáng' })).toEqual({
+          ok: true,
+          target: { chatId: '-100888999000' },
+        });
+        expect(await resolver({ ...baseCtx, request: 'Đổi giờ gửi lúc 9h sáng', existingDestination: existingShort })).toEqual({
+          ok: true,
+          target: { chatId: '-100888999000' },
+        });
+        expect(
+          await resolver({
+            ...baseCtx,
+            purpose: 'verify',
+            request: 'vào nhóm Alpha Ops daily report mỗi sáng',
+            existingDestination: existingShort,
+          }),
+        ).toEqual({ ok: true, target: { chatId: '-100888999000' } });
+      }
+
+      const onlyShort = makeResolver([
+        { chatId: '700001', title: 'Private', type: 'private' },
+        { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' },
+      ]);
+      expect((await onlyShort({ ...baseCtx, request: 'vào nhóm Alpha Ops daily report mỗi sáng' })).ok).toBe(false);
+      expect((await onlyShort({ ...baseCtx, request: 'vào nhóm Alpha Ops daily report mỗi sáng', existingDestination: existingShort })).ok).toBe(false);
+      expect((await onlyShort({ ...baseCtx, request: 'vào nhóm Alpha Ops daily report (-100888999000)' })).ok).toBe(false);
+
+      const prefixAmbig = makeResolver([
+        { chatId: '700001', title: 'Private', type: 'private' },
+        { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' },
+        { chatId: '-100997722333', title: 'Alpha Ops daily', type: 'supergroup' },
+      ]);
+      expect((await prefixAmbig({ ...baseCtx, request: 'vào nhóm Alpha Ops daily' })).ok).toBe(false);
+      expect((await prefixAmbig({ ...baseCtx, request: 'vào nhóm Alpha Ops daily mỗi sáng' })).ok).toBe(false);
+      expect(await prefixAmbig({ ...baseCtx, request: 'vào nhóm “Alpha Ops daily”' })).toEqual({
+        ok: true,
+        target: { chatId: '-100997722333' },
+      });
+
+      const nfdResolver = makeResolver([
+        { chatId: '700001', title: 'Private', type: 'private' },
+        { chatId: '-100888999000', title: 'Ánh Sáng', type: 'supergroup' },
+        { chatId: '-100997733444', title: 'Ánh Sáng daily report', type: 'supergroup' },
+      ]);
+      expect(await nfdResolver({ ...baseCtx, request: 'vào nhóm A\u0301nh   Sa\u0301ng   daily   report   mỗi sáng' })).toEqual({
+        ok: true,
+        target: { chatId: '-100997733444' },
       });
     });
   });

@@ -371,7 +371,9 @@ function normalizeTelegramGroupTitle(title: string): string {
 
 function hasAdditionalGroupCue(folded: string): boolean {
   if (
-    /\b(?:va|hoac|hay)\s+(?:nhom|group|kenh|channel)\b/i.test(folded) ||
+    /\b(?:va|hoac|hay|tru|ngoai\s+tru|bo\s+qua|khong\s+gui(?:\s+(?:vao|den|toi|sang|qua|tren|cho|tai|len|ve))?|except|excluding)\s+(?:nhom|group|kenh|channel)\b/i.test(
+      folded,
+    ) ||
     /\b(?:vao|den|toi|sang|qua|tren|cho|tai|len|ve|into|to)\s+(?:cac|nhieu|hai|ba|all|both|multiple)\s+(?:nhom|group|kenh|channel)s?\b/i.test(
       folded,
     )
@@ -438,6 +440,34 @@ function foldWithOffsets(normalized: string): { folded: string; origStart: numbe
     ch.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/gi, 'd').toLowerCase(),
   );
   return { folded: text, origStart };
+}
+
+function foldAndCollapseWithOffsets(input: string): { folded: string; origEnd: number[] } {
+  const { folded: rawFolded, origStart: rawOrigStart } = foldWithOffsets(input);
+  let folded = '';
+  const origEnd: number[] = [];
+  let i = 0;
+  while (i < rawFolded.length && /\s/.test(rawFolded[i]!)) {
+    i += 1;
+  }
+  while (i < rawFolded.length) {
+    if (/\s/.test(rawFolded[i]!)) {
+      let wsEnd = i;
+      while (wsEnd < rawFolded.length && /\s/.test(rawFolded[wsEnd]!)) {
+        wsEnd += 1;
+      }
+      if (wsEnd < rawFolded.length) {
+        folded += ' ';
+        origEnd.push(rawOrigStart[wsEnd]!);
+      }
+      i = wsEnd;
+      continue;
+    }
+    folded += rawFolded[i]!;
+    origEnd.push(rawOrigStart[i + 1]!);
+    i += 1;
+  }
+  return { folded, origEnd };
 }
 
 function findDestinationGroupCues(
@@ -653,79 +683,11 @@ function findUnquotedCutoff(rest: string): { origCut: number; cutStartedAtZero: 
   return { origCut, cutStartedAtZero };
 }
 
-function parseGroupTail(
-  rawTail: string,
-  cueIncludedSeparator: boolean,
-  allowLeadingId: boolean,
-): TelegramGroupIntent {
-  const { rest, hadConnector } = skipLeadingCueModifiers(rawTail, cueIncludedSeparator);
-
-  if (!rest) {
-    return hadConnector ? { kind: 'ambiguous' } : { kind: 'generic' };
-  }
-
-  if (allowLeadingId) {
-    const idMatch =
-      /^(?:-\d{5,}|(?:có|co)\s+chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}|chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}|\(\s*-\d{5,}\s*\))(?=$|[\s,.;:!?()[\]])/i.exec(
-        rest,
-      );
-    if (idMatch) {
-      const afterId = rest.slice(idMatch[0].length);
-      const trimmedAfter = afterId.trim();
-      if (!trimmedAfter || /^[.,;!?]$/.test(trimmedAfter)) {
-        return { kind: 'generic' };
-      }
-      if (/^[,;]/.test(trimmedAfter)) {
-        const afterPunct = trimmedAfter.slice(1).trim();
-        if (afterPunct && isPureTrailingScheduleOrPlatformSuffix(afterPunct)) {
-          return { kind: 'generic' };
-        }
-        return parseGroupTail(afterPunct, true, false);
-      }
-      if (isPureTrailingScheduleOrPlatformSuffix(trimmedAfter)) {
-        return { kind: 'generic' };
-      }
-      if (trimmedAfter.startsWith('(')) {
-        const closeParen = findParenthesizedGroupEnd(trimmedAfter.slice(1));
-        if (closeParen === -1) return { kind: 'ambiguous' };
-        const inside = trimmedAfter.slice(1, 1 + closeParen).trim();
-        const afterParen = trimmedAfter.slice(2 + closeParen).trim();
-        if (
-          afterParen &&
-          !/^[.!?]$/.test(afterParen) &&
-          !isPureTrailingScheduleOrPlatformSuffix(afterParen.replace(/^[,;\s]+/, ''))
-        ) {
-          return { kind: 'ambiguous' };
-        }
-        if (!inside || !/[\p{L}\p{N}]/u.test(inside)) return { kind: 'ambiguous' };
-        if (isPureTrailingScheduleOrPlatformSuffix(inside)) return { kind: 'generic' };
-        return parseGroupTail(inside, false, false);
-      }
-      return parseGroupTail(trimmedAfter, false, false);
-    }
-  }
-
-  if (/^[.,;!?]$/.test(rest.trim())) {
-    return hadConnector ? { kind: 'ambiguous' } : { kind: 'generic' };
-  }
-  if (/^[.,;!?]/.test(rest)) {
-    return { kind: 'ambiguous' };
-  }
-
-  const quoted = extractQuotedGroupIntent(rest);
-  if (quoted) return quoted;
-
-  if (
-    /^(?:\?{2,}|\.{2,}|[*_]{2,}|<[^>]*>|\[[^\]]*\]|\([^)]*\)|["'“”‘’«»`])/.test(rest)
-  ) {
-    return { kind: 'ambiguous' };
-  }
-
-  if (!hadConnector && isPureTrailingScheduleOrPlatformSuffix(rest)) {
-    return { kind: 'generic' };
-  }
-
+function parseUnquotedGroupTail(rest: string, hadConnector: boolean): TelegramGroupIntent {
   const { origCut, cutStartedAtZero } = findUnquotedCutoff(rest);
+  if (origCut < rest.length && !isValidPostQuoteRemainder(rest.slice(origCut))) {
+    return { kind: 'ambiguous' };
+  }
   const beforeCut = rest.slice(0, origCut);
   const cleaned = beforeCut
     .replace(/\s+/g, ' ')
@@ -752,11 +714,157 @@ function parseGroupTail(
   return { kind: 'named', title: cleaned };
 }
 
+function resolveUnquotedNamedGroupIntent(
+  rest: string,
+  hadConnector: boolean,
+  allowedTitles: readonly string[],
+): TelegramGroupIntent {
+  const { folded, origEnd } = foldAndCollapseWithOffsets(rest);
+  const matches: string[] = [];
+
+  for (const candidate of allowedTitles) {
+    const normTitle = normalizeTelegramGroupTitle(candidate);
+    if (!normTitle || !folded.startsWith(normTitle)) continue;
+
+    if (normTitle.length < folded.length) {
+      const nextFoldedCp = folded.codePointAt(normTitle.length);
+      const nextFoldedChar = nextFoldedCp === undefined ? '' : String.fromCodePoint(nextFoldedCp);
+      if (/[\p{L}\p{N}_]/u.test(nextFoldedChar)) {
+        continue;
+      }
+      const afterStart = rest.slice(origEnd[normTitle.length - 1]!);
+      if (!isValidPostQuoteRemainder(afterStart)) {
+        continue;
+      }
+    }
+    matches.push(candidate.trim());
+  }
+
+  if (matches.length === 1) {
+    return { kind: 'named', title: matches[0]! };
+  }
+  if (matches.length > 1) {
+    return { kind: 'ambiguous' };
+  }
+
+  return parseUnquotedGroupTail(rest, hadConnector);
+}
+
 /**
- * Extracts explicit destination group intent from a schedule request without
- * falling back to whole-request substring matching.
+ * Resolves the destination group intent from the intact raw tail after a group cue
+ * (before `findUnquotedCutoff`), matching full allowed group titles on word boundaries
+ * and requiring any remainder to be empty, terminal punctuation, or a pure trailing
+ * schedule/platform/chatId suffix.
  */
-export function parseTelegramGroupIntent(request: string): TelegramGroupIntent {
+export function resolveNamedGroupIntent(
+  rawTail: string,
+  allowedTitles: readonly string[],
+): TelegramGroupIntent {
+  const { rest, hadConnector } = skipLeadingCueModifiers(rawTail, false);
+  if (!rest) {
+    return hadConnector ? { kind: 'ambiguous' } : { kind: 'generic' };
+  }
+  if (/^[.,;!?]$/.test(rest.trim())) {
+    return hadConnector ? { kind: 'ambiguous' } : { kind: 'generic' };
+  }
+  if (/^[.,;!?]/.test(rest)) {
+    return { kind: 'ambiguous' };
+  }
+
+  const quoted = extractQuotedGroupIntent(rest);
+  if (quoted) return quoted;
+
+  if (/^(?:\?{2,}|\.{2,}|[*_]{2,}|<[^>]*>|\[[^\]]*\]|\([^)]*\)|["'“”‘’«»`])/.test(rest)) {
+    return { kind: 'ambiguous' };
+  }
+
+  if (!hadConnector && isPureTrailingScheduleOrPlatformSuffix(rest)) {
+    return { kind: 'generic' };
+  }
+
+  return resolveUnquotedNamedGroupIntent(rest, hadConnector, allowedTitles);
+}
+
+function parseGroupTail(
+  rawTail: string,
+  cueIncludedSeparator: boolean,
+  allowLeadingId: boolean,
+  allowedTitles?: readonly string[],
+): TelegramGroupIntent {
+  const { rest, hadConnector } = skipLeadingCueModifiers(rawTail, cueIncludedSeparator);
+
+  if (!rest) {
+    return hadConnector ? { kind: 'ambiguous' } : { kind: 'generic' };
+  }
+
+  if (allowLeadingId) {
+    const idMatch =
+      /^(?:-\d{5,}|(?:có|co)\s+chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}|chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}|\(\s*-\d{5,}\s*\))(?=$|[\s,.;:!?()[\]])/i.exec(
+        rest,
+      );
+    if (idMatch) {
+      const afterId = rest.slice(idMatch[0].length);
+      const trimmedAfter = afterId.trim();
+      if (!trimmedAfter || /^[.,;!?]$/.test(trimmedAfter)) {
+        return { kind: 'generic' };
+      }
+      if (/^[,;]/.test(trimmedAfter)) {
+        const afterPunct = trimmedAfter.slice(1).trim();
+        if (afterPunct && isPureTrailingScheduleOrPlatformSuffix(afterPunct)) {
+          return { kind: 'generic' };
+        }
+        return parseGroupTail(afterPunct, true, false, allowedTitles);
+      }
+      if (isPureTrailingScheduleOrPlatformSuffix(trimmedAfter)) {
+        return { kind: 'generic' };
+      }
+      if (trimmedAfter.startsWith('(')) {
+        const closeParen = findParenthesizedGroupEnd(trimmedAfter.slice(1));
+        if (closeParen === -1) return { kind: 'ambiguous' };
+        const inside = trimmedAfter.slice(1, 1 + closeParen).trim();
+        const afterParen = trimmedAfter.slice(2 + closeParen).trim();
+        if (!isValidPostQuoteRemainder(afterParen)) {
+          return { kind: 'ambiguous' };
+        }
+        if (!inside || !/[\p{L}\p{N}]/u.test(inside)) return { kind: 'ambiguous' };
+        if (isPureTrailingScheduleOrPlatformSuffix(inside)) return { kind: 'generic' };
+        return parseGroupTail(inside, false, false, allowedTitles);
+      }
+      return parseGroupTail(trimmedAfter, false, false, allowedTitles);
+    }
+  }
+
+  if (/^[.,;!?]$/.test(rest.trim())) {
+    return hadConnector ? { kind: 'ambiguous' } : { kind: 'generic' };
+  }
+  if (/^[.,;!?]/.test(rest)) {
+    return { kind: 'ambiguous' };
+  }
+
+  const quoted = extractQuotedGroupIntent(rest);
+  if (quoted) return quoted;
+
+  if (
+    /^(?:\?{2,}|\.{2,}|[*_]{2,}|<[^>]*>|\[[^\]]*\]|\([^)]*\)|["'“”‘’«»`])/.test(rest)
+  ) {
+    return { kind: 'ambiguous' };
+  }
+
+  if (!hadConnector && isPureTrailingScheduleOrPlatformSuffix(rest)) {
+    return { kind: 'generic' };
+  }
+
+  if (allowedTitles !== undefined) {
+    return resolveUnquotedNamedGroupIntent(rest, hadConnector, allowedTitles);
+  }
+
+  return parseUnquotedGroupTail(rest, hadConnector);
+}
+
+function parseTelegramGroupIntentInternal(
+  request: string,
+  allowedTitles?: readonly string[],
+): TelegramGroupIntent {
   const normalized = request
     .normalize('NFC')
     .replace(/\r\n?/g, '\n')
@@ -791,17 +899,46 @@ export function parseTelegramGroupIntent(request: string): TelegramGroupIntent {
     const closeIdx = findParenthesizedGroupEnd(rawTail);
     if (closeIdx === -1) return { kind: 'ambiguous' };
     const afterParen = rawTail.slice(closeIdx + 1).trim();
-    if (
-      afterParen &&
-      !/^[.!?]$/.test(afterParen) &&
-      !isPureTrailingScheduleOrPlatformSuffix(afterParen.replace(/^[,;\s]+/, ''))
-    ) {
+    if (!isValidPostQuoteRemainder(afterParen)) {
       return { kind: 'ambiguous' };
     }
-    return parseGroupTail(rawTail.slice(0, closeIdx), cueIncludedSeparator, true);
+    return parseGroupTail(rawTail.slice(0, closeIdx), cueIncludedSeparator, true, allowedTitles);
   }
 
-  return parseGroupTail(rawTail, cueIncludedSeparator, true);
+  return parseGroupTail(rawTail, cueIncludedSeparator, true, allowedTitles);
+}
+
+/**
+ * Extracts explicit destination group intent from a schedule request without
+ * falling back to whole-request substring matching.
+ */
+export function parseTelegramGroupIntent(request: string): TelegramGroupIntent {
+  return parseTelegramGroupIntentInternal(request);
+}
+
+function hasInvalidTrailingAfterExplicitChatId(requestText: string, explicitId: string): boolean {
+  const normalized = requestText
+    .normalize('NFC')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[^\S\n]+/g, ' ')
+    .trim();
+  const escapedId = explicitId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = explicitId.startsWith('-')
+    ? new RegExp(
+        `(?:\\(\\s*(?:(?:có|co)\\s+)?chat\\s*(?:id)?\\s*[:=#]?\\s*${escapedId}\\s*\\)|\\(\\s*${escapedId}\\s*\\)|(?<![\\w-])${escapedId})(?![\\w-])`,
+        'gi',
+      )
+    : new RegExp(
+        `(?:\\(\\s*(?:(?:có|co)\\s+)?chat\\s*(?:id)?\\s*[:=#]?\\s*${escapedId}\\s*\\)|(?:(?:có|co)\\s+)?chat\\s*(?:id)?\\s*[:=#]?\\s*${escapedId})(?![\\w-])`,
+        'gi',
+      );
+  for (const match of normalized.matchAll(pattern)) {
+    const endIdx = (match.index ?? 0) + match[0].length;
+    if (!isValidPostQuoteRemainder(normalized.slice(endIdx))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function extractExplicitTelegramChatIds(request: string): string[] {
@@ -972,7 +1109,8 @@ export function createTelegramDigestTargetResolver(
     const foldedRequest = foldVietnamese(requestText);
     const privateChat = verifiedChats.find((c) => c.chatId === telegramUserId);
     const selectedGroups = verifiedChats.filter((c) => c.chatId.startsWith('-'));
-    const groupIntent = parseTelegramGroupIntent(requestText);
+    const allowedGroupTitles = selectedGroups.map((c) => c.title).filter((t) => t.length > 0);
+    const groupIntent = parseTelegramGroupIntentInternal(requestText, allowedGroupTitles);
 
     const mentionsPersonal =
       foldedRequest.includes('telegram cua toi') ||
@@ -1002,7 +1140,9 @@ export function createTelegramDigestTargetResolver(
         mentionsPersonal && (!privateChat || explicitId !== privateChat.chatId);
       const conflictsWithGroupPhrase =
         (groupIntent.kind === 'generic' && !explicitId.startsWith('-')) || mentionsAdditionalGroup;
-      if (conflictsWithPersonal || conflictsWithGroupPhrase) {
+      const hasInvalidTrailing =
+        groupIntent.kind === 'none' && hasInvalidTrailingAfterExplicitChatId(requestText, explicitId);
+      if (conflictsWithPersonal || conflictsWithGroupPhrase || hasInvalidTrailing) {
         return {
           ok: false,
           reason: 'Yêu cầu chứa nhiều đích nhận Telegram mâu thuẫn. Hãy chỉ định duy nhất một chatId.',

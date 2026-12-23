@@ -9227,4 +9227,295 @@ describe('F7 · P2-01: reject unmatched explicit Telegram digest group names', (
       await env.close();
     }
   }, 20_000);
+
+  it('F9 · P2: selects full group name containing schedule word and rejects unmatched long name when only short prefix exists', async () => {
+    const shortFirst = [
+      { chatId: '700001', title: 'Private', type: 'private' as const },
+      { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' as const },
+      { chatId: '-100997711222', title: 'Alpha Ops daily report', type: 'supergroup' as const },
+    ];
+    const longFirst = [
+      { chatId: '700001', title: 'Private', type: 'private' as const },
+      { chatId: '-100997711222', title: 'Alpha Ops daily report', type: 'supergroup' as const },
+      { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' as const },
+    ];
+    const env = await setupF7Env(shortFirst);
+    const fixedNow = new Date('2026-12-22T00:59:00.000Z');
+    const tickNow = new Date('2026-12-22T01:01:00.000Z');
+    const recurrence: ScheduleRecurrence = { type: 'daily', time: '08:00' };
+    const runtime = createScheduleRuntime({
+      enabled: true,
+      pool: db.pool,
+      timeZone: APP_TIME_ZONE,
+      genericDigestCreateEnabled: true,
+      now: () => tickNow,
+      getPluginRegistry: () => env.reg,
+      getGenericDigestBindingResolver: () => env.wired.bindingResolver,
+    })!;
+
+    try {
+      const baseReq = {
+        userId: env.owner.id,
+        workspaceMode: 'personal' as const,
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'telegram',
+        services: ['trello', 'telegram'],
+        recurrence,
+        plugins: env.reg.list(),
+        bindingResolver: env.wired.bindingResolver,
+        includeAiSummary: false,
+        now: fixedNow,
+        timeZone: APP_TIME_ZONE,
+      };
+
+      const shortGroup = await resolveGenericDigestCandidate({
+        ...baseReq,
+        request: 'Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng',
+      });
+      expect(shortGroup.canAutoDigest, JSON.stringify(shortGroup)).toBe(true);
+      if (!shortGroup.canAutoDigest) return;
+      expect(shortGroup.config.destination.target).toEqual({ chatId: '-100888999000' });
+
+      let longGroupPreview: Extract<typeof shortGroup, { canAutoDigest: true }> | undefined;
+      for (const [label, chats] of [
+        ['shortFirst', shortFirst],
+        ['longFirst', longFirst],
+      ] as const) {
+        env.setChats([...chats]);
+        const preview = await resolveGenericDigestCandidate({
+          ...baseReq,
+          request: 'Gửi bản tin Trello vào nhóm Alpha Ops daily report mỗi sáng',
+        });
+        expect(preview.canAutoDigest, `${label} create: ${JSON.stringify(preview)}`).toBe(true);
+        if (preview.canAutoDigest) {
+          expect(preview.config.destination.target, `${label} create target`).toEqual({ chatId: '-100997711222' });
+          longGroupPreview = preview;
+        }
+
+        const quotedLong = await resolveGenericDigestCandidate({
+          ...baseReq,
+          request: 'Gửi bản tin Trello vào nhóm “Alpha Ops daily report” lúc 8h',
+        });
+        expect(quotedLong.canAutoDigest, `${label} quoted: ${JSON.stringify(quotedLong)}`).toBe(true);
+        if (quotedLong.canAutoDigest) {
+          expect(quotedLong.config.destination.target, `${label} quoted target`).toEqual({ chatId: '-100997711222' });
+        }
+
+        const shortStillWorks = await resolveGenericDigestCandidate({
+          ...baseReq,
+          request: 'Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng',
+        });
+        expect(shortStillWorks.canAutoDigest, `${label} short: ${JSON.stringify(shortStillWorks)}`).toBe(true);
+        if (shortStillWorks.canAutoDigest) {
+          expect(shortStillWorks.config.destination.target, `${label} short target`).toEqual({ chatId: '-100888999000' });
+        }
+
+        const edited = await resolveGenericDigestCandidate({
+          ...baseReq,
+          request: 'Gửi bản tin Trello vào nhóm Alpha Ops daily report mỗi sáng',
+          existingConfig: shortGroup.config,
+        });
+        expect(edited.canAutoDigest, `${label} edit: ${JSON.stringify(edited)}`).toBe(true);
+        if (edited.canAutoDigest) {
+          expect(edited.config.destination.target, `${label} edit target`).toEqual({ chatId: '-100997711222' });
+          expect(edited.configHash, `${label} edit hash`).not.toBe(shortGroup.configHash);
+        }
+
+        const matchingLongId = await resolveGenericDigestCandidate({
+          ...baseReq,
+          request: 'Gửi bản tin Trello vào nhóm Alpha Ops daily report (-100997711222)',
+        });
+        expect(matchingLongId.canAutoDigest, `${label} matching long id: ${JSON.stringify(matchingLongId)}`).toBe(true);
+        if (matchingLongId.canAutoDigest) {
+          expect(matchingLongId.config.destination.target).toEqual({ chatId: '-100997711222' });
+        }
+
+        const conflicting = await resolveGenericDigestCandidate({
+          ...baseReq,
+          request: 'Gửi bản tin Trello vào nhóm Alpha Ops daily report (-100888999000)',
+        });
+        expect(conflicting.canAutoDigest, `${label} conflict: ${JSON.stringify(conflicting)}`).toBe(false);
+
+        for (const trailingBad of [
+          'Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng và Beta Finance mỗi tối',
+          'Gửi bản tin Trello đến nhóm Alpha Ops mỗi sáng, trừ nhóm Alpha Ops',
+          'Gửi bản tin Trello vào chat -100888999000 mỗi sáng và Beta Finance mỗi tối',
+          'Gửi bản tin Trello vào chat -100888999000 mỗi sáng, trừ Alpha Ops',
+          'Gửi bản tin Trello vào nhóm -100888999000 mỗi sáng, trừ Alpha Ops',
+          'Gửi bản tin Trello vào nhóm -100888999000 Alpha Ops mỗi sáng và Beta Finance mỗi tối',
+          'Gửi bản tin Trello vào nhóm Alpha Ops (-100888999000) mỗi sáng và Beta Finance mỗi tối',
+        ]) {
+          const badCreate = await resolveGenericDigestCandidate({ ...baseReq, request: trailingBad });
+          expect(badCreate.canAutoDigest, `${label} create ${trailingBad}: ${JSON.stringify(badCreate)}`).toBe(false);
+          const badEdit = await resolveGenericDigestCandidate({
+            ...baseReq,
+            request: trailingBad,
+            existingConfig: shortGroup.config,
+          });
+          expect(badEdit.canAutoDigest, `${label} edit ${trailingBad}: ${JSON.stringify(badEdit)}`).toBe(false);
+        }
+      }
+
+      // Edit time only keeps pinned long group ID; verify ignores request text changes while ID remains allowed
+      if (longGroupPreview) {
+        env.setChats([...shortFirst]);
+        const editTimeOnly = await resolveGenericDigestCandidate({
+          ...baseReq,
+          request: 'Đổi giờ gửi lúc 9h sáng',
+          recurrence: { type: 'daily', time: '09:00' },
+          existingConfig: longGroupPreview.config,
+        });
+        expect(editTimeOnly.canAutoDigest, JSON.stringify(editTimeOnly)).toBe(true);
+        if (editTimeOnly.canAutoDigest) {
+          expect(editTimeOnly.config.destination.target).toEqual({ chatId: '-100997711222' });
+          expect(editTimeOnly.configHash).not.toBe(longGroupPreview.configHash);
+        }
+
+        const tgPlugin = env.reg.get('telegram')!;
+        const verifyRes = await env.wired.bindingResolver!.resolveDestination({
+          userId: env.owner.id,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          plugin: tgPlugin,
+          purpose: 'verify',
+          services: ['trello', 'telegram'],
+          request: 'Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng',
+          existingDestination: longGroupPreview.config.destination,
+        });
+        expect(verifyRes).toEqual({
+          ok: true,
+          binding: longGroupPreview.config.destination.binding,
+          target: { chatId: '-100997711222' },
+        });
+      }
+
+      // Valid edit from short -> long requires approval under the new configHash (old hash rejected)
+      env.setChats([...shortFirst]);
+      const convId = (
+        await db.pool.query('INSERT INTO conversations(user_id, workspace_mode) VALUES($1, $2) RETURNING id', [env.owner.id, 'personal'])
+      ).rows[0].id as string;
+      const editCandidate = await resolveGenericDigestCandidate({
+        ...baseReq,
+        request: 'Gửi bản tin Trello vào nhóm Alpha Ops daily report mỗi sáng',
+        existingConfig: shortGroup.config,
+      });
+      expect(editCandidate.canAutoDigest).toBe(true);
+      if (editCandidate.canAutoDigest) {
+        const editMsg = await new MessageRepo(db.pool).createMessage(convId, 'assistant', 'Edit', {
+          type: 'schedule_proposal',
+          proposal: {
+            kind: 'schedule',
+            action: 'create',
+            name: 'Long Group',
+            request: 'Gửi bản tin Trello vào nhóm Alpha Ops daily report mỗi sáng',
+            recurrence,
+            summary: 'Edit',
+          },
+          services: ['trello', 'telegram'],
+          nextRuns: [],
+          timeZone: APP_TIME_ZONE,
+          scheduleId: null,
+          baseVersion: null,
+          previous: null,
+          digestCandidate: editCandidate,
+          expiresAt: new Date(fixedNow.getTime() + 15 * 60_000).toISOString(),
+        } satisfies ScheduleProposalMetadata);
+        await expect(
+          runtime.service.confirmProposal({
+            userId: env.owner.id,
+            convId,
+            messageId: editMsg.id,
+            now: fixedNow,
+            approvalMode: 'auto_digest',
+            expectedConfigHash: shortGroup.configHash,
+          }),
+        ).rejects.toMatchObject({ code: 'DIGEST_PREVIEW_CHANGED' });
+        expect((await db.pool.query<{ n: number }>('SELECT count(*)::int AS n FROM schedules WHERE conv_id = $1', [convId])).rows[0]!.n).toBe(0);
+        expect(env.tgPosts).toHaveLength(0);
+      }
+
+      // Only short group exists: long name must be rejected on create & edit, confirming creates 0 schedules and sends 0 POSTs
+      env.setChats([
+        { chatId: '700001', title: 'Private', type: 'private' as const },
+        { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' as const },
+      ]);
+      const unmatched = await resolveGenericDigestCandidate({
+        ...baseReq,
+        request: 'Gửi bản tin Trello vào nhóm Alpha Ops daily report mỗi sáng',
+      });
+      expect(unmatched.canAutoDigest, `only short exists create: ${JSON.stringify(unmatched)}`).toBe(false);
+      const unmatchedEdit = await resolveGenericDigestCandidate({
+        ...baseReq,
+        request: 'Gửi bản tin Trello vào nhóm Alpha Ops daily report mỗi sáng',
+        existingConfig: shortGroup.config,
+      });
+      expect(unmatchedEdit.canAutoDigest, `only short exists edit: ${JSON.stringify(unmatchedEdit)}`).toBe(false);
+      const unmatchedWithId = await resolveGenericDigestCandidate({
+        ...baseReq,
+        request: 'Gửi bản tin Trello vào nhóm Alpha Ops daily report (-100888999000)',
+      });
+      expect(unmatchedWithId.canAutoDigest, `only short exists id conflict: ${JSON.stringify(unmatchedWithId)}`).toBe(false);
+
+      const blockedMsg = await new MessageRepo(db.pool).createMessage(convId, 'assistant', 'Blocked F9', {
+        type: 'schedule_proposal',
+        proposal: {
+          kind: 'schedule',
+          action: 'create',
+          name: 'Blocked F9 Long Name',
+          request: 'Gửi bản tin Trello vào nhóm Alpha Ops daily report mỗi sáng',
+          recurrence,
+          summary: 'Blocked',
+        },
+        services: ['trello', 'telegram'],
+        nextRuns: [],
+        timeZone: APP_TIME_ZONE,
+        scheduleId: null,
+        baseVersion: null,
+        previous: null,
+        digestCandidate: unmatched,
+        expiresAt: new Date(fixedNow.getTime() + 15 * 60_000).toISOString(),
+      } satisfies ScheduleProposalMetadata);
+      await expect(
+        runtime.service.confirmProposal({
+          userId: env.owner.id,
+          convId,
+          messageId: blockedMsg.id,
+          now: fixedNow,
+          approvalMode: 'auto_digest',
+          expectedConfigHash: '0'.repeat(64),
+        }),
+      ).rejects.toMatchObject({ code: 'AUTO_DIGEST_NOT_ALLOWED' });
+      expect((await db.pool.query<{ n: number }>('SELECT count(*)::int AS n FROM schedules WHERE conv_id = $1', [convId])).rows[0]!.n).toBe(0);
+      expect(env.tgPosts).toHaveLength(0);
+
+      // Both 'Alpha Ops' and 'Alpha Ops daily' exist -> unquoted 'Alpha Ops daily' is ambiguous, quoted selects 'Alpha Ops daily'
+      env.setChats([
+        { chatId: '700001', title: 'Private', type: 'private' as const },
+        { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' as const },
+        { chatId: '-100997722333', title: 'Alpha Ops daily', type: 'supergroup' as const },
+      ]);
+      const ambigDaily = await resolveGenericDigestCandidate({
+        ...baseReq,
+        request: 'Gửi bản tin Trello vào nhóm Alpha Ops daily',
+      });
+      expect(ambigDaily.canAutoDigest, `ambig daily: ${JSON.stringify(ambigDaily)}`).toBe(false);
+      const ambigDailySchedule = await resolveGenericDigestCandidate({
+        ...baseReq,
+        request: 'Gửi bản tin Trello vào nhóm Alpha Ops daily mỗi sáng',
+      });
+      expect(ambigDailySchedule.canAutoDigest, `ambig daily schedule: ${JSON.stringify(ambigDailySchedule)}`).toBe(false);
+      const quotedDaily = await resolveGenericDigestCandidate({
+        ...baseReq,
+        request: 'Gửi bản tin Trello vào nhóm “Alpha Ops daily” mỗi sáng',
+      });
+      expect(quotedDaily.canAutoDigest, `quoted daily: ${JSON.stringify(quotedDaily)}`).toBe(true);
+      if (quotedDaily.canAutoDigest) {
+        expect(quotedDaily.config.destination.target).toEqual({ chatId: '-100997722333' });
+      }
+    } finally {
+      await runtime.runner.stop();
+      await env.close();
+    }
+  }, 25_000);
 });
