@@ -5944,5 +5944,162 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
         target: { chatId: '-100997733444' },
       });
     });
+
+    it('F10 · P2: rejects glued, malformed, and conflicting Telegram chatIds before any fallback while keeping valid controls', async () => {
+      const baseCtx = {
+        userId: 'user-f10',
+        workspaceMode: 'personal' as const,
+        workspaceId: null,
+        plugin: tgPlugin,
+        binding: tgBinding,
+        purpose: 'select' as const,
+        services: ['trello', 'telegram'],
+      };
+      const existingA = { pluginId: 'telegram', binding: tgBinding, target: { chatId: '-100888999000' } };
+      const existingB = { pluginId: 'telegram', binding: tgBinding, target: { chatId: '-100997711222' } };
+
+      const shortFirst = [
+        { chatId: '700001', title: 'Private', type: 'private' as const },
+        { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' as const },
+        { chatId: '-100997711222', title: 'Alpha Ops daily report', type: 'supergroup' as const },
+      ];
+      const longFirst = [shortFirst[0]!, shortFirst[2]!, shortFirst[1]!];
+
+      // Valid controls pass before and after the fix
+      for (const [label, chats] of [
+        ['A-B', shortFirst],
+        ['B-A', longFirst],
+      ] as const) {
+        const resolver = makeResolver(chats);
+
+        expect(await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm Alpha Ops (-100888999000)' }), `${label} A suffix id`).toEqual({
+          ok: true,
+          target: { chatId: '-100888999000' },
+        });
+        expect(await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm -100888999000 (Alpha Ops)' }), `${label} A leading id`).toEqual({
+          ok: true,
+          target: { chatId: '-100888999000' },
+        });
+        expect(await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm Alpha Ops daily report mỗi sáng' }), `${label} B name`).toEqual({
+          ok: true,
+          target: { chatId: '-100997711222' },
+        });
+        expect(await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm Alpha Ops daily report (-100997711222)' }), `${label} B suffix id`).toEqual({
+          ok: true,
+          target: { chatId: '-100997711222' },
+        });
+        expect(await resolver({ ...baseCtx, request: 'Tổng hợp thẻ OPS-12345 vào nhóm Alpha Ops mỗi sáng' }), `${label} ticket code outside cue`).toEqual({
+          ok: true,
+          target: { chatId: '-100888999000' },
+        });
+        expect(await resolver({ ...baseCtx, request: 'Đổi giờ gửi lúc 9h sáng', existingDestination: existingB }), `${label} edit time keeps B`).toEqual({
+          ok: true,
+          target: { chatId: '-100997711222' },
+        });
+        expect(
+          await resolver({
+            ...baseCtx,
+            purpose: 'verify',
+            request: 'Gửi bản tin Trello vào nhóm Alpha Ops-100997711222 mỗi sáng',
+            existingDestination: existingA,
+          }),
+          `${label} verify ignores request text`,
+        ).toEqual({ ok: true, target: { chatId: '-100888999000' } });
+      }
+
+      // Malformed / glued / conflicting requests must fail with ok === false
+      const blockedRequests = [
+        'Gửi bản tin Trello vào nhóm Alpha Ops-100997711222',
+        'Gửi bản tin Trello vào nhóm Alpha Ops-100997711222 mỗi sáng',
+        'Gửi bản tin Trello vào nhóm Alpha Ops-100888999000 mỗi sáng',
+        'Gửi bản tin Trello vào nhóm Alpha Ops daily report-100888999000',
+        'Gửi bản tin Trello vào nhóm Alpha Ops daily report-100888999000 mỗi sáng',
+        'Gửi bản tin Trello vào nhóm Alpha Ops -100997711222',
+        'Gửi bản tin Trello vào nhóm Alpha Ops (-100997711222)',
+        'Gửi bản tin Trello vào -100997711222abc mỗi sáng',
+        'Gửi bản tin Trello vào chatId-100888999000',
+        'Gửi bản tin Trello vào chat -100888999000abc',
+        'Gửi bản tin Trello vào nhóm Alpha Ops (-100997711222abc)',
+        'Gửi bản tin Trello vào nhóm -100888999000abc (Alpha Ops)',
+        'Gửi bản tin Trello vào nhóm Alpha Ops--100888999000',
+        'Gửi bản tin Trello vào nhóm Alpha Ops-100888999000-extra',
+        'Gửi bản tin Trello vào -100997711222é mỗi sáng',
+      ];
+
+      for (const [label, chats] of [
+        ['A-B', shortFirst],
+        ['B-A', longFirst],
+      ] as const) {
+        const resolver = makeResolver(chats);
+        for (const reqText of blockedRequests) {
+          const createRes = await resolver({ ...baseCtx, request: reqText });
+          expect(createRes, `${label} create: ${reqText}`).toMatchObject({ ok: false });
+          const editRes = await resolver({ ...baseCtx, request: reqText, existingDestination: existingA });
+          expect(editRes, `${label} edit pinned A: ${reqText}`).toMatchObject({ ok: false });
+        }
+      }
+
+      // Single-group fallback check: malformed IDs must NOT fall back to the sole allowed group A or existing A
+      const onlyA = makeResolver([{ chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' }]);
+      for (const reqText of [
+        'Gửi bản tin Trello vào -100997711222abc mỗi sáng',
+        'Gửi bản tin Trello vào chatId-100888999000',
+        'Gửi bản tin Trello vào chat -100888999000abc',
+        'Gửi bản tin Trello vào nhóm Alpha Ops-100997711222 mỗi sáng',
+        'Gửi bản tin Trello vào nhóm Alpha Ops-100997711222',
+        'Gửi bản tin Trello vào nhóm Alpha Ops-100888999000 mỗi sáng',
+      ]) {
+        const createRes = await onlyA({ ...baseCtx, request: reqText });
+        expect(createRes, `onlyA create: ${reqText}`).toMatchObject({ ok: false });
+        const editRes = await onlyA({ ...baseCtx, request: reqText, existingDestination: existingA });
+        expect(editRes, `onlyA edit pinned A: ${reqText}`).toMatchObject({ ok: false });
+      }
+      expect(await onlyA({ ...baseCtx, request: 'Tổng hợp thẻ OPS-12345 vào nhóm Alpha Ops mỗi sáng' })).toEqual({
+        ok: true,
+        target: { chatId: '-100888999000' },
+      });
+      expect(await onlyA({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng' })).toEqual({
+        ok: true,
+        target: { chatId: '-100888999000' },
+      });
+      expect(await onlyA({ ...baseCtx, request: 'Gửi bản tin Trello vào chatId: -100888999000' })).toEqual({
+        ok: true,
+        target: { chatId: '-100888999000' },
+      });
+      expect(await onlyA({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm "Alpha Ops" (-100888999000)' })).toEqual({
+        ok: true,
+        target: { chatId: '-100888999000' },
+      });
+
+      // Valid labeled positive private ID still works; malformed positive labeled ID fails
+      const privateAndA = makeResolver([
+        { chatId: '700001', title: 'Private', type: 'private' },
+        { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' },
+      ]);
+      expect(await privateAndA({ ...baseCtx, request: 'Gửi bản tin Trello vào chatId: 700001' })).toEqual({
+        ok: true,
+        target: { chatId: '700001' },
+      });
+      expect(await privateAndA({ ...baseCtx, request: 'Gửi bản tin Trello vào chatId 700001abc' })).toMatchObject({
+        ok: false,
+      });
+      expect(await onlyA({ ...baseCtx, request: 'Gửi bản tin Trello vào --100888999000' })).toMatchObject({
+        ok: false,
+      });
+      // Trailing source clause containing OPS-12345 stays outside the F10 invalid-chatId scan
+      // and is rejected by F9's strict trailing-suffix ambiguity rule instead.
+      const trailingSourceClause = await onlyA({
+        ...baseCtx,
+        request: 'Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng, tổng hợp thẻ OPS-12345',
+      });
+      expect(trailingSourceClause.ok).toBe(false);
+      if (!trailingSourceClause.ok) {
+        expect(trailingSourceClause.reason).not.toContain('chatId Telegram không hợp lệ');
+        expect(trailingSourceClause.reason).toContain('chưa rõ ràng');
+      }
+      expect(
+        resolveNamedGroupIntent('Alpha Ops-100997711222 mỗi sáng', ['Alpha Ops', 'Alpha Ops daily report']),
+      ).not.toEqual({ kind: 'named', title: 'Alpha Ops' });
+    });
   });
 });
