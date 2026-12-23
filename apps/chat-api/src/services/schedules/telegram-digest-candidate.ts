@@ -750,17 +750,11 @@ function resolveUnquotedNamedGroupIntent(
   return parseUnquotedGroupTail(rest, hadConnector);
 }
 
-/**
- * Resolves the destination group intent from the intact raw tail after a group cue
- * (before `findUnquotedCutoff`), matching full allowed group titles on word boundaries
- * and requiring any remainder to be empty, terminal punctuation, or a pure trailing
- * schedule/platform/chatId suffix.
- */
-export function resolveNamedGroupIntent(
-  rawTail: string,
-  allowedTitles: readonly string[],
+function resolveTailBody(
+  rest: string,
+  hadConnector: boolean,
+  allowedTitles?: readonly string[],
 ): TelegramGroupIntent {
-  const { rest, hadConnector } = skipLeadingCueModifiers(rawTail, false);
   if (!rest) {
     return hadConnector ? { kind: 'ambiguous' } : { kind: 'generic' };
   }
@@ -782,7 +776,25 @@ export function resolveNamedGroupIntent(
     return { kind: 'generic' };
   }
 
-  return resolveUnquotedNamedGroupIntent(rest, hadConnector, allowedTitles);
+  if (allowedTitles !== undefined) {
+    return resolveUnquotedNamedGroupIntent(rest, hadConnector, allowedTitles);
+  }
+
+  return parseUnquotedGroupTail(rest, hadConnector);
+}
+
+/**
+ * Resolves the destination group intent from the intact raw tail after a group cue
+ * (before `findUnquotedCutoff`), matching full allowed group titles on word boundaries
+ * and requiring any remainder to be empty, terminal punctuation, or a pure trailing
+ * schedule/platform/chatId suffix.
+ */
+export function resolveNamedGroupIntent(
+  rawTail: string,
+  allowedTitles: readonly string[],
+): TelegramGroupIntent {
+  const { rest, hadConnector } = skipLeadingCueModifiers(rawTail, false);
+  return resolveTailBody(rest, hadConnector, allowedTitles);
 }
 
 function parseGroupTail(
@@ -793,11 +805,7 @@ function parseGroupTail(
 ): TelegramGroupIntent {
   const { rest, hadConnector } = skipLeadingCueModifiers(rawTail, cueIncludedSeparator);
 
-  if (!rest) {
-    return hadConnector ? { kind: 'ambiguous' } : { kind: 'generic' };
-  }
-
-  if (allowLeadingId) {
+  if (allowLeadingId && rest) {
     const idMatch =
       /^(?:-\d{5,}|(?:có|co)\s+chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}|chat\s*(?:id)?\s*[:=#]?\s*-?\d{5,}|\(\s*-\d{5,}\s*\))(?=$|[\s,.;:!?()[\]])/i.exec(
         rest,
@@ -834,31 +842,7 @@ function parseGroupTail(
     }
   }
 
-  if (/^[.,;!?]$/.test(rest.trim())) {
-    return hadConnector ? { kind: 'ambiguous' } : { kind: 'generic' };
-  }
-  if (/^[.,;!?]/.test(rest)) {
-    return { kind: 'ambiguous' };
-  }
-
-  const quoted = extractQuotedGroupIntent(rest);
-  if (quoted) return quoted;
-
-  if (
-    /^(?:\?{2,}|\.{2,}|[*_]{2,}|<[^>]*>|\[[^\]]*\]|\([^)]*\)|["'“”‘’«»`])/.test(rest)
-  ) {
-    return { kind: 'ambiguous' };
-  }
-
-  if (!hadConnector && isPureTrailingScheduleOrPlatformSuffix(rest)) {
-    return { kind: 'generic' };
-  }
-
-  if (allowedTitles !== undefined) {
-    return resolveUnquotedNamedGroupIntent(rest, hadConnector, allowedTitles);
-  }
-
-  return parseUnquotedGroupTail(rest, hadConnector);
+  return resolveTailBody(rest, hadConnector, allowedTitles);
 }
 
 function parseTelegramGroupIntentInternal(
@@ -932,13 +916,15 @@ function hasInvalidTrailingAfterExplicitChatId(requestText: string, explicitId: 
         `(?:\\(\\s*(?:(?:có|co)\\s+)?chat\\s*(?:id)?\\s*[:=#]?\\s*${escapedId}\\s*\\)|(?:(?:có|co)\\s+)?chat\\s*(?:id)?\\s*[:=#]?\\s*${escapedId})(?![\\w-])`,
         'gi',
       );
+  let matched = false;
   for (const match of normalized.matchAll(pattern)) {
+    matched = true;
     const endIdx = (match.index ?? 0) + match[0].length;
     if (!isValidPostQuoteRemainder(normalized.slice(endIdx))) {
       return true;
     }
   }
-  return false;
+  return !matched;
 }
 
 function extractExplicitTelegramChatIds(request: string): string[] {
@@ -950,7 +936,7 @@ function extractExplicitTelegramChatIds(request: string): string[] {
       ids.add(normalizeTelegramChatId(raw));
     }
   }
-  const labeledMatches = request.matchAll(/(?:chat(?:\s*id)?)\s*[:=#]?\s*(-?\d{5,})/gi);
+  const labeledMatches = request.matchAll(/(?:chat(?:\s*id)?)\s*[:=#]?\s*(-?\d{5,})(?![\w-])/gi);
   for (const m of labeledMatches) {
     const raw = m[1];
     if (raw && TELEGRAM_CHAT_ID_PATTERN.test(raw)) {
@@ -1239,6 +1225,17 @@ export function createTelegramDigestTargetResolver(
       return {
         ok: false,
         reason: 'Hãy nêu rõ tên hoặc ID nhóm Telegram nhận bản tin để bật chế độ tự gửi.',
+      };
+    }
+
+    if (
+      explicitIds.length === 0 &&
+      groupIntent.kind === 'none' &&
+      /\bchat(?:\s*id)?\s*[:=#]?\s*-?\d{5,}[\w-]/i.test(requestText)
+    ) {
+      return {
+        ok: false,
+        reason: 'Yêu cầu nêu chatId Telegram không hợp lệ. Hãy chỉ định chính xác chatId.',
       };
     }
 

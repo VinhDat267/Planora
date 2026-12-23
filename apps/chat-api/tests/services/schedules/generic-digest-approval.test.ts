@@ -5893,6 +5893,9 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
         expect((await resolver({ ...baseCtx, request: 'đến nhóm Alpha Ops mỗi sáng, trừ nhóm Alpha Ops' })).ok).toBe(false);
         expect((await resolver({ ...baseCtx, request: 'vào chat -100888999000 mỗi sáng và Beta Finance mỗi tối' })).ok).toBe(false);
         expect((await resolver({ ...baseCtx, request: 'vào chat -100888999000 mỗi sáng, trừ Alpha Ops' })).ok).toBe(false);
+        expect((await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào chat -100888999000abc mỗi sáng và Beta Finance mỗi tối' })).ok).toBe(false);
+        expect((await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào chat id 700001abc mỗi sáng và Beta Finance mỗi tối' })).ok).toBe(false);
+        expect((await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào chatId-100888999000' })).ok).toBe(false);
         expect(await resolver({ ...baseCtx, request: 'vào chat -100888999000 mỗi sáng' })).toEqual({
           ok: true,
           target: { chatId: '-100888999000' },
