@@ -14,6 +14,7 @@ import {
   claimGenericDigestDispatch,
 } from '../../src/services/schedules/delivery-recovery.js';
 import { buildGenericDigestCandidate } from '../../src/services/schedules/generic-digest-candidate.js';
+import { createGenericDigestRunner } from '../../src/services/schedules/generic-digest-runner.js';
 import {
   clearDigestDeliveryMarker,
   DigestLockLinkageChangedError,
@@ -1352,6 +1353,689 @@ describe('T2 · Serialized schedule mutations, due run creation, and barrier rac
       expect(await schedAfter(schedB.schedule.id)).toEqual({ status: 'completed', next_run_at: null });
       expect(await runsAfterTick1(schedA.schedule.id)).toHaveLength(1);
       expect(await runsAfterTick1(schedC.schedule.id)).toHaveLength(1);
+    },
+    TEST_TIMEOUT,
+  );
+
+  function createScheduledInsertCommitFaultPool(
+    basePool: pg.Pool,
+    opts: {
+      mode: 'commit_then_lose_ack' | 'rollback_then_lose_ack';
+      onInsertRunId?: (runId: string) => void;
+      beforeThrowLostAck?: () => Promise<void>;
+      onFault?: () => void;
+      onBrokenQuery?: (sql: string) => void;
+      onBrokenRelease?: (err: unknown) => void;
+    },
+  ): pg.Pool {
+    let faultTriggered = false;
+    return new Proxy(basePool, {
+      get(target, prop, receiver) {
+        if (prop !== 'connect') {
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === 'function' ? val.bind(target) : val;
+        }
+        return async () => {
+          const realClient = await target.connect();
+          const origQuery = realClient.query.bind(realClient) as (...args: unknown[]) => Promise<any>;
+          const origRelease = realClient.release.bind(realClient) as (err?: Error | boolean) => void;
+          let sawScheduledInsert = false;
+          let broken = false;
+
+          return new Proxy(realClient, {
+            get(cTarget, cProp, cReceiver) {
+              if (cProp === 'query') {
+                return async (...args: unknown[]) => {
+                  const sql = typeof args[0] === 'string' ? args[0] : '';
+                  if (broken) {
+                    opts.onBrokenQuery?.(sql);
+                    throw new Error('ECONNRESET: client connection closed after lost COMMIT ACK');
+                  }
+                  if (
+                    !faultTriggered &&
+                    sawScheduledInsert &&
+                    sql.trim().toUpperCase() === 'COMMIT'
+                  ) {
+                    faultTriggered = true;
+                    if (opts.mode === 'commit_then_lose_ack') {
+                      await origQuery(...args);
+                    } else {
+                      await origQuery('ROLLBACK');
+                    }
+                    if (opts.beforeThrowLostAck) {
+                      await opts.beforeThrowLostAck();
+                    }
+                    broken = true;
+                    opts.onFault?.();
+                    throw new Error('ECONNRESET: lost COMMIT ACK after schedule_runs insert');
+                  }
+                  const result = await origQuery(...args);
+                  if (
+                    sql.includes('INSERT INTO schedule_runs') &&
+                    sql.includes("'scheduled'") &&
+                    Array.isArray(args[1]) &&
+                    args[1][3] === 'planning' &&
+                    result?.rowCount === 1 &&
+                    typeof result.rows?.[0]?.id === 'string'
+                  ) {
+                    sawScheduledInsert = true;
+                    opts.onInsertRunId?.(result.rows[0].id as string);
+                  }
+                  return result;
+                };
+              }
+              if (cProp === 'release') {
+                return (err?: Error | boolean) => {
+                  if (broken) {
+                    opts.onBrokenRelease?.(err);
+                  }
+                  return origRelease(err);
+                };
+              }
+              const val = Reflect.get(cTarget, cProp, cReceiver);
+              return typeof val === 'function' ? val.bind(cTarget) : val;
+            },
+          });
+        };
+      },
+    });
+  }
+
+  it(
+    'T2.1c (F6/P1-02): daily 08:00 schedule recovers committed planning insert after lost COMMIT ACK and executes day 1 and day 2 cleanly',
+    async () => {
+      let currentNow = new Date('2026-11-02T01:00:10.000Z'); // 08:00:10 VN day 1
+      const { schedule } = await seedPlanSchedule({
+        name: 'Daily 08:00 Lost ACK',
+        recurrence: { type: 'daily', time: '08:00' },
+        nextRunAt: new Date('2026-11-02T01:00:00.000Z'),
+      });
+
+      let acksLost = 0;
+      let rollbackOnBrokenClient = false;
+      let releasedWithError: unknown = undefined;
+      const faultyPool = createScheduledInsertCommitFaultPool(db.pool, {
+        mode: 'commit_then_lose_ack',
+        onFault: () => {
+          acksLost++;
+        },
+        onBrokenQuery: (sql) => {
+          if (sql.trim().toUpperCase() === 'ROLLBACK') {
+            rollbackOnBrokenClient = true;
+          }
+        },
+        onBrokenRelease: (err) => {
+          releasedWithError = err;
+        },
+      });
+
+      const svc = new ScheduleService({ pool: db.pool, timeZone: TZ });
+      let planCalls = 0;
+      const plannedDueAts: string[] = [];
+      const runner = new ScheduleRunner({
+        pool: faultyPool,
+        timeZone: TZ,
+        now: () => currentNow,
+        recordState: (client, row, at) => svc.recordState(client, row, at),
+        planRun: async (run) => {
+          planCalls++;
+          plannedDueAts.push(run.dueAt.toISOString());
+          return {
+            persist: async () => ({ state: 'needs_attention' }),
+            afterCommit() {},
+          };
+        },
+      });
+      runners.push(runner);
+
+      // Tick #1: real COMMIT succeeds on PG, client ACK is lost once.
+      let tick1Error: unknown = undefined;
+      try {
+        await runner.tick();
+      } catch (err) {
+        tick1Error = err;
+      }
+
+      const day1Runs = (
+        await db.pool.query<{ status: string; conv_id: string | null; due_at: Date }>(
+          'SELECT status, conv_id, due_at FROM schedule_runs WHERE schedule_id = $1 ORDER BY created_at, id',
+          [schedule.id],
+        )
+      ).rows;
+      const schedAfterDay1 = (
+        await db.pool.query<{ status: string; next_run_at: Date | null }>(
+          'SELECT status, next_run_at FROM schedules WHERE id = $1',
+          [schedule.id],
+        )
+      ).rows[0]!;
+
+      // Advance clock to 08:00 the next day and run tick #2.
+      currentNow = new Date('2026-11-03T01:00:10.000Z');
+      await runner.tick();
+
+      const allRunsAfterDay2 = (
+        await db.pool.query<{ status: string; conv_id: string | null; due_at: Date }>(
+          'SELECT status, conv_id, due_at FROM schedule_runs WHERE schedule_id = $1 ORDER BY created_at, id',
+          [schedule.id],
+        )
+      ).rows;
+      const schedAfterDay2 = (
+        await db.pool.query<{ status: string; next_run_at: Date | null }>(
+          'SELECT status, next_run_at FROM schedules WHERE id = $1',
+          [schedule.id],
+        )
+      ).rows[0]!;
+
+      expect({
+        tick1Error: tick1Error ? String(tick1Error) : null,
+        acksLost,
+        releasedWithError: releasedWithError instanceof Error,
+        rollbackOnBrokenClient,
+        planCalls,
+        day1RunStatus: day1Runs[0]?.status ?? null,
+        day1RunHasConv: day1Runs[0]?.conv_id != null,
+        day1NextRunAt: schedAfterDay1.next_run_at?.toISOString() ?? null,
+        day2RunCount: allRunsAfterDay2.length,
+        day2RunStatuses: allRunsAfterDay2.map((r) => r.status),
+        day2NextRunAt: schedAfterDay2.next_run_at?.toISOString() ?? null,
+        plannedDueAts,
+      }).toEqual({
+        tick1Error: null,
+        acksLost: 1,
+        releasedWithError: true,
+        rollbackOnBrokenClient: false,
+        planCalls: 2,
+        day1RunStatus: 'needs_attention',
+        day1RunHasConv: true,
+        day1NextRunAt: '2026-11-03T01:00:00.000Z',
+        day2RunCount: 2,
+        day2RunStatuses: ['needs_attention', 'needs_attention'],
+        day2NextRunAt: '2026-11-04T01:00:00.000Z',
+        plannedDueAts: ['2026-11-02T01:00:00.000Z', '2026-11-03T01:00:00.000Z'],
+      });
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T2.1d (F6/P1-02): real ROLLBACK before lost COMMIT ACK returns absent with 0 false enqueues, 0 false schedule_updated events, and next tick runs cleanly',
+    async () => {
+      // Subcase (a): daily schedule rolls back before lost ACK
+      {
+        const dueAt = new Date('2026-11-02T01:00:00.000Z');
+        const now = new Date('2026-11-02T01:00:10.000Z');
+        const { schedule } = await seedPlanSchedule({
+          name: 'Daily Real Rollback',
+          recurrence: { type: 'daily', time: '08:00' },
+          nextRunAt: dueAt,
+        });
+
+        let acksLost = 0;
+        let releasedWithError: unknown = undefined;
+        let rollbackOnBrokenClient = false;
+        const faultyPool = createScheduledInsertCommitFaultPool(db.pool, {
+          mode: 'rollback_then_lose_ack',
+          onFault: () => {
+            acksLost++;
+          },
+          onBrokenQuery: (sql) => {
+            if (sql.trim().toUpperCase() === 'ROLLBACK') {
+              rollbackOnBrokenClient = true;
+            }
+          },
+          onBrokenRelease: (err) => {
+            releasedWithError = err;
+          },
+        });
+
+        const svc = new ScheduleService({ pool: db.pool, timeZone: TZ });
+        let planCalls = 0;
+        const events: Array<{ convId: string; event: string; payload: unknown }> = [];
+        const runner = new ScheduleRunner({
+          pool: faultyPool,
+          timeZone: TZ,
+          now: () => now,
+          emit: (convId, event, payload) => {
+            events.push({ convId, event, payload });
+          },
+          recordState: (client, row, at) => svc.recordState(client, row, at),
+          planRun: async () => {
+            planCalls++;
+            return { persist: async () => ({ state: 'needs_attention' }), afterCommit() {} };
+          },
+        });
+        runners.push(runner);
+
+        await expect(runner.tick()).resolves.toBeUndefined();
+        expect(acksLost).toBe(1);
+        expect(releasedWithError).toBeInstanceOf(Error);
+        expect(rollbackOnBrokenClient).toBe(false);
+        expect(planCalls).toBe(0);
+        expect(events.filter((e) => e.event === 'schedule_updated')).toEqual([]);
+        expect(
+          (await db.pool.query('SELECT id FROM schedule_runs WHERE schedule_id = $1', [schedule.id])).rowCount,
+        ).toBe(0);
+        const schedAfter1 = (
+          await db.pool.query<{ status: string; next_run_at: Date }>('SELECT status, next_run_at FROM schedules WHERE id = $1', [schedule.id])
+        ).rows[0]!;
+        expect(schedAfter1.status).toBe('active');
+        expect(schedAfter1.next_run_at.toISOString()).toBe(dueAt.toISOString());
+
+        // Next tick claims & runs cleanly once.
+        await expect(runner.tick()).resolves.toBeUndefined();
+        expect(planCalls).toBe(1);
+        expect(
+          (await db.pool.query('SELECT status, conv_id FROM schedule_runs WHERE schedule_id = $1', [schedule.id])).rows,
+        ).toEqual([{ status: 'needs_attention', conv_id: expect.any(String) }]);
+      }
+
+      // Subcase (b): once schedule rolls back before lost ACK -> 0 false schedule_updated state events
+      {
+        const dueAt = new Date('2026-11-02T01:00:00.000Z');
+        const now = new Date('2026-11-02T01:00:10.000Z');
+        const { schedule } = await seedPlanSchedule({
+          name: 'Once Real Rollback',
+          recurrence: { type: 'once', date: '2026-11-02', time: '08:00' },
+          nextRunAt: dueAt,
+        });
+
+        let acksLost = 0;
+        const faultyPool = createScheduledInsertCommitFaultPool(db.pool, {
+          mode: 'rollback_then_lose_ack',
+          onFault: () => {
+            acksLost++;
+          },
+        });
+
+        const svc = new ScheduleService({ pool: db.pool, timeZone: TZ });
+        let planCalls = 0;
+        const scheduleEvents: unknown[] = [];
+        const runner = new ScheduleRunner({
+          pool: faultyPool,
+          timeZone: TZ,
+          now: () => now,
+          emit: (_convId, event, payload) => {
+            if (event === 'schedule_updated') scheduleEvents.push(payload);
+          },
+          recordState: (client, row, at) => svc.recordState(client, row, at),
+          planRun: async () => {
+            planCalls++;
+            return { persist: async () => ({ state: 'needs_attention' }), afterCommit() {} };
+          },
+        });
+        runners.push(runner);
+
+        await expect(runner.tick()).resolves.toBeUndefined();
+        expect(acksLost).toBe(1);
+        expect(planCalls).toBe(0);
+        expect(scheduleEvents).toEqual([]);
+        expect(
+          (await db.pool.query('SELECT status, next_run_at FROM schedules WHERE id = $1', [schedule.id])).rows[0],
+        ).toEqual({ status: 'active', next_run_at: dueAt });
+
+        await expect(runner.tick()).resolves.toBeUndefined();
+        expect(planCalls).toBe(1);
+        expect(scheduleEvents).toHaveLength(1);
+        expect(
+          (await db.pool.query('SELECT status, next_run_at FROM schedules WHERE id = $1', [schedule.id])).rows[0],
+        ).toEqual({ status: 'completed', next_run_at: null });
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T2.1e (F6/P1-02): once schedule with committed lost ACK advances to completed and recovers its single run via planOne',
+    async () => {
+      const dueAt = new Date('2026-11-02T01:00:00.000Z');
+      const now = new Date('2026-11-02T01:00:10.000Z');
+      const { schedule, convId } = await seedPlanSchedule({
+        name: 'Once Committed Lost ACK',
+        recurrence: { type: 'once', date: '2026-11-02', time: '08:00' },
+        nextRunAt: dueAt,
+      });
+
+      let acksLost = 0;
+      const faultyPool = createScheduledInsertCommitFaultPool(db.pool, {
+        mode: 'commit_then_lose_ack',
+        onFault: () => {
+          acksLost++;
+        },
+      });
+
+      const svc = new ScheduleService({ pool: db.pool, timeZone: TZ });
+      let planCalls = 0;
+      const scheduleEvents: Array<{ convId: string; payload: unknown }> = [];
+      const runner = new ScheduleRunner({
+        pool: faultyPool,
+        timeZone: TZ,
+        now: () => now,
+        emit: (cid, event, payload) => {
+          if (event === 'schedule_updated') scheduleEvents.push({ convId: cid, payload });
+        },
+        recordState: (client, row, at) => svc.recordState(client, row, at),
+        planRun: async () => {
+          planCalls++;
+          return { persist: async () => ({ state: 'needs_attention' }), afterCommit() {} };
+        },
+      });
+      runners.push(runner);
+
+      await expect(runner.tick()).resolves.toBeUndefined();
+      expect(acksLost).toBe(1);
+      expect(planCalls).toBe(1);
+      expect(scheduleEvents).toHaveLength(1);
+      expect(scheduleEvents[0]).toMatchObject({
+        convId,
+        payload: { conversationId: convId, type: 'schedule_state', schedule: { status: 'completed' } },
+      });
+
+      const schedAfter = (
+        await db.pool.query('SELECT status, next_run_at FROM schedules WHERE id = $1', [schedule.id])
+      ).rows[0]!;
+      expect(schedAfter).toEqual({ status: 'completed', next_run_at: null });
+      const runRows = (
+        await db.pool.query('SELECT status, conv_id FROM schedule_runs WHERE schedule_id = $1', [schedule.id])
+      ).rows;
+      expect(runRows).toEqual([{ status: 'needs_attention', conv_id: expect.any(String) }]);
+
+      // Follow-up tick does NOT re-execute the single run.
+      await expect(runner.tick()).resolves.toBeUndefined();
+      expect(planCalls).toBe(1);
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T2.1f (F6/P1-02): Worker A rolls back with lost ACK while Worker B wins the same period (runId_B) -> A verifies strictly by runId_A (absent), never runs runId_B, total executions = 1',
+    async () => {
+      const dueAt = new Date('2026-11-02T01:00:00.000Z');
+      const now = new Date('2026-11-02T01:00:10.000Z');
+      const { schedule } = await seedPlanSchedule({
+        name: 'Race Rollback vs Winner',
+        recurrence: { type: 'daily', time: '08:00' },
+        nextRunAt: dueAt,
+      });
+
+      const poolA = await makeScopedPool('t2-f6-race-a');
+      const poolB = await makeScopedPool('t2-f6-race-b');
+      const svcA = new ScheduleService({ pool: poolA, timeZone: TZ });
+      const svcB = new ScheduleService({ pool: poolB, timeZone: TZ });
+
+      const aRolledBack = createBarrier();
+      let runIdA: string | undefined;
+      let aPlanCalls = 0;
+      let bPlanCalls = 0;
+      const aEvents: unknown[] = [];
+
+      const faultyPoolA = createScheduledInsertCommitFaultPool(poolA, {
+        mode: 'rollback_then_lose_ack',
+        onInsertRunId: (id) => {
+          runIdA = id;
+        },
+        beforeThrowLostAck: async () => {
+          await aRolledBack.wait();
+        },
+      });
+
+      const runnerA = new ScheduleRunner({
+        pool: faultyPoolA,
+        timeZone: TZ,
+        now: () => now,
+        emit: (_cid, event, payload) => {
+          if (event === 'schedule_updated') aEvents.push(payload);
+        },
+        recordState: (client, row, at) => svcA.recordState(client, row, at),
+        planRun: async () => {
+          aPlanCalls++;
+          return { persist: async () => ({ state: 'needs_attention' }), afterCommit() {} };
+        },
+      });
+      const runnerB = new ScheduleRunner({
+        pool: poolB,
+        timeZone: TZ,
+        now: () => now,
+        recordState: (client, row, at) => svcB.recordState(client, row, at),
+        planRun: async () => {
+          bPlanCalls++;
+          return { persist: async () => ({ state: 'needs_attention' }), afterCommit() {} };
+        },
+      });
+      runners.push(runnerA, runnerB);
+
+      const tickA = runnerA.tick();
+      await aRolledBack.reached;
+
+      // Worker B claims and executes the exact same period while Worker A hasn't thrown/verified yet.
+      await runnerB.tick();
+      const runsAfterB = (
+        await db.pool.query<{ id: string; status: string }>(
+          'SELECT id, status FROM schedule_runs WHERE schedule_id = $1',
+          [schedule.id],
+        )
+      ).rows;
+      expect(runsAfterB).toHaveLength(1);
+      const runIdB = runsAfterB[0]!.id;
+      expect(runIdA).toBeDefined();
+      expect(runIdB).not.toBe(runIdA);
+
+      aRolledBack.release();
+      await expect(tickA).resolves.toBeUndefined();
+
+      expect(aPlanCalls).toBe(0);
+      expect(bPlanCalls).toBe(1);
+      expect(aPlanCalls + bPlanCalls).toBe(1);
+      expect(aEvents).toEqual([]);
+      expect(
+        (await db.pool.query('SELECT id, status FROM schedule_runs WHERE schedule_id = $1', [schedule.id])).rows,
+      ).toEqual([{ id: runIdB, status: 'needs_attention' }]);
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'T2.1g (F6 control / F3 parity): lost COMMIT ACK on dispatch claim (claimGenericDigestDispatch) still yields 0 POSTs from the ACK-losing worker',
+    async () => {
+      const dueAt = new Date('2026-12-21T01:00:00.000Z');
+      const now = new Date('2026-12-21T01:00:10.000Z');
+      let posts = 0;
+      const plugins = new Map<string, ServicePlugin>([
+        [
+          'source_alpha',
+          {
+            id: 'source_alpha',
+            kind: 'native',
+            displayName: 'Alpha',
+            description: 'Alpha',
+            ui: { category: 'pm', iconKey: 'alpha', connectMode: 'oauth2' },
+            resolveRuntime: async () => null,
+            digestSource: {
+              supportedWorkspaceModes: ['personal', 'organization'],
+              readItems: async () => ({ items: [{ id: '1', title: 'Item 1' }] }),
+            },
+          },
+        ],
+        [
+          'dest_chat',
+          {
+            id: 'dest_chat',
+            kind: 'native',
+            displayName: 'Chat',
+            description: 'Chat',
+            ui: { category: 'chat', iconKey: 'chat', connectMode: 'oauth2' },
+            resolveRuntime: async () => null,
+            digestDestination: {
+              supportedWorkspaceModes: ['personal', 'organization'],
+              deliver: async () => {
+                posts++;
+                return { externalId: 'should-not-post' };
+              },
+            },
+          },
+        ],
+      ]);
+
+      const credSrc = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO service_credentials(service, user_id, workspace_id, config)
+           VALUES ('source_alpha', $1, NULL, 'v1:test:src') RETURNING id`,
+          [owner.id],
+        )
+      ).rows[0]!.id;
+      const credDst = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO service_credentials(service, user_id, workspace_id, config)
+           VALUES ('dest_chat', $1, NULL, 'v1:test:dst') RETURNING id`,
+          [owner.id],
+        )
+      ).rows[0]!.id;
+      const recurrence: ScheduleRecurrence = { type: 'daily', time: '08:00' };
+      const sourceBinding = {
+        pluginId: 'source_alpha',
+        bindingKey: 'native:source_alpha',
+        credentialId: credSrc,
+        identityVersion: 1,
+      };
+      const destBinding = {
+        pluginId: 'dest_chat',
+        bindingKey: 'native:dest_chat',
+        credentialId: credDst,
+        identityVersion: 1,
+      };
+      const input: DigestInput = {
+        version: 1,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sources: [
+          {
+            pluginId: 'source_alpha',
+            binding: sourceBinding,
+            params: {},
+          },
+        ],
+        destination: {
+          pluginId: 'dest_chat',
+          binding: destBinding,
+          target: { channelId: 'C100' },
+        },
+        includeAiSummary: false,
+      };
+      const candidate = buildGenericDigestCandidate({
+        config: input,
+        recurrence,
+        plugins,
+        now,
+        timeZone: TZ,
+      });
+      if (!candidate.canAutoDigest) throw new Error(candidate.disabledReason);
+
+      const convId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO conversations(user_id, workspace_mode, workspace_id)
+           VALUES ($1, 'personal', NULL) RETURNING id`,
+          [owner.id],
+        )
+      ).rows[0]!.id;
+      const scheduleId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedules(
+             user_id, conv_id, name, request, recurrence, services, status, next_run_at,
+             workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at
+           )
+           VALUES (
+             $1, $2, 'V1 Claim Lost ACK Control', 'Tong hop', $3::jsonb, ARRAY['source_alpha','dest_chat'],
+             'active', $4, 'personal', NULL, 'digest', $5::jsonb, $6, now()
+           )
+           RETURNING id`,
+          [owner.id, convId, JSON.stringify(recurrence), dueAt, JSON.stringify(candidate.config), candidate.configHash],
+        )
+      ).rows[0]!.id;
+      await certifyScheduleFixture(db.pool, scheduleId);
+
+      // Fault ONLY the client committing the dispatch claim UPDATE (delivery_started_at = $4).
+      let claimAcksLost = 0;
+      let faultTriggered = false;
+      const claimFaultPool = new Proxy(db.pool, {
+        get(target, prop, receiver) {
+          if (prop !== 'connect') {
+            const val = Reflect.get(target, prop, receiver);
+            return typeof val === 'function' ? val.bind(target) : val;
+          }
+          return async () => {
+            const realClient = await target.connect();
+            const origQuery = realClient.query.bind(realClient) as (...args: unknown[]) => Promise<any>;
+            const origRelease = realClient.release.bind(realClient) as (err?: Error | boolean) => void;
+            let sawClaimUpdate = false;
+            let broken = false;
+
+            return new Proxy(realClient, {
+              get(cTarget, cProp, cReceiver) {
+                if (cProp === 'query') {
+                  return async (...args: unknown[]) => {
+                    const sql = typeof args[0] === 'string' ? args[0] : '';
+                    if (broken) {
+                      throw new Error('ECONNRESET: connection closed after claim COMMIT');
+                    }
+                    if (!faultTriggered && sawClaimUpdate && sql.trim().toUpperCase() === 'COMMIT') {
+                      faultTriggered = true;
+                      await origQuery(...args);
+                      broken = true;
+                      claimAcksLost++;
+                      throw new Error('ECONNRESET: lost dispatch claim COMMIT ACK');
+                    }
+                    const res = await origQuery(...args);
+                    if (sql.includes('UPDATE schedule_runs') && sql.includes('SET delivery_started_at =')) {
+                      sawClaimUpdate = true;
+                    }
+                    return res;
+                  };
+                }
+                if (cProp === 'release') {
+                  return (err?: Error | boolean) => origRelease(err);
+                }
+                const val = Reflect.get(cTarget, cProp, cReceiver);
+                return typeof val === 'function' ? val.bind(cTarget) : val;
+              },
+            });
+          };
+        },
+      });
+
+      const genericRunner = createGenericDigestRunner({
+        pool: claimFaultPool,
+        pluginRegistry: plugins,
+        bindingResolver: {
+          resolveSource: async () => ({ ok: true, binding: sourceBinding, params: {} }),
+          resolveDestination: async () => ({ ok: true, binding: destBinding, target: { channelId: 'C100' } }),
+        },
+        now: () => now,
+      });
+      const svc = new ScheduleService({ pool: db.pool, timeZone: TZ });
+      const runner = new ScheduleRunner({
+        pool: db.pool,
+        timeZone: TZ,
+        now: () => now,
+        runGenericDigest: (runId, signal) => genericRunner.runGenericDigest(runId, signal),
+        recordState: (c, row, at) => svc.recordState(c, row, at),
+        planRun: async () => {
+          throw new Error('unexpected planRun');
+        },
+      });
+      runners.push(runner);
+
+      await expect(runner.tick()).resolves.toBeUndefined();
+      expect(claimAcksLost).toBe(1);
+      expect(posts).toBe(0);
+
+      const runRow = (
+        await db.pool.query(
+          'SELECT status, delivery_started_at, delivery FROM schedule_runs WHERE schedule_id = $1',
+          [scheduleId],
+        )
+      ).rows[0]!;
+      expect(runRow.status).toBe('needs_attention');
+      expect(runRow.delivery_started_at).not.toBeNull();
+      expect(runRow.delivery).toBeNull();
     },
     TEST_TIMEOUT,
   );

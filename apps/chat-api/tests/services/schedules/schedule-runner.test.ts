@@ -419,6 +419,337 @@ describe('ScheduleRunner on PostgreSQL', () => {
       expect(runA).toMatchObject({ status: 'planning', conv_id: null });
       expect(calls).toHaveLength(0);
     });
+
+    function createFlakyVerifyPool(opts: {
+      isVerifyFaultActive: () => boolean;
+      secretErrToken?: string;
+      onAckFault?: () => void;
+      onVerifyFailure?: () => void;
+    }): pg.Pool {
+      let ackFaultTriggered = false;
+      const suffix = opts.secretErrToken ? ` (${opts.secretErrToken})` : '';
+      return new Proxy(db.pool, {
+        get(target, prop, receiver) {
+          if (prop !== 'connect') {
+            const val = Reflect.get(target, prop, receiver);
+            return typeof val === 'function' ? val.bind(target) : val;
+          }
+          return async () => {
+            const realClient = await target.connect();
+            const origQuery = realClient.query.bind(realClient) as (...args: unknown[]) => Promise<any>;
+            const origRelease = realClient.release.bind(realClient) as (err?: Error | boolean) => void;
+            let sawInsert = false;
+            let broken = false;
+
+            return new Proxy(realClient, {
+              get(cTarget, cProp, cReceiver) {
+                if (cProp === 'query') {
+                  return async (...args: unknown[]) => {
+                    const sql = typeof args[0] === 'string' ? args[0] : '';
+                    if (broken) {
+                      throw new Error(`ECONNRESET: broken client${suffix}`);
+                    }
+                    if (opts.isVerifyFaultActive() && sql.includes("lock_timeout = '5s'")) {
+                      opts.onVerifyFailure?.();
+                      throw new Error(`ETIMEDOUT: DB unreachable${suffix}`);
+                    }
+                    if (!ackFaultTriggered && sawInsert && sql.trim().toUpperCase() === 'COMMIT') {
+                      ackFaultTriggered = true;
+                      await origQuery(...args);
+                      broken = true;
+                      opts.onAckFault?.();
+                      throw new Error(`ECONNRESET: lost COMMIT ACK${suffix}`);
+                    }
+                    const res = await origQuery(...args);
+                    if (
+                      sql.includes('INSERT INTO schedule_runs') &&
+                      Array.isArray(args[1]) &&
+                      args[1][3] === 'planning' &&
+                      res?.rowCount === 1
+                    ) {
+                      sawInsert = true;
+                    }
+                    return res;
+                  };
+                }
+                if (cProp === 'release') {
+                  return (err?: Error | boolean) => origRelease(err);
+                }
+                const val = Reflect.get(cTarget, cProp, cReceiver);
+                return typeof val === 'function' ? val.bind(cTarget) : val;
+              },
+            });
+          };
+        },
+      });
+    }
+
+    it('recovers unverifiable committed scheduled insert on next tick without restart while sibling due schedules continue', async () => {
+      const s1 = await schedule('2026-10-25T01:00:00.000Z', { type: 'once', date: '2026-10-25', time: '08:00' });
+      const s2 = await schedule('2026-10-25T01:00:01.000Z');
+
+      let ackFaultTriggered = false;
+      let failVerify = true;
+      let verifyFailures = 0;
+      const secretErrToken = 'SECRET_DB_INTERNAL_ERR_TOKEN';
+      const poolWithFlakyVerify = createFlakyVerifyPool({
+        isVerifyFaultActive: () => failVerify,
+        secretErrToken,
+        onAckFault: () => {
+          ackFaultTriggered = true;
+        },
+        onVerifyFailure: () => {
+          verifyFailures++;
+        },
+      });
+
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        const events: Array<{ convId: string; event: string; payload: unknown }> = [];
+        const r = runner({
+          pool: poolWithFlakyVerify,
+          emit: (convId, event, payload) => {
+            events.push({ convId, event, payload });
+          },
+        });
+
+        // Tick #1: s1 commits + loses ACK + verification fails (DB unreachable) -> saved in pendingScheduledInserts,
+        // s1 state announcement is deferred, and sibling s2 STILL claims & runs cleanly!
+        await expect(r.tick()).resolves.toBeUndefined();
+
+        expect(ackFaultTriggered).toBe(true);
+        expect(verifyFailures).toBeGreaterThanOrEqual(1);
+        const [s1RunTick1] = await runs(s1.id);
+        expect(s1RunTick1).toMatchObject({ status: 'planning', conv_id: null });
+        expect(calls.map((c) => c.scheduleId)).toEqual([s2.id]);
+        expect(events.filter((e) => e.convId === s1.conv_id && e.event === 'schedule_updated')).toEqual([]);
+
+        const pendingMap = (r as unknown as { pendingScheduledInserts: Map<string, unknown> }).pendingScheduledInserts;
+        expect(pendingMap.has(s1RunTick1.id)).toBe(true);
+
+        const warnText = warnSpy.mock.calls.map((args) => args.join(' ')).join('\n');
+        expect(warnText).toContain(s1RunTick1.id);
+        expect(warnText).toContain(s1.id);
+        expect(warnText).not.toContain(secretErrToken);
+
+        // DB recovers -> next tick on the SAME runner instance drains & runs s1 cleanly once without restart.
+        failVerify = false;
+        await expect(r.tick()).resolves.toBeUndefined();
+
+        expect(pendingMap.size).toBe(0);
+        expect(calls.map((c) => c.scheduleId)).toEqual([s2.id, s1.id]);
+        const [s1RunTick2] = await runs(s1.id);
+        expect(s1RunTick2).toMatchObject({ status: 'planned' });
+        expect(s1RunTick2.conv_id).not.toBeNull();
+        expect(events.filter((e) => e.convId === s1.conv_id && e.event === 'schedule_updated')).toHaveLength(1);
+
+        // Tick #3: no duplicate run.
+        await expect(r.tick()).resolves.toBeUndefined();
+        expect(calls).toHaveLength(2);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('emits reload instead of stale schedule_state metadata when a pending once schedule was modified before verification recovered', async () => {
+      const s1 = await schedule('2026-10-25T01:00:00.000Z', { type: 'once', date: '2026-10-25', time: '08:00' });
+
+      let failVerify = true;
+      const poolWithFlakyVerify = createFlakyVerifyPool({
+        isVerifyFaultActive: () => failVerify,
+      });
+
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        const events: Array<{ convId: string; event: string; payload: unknown }> = [];
+        const r = runner({
+          pool: poolWithFlakyVerify,
+          emit: (convId, event, payload) => {
+            events.push({ convId, event, payload });
+          },
+        });
+
+        await expect(r.tick()).resolves.toBeUndefined();
+        expect(events).toEqual([]);
+
+        // Modify the schedule version concurrently before DB verification recovers.
+        await db.pool.query('UPDATE schedules SET version = version + 1 WHERE id = $1', [s1.id]);
+
+        failVerify = false;
+        await expect(r.tick()).resolves.toBeUndefined();
+
+        const updatedEvents = events.filter((e) => e.convId === s1.conv_id && e.event === 'schedule_updated');
+        expect(updatedEvents).toEqual([
+          {
+            convId: s1.conv_id,
+            event: 'schedule_updated',
+            payload: { conversationId: s1.conv_id, reload: true },
+          },
+        ]);
+        expect(calls).toHaveLength(0);
+        expect((await runs(s1.id))[0]).toMatchObject({ status: 'discarded' });
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('clears pendingScheduledInserts as already_handled when reconciled externally and does not run deliveries when stopping', async () => {
+      const s1 = await schedule('2026-10-25T01:00:00.000Z');
+      let failVerify = true;
+      const poolWithFlakyVerify = createFlakyVerifyPool({
+        isVerifyFaultActive: () => failVerify,
+      });
+
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        const r = runner({ pool: poolWithFlakyVerify });
+        await expect(r.tick()).resolves.toBeUndefined();
+
+        const [pendingRun] = await runs(s1.id);
+        expect(pendingRun).toMatchObject({ status: 'planning', conv_id: null });
+        const pendingMap = (r as unknown as { pendingScheduledInserts: Map<string, unknown> }).pendingScheduledInserts;
+        expect(pendingMap.has(pendingRun.id)).toBe(true);
+
+        // External reconcile handles the run before next tick.
+        await reconcileScheduleRuns(db.pool);
+        failVerify = false;
+
+        // If runner is stopping, tick() does not start deliveries.
+        await r.stop();
+        await expect(r.tick()).resolves.toBeUndefined();
+        expect(calls).toHaveLength(0);
+        expect(pendingMap.has(pendingRun.id)).toBe(true);
+
+        // Simulate a non-stopping runner verifying the externally handled run -> clears entry without running.
+        (r as unknown as { stopping: boolean }).stopping = false;
+        await expect(r.tick()).resolves.toBeUndefined();
+        expect(calls).toHaveLength(0);
+        expect(pendingMap.size).toBe(0);
+        expect((await runs(s1.id))[0]).toMatchObject({ status: 'interrupted' });
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('verifyScheduledInsert waits for in-flight schedule lock before deciding ready vs absent and rejects already_handled mismatches', async () => {
+      const dueAt = new Date('2026-10-25T01:00:00.000Z');
+      const s = await schedule(dueAt.toISOString());
+      const r = runner();
+
+      // 1. In-flight TX holds schedule lock -> verifyScheduledInsert blocks until ROLLBACK ('absent') or COMMIT ('ready').
+      for (const txAction of ['ROLLBACK', 'COMMIT'] as const) {
+        const holder = await db.pool.connect();
+        const observer = await db.pool.connect();
+        let verifyPromise: Promise<string> | undefined;
+        try {
+          const holderPid = (await holder.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+          await holder.query('BEGIN');
+          await holder.query('SELECT id FROM schedules WHERE id = $1 FOR UPDATE', [s.id]);
+          const insertedId = (
+            await holder.query<{ id: string }>(
+              "INSERT INTO schedule_runs(schedule_id, schedule_version, trigger, due_at, status) VALUES ($1, 1, 'scheduled', $2, 'planning') RETURNING id",
+              [s.id, dueAt],
+            )
+          ).rows[0]!.id;
+
+          verifyPromise = r.verifyScheduledInsert({
+            runId: insertedId,
+            scheduleId: s.id,
+            scheduleVersion: 1,
+            dueAt,
+          });
+
+          await expect.poll(async () => {
+            const blocked = await observer.query<{ count: number }>(
+              `SELECT count(*)::int AS count FROM pg_stat_activity WHERE pid <> $1 AND $1 = ANY(pg_blocking_pids(pid))`,
+              [holderPid],
+            );
+            return blocked.rows[0]?.count ?? 0;
+          }).toBeGreaterThanOrEqual(1);
+
+          await holder.query(txAction);
+          const status = await verifyPromise;
+          expect(status).toBe(txAction === 'COMMIT' ? 'ready' : 'absent');
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await verifyPromise?.catch(() => undefined);
+          holder.release();
+          observer.release();
+        }
+      }
+
+      // 2. Clean committed planning run -> 'ready'; mismatching metadata or started state -> 'already_handled'.
+      const [committedRun] = await runs(s.id);
+      expect(await r.verifyScheduledInsert({
+        runId: committedRun.id,
+        scheduleId: s.id,
+        scheduleVersion: 1,
+        dueAt,
+      })).toBe('ready');
+
+      expect(await r.verifyScheduledInsert({
+        runId: committedRun.id,
+        scheduleId: s.id,
+        scheduleVersion: 2,
+        dueAt,
+      })).toBe('already_handled');
+
+      expect(await r.verifyScheduledInsert({
+        runId: committedRun.id,
+        scheduleId: s.id,
+        scheduleVersion: 1,
+        dueAt: new Date(dueAt.getTime() + 60_000),
+      })).toBe('already_handled');
+
+      expect(await r.verifyScheduledInsert({
+        runId: committedRun.id,
+        scheduleId: randomUUID(),
+        scheduleVersion: 1,
+        dueAt,
+      })).toBe('already_handled');
+
+      // Attach conv_id -> already_handled
+      const convId = (await db.pool.query('INSERT INTO conversations(user_id) VALUES($1) RETURNING id', [owner.id])).rows[0].id as string;
+      await db.pool.query('UPDATE schedule_runs SET conv_id = $2 WHERE id = $1', [committedRun.id, convId]);
+      expect(await r.verifyScheduledInsert({
+        runId: committedRun.id,
+        scheduleId: s.id,
+        scheduleVersion: 1,
+        dueAt,
+      })).toBe('already_handled');
+
+      // Reset conv_id, set delivery_started_at -> already_handled
+      await db.pool.query('UPDATE schedule_runs SET conv_id = NULL, delivery_started_at = now() WHERE id = $1', [committedRun.id]);
+      expect(await r.verifyScheduledInsert({
+        runId: committedRun.id,
+        scheduleId: s.id,
+        scheduleVersion: 1,
+        dueAt,
+      })).toBe('already_handled');
+
+      // Status moved out of planning -> already_handled (and frees schedule_runs_one_planning for manual test)
+      await db.pool.query("UPDATE schedule_runs SET status = 'interrupted', delivery_started_at = NULL WHERE id = $1", [committedRun.id]);
+      expect(await r.verifyScheduledInsert({
+        runId: committedRun.id,
+        scheduleId: s.id,
+        scheduleVersion: 1,
+        dueAt,
+      })).toBe('already_handled');
+
+      // Manual trigger row -> already_handled
+      const manualRunId = (
+        await db.pool.query<{ id: string }>(
+          "INSERT INTO schedule_runs(schedule_id, schedule_version, trigger, due_at, status) VALUES ($1, 1, 'manual', $2, 'planning') RETURNING id",
+          [s.id, new Date(dueAt.getTime() + 120_000)],
+        )
+      ).rows[0]!.id;
+      expect(await r.verifyScheduledInsert({
+        runId: manualRunId,
+        scheduleId: s.id,
+        scheduleVersion: 1,
+        dueAt: new Date(dueAt.getTime() + 120_000),
+      })).toBe('already_handled');
+    });
   });
 
   describe('planning a run', () => {

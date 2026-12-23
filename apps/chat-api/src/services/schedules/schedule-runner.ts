@@ -17,6 +17,7 @@ import {
 } from '@wap/tool-schemas';
 import { MessageRepo } from '../../db/repositories/message-repo.js';
 import { ScheduleRepo, type Queryable, type ScheduleRow } from '../../db/repositories/schedule-repo.js';
+import { isUuid } from '../../db/repositories/uuid.js';
 import {
   DigestLockLinkageChangedError,
   isScheduleRunStatusEligible,
@@ -203,6 +204,25 @@ async function inTransaction<T>(pool: pg.Pool, work: (client: pg.PoolClient) => 
 const RECONCILE_BATCH_SIZE = 100;
 const CLAIM_COMMIT_VERIFY_MAX_RETRIES = 3;
 const CLAIM_COMMIT_VERIFY_BACKOFF_MS = 25;
+const SCHEDULED_INSERT_VERIFY_MAX_RETRIES = 2;
+const SCHEDULED_INSERT_VERIFY_BACKOFF_MS = 25;
+
+type ScheduledInsertVerificationStatus = 'ready' | 'absent' | 'already_handled' | 'unverifiable';
+
+interface PendingScheduledInsert {
+  runId: string;
+  scheduleId: string;
+  scheduleVersion: number;
+  dueAt: Date;
+  pendingChanges: ScheduleChange[];
+  hadScheduleStateChange: boolean;
+}
+
+interface ScheduledInsertVerificationResult {
+  status: ScheduledInsertVerificationStatus;
+  scheduleModified?: boolean;
+  scheduleConvId?: string;
+}
 
 function classifyReconcileUnknownDeliveryError(run: RunRow, schedule: ScheduleRow): string {
   const hash = typeof run.dispatched_config_hash === 'string' ? run.dispatched_config_hash : '';
@@ -357,9 +377,11 @@ export class ScheduleRunner {
   private ticking: Promise<void> | null = null;
   private queue: Promise<void> = Promise.resolve();
   private current: AbortController | null = null;
-  private activeLockWaitCancel: (() => void) | null = null;
+  private activeLockWaitCancels = new Set<() => void>();
   private stopping = false;
   private scanCursor: { at: string; id: string } | null = null;
+  private pendingScheduledInserts = new Map<string, PendingScheduledInsert>();
+  private verifyingPendingRunIds = new Set<string>();
 
   constructor(private options: ScheduleRunnerOptions) {
     this.messages = new MessageRepo(options.pool);
@@ -385,7 +407,7 @@ export class ScheduleRunner {
     this.stopping = true;
     if (this.timer) clearInterval(this.timer);
     this.current?.abort();
-    this.activeLockWaitCancel?.();
+    for (const cancel of this.activeLockWaitCancels) cancel();
     await this.ticking;
     await this.queue;
   }
@@ -435,18 +457,337 @@ export class ScheduleRunner {
       [row.id, row.version, dueAt, status, extra.missedCount ?? 0, extra.error ?? null]);
   }
 
+  private async withLockWaitCancel<T>(
+    client: pg.PoolClient,
+    work: () => Promise<T>,
+  ): Promise<{ canceled: boolean; value: T }> {
+    const backendPid = (client as { processID?: number | null }).processID;
+    let cancelTimer: ReturnType<typeof setInterval> | null = null;
+    let closed = false;
+    let lockWaitCanceled = false;
+    const pendingCancels = new Set<Promise<unknown>>();
+    const cancelWait = () => {
+      if (closed) return;
+      lockWaitCanceled = true;
+      const sendCancel = () => {
+        if (closed || typeof backendPid !== 'number' || backendPid <= 0) return;
+        const req = this.options.pool
+          .query(
+            `SELECT pg_cancel_backend(pid)
+               FROM pg_stat_activity
+              WHERE pid = $1
+                AND state = 'active'
+                AND wait_event_type = 'Lock'`,
+            [backendPid],
+          )
+          .catch(() => undefined);
+        pendingCancels.add(req);
+        void req.finally(() => {
+          pendingCancels.delete(req);
+        });
+      };
+      sendCancel();
+      if (!cancelTimer && !closed) {
+        cancelTimer = setInterval(sendCancel, 50);
+        cancelTimer.unref?.();
+      }
+    };
+    this.activeLockWaitCancels.add(cancelWait);
+    try {
+      const value = await work();
+      return { canceled: lockWaitCanceled, value };
+    } finally {
+      closed = true;
+      if (cancelTimer) clearInterval(cancelTimer);
+      this.activeLockWaitCancels.delete(cancelWait);
+      if (pendingCancels.size > 0) {
+        await Promise.allSettled(pendingCancels);
+      }
+    }
+  }
+
+  /**
+   * Verifies on a fresh PostgreSQL connection (strictly in H-13 schedule -> run order)
+   * whether an ambiguous scheduled-run `INSERT ... COMMIT` durably committed.
+   */
+  async verifyScheduledInsert(input: {
+    runId: string;
+    scheduleId: string;
+    scheduleVersion: number;
+    dueAt: Date;
+    pendingChanges?: ScheduleChange[];
+    hadScheduleStateChange?: boolean;
+  }): Promise<ScheduledInsertVerificationStatus> {
+    const result = await this.verifyScheduledInsertInternal(input);
+    return result.status;
+  }
+
+  private async verifyScheduledInsertInternal(input: {
+    runId: string;
+    scheduleId: string;
+    scheduleVersion: number;
+    dueAt: Date;
+  }): Promise<ScheduledInsertVerificationResult> {
+    if (!isUuid(input.scheduleId) || !isUuid(input.runId)) {
+      return { status: 'already_handled' };
+    }
+    const inputDueMs = input.dueAt.getTime();
+    if (!Number.isFinite(inputDueMs) || !Number.isSafeInteger(input.scheduleVersion)) {
+      return { status: 'already_handled' };
+    }
+
+    const maxLinkageAttempts = 2;
+    for (let attempt = 1; attempt <= maxLinkageAttempts; attempt++) {
+      if (this.stopping) {
+        return { status: 'unverifiable' };
+      }
+
+      let client: pg.PoolClient | undefined;
+      let connectionErr: Error | undefined;
+      let released = false;
+      const onError = (err: unknown) => {
+        connectionErr = err instanceof Error ? err : new Error(String(err));
+      };
+      const releaseClient = (err?: Error) => {
+        if (released || !client) return;
+        released = true;
+        (client as any).removeListener?.('error', onError);
+        client.release(err);
+      };
+
+      try {
+        client = await this.options.pool.connect();
+        (client as any).on?.('error', onError);
+        await client.query('BEGIN');
+        await client.query("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '10s';");
+
+        const { canceled: lockWaitCanceled, value: lockedSchedule } = await this.withLockWaitCancel(
+          client,
+          () => lockDigestSchedule(client!, input.scheduleId),
+        );
+
+        if (lockWaitCanceled) {
+          await client.query('ROLLBACK');
+          releaseClient(connectionErr);
+          return { status: 'unverifiable' };
+        }
+        if (!lockedSchedule) {
+          await client.query('ROLLBACK');
+          releaseClient(connectionErr);
+          return { status: 'already_handled' };
+        }
+
+        const runRes = await client.query<{
+          id: string;
+          schedule_id: string;
+          schedule_version: number;
+          trigger: string;
+          due_at: Date | string;
+          status: string;
+          conv_id: string | null;
+          delivery_started_at: Date | string | null;
+          delivery: unknown;
+          delivery_resolution: string | null;
+        }>(
+          `SELECT id,
+                  schedule_id,
+                  schedule_version,
+                  trigger,
+                  due_at,
+                  status,
+                  conv_id,
+                  delivery_started_at,
+                  delivery,
+                  delivery_resolution
+             FROM schedule_runs
+            WHERE id = $1
+            FOR UPDATE`,
+          [input.runId],
+        );
+
+        const row = runRes.rows[0];
+        if (!row) {
+          await client.query('ROLLBACK');
+          releaseClient(connectionErr);
+          return { status: 'absent' };
+        }
+
+        const rowDueMs = new Date(row.due_at).getTime();
+        const isCleanUnstartedMatch =
+          row.schedule_id === input.scheduleId &&
+          Number(row.schedule_version) === input.scheduleVersion &&
+          row.trigger === 'scheduled' &&
+          Number.isFinite(rowDueMs) &&
+          rowDueMs === inputDueMs &&
+          row.status === 'planning' &&
+          row.conv_id == null &&
+          row.delivery_started_at == null &&
+          row.delivery == null &&
+          row.delivery_resolution == null;
+
+        if (!isCleanUnstartedMatch) {
+          await client.query('ROLLBACK');
+          releaseClient(connectionErr);
+          return { status: 'already_handled' };
+        }
+
+        const scheduleModified = Number(lockedSchedule.schedule.version) !== input.scheduleVersion;
+        const scheduleConvId = lockedSchedule.scheduleConv.id;
+        await client.query('ROLLBACK');
+        releaseClient(connectionErr);
+        return {
+          status: 'ready',
+          scheduleModified,
+          scheduleConvId,
+        };
+      } catch (verifyErr) {
+        if (client) {
+          try {
+            await client.query('ROLLBACK');
+          } catch (rbErr) {
+            if (!connectionErr) {
+              connectionErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+            }
+          }
+          const errToRelease =
+            connectionErr ??
+            (verifyErr instanceof DigestLockLinkageChangedError
+              ? undefined
+              : verifyErr instanceof Error
+                ? verifyErr
+                : new Error(String(verifyErr)));
+          releaseClient(errToRelease);
+        }
+        if (verifyErr instanceof DigestLockLinkageChangedError && attempt < maxLinkageAttempts && !this.stopping) {
+          continue;
+        }
+        return { status: 'unverifiable' };
+      } finally {
+        releaseClient(connectionErr);
+      }
+    }
+
+    return { status: 'unverifiable' };
+  }
+
+  private applyVerifiedScheduledInsert(
+    pending: PendingScheduledInsert,
+    verified: ScheduledInsertVerificationResult,
+  ): {
+    enqueuedRunId?: string;
+    changes: ScheduleChange[];
+    reloadConvId?: string;
+    outcome: 'ready' | 'resolved_without_run' | 'unverifiable';
+  } {
+    if (verified.status === 'ready') {
+      this.pendingScheduledInserts.delete(pending.runId);
+      const hasStateChanges =
+        pending.hadScheduleStateChange && pending.pendingChanges.some((c) => Boolean(c.state));
+      if (pending.pendingChanges.length > 0 && hasStateChanges) {
+        if (!verified.scheduleModified) {
+          return {
+            enqueuedRunId: pending.runId,
+            changes: pending.pendingChanges,
+            outcome: 'ready',
+          };
+        }
+        return {
+          enqueuedRunId: pending.runId,
+          changes: [],
+          ...(verified.scheduleConvId ? { reloadConvId: verified.scheduleConvId } : {}),
+          outcome: 'ready',
+        };
+      }
+      return { enqueuedRunId: pending.runId, changes: [], outcome: 'ready' };
+    }
+
+    if (verified.status === 'absent' || verified.status === 'already_handled') {
+      this.pendingScheduledInserts.delete(pending.runId);
+      return { changes: [], outcome: 'resolved_without_run' };
+    }
+
+    // Rotate unverifiable entries to the back of the Map so later entries are not starved.
+    this.pendingScheduledInserts.delete(pending.runId);
+    this.pendingScheduledInserts.set(pending.runId, pending);
+    return { changes: [], outcome: 'unverifiable' };
+  }
+
+  private async handleLostScheduledInsertAck(
+    pendingInsert: PendingScheduledInsert,
+  ): Promise<{ changes: ScheduleChange[]; runId?: string }> {
+    let verified = await this.verifyScheduledInsertInternal(pendingInsert);
+    for (
+      let attempt = 1;
+      attempt <= SCHEDULED_INSERT_VERIFY_MAX_RETRIES && verified.status === 'unverifiable' && !this.stopping;
+      attempt++
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, SCHEDULED_INSERT_VERIFY_BACKOFF_MS * attempt));
+      if (this.stopping) break;
+      verified = await this.verifyScheduledInsertInternal(pendingInsert);
+    }
+
+    const resolved = this.applyVerifiedScheduledInsert(pendingInsert, verified);
+    if (resolved.outcome === 'ready') {
+      if (resolved.reloadConvId) {
+        this.send(resolved.reloadConvId, 'schedule_updated', {
+          conversationId: resolved.reloadConvId,
+          reload: true,
+        });
+      }
+      return {
+        changes: resolved.changes,
+        ...(resolved.enqueuedRunId ? { runId: resolved.enqueuedRunId } : {}),
+      };
+    }
+
+    if (resolved.outcome === 'unverifiable') {
+      console.warn(
+        `[schedules] scheduled insert commit outcome remains unverifiable (runId=${pendingInsert.runId}, scheduleId=${pendingInsert.scheduleId}); deferring verification to next tick`,
+      );
+    }
+    return { changes: [] };
+  }
+
   /** One tick: claim due schedules, record their runs, then plan the new runs one at a time. */
   async tick(): Promise<void> {
     const now = this.now();
     const { timeZone } = this.options;
     const toPlan: string[] = [];
+    const queuedRunIds = new Set<string>();
+    const enqueueRun = (runId: string) => {
+      if (!queuedRunIds.has(runId)) {
+        queuedRunIds.add(runId);
+        toPlan.push(runId);
+      }
+    };
     const changes: ScheduleChange[] = [];
+    const reloadConvIds = new Set<string>();
     const errors: unknown[] = [];
     // Read only bounded candidate IDs first. Each candidate runs in its own TX,
     // acquires Slack source prelocks, then acquires H-13 locks via
     // lockDigestSchedule(skipLocked: true). Busy/changed/failing rows roll back
     // cleanly so later due candidates in the queue are never blocked or starved.
     try {
+      if (!this.stopping && this.pendingScheduledInserts.size > 0) {
+        const pendingBatch = Array.from(this.pendingScheduledInserts.values()).slice(0, DUE_PER_TICK);
+        for (const pending of pendingBatch) {
+          if (this.stopping || toPlan.length >= DUE_PER_TICK) break;
+          if (this.verifyingPendingRunIds.has(pending.runId)) continue;
+          this.verifyingPendingRunIds.add(pending.runId);
+          try {
+            const verified = await this.verifyScheduledInsertInternal(pending);
+            const resolved = this.applyVerifiedScheduledInsert(pending, verified);
+            changes.push(...resolved.changes);
+            if (resolved.reloadConvId) reloadConvIds.add(resolved.reloadConvId);
+            if (resolved.enqueuedRunId) enqueueRun(resolved.enqueuedRunId);
+          } catch (error) {
+            errors.push(error);
+          } finally {
+            this.verifyingPendingRunIds.delete(pending.runId);
+          }
+        }
+      }
+
       let inspected = 0;
       while (!this.stopping && toPlan.length < DUE_PER_TICK && inspected < SCAN_CAP) {
         const scan = await this.options.pool.connect();
@@ -468,7 +809,7 @@ export class ScheduleRunner {
           try {
             const committed = await this.claimDueScheduleCandidate(candidate.id, now, timeZone);
             changes.push(...committed.changes);
-            if (committed.runId) toPlan.push(committed.runId);
+            if (committed.runId) enqueueRun(committed.runId);
           } catch (error) {
             errors.push(error);
           }
@@ -483,6 +824,9 @@ export class ScheduleRunner {
       errors.push(error);
     } finally {
       this.announce(changes);
+      for (const convId of reloadConvIds) {
+        this.send(convId, 'schedule_updated', { conversationId: convId, reload: true });
+      }
       for (const runId of toPlan) {
         if (this.stopping) break;
         try {
@@ -507,6 +851,16 @@ export class ScheduleRunner {
       connectionErr = err instanceof Error ? err : new Error(String(err));
     };
     (client as any).on?.('error', onError);
+    let released = false;
+    const releaseClient = (err?: Error) => {
+      if (released) return;
+      released = true;
+      (client as any).removeListener?.('error', onError);
+      client.release(err);
+    };
+    let pendingInsert: PendingScheduledInsert | undefined;
+    let commitAttempted = false;
+    let committedSuccessfully = false;
     try {
       await client.query('BEGIN');
       const candidateChanges: ScheduleChange[] = [];
@@ -600,6 +954,10 @@ export class ScheduleRunner {
         return { changes: candidateChanges };
       }
       const inserted = await this.insertRun(client, row, dueAt, 'planning');
+      const runId =
+        inserted.rowCount === 1 && typeof inserted.rows[0]?.id === 'string'
+          ? (inserted.rows[0].id as string)
+          : undefined;
       const moved = await this.advance(
         client,
         row.id,
@@ -608,10 +966,27 @@ export class ScheduleRunner {
       if (moved.status === 'completed') {
         candidateChanges.push(await this.options.recordState(client, tagScheduleContext(moved, segments), now));
       }
+      if (runId) {
+        pendingInsert = {
+          runId,
+          scheduleId: row.id,
+          scheduleVersion: Number(row.version),
+          dueAt,
+          pendingChanges: candidateChanges,
+          hadScheduleStateChange: candidateChanges.some((c) => Boolean(c.state)),
+        };
+      }
+      commitAttempted = true;
       await client.query('COMMIT');
-      const runId = inserted.rowCount ? (inserted.rows[0]?.id as string | undefined) : undefined;
+      committedSuccessfully = true;
       return { changes: candidateChanges, ...(runId ? { runId } : {}) };
     } catch (error) {
+      if (commitAttempted && !committedSuccessfully && pendingInsert) {
+        const evictionErr =
+          connectionErr ?? (error instanceof Error ? error : new Error(String(error)));
+        releaseClient(evictionErr);
+        return this.handleLostScheduledInsertAck(pendingInsert);
+      }
       try {
         await client.query('ROLLBACK');
       } catch (rbErr) {
@@ -627,8 +1002,7 @@ export class ScheduleRunner {
       }
       throw error;
     } finally {
-      (client as any).removeListener?.('error', onError);
-      client.release(connectionErr);
+      releaseClient(connectionErr);
     }
   }
 
@@ -651,51 +1025,10 @@ export class ScheduleRunner {
         if (!state || !runState) return null;
         await prelockScheduleArtifacts(client, this.registry, [state, runState]);
 
-        const backendPid = (client as { processID?: number | null }).processID;
-        let cancelTimer: ReturnType<typeof setInterval> | null = null;
-        let closed = false;
-        let lockWaitCanceled = false;
-        const pendingCancels = new Set<Promise<unknown>>();
-        const cancelWait = () => {
-          if (closed) return;
-          lockWaitCanceled = true;
-          const sendCancel = () => {
-            if (closed || typeof backendPid !== 'number' || backendPid <= 0) return;
-            const req = pool
-              .query(
-                `SELECT pg_cancel_backend(pid)
-                   FROM pg_stat_activity
-                  WHERE pid = $1
-                    AND state = 'active'
-                    AND wait_event_type = 'Lock'`,
-                [backendPid],
-              )
-              .catch(() => undefined);
-            pendingCancels.add(req);
-            void req.finally(() => {
-              pendingCancels.delete(req);
-            });
-          };
-          sendCancel();
-          if (!cancelTimer && !closed) {
-            cancelTimer = setInterval(sendCancel, 50);
-            cancelTimer.unref?.();
-          }
-        };
-        this.activeLockWaitCancel = cancelWait;
-        let locked: LockedDigestRunContext | null;
-        try {
-          locked = await lockDigestRunWithContext(client, runId, { nowait: this.stopping });
-        } finally {
-          closed = true;
-          if (cancelTimer) clearInterval(cancelTimer);
-          if (this.activeLockWaitCancel === cancelWait) {
-            this.activeLockWaitCancel = null;
-          }
-          if (pendingCancels.size > 0) {
-            await Promise.allSettled(pendingCancels);
-          }
-        }
+        const { canceled: lockWaitCanceled, value: locked } = await this.withLockWaitCancel(
+          client,
+          () => lockDigestRunWithContext(client, runId, { nowait: this.stopping }),
+        );
         if (lockWaitCanceled || !locked) return null;
         if (
           locked.schedule.id !== state.id ||
