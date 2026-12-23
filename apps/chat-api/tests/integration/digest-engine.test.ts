@@ -24,6 +24,10 @@ import {
   createScheduleRuntime,
   wireServerGenericDigestRuntime,
 } from '../../src/config/schedules-runtime.js';
+import { TelegramBotClient } from '../../src/services/telegram/bot-client.js';
+import { TelegramUpdateRepo } from '../../src/db/repositories/telegram-update-repo.js';
+import { createTelegramConnectionLookup } from '../../src/services/telegram/connection-reference.js';
+import { listSlackCandidateChannels } from '../../src/services/slack/slack-candidate-channels.js';
 import {
   assertGenericDigestLocalAuthorityInTx,
   verifyApprovedGenericDigestLive,
@@ -5914,6 +5918,558 @@ describe('F4 · P2-04: real genericDigestBindingResolver end-to-end (Slack & Tel
       expect(extRes.digestCandidate).toMatchObject({ kind: 'digest', canAutoDigest: false });
     } finally {
       await srv.close();
+    }
+  }, 20_000);
+
+  it('tightens Slack & Telegram fail-closed checks: truncated page-1 match, cursor cycle, #DEV2 name, CABCDEFGH ID, lowercase allowlist, strict personal ownership, adapter-mode name refusal, ambiguous conflicts, Telegram edit/mismatch, and restricted getChatMember', async () => {
+    const owner = await db.person('F4 Strict Owner');
+    const slackPosts: Array<{ channel: string; text: string }> = [];
+    const srv = await startMockSlackServer({
+      pages: [
+        {
+          channels: [
+            { id: 'C10000001', name: 'general', is_private: false, is_member: true },
+            { id: 'C10000002', name: 'ops', is_private: false, is_member: true },
+            { id: 'C10000003', name: 'DEV2', is_private: false, is_member: true },
+            { id: 'CABCDEFGH', name: 'alpha-letters', is_private: false, is_member: true },
+            { id: 'C10000004', name: 'lower-test', is_private: false, is_member: true },
+          ],
+          nextCursor: 'p1',
+        },
+        {
+          channels: [{ id: 'C10000005', name: 'page2-extra', is_private: false, is_member: true }],
+          nextCursor: '',
+        },
+      ],
+      infoById: {
+        C10000001: { id: 'C10000001', name: 'general', is_archived: false },
+        C10000002: { id: 'C10000002', name: 'ops', is_archived: false },
+        C10000003: { id: 'C10000003', name: 'DEV2', is_archived: false },
+        CABCDEFGH: { id: 'CABCDEFGH', name: 'alpha-letters', is_archived: false },
+        C10000004: { id: 'C10000004', name: 'lower-test', is_archived: false },
+      },
+      posts: slackPosts,
+    });
+
+    // Cursor cycle server for seenCursors guard
+    const cycleServer = http.createServer((_req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({
+        ok: true,
+        channels: [{ id: 'C10000002', name: 'ops', is_private: false, is_member: true }],
+        response_metadata: { next_cursor: 'loop-cursor' },
+      }));
+    });
+    await new Promise<void>((resolve) => cycleServer.listen(0, '127.0.0.1', resolve));
+    const cycleBaseUrl = `http://127.0.0.1:${(cycleServer.address() as { port: number }).port}`;
+
+    // Telegram getChatMember mock returning kicked / left / restricted-without-is_member / restricted-is_member=true
+    let tgMemberPayload: Record<string, unknown> = { status: 'kicked' };
+    const tgPosts: Array<{ chat_id: string; text: string }> = [];
+    const tgMemberServer = http.createServer((req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        res.setHeader('Content-Type', 'application/json');
+        if ((req.url ?? '').includes('/getChatMember')) {
+          res.end(JSON.stringify({ ok: true, result: tgMemberPayload }));
+          return;
+        }
+        if ((req.url ?? '').includes('/sendMessage')) {
+          const parsed = JSON.parse(body || '{}');
+          tgPosts.push({ chat_id: String(parsed.chat_id), text: String(parsed.text) });
+          res.end(JSON.stringify({ ok: true, result: { message_id: 99, date: 1734656400, chat: { id: Number(parsed.chat_id) } } }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end(JSON.stringify({ ok: false, description: 'not_found' }));
+      });
+    });
+    await new Promise<void>((resolve) => tgMemberServer.listen(0, '127.0.0.1', resolve));
+    const tgMemberBaseUrl = `http://127.0.0.1:${(tgMemberServer.address() as { port: number }).port}`;
+
+    try {
+      // 1. Cursor cycle returns truncated: true and fails closed on name lookup
+      const cycleRes = await listSlackCandidateChannels('xoxb-cycle', globalThis.fetch, cycleBaseUrl, AbortSignal.timeout(5_000), 5);
+      expect(cycleRes.ok).toBe(true);
+      if (cycleRes.ok) expect(cycleRes.truncated).toBe(true);
+
+      // 2. Personal Slack credential with valid IDs + lowercase ID 'c10000004' (must NOT match 'C10000004')
+      const slackCredId = randomUUID();
+      await db.pool.query(
+        `INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status)
+         VALUES ($1, 'slack', $2, NULL, $3, 'active')`,
+        [
+          slackCredId,
+          owner.id,
+          encryptCredentials(
+            { botToken: 'xoxb-f4-strict', allowedScope: { channels: ['C10000001', 'C10000002', 'C10000003', 'CABCDEFGH', 'c10000004'] } },
+            F4_ENC_KEY,
+          ),
+        ],
+      );
+
+      // Shared legacy Slack credential (user_id NULL, workspace_id NULL) MUST be rejected in personal mode
+      const sharedSlackCredId = randomUUID();
+      await db.pool.query(
+        `INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status)
+         VALUES ($1, 'slack', NULL, NULL, $2, 'active')`,
+        [
+          sharedSlackCredId,
+          encryptCredentials({ botToken: 'xoxb-shared', allowedScope: { channels: ['C10000001'] } }, F4_ENC_KEY),
+        ],
+      );
+
+      const tgCredId = randomUUID();
+      const tgChats = [
+        { chatId: '900001', title: 'Private', type: 'private' as const },
+        { chatId: '-100777888999', title: 'Alpha Ops', type: 'supergroup' as const },
+        { chatId: '-100666555444', title: 'Beta Ops', type: 'supergroup' as const },
+      ];
+      await db.pool.query(
+        `INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status)
+         VALUES ($1, 'telegram', $2, NULL, $3, 'active')`,
+        [tgCredId, owner.id, encryptCredentials({ telegramUserId: '900001', username: 'strict_tg', selectedChats: tgChats }, F4_ENC_KEY)],
+      );
+
+      const makeReg = (destCapSlack: any, destCapTg: any, sCredId: string = slackCredId, tCredId: string = tgCredId) => {
+        const reg = new PluginRegistry();
+        reg.register(makeNativeSourcePlugin('trello'));
+        reg.register({
+          id: 'slack',
+          kind: 'native',
+          displayName: 'Slack',
+          description: 'Slack destination',
+          ui: { category: 'chat', iconKey: 'slack', connectMode: 'oauth2' },
+          resolveRuntime: async () => ({
+            pluginId: 'slack',
+            tools: [],
+            bindings: {
+              'native:slack': {
+                pluginId: 'slack',
+                bindingKey: 'native:slack',
+                credentialId: sCredId,
+                identityVersion: 1,
+                scopeHash: `scope-sl-${sCredId}`,
+              },
+            },
+            toolBindings: {},
+            createAdapter: async () => { throw new Error('not used'); },
+          }),
+          digestDestination: destCapSlack,
+        });
+        reg.register({
+          id: 'telegram',
+          kind: 'native',
+          displayName: 'Telegram',
+          description: 'Telegram destination',
+          ui: { category: 'chat', iconKey: 'telegram', connectMode: 'oauth2' },
+          resolveRuntime: async () => ({
+            pluginId: 'telegram',
+            tools: [],
+            bindings: {
+              'native:telegram': {
+                pluginId: 'telegram',
+                bindingKey: 'native:telegram',
+                credentialId: tCredId,
+                identityVersion: 1,
+                scopeHash: `scope-tg-${tCredId}`,
+              },
+            },
+            toolBindings: {},
+            createAdapter: async () => { throw new Error('not used'); },
+          }),
+          digestDestination: destCapTg,
+        });
+        return reg;
+      };
+
+      // Full pagination wiring (maxPages default)
+      const fullWired = wireServerGenericDigestRuntime({
+        pool: db.pool,
+        encryptionKey: F4_ENC_KEY,
+        slackBaseUrl: srv.baseUrl,
+        slackFetchFn: globalThis.fetch,
+        telegramConnection: async () => ({
+          status: 'connected',
+          selectedChats: tgChats,
+          connection: {
+            credentialId: tgCredId,
+            telegramUserId: '900001',
+            username: 'strict_tg',
+            chatIds: tgChats.map((c) => c.chatId).sort(),
+          },
+        }),
+      });
+      const fullReg = makeReg(fullWired.digestDestinations.get('slack')!, fullWired.digestDestinations.get('telegram')!);
+
+      // #DEV2 resolves by NAME (not falsely treated as ID)
+      const dev2Res = await resolveGenericDigestCandidate({
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'slack',
+        request: 'Gửi bản tin Trello vào #DEV2',
+        services: ['trello', 'slack'],
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins: fullReg.list(),
+        bindingResolver: fullWired.bindingResolver,
+        includeAiSummary: false,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(dev2Res.canAutoDigest, JSON.stringify(dev2Res)).toBe(true);
+      if (dev2Res.canAutoDigest) expect(dev2Res.config.destination.target).toEqual({ channelId: 'C10000003' });
+
+      // All-letter Slack ID CABCDEFGH resolves by exact ID
+      const allLetterRes = await resolveGenericDigestCandidate({
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'slack',
+        request: 'Gửi bản tin Trello vào kênh CABCDEFGH',
+        services: ['trello', 'slack'],
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins: fullReg.list(),
+        bindingResolver: fullWired.bindingResolver,
+        includeAiSummary: false,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(allLetterRes.canAutoDigest, JSON.stringify(allLetterRes)).toBe(true);
+      if (allLetterRes.canAutoDigest) expect(allLetterRes.config.destination.target).toEqual({ channelId: 'CABCDEFGH' });
+
+      // Lowercase allowlist entry 'c10000004' must NOT match 'C10000004'
+      const lowerIdRes = await resolveGenericDigestCandidate({
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'slack',
+        request: 'Gửi bản tin Trello vào kênh C10000004',
+        services: ['trello', 'slack'],
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins: fullReg.list(),
+        bindingResolver: fullWired.bindingResolver,
+        includeAiSummary: false,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(lowerIdRes.canAutoDigest).toBe(false);
+
+      // Shared legacy Slack credential (user_id NULL, workspace_id NULL) MUST fail in personal mode
+      const sharedReg = makeReg(fullWired.digestDestinations.get('slack')!, fullWired.digestDestinations.get('telegram')!, sharedSlackCredId);
+      const sharedRes = await resolveGenericDigestCandidate({
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'slack',
+        request: 'Gửi bản tin Trello vào #general',
+        services: ['trello', 'slack'],
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins: sharedReg.list(),
+        bindingResolver: fullWired.bindingResolver,
+        includeAiSummary: false,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(sharedRes.canAutoDigest).toBe(false);
+
+      // Truncated pagination (maxPages: 1) MUST reject even a page-1 #ops match!
+      const truncWired = wireServerGenericDigestRuntime({
+        pool: db.pool,
+        encryptionKey: F4_ENC_KEY,
+        slackBaseUrl: srv.baseUrl,
+        slackFetchFn: globalThis.fetch,
+        slackMaxPages: 1,
+      });
+      const truncPage1Ops = await resolveGenericDigestCandidate({
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'slack',
+        request: 'Gửi bản tin Trello vào #ops',
+        services: ['trello', 'slack'],
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins: fullReg.list(),
+        bindingResolver: truncWired.bindingResolver,
+        includeAiSummary: false,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(truncPage1Ops.canAutoDigest).toBe(false);
+
+      // Cursor cycle server MUST reject #ops name lookup
+      const cycleWired = wireServerGenericDigestRuntime({
+        pool: db.pool,
+        encryptionKey: F4_ENC_KEY,
+        slackBaseUrl: cycleBaseUrl,
+        slackFetchFn: globalThis.fetch,
+      });
+      const cycleNameRes = await resolveGenericDigestCandidate({
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'slack',
+        request: 'Gửi bản tin Trello vào #ops',
+        services: ['trello', 'slack'],
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins: fullReg.list(),
+        bindingResolver: cycleWired.bindingResolver,
+        includeAiSummary: false,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(cycleNameRes.canAutoDigest).toBe(false);
+
+      // Adapter-mode Slack name lookup MUST fail closed (never trusts pre-filtered searchChannels)
+      const adapterWired = wireServerGenericDigestRuntime({
+        pool: db.pool,
+        encryptionKey: F4_ENC_KEY,
+        adapterFactory: {
+          getAdapterForService: async () => ({
+            execute: async () => [{ id: 'C10000002', name: 'ops' }],
+          }),
+        },
+      });
+      const adapterNameRes = await resolveGenericDigestCandidate({
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'slack',
+        request: 'Gửi bản tin Trello vào #ops',
+        services: ['trello', 'slack'],
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins: fullReg.list(),
+        bindingResolver: adapterWired.bindingResolver,
+        includeAiSummary: false,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(adapterNameRes.canAutoDigest).toBe(false);
+
+      // Ambiguous Slack unhashed & mixed hints
+      for (const reqText of [
+        'Gửi vào kênh general hoặc kênh ops',
+        'kênh C11111111 và #ops',
+      ]) {
+        const res = await resolveGenericDigestCandidate({
+          userId: owner.id,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sourcePluginIds: ['trello'],
+          destinationPluginId: 'slack',
+          request: reqText,
+          services: ['trello', 'slack'],
+          recurrence: { type: 'daily', time: '08:00' },
+          plugins: fullReg.list(),
+          bindingResolver: fullWired.bindingResolver,
+          includeAiSummary: false,
+          timeZone: APP_TIME_ZONE,
+        });
+        expect(res.canAutoDigest, reqText).toBe(false);
+      }
+
+      // Ambiguous Telegram conflicts across dimensions
+      for (const reqText of [
+        'Gửi vào chat -100777888999 và nhóm Alpha Ops',
+        'Gửi vào chat -100111 và nhóm Alpha Ops',
+        'Gửi cho tôi vào nhóm Không Tồn Tại',
+      ]) {
+        const res = await resolveGenericDigestCandidate({
+          userId: owner.id,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sourcePluginIds: ['trello'],
+          destinationPluginId: 'telegram',
+          request: reqText,
+          services: ['trello', 'telegram'],
+          recurrence: { type: 'daily', time: '08:00' },
+          plugins: fullReg.list(),
+          bindingResolver: fullWired.bindingResolver,
+          includeAiSummary: false,
+          timeZone: APP_TIME_ZONE,
+        });
+        expect(res.canAutoDigest, reqText).toBe(false);
+      }
+
+      // Telegram non-UUID credentialId MUST fail closed when pool is provided
+      const badTgCredReg = makeReg(fullWired.digestDestinations.get('slack')!, fullWired.digestDestinations.get('telegram')!, slackCredId, 'non-uuid-tg');
+      const badTgCredRes = await resolveGenericDigestCandidate({
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'telegram',
+        request: 'Gửi vào telegram của tôi',
+        services: ['trello', 'telegram'],
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins: badTgCredReg.list(),
+        bindingResolver: fullWired.bindingResolver,
+        includeAiSummary: false,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(badTgCredRes.canAutoDigest).toBe(false);
+
+      // Telegram edit -> new configHash; edit without hint preserves pinned chatId
+      const tgAlpha = await resolveGenericDigestCandidate({
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'telegram',
+        request: 'Gửi bản tin Trello vào nhóm Alpha Ops',
+        services: ['trello', 'telegram'],
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins: fullReg.list(),
+        bindingResolver: fullWired.bindingResolver,
+        includeAiSummary: false,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(tgAlpha.canAutoDigest, JSON.stringify(tgAlpha)).toBe(true);
+      if (tgAlpha.canAutoDigest) {
+        const tgBeta = await resolveGenericDigestCandidate({
+          userId: owner.id,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sourcePluginIds: ['trello'],
+          destinationPluginId: 'telegram',
+          request: 'Đổi sang nhóm Beta Ops',
+          services: ['trello', 'telegram'],
+          recurrence: { type: 'daily', time: '08:00' },
+          plugins: fullReg.list(),
+          bindingResolver: fullWired.bindingResolver,
+          existingConfig: tgAlpha.config,
+          includeAiSummary: false,
+          timeZone: APP_TIME_ZONE,
+        });
+        expect(tgBeta.canAutoDigest, JSON.stringify(tgBeta)).toBe(true);
+        if (tgBeta.canAutoDigest) {
+          expect(tgBeta.config.destination.target).toEqual({ chatId: '-100666555444' });
+          expect(tgBeta.configHash).not.toBe(tgAlpha.configHash);
+        }
+
+        const tgEditTime = await resolveGenericDigestCandidate({
+          userId: owner.id,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sourcePluginIds: ['trello'],
+          destinationPluginId: 'telegram',
+          request: 'Đổi giờ gửi bản tin Trello mỗi sáng',
+          services: ['trello', 'telegram'],
+          recurrence: { type: 'daily', time: '09:30' },
+          plugins: fullReg.list(),
+          bindingResolver: fullWired.bindingResolver,
+          existingConfig: tgAlpha.config,
+          includeAiSummary: false,
+          timeZone: APP_TIME_ZONE,
+        });
+        expect(tgEditTime.canAutoDigest, JSON.stringify(tgEditTime)).toBe(true);
+        if (tgEditTime.canAutoDigest) {
+          expect(tgEditTime.config.destination.target).toEqual({ chatId: '-100777888999' });
+        }
+      }
+
+      // Telegram org/personal mismatch rejected
+      const tgOrgRes = await resolveGenericDigestCandidate({
+        userId: owner.id,
+        workspaceMode: 'organization',
+        workspaceId: randomUUID(),
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'telegram',
+        request: 'Gửi vào nhóm Alpha Ops',
+        services: ['trello', 'telegram'],
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins: fullReg.list(),
+        bindingResolver: fullWired.bindingResolver,
+        includeAiSummary: false,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(tgOrgRes.canAutoDigest).toBe(false);
+
+      // Telegram getChatMember: kicked, left, and restricted WITHOUT is_member MUST fail closed (0 POSTs)
+      const botClient = new TelegramBotClient(
+        {
+          botToken: '123456:f4_member_bot_token_12345',
+          botUsername: 'f4_test_bot',
+          callbackUrl: 'http://127.0.0.1/callback',
+          deepLinkBaseUrl: 'https://t.me',
+          apiBaseUrl: tgMemberBaseUrl,
+        },
+        globalThis.fetch,
+        new TelegramUpdateRepo(db.pool),
+      );
+      const tgLookup = createTelegramConnectionLookup({
+        credentialRepo: {
+          getPersonalConnectionStatus: async () => ({
+            id: tgCredId,
+            status: 'active',
+            config: encryptCredentials(
+              {
+                telegramUserId: '900001',
+                username: 'strict_tg',
+                selectedChats: [{ chatId: '-100777888999', title: 'Alpha Ops', type: 'supergroup' }],
+              },
+              F4_ENC_KEY,
+            ),
+          }),
+        } as any,
+        encryptionKey: F4_ENC_KEY,
+        botClient,
+      });
+      const memberWired = wireServerGenericDigestRuntime({
+        pool: db.pool,
+        encryptionKey: F4_ENC_KEY,
+        telegramConnection: tgLookup,
+      });
+      for (const payload of [
+        { status: 'kicked' },
+        { status: 'left' },
+        { status: 'restricted' },
+        { status: 'restricted', is_member: false },
+      ]) {
+        tgMemberPayload = payload;
+        const memberRes = await resolveGenericDigestCandidate({
+          userId: owner.id,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sourcePluginIds: ['trello'],
+          destinationPluginId: 'telegram',
+          request: 'Gửi vào nhóm Alpha Ops',
+          services: ['trello', 'telegram'],
+          recurrence: { type: 'daily', time: '08:00' },
+          plugins: fullReg.list(),
+          bindingResolver: memberWired.bindingResolver,
+          includeAiSummary: false,
+          timeZone: APP_TIME_ZONE,
+        });
+        expect(memberRes.canAutoDigest, JSON.stringify(payload)).toBe(false);
+      }
+
+      // restricted WITH is_member: true succeeds
+      tgMemberPayload = { status: 'restricted', is_member: true };
+      const restrictedMemberOk = await resolveGenericDigestCandidate({
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'telegram',
+        request: 'Gửi vào nhóm Alpha Ops',
+        services: ['trello', 'telegram'],
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins: fullReg.list(),
+        bindingResolver: memberWired.bindingResolver,
+        includeAiSummary: false,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(restrictedMemberOk.canAutoDigest, JSON.stringify(restrictedMemberOk)).toBe(true);
+
+      expect(slackPosts).toHaveLength(0);
+      expect(tgPosts).toHaveLength(0);
+    } finally {
+      await srv.close();
+      await new Promise<void>((resolve) => cycleServer.close(() => resolve()));
+      await new Promise<void>((resolve) => tgMemberServer.close(() => resolve()));
     }
   }, 20_000);
 });

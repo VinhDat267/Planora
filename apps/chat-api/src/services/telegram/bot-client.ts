@@ -173,7 +173,7 @@ export class TelegramBotClient {
         return true;
       }
       if (status === 'restricted') {
-        return result?.is_member !== false;
+        return result?.is_member === true;
       }
       return false;
     } catch (err) {

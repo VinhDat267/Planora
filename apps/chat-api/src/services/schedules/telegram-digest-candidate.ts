@@ -342,7 +342,13 @@ export function createTelegramDigestTargetResolver(
     }
 
     const credentialId = ctx.binding.credentialId;
-    if (deps.pool && isUuid(credentialId)) {
+    if (deps.pool) {
+      if (!isUuid(credentialId)) {
+        return {
+          ok: false,
+          reason: 'Telegram credential binding không hợp lệ để xác minh cuộc trò chuyện nhận báo cáo.',
+        };
+      }
       const res = await deps.pool.query<{ id: string; status: string }>(
         `SELECT id, status
            FROM service_credentials
@@ -448,16 +454,6 @@ export function createTelegramDigestTargetResolver(
 
     const requestText = ctx.request ?? '';
     const explicitIds = extractExplicitTelegramChatIds(requestText);
-    if (explicitIds.length > 1) {
-      return {
-        ok: false,
-        reason: 'Yêu cầu nêu nhiều cuộc trò chuyện Telegram khác nhau. Hãy chọn duy nhất một đích.',
-      };
-    }
-    if (explicitIds.length === 1) {
-      return verifyExactChatId(explicitIds[0]!);
-    }
-
     const foldedRequest = foldVietnamese(requestText);
     const privateChat = verifiedChats.find((c) => c.chatId === telegramUserId);
     const selectedGroups = verifiedChats.filter((c) => c.chatId.startsWith('-'));
@@ -472,15 +468,42 @@ export function createTelegramDigestTargetResolver(
       /\b(?:vao|qua|tren|den|cho|tai)\s+(?:nhom|group|kenh|channel)\b/i.test(foldedRequest) ||
       /\b(?:nhom|group)\s+telegram\b/i.test(foldedRequest);
 
+    const mentionsAdditionalGroup =
+      /\b(?:va|hoac)\s+(?:nhom|group|kenh|channel)\b/i.test(foldedRequest) ||
+      /,\s*(?:nhom|group|kenh|channel)\b/i.test(foldedRequest);
+
     const matchedGroups = selectedGroups.filter((c) => {
       const foldedTitle = foldVietnamese(c.title);
       return foldedTitle.length > 0 && foldedRequest.includes(foldedTitle);
     });
 
-    if (mentionsPersonal && matchedGroups.length > 0) {
+    if (explicitIds.length > 1) {
       return {
         ok: false,
-        reason: 'Yêu cầu vừa nhắc Telegram cá nhân vừa nhắc tên nhóm. Hãy chọn duy nhất một cuộc trò chuyện.',
+        reason: 'Yêu cầu nêu nhiều cuộc trò chuyện Telegram khác nhau. Hãy chọn duy nhất một đích.',
+      };
+    }
+
+    if (explicitIds.length === 1) {
+      const explicitId = explicitIds[0]!;
+      const conflictsWithPersonal =
+        mentionsPersonal && (!privateChat || explicitId !== privateChat.chatId);
+      const conflictsWithGroupName = matchedGroups.some((g) => g.chatId !== explicitId);
+      const conflictsWithGroupPhrase =
+        (mentionsGroupDestination && !explicitId.startsWith('-')) || mentionsAdditionalGroup;
+      if (conflictsWithPersonal || conflictsWithGroupName || conflictsWithGroupPhrase) {
+        return {
+          ok: false,
+          reason: 'Yêu cầu chứa nhiều đích nhận Telegram mâu thuẫn. Hãy chỉ định duy nhất một chatId.',
+        };
+      }
+      return verifyExactChatId(explicitId);
+    }
+
+    if (mentionsPersonal && (matchedGroups.length > 0 || mentionsGroupDestination)) {
+      return {
+        ok: false,
+        reason: 'Yêu cầu vừa nhắc Telegram cá nhân vừa nhắc nhóm. Hãy chọn duy nhất một cuộc trò chuyện.',
       };
     }
 

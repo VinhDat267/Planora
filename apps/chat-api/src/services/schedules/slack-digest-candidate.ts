@@ -23,7 +23,6 @@ import {
   canonicalizeDigestValue,
   findSlackDigestCredential,
   foldVietnamese,
-  matchesSlackDigestCredentialOwner,
   validateMultiDigestSourcePreconditions,
   type GmailDigestQuery,
 } from './multi-source-digest-candidate.js';
@@ -283,28 +282,52 @@ export async function evaluateSlackDigestCandidate(
 }
 
 const SLACK_V1_CHANNEL_ID_PATTERN = /^[CGD][A-Z0-9]{2,64}$/;
-const SLACK_HINT_EXACT_ID_PATTERN = /^[CGD](?=[A-Z0-9]*\d)[A-Z0-9]{2,64}$/;
-const SLACK_GENERIC_HINT_STOPWORDS = new Set(['slack', 'nay', 'moi', 'do']);
+const SLACK_GENERIC_HINT_STOPWORDS = new Set([
+  'slack', 'nay', 'moi', 'do', 'kenh', 'channel', 'nhom', 'group',
+  'cho', 'vao', 'len', 'qua', 'den', 'tai', 'cua', 'duoc', 'la', 'va', 'hoac', 'de',
+]);
 
 function normalizeSlackChannelName(name: string): string {
   return name.trim().replace(/^#/, '').toLowerCase();
 }
 
-function extractAllSlackChannelHints(request: string): string[] {
-  const hints: string[] = [];
-  const seen = new Set<string>();
-  for (const match of request.matchAll(/#([a-z0-9._-]+)/gi)) {
-    const cleaned = (match[1] ?? '').replace(/\.+$/, '');
-    if (!cleaned) continue;
+interface ExtractedSlackHint {
+  value: string;
+  isHashed: boolean;
+}
+
+function extractAllSlackChannelHints(request: string): ExtractedSlackHint[] {
+  const byKey = new Map<string, ExtractedSlackHint>();
+  const addHint = (raw: string | undefined, isHashed: boolean) => {
+    if (!raw) return;
+    const cleaned = raw.replace(/\.+$/, '').trim();
+    if (!cleaned) return;
     const folded = foldVietnamese(cleaned);
-    if (SLACK_GENERIC_HINT_STOPWORDS.has(folded)) continue;
+    if (SLACK_GENERIC_HINT_STOPWORDS.has(folded)) return;
     const key = cleaned.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      hints.push(cleaned);
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, { value: cleaned, isHashed });
+    } else if (isHashed && !existing.isHashed) {
+      byKey.set(key, { value: cleaned, isHashed: true });
     }
+  };
+
+  for (const match of request.matchAll(/#([a-z0-9._-]+)(?![\p{L}\p{N}_-])/giu)) {
+    addHint(match[1], true);
   }
-  return hints;
+  for (const match of request.matchAll(/(?<![\p{L}\p{N}_-])(?:kênh|kenh|channel|slack)\s+(#?)([a-z0-9._-]+)(?![\p{L}\p{N}_-])/giu)) {
+    addHint(match[2], match[1] === '#');
+  }
+  for (const match of request.matchAll(/(?<![\p{L}\p{N}_#.-])([CGD][A-Z0-9]{7,64})(?![\p{L}\p{N}_.-])/gu)) {
+    addHint(match[1], false);
+  }
+  const fallback = extractSlackDigestChannelHint(request);
+  if (fallback) {
+    const isHashed = new RegExp(`#${fallback.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_-])`, 'iu').test(request);
+    addHint(fallback, isHashed);
+  }
+  return [...byKey.values()];
 }
 
 export interface SlackDigestTargetResolverDeps {
@@ -358,15 +381,16 @@ export function createSlackDigestTargetResolver(
       [credentialId],
     );
     const credRow = credRes.rows[0];
-    if (
-      !credRow ||
-      credRow.status !== 'active' ||
-      !matchesSlackDigestCredentialOwner(credRow, {
-        userId: ctx.userId,
-        workspaceMode: ctx.workspaceMode,
-        trustedWorkspaceId: expectedWorkspaceId,
-      })
-    ) {
+    const ownerAuthorized =
+      credRow !== undefined &&
+      credRow.status === 'active' &&
+      credRow.service === 'slack' &&
+      (ctx.workspaceMode === 'organization'
+        ? Boolean(expectedWorkspaceId) &&
+          credRow.user_id === null &&
+          credRow.workspace_id === expectedWorkspaceId
+        : credRow.workspace_id === null && credRow.user_id === ctx.userId);
+    if (!ownerAuthorized) {
       return {
         ok: false,
         reason: 'Kết nối Slack đã thay đổi, mất quyền hoặc bị ngắt. Hãy kết nối lại.',
@@ -391,16 +415,12 @@ export function createSlackDigestTargetResolver(
       };
     }
 
-    const allowedRaw = new Set<string>();
     const allowedIds = new Set<string>();
     for (const entry of rawAllowed) {
       if (typeof entry !== 'string') continue;
       const trimmed = entry.trim();
-      if (!trimmed) continue;
-      allowedRaw.add(trimmed);
-      const upper = trimmed.toUpperCase();
-      if (SLACK_V1_CHANNEL_ID_PATTERN.test(upper)) {
-        allowedIds.add(upper);
+      if (SLACK_V1_CHANNEL_ID_PATTERN.test(trimmed)) {
+        allowedIds.add(trimmed);
       }
     }
 
@@ -425,7 +445,7 @@ export function createSlackDigestTargetResolver(
     const verifyExactChannelId = async (
       rawId: string,
     ): Promise<{ ok: true; target: Record<string, unknown> } | { ok: false; reason: string }> => {
-      const normalizedId = rawId.trim().toUpperCase();
+      const normalizedId = rawId.trim();
       if (!SLACK_V1_CHANNEL_ID_PATTERN.test(normalizedId)) {
         return {
           ok: false,
@@ -452,7 +472,7 @@ export function createSlackDigestTargetResolver(
           );
           if (
             !Array.isArray(channels) ||
-            !channels.some((c: any) => String(c?.id ?? '').trim().toUpperCase() === normalizedId)
+            !channels.some((c: any) => String(c?.id ?? '').trim() === normalizedId)
           ) {
             return {
               ok: false,
@@ -476,7 +496,7 @@ export function createSlackDigestTargetResolver(
           !res.ok ||
           body?.ok !== true ||
           typeof ch?.id !== 'string' ||
-          ch.id.trim().toUpperCase() !== normalizedId ||
+          ch.id.trim() !== normalizedId ||
           ch.is_archived === true ||
           typeof ch.name !== 'string'
         ) {
@@ -506,19 +526,16 @@ export function createSlackDigestTargetResolver(
     }
 
     const requestText = ctx.request ?? '';
-    const hashHints = extractAllSlackChannelHints(requestText);
-    if (hashHints.length > 1) {
+    const hints = extractAllSlackChannelHints(requestText);
+    if (hints.length > 1) {
       return {
         ok: false,
         reason: 'Yêu cầu nêu nhiều kênh Slack khác nhau. Hãy chọn duy nhất một kênh để bật Tự gửi.',
       };
     }
 
-    const rawHint = hashHints[0] ?? extractSlackDigestChannelHint(requestText);
-    const channelHint =
-      rawHint && !SLACK_GENERIC_HINT_STOPWORDS.has(foldVietnamese(rawHint)) ? rawHint : '';
-
-    if (!channelHint) {
+    const hint = hints[0];
+    if (!hint) {
       const existingChannelId = ctx.existingDestination?.target?.channelId;
       if (typeof existingChannelId === 'string' && existingChannelId.trim()) {
         return verifyExactChannelId(existingChannelId);
@@ -533,47 +550,40 @@ export function createSlackDigestTargetResolver(
       };
     }
 
-    const hintTrimmed = channelHint.trim();
-    if (SLACK_HINT_EXACT_ID_PATTERN.test(hintTrimmed)) {
-      return verifyExactChannelId(hintTrimmed);
+    const channelHint = hint.value;
+    if (allowedIds.has(channelHint)) {
+      return verifyExactChannelId(channelHint);
+    }
+    if (!hint.isHashed && SLACK_V1_CHANNEL_ID_PATTERN.test(channelHint)) {
+      return verifyExactChannelId(channelHint);
+    }
+
+    if (!preferDirectHttp) {
+      return {
+        ok: false,
+        reason: `Không thể tra cứu kênh Slack '#${channelHint}' theo tên qua adapter. Hãy chỉ định chính xác ID kênh.`,
+      };
+    }
+
+    if (!botToken) {
+      return { ok: false, reason: 'Kết nối Slack thiếu thông tin để tra cứu kênh.' };
     }
 
     let allChannels: Array<{ id: string; name: string }> = [];
     let truncated = false;
     try {
-      if (preferDirectHttp && botToken) {
-        const listRes = await listSlackCandidateChannels(
-          botToken,
-          fetchFn,
-          baseUrl,
-          ctx.signal ?? AbortSignal.timeout(10_000),
-          deps.maxPages,
-        );
-        if (!listRes.ok) {
-          return { ok: false, reason: listRes.error };
-        }
-        allChannels = listRes.channels;
-        truncated = listRes.truncated;
-      } else if (deps.adapterFactory) {
-        const adapter = await getSlackAdapter();
-        if (!adapter || typeof adapter.execute !== 'function') {
-          return { ok: false, reason: 'Không khởi tạo được bộ kết nối Slack.' };
-        }
-        const res = await adapter.execute(
-          'slack.search_channels',
-          { query: channelHint, limit: 200 },
-          { signal: ctx.signal },
-        );
-        if (!Array.isArray(res)) {
-          return { ok: false, reason: 'Slack trả về danh sách kênh không hợp lệ.' };
-        }
-        allChannels = res
-          .filter((c: any) => typeof c?.id === 'string' && typeof c?.name === 'string')
-          .map((c: any) => ({ id: c.id, name: c.name }));
-        truncated = res.length >= 200;
-      } else {
-        return { ok: false, reason: 'Kết nối Slack thiếu thông tin để tra cứu kênh.' };
+      const listRes = await listSlackCandidateChannels(
+        botToken,
+        fetchFn,
+        baseUrl,
+        ctx.signal ?? AbortSignal.timeout(10_000),
+        deps.maxPages,
+      );
+      if (!listRes.ok) {
+        return { ok: false, reason: listRes.error };
       }
+      allChannels = listRes.channels;
+      truncated = listRes.truncated;
     } catch (err) {
       return {
         ok: false,
@@ -583,12 +593,7 @@ export function createSlackDigestTargetResolver(
 
     const hintLower = normalizeSlackChannelName(channelHint);
     const exactAll = allChannels.filter((c) => normalizeSlackChannelName(c.name) === hintLower);
-    const exactAllowlisted = exactAll.filter(
-      (c) =>
-        allowedIds.has(c.id.trim().toUpperCase()) ||
-        allowedRaw.has(c.name.trim()) ||
-        allowedRaw.has(normalizeSlackChannelName(c.name)),
-    );
+    const exactAllowlisted = exactAll.filter((c) => allowedIds.has(c.id.trim()));
 
     if (exactAll.length > 1 || exactAllowlisted.length > 1) {
       return {
@@ -597,13 +602,14 @@ export function createSlackDigestTargetResolver(
       };
     }
 
+    if (truncated) {
+      return {
+        ok: false,
+        reason: `Danh sách kênh Slack bị cắt ngắn chưa tải hết nên không thể xác nhận '#${channelHint}' là duy nhất. Hãy chỉ định chính xác ID kênh.`,
+      };
+    }
+
     if (exactAllowlisted.length === 0) {
-      if (truncated) {
-        return {
-          ok: false,
-          reason: `Danh sách kênh Slack bị cắt ngắn chưa tải hết và không tìm thấy khớp chính xác cho '#${channelHint}'. Hãy chỉ định chính xác ID kênh.`,
-        };
-      }
       if (exactAll.length === 1) {
         return {
           ok: false,
