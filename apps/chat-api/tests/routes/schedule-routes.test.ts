@@ -6,7 +6,13 @@ import type { ScheduleProposalMetadata, ScheduleResponse, ServicePlugin } from '
 import { createApp } from '../../src/app.js';
 import { generateAccessToken } from '../../src/auth/jwt.js';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
-import { buildGenericDigestCandidate, type GenericDigestBindingResolver } from '../../src/services/schedules/generic-digest-candidate.js';
+import {
+  buildGenericDigestCandidate,
+  resolveGenericDigestCandidate,
+  type GenericDigestBindingResolver,
+} from '../../src/services/schedules/generic-digest-candidate.js';
+import { wireServerGenericDigestRuntime } from '../../src/config/schedules-runtime.js';
+import { encryptCredentials } from '@wap/tool-adapters';
 import { ScheduleService } from '../../src/services/schedules/schedule-service.js';
 import { createMigratedSchema } from '../helpers/gmail-test-db.js';
 import {MessageRepo} from '../../src/db/repositories/message-repo.js';
@@ -699,6 +705,931 @@ describe('schedule routes over HTTP and PostgreSQL', () => {
         blocker.release();
         observer.release();
       }
+    }, 15_000);
+
+    it('reauthorize-preview forwards live route clock across conversation lock wait and direct service call falls back to live system clock when clock is omitted', async () => {
+      const registry = new PluginRegistry();
+      const trelloPlugin: ServicePlugin = {
+        id: 'trello',
+        kind: 'native',
+        displayName: 'Trello',
+        description: 'Trello source',
+        ui: { category: 'pm', iconKey: 'trello', connectMode: 'oauth2' },
+        resolveRuntime: async () => null,
+        digestSource: {
+          supportedWorkspaceModes: ['personal'],
+          readItems: async () => ({ items: [] }),
+        },
+      };
+      const slackPlugin: ServicePlugin = {
+        id: 'slack',
+        kind: 'native',
+        displayName: 'Slack',
+        description: 'Slack destination',
+        ui: { category: 'chat', iconKey: 'slack', connectMode: 'oauth2' },
+        resolveRuntime: async () => null,
+        digestDestination: {
+          supportedWorkspaceModes: ['personal'],
+          deliver: async () => ({ externalId: 'ts-123' }),
+        },
+      };
+      registry.register(trelloPlugin);
+      registry.register(slackPlugin);
+
+      const bindingResolver: GenericDigestBindingResolver = {
+        resolveSource: async () => ({
+          ok: true,
+          binding: {
+            pluginId: 'trello',
+            bindingKey: 'native:trello',
+            credentialId: 'cred-trello-1',
+            identityVersion: 1,
+            scopeHash: 'scope-trello-1',
+          },
+          params: {},
+        }),
+        resolveDestination: async () => ({
+          ok: true,
+          binding: {
+            pluginId: 'slack',
+            bindingKey: 'native:slack',
+            credentialId: 'cred-slack-1',
+            identityVersion: 1,
+            scopeHash: 'scope-slack-1',
+          },
+          target: { channelId: 'C12345' },
+        }),
+      };
+
+      // Service constructed WITHOUT a fixed clock so route forwarding vs live fallback are both tested genuinely.
+      const v1Service = new ScheduleService({
+        pool: db.pool,
+        timeZone: VN,
+        pluginRegistry: registry,
+        genericDigestCreateEnabled: true,
+        genericDigestBindingResolver: bindingResolver,
+      });
+      const v1App = createApp({
+        jwtSecret: secret,
+        userRepo: db.users,
+        pool: db.pool,
+        schedules: {
+          service: v1Service,
+          pool: db.pool,
+          clock: () => now,
+        },
+      } as any);
+
+      const convId = await conversation(alice);
+      const proposal = create();
+      const candidate = buildGenericDigestCandidate({
+        config: {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [
+            {
+              pluginId: 'trello',
+              binding: {
+                pluginId: 'trello',
+                bindingKey: 'native:trello',
+                credentialId: 'cred-trello-1',
+                identityVersion: 1,
+                scopeHash: 'scope-trello-1',
+              },
+              params: {},
+            },
+          ],
+          destination: {
+            pluginId: 'slack',
+            binding: {
+              pluginId: 'slack',
+              bindingKey: 'native:slack',
+              credentialId: 'cred-slack-1',
+              identityVersion: 1,
+              scopeHash: 'scope-slack-1',
+            },
+            target: { channelId: 'C12345' },
+          },
+          includeAiSummary: false,
+        },
+        recurrence: proposal.recurrence!,
+        plugins: registry.list(),
+        now: new Date(NOW),
+        timeZone: VN,
+      });
+      expect(candidate.canAutoDigest).toBe(true);
+      if (!candidate.canAutoDigest) return;
+
+      const scheduleId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedules(
+             user_id, conv_id, name, request, recurrence, services, status, pause_reason, next_run_at,
+             workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at
+           )
+           VALUES (
+             $1, $2, 'Lịch họp V1', 'Gửi lịch họp', $3::jsonb, ARRAY['trello','slack'],
+             'paused', 'REAUTH_REQUIRED', NULL, 'personal', NULL, 'digest', $4::jsonb, $5, now()
+           )
+           RETURNING id`,
+          [alice.id, convId, JSON.stringify(proposal.recurrence), JSON.stringify(candidate.config), candidate.configHash],
+        )
+      ).rows[0]!.id;
+
+      // 1. Route forwards live `clock` so advancing `now` while waiting behind conversation lock shifts `expiresAt` to post-lock `decisionAt`.
+      const preLockNow = new Date(NOW);
+      const postLockNow = new Date(NOW.getTime() + 10 * 60_000);
+      now = preLockNow;
+
+      const blocker = await db.pool.connect();
+      const observer = await db.pool.connect();
+      let reauthPromise: Promise<request.Response> | undefined;
+      try {
+        await blocker.query('BEGIN');
+        const blockerPid = (await blocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+        await blocker.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [convId]);
+
+        reauthPromise = request(v1App)
+          .post(`/api/schedules/${scheduleId}/reauthorize-preview`)
+          .set('Authorization', bearer(alice))
+          .send({})
+          .then((res) => res);
+
+        await waitForBlockedByPid(observer, blockerPid);
+        now = postLockNow;
+        await blocker.query('COMMIT');
+
+        const res = await reauthPromise;
+        expect(res.status).toBe(200);
+        // Proposal TTL is 15 minutes from post-lock decisionAt, NOT from preLockNow.
+        expect(Date.parse(res.body.expiresAt)).toBe(postLockNow.getTime() + 15 * 60_000);
+      } finally {
+        await blocker.query('ROLLBACK').catch(() => undefined);
+        if (reauthPromise) await reauthPromise.catch(() => undefined);
+        blocker.release();
+        observer.release();
+      }
+
+      // 2. Direct service call omitting `clock` (and service has no `this.clock`) evaluates decisionAt from live Date, NOT stale pre-lock `now`.
+      const stalePast = new Date('2020-01-01T00:00:00.000Z');
+      const beforeLiveMs = Date.now();
+      const directPreview = await v1Service.createReauthorizePreview({
+        userId: alice.id,
+        scheduleId,
+        now: stalePast,
+      });
+      const afterLiveMs = Date.now();
+      const directExpiresMs = Date.parse(directPreview.expiresAt);
+      expect(directExpiresMs).toBeGreaterThanOrEqual(beforeLiveMs + 15 * 60_000 - 1_000);
+      expect(directExpiresMs).toBeLessThanOrEqual(afterLiveMs + 15 * 60_000 + 1_000);
+    }, 15_000);
+
+    it('resolves V1 generic digest needs_attention via mark_sent and blocks regular replan over HTTP routes', async () => {
+      const registry = new PluginRegistry();
+      const trelloPlugin: ServicePlugin = {
+        id: 'trello',
+        kind: 'native',
+        displayName: 'Trello',
+        description: 'Trello source',
+        ui: { category: 'pm', iconKey: 'trello', connectMode: 'oauth2' },
+        resolveRuntime: async () => null,
+        digestSource: {
+          supportedWorkspaceModes: ['personal', 'organization'],
+          normalizeParams: (p) => p,
+          validateParams: () => null,
+          readItems: async () => ({ items: [] }),
+        },
+      };
+      const slackPlugin: ServicePlugin = {
+        id: 'slack',
+        kind: 'native',
+        displayName: 'Slack',
+        description: 'Slack destination',
+        ui: { category: 'chat', iconKey: 'slack', connectMode: 'oauth2' },
+        resolveRuntime: async () => null,
+        digestDestination: {
+          supportedWorkspaceModes: ['personal', 'organization'],
+          normalizeTarget: (t) => t,
+          validateTarget: () => null,
+          deliver: async () => ({ externalId: 'should-not-be-called' }),
+        },
+      };
+      registry.register(trelloPlugin);
+      registry.register(slackPlugin);
+
+      const v1Service = new ScheduleService({
+        pool: db.pool,
+        timeZone: VN,
+        pluginRegistry: registry,
+        genericDigestCreateEnabled: true,
+        runner: { planNow: async (id: string) => { planned.push(id); } },
+      });
+      const v1App = createApp({
+        jwtSecret: secret,
+        userRepo: db.users,
+        pool: db.pool,
+        schedules: {
+          service: v1Service,
+          pool: db.pool,
+          clock: () => now,
+        },
+      } as any);
+
+      const convId = await conversation(alice);
+      const proposal = create();
+      const candidate = buildGenericDigestCandidate({
+        config: {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [
+            {
+              pluginId: 'trello',
+              binding: {
+                pluginId: 'trello',
+                bindingKey: 'native:trello',
+                credentialId: 'cred-trello-1',
+                identityVersion: 1,
+                scopeHash: 'scope-trello-1',
+              },
+              params: {},
+            },
+          ],
+          destination: {
+            pluginId: 'slack',
+            binding: {
+              pluginId: 'slack',
+              bindingKey: 'native:slack',
+              credentialId: 'cred-slack-1',
+              identityVersion: 1,
+              scopeHash: 'scope-slack-1',
+            },
+            target: { channelId: 'C_ROUTE_1' },
+          },
+          includeAiSummary: false,
+        },
+        recurrence: proposal.recurrence!,
+        plugins: registry.list(),
+        now: new Date(NOW),
+        timeZone: VN,
+      });
+      expect(candidate.canAutoDigest).toBe(true);
+      if (!candidate.canAutoDigest) return;
+
+      const scheduleId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedules(
+             user_id, conv_id, name, request, recurrence, services, status, next_run_at,
+             workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at
+           )
+           VALUES (
+             $1, $2, 'Lịch V1 Route', 'Gửi báo cáo V1', $3::jsonb, ARRAY['trello','slack'],
+             'active', $4, 'personal', NULL, 'digest', $5::jsonb, $6, now()
+           )
+           RETURNING id`,
+          [alice.id, convId, JSON.stringify(proposal.recurrence), new Date(NOW.getTime() + 86_400_000), JSON.stringify(candidate.config), candidate.configHash],
+        )
+      ).rows[0]!.id;
+
+      const runConvId = await conversation(alice);
+      const runId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedule_runs(
+             schedule_id, schedule_version, trigger, due_at, status, conv_id,
+             delivery_started_at, dispatched_config, dispatched_config_hash, error
+           )
+           VALUES ($1, 1, 'scheduled', $2, 'needs_attention', $3, $2, $4::jsonb, $5, 'DIGEST_DELIVERY_UNKNOWN: uncertain')
+           RETURNING id`,
+          [scheduleId, NOW, runConvId, JSON.stringify(candidate.config), candidate.configHash],
+        )
+      ).rows[0]!.id;
+
+      // Regular replan MUST be blocked with 409 RUN_NOT_REPLANNABLE
+      const replanRes = await request(v1App)
+        .post(`/api/schedule-runs/${runId}/replan`)
+        .set('Authorization', bearer(alice))
+        .send({});
+      expect(replanRes.status).toBe(409);
+      expect(replanRes.body.error.code).toBe('RUN_NOT_REPLANNABLE');
+
+      // mark_sent succeeds over HTTP route
+      const markRes = await request(v1App)
+        .post(`/api/schedule-runs/${runId}/resolve-delivery`)
+        .set('Authorization', bearer(alice))
+        .send({ resolution: 'mark_sent' });
+      expect(markRes.status, JSON.stringify(markRes.body)).toBe(200);
+      expect(markRes.body.run).toMatchObject({
+        id: runId,
+        state: 'digest_sent',
+        deliveryResolution: 'confirmed_sent',
+        deliveryResolvedBy: alice.id,
+        delivery: {
+          kind: 'digest',
+          destinationPluginId: 'slack',
+          target: { channelId: 'C_ROUTE_1' },
+        },
+      });
+      expect('externalId' in markRes.body.run.delivery).toBe(false);
+      expect(planned).toEqual([]);
+    }, 15_000);
+
+    it('P2-04: when genericDigestCreateEnabled=false, HTTP routes still allow reauthorize, refresh-preview, confirm, and retry_new_run for existing V1 while blocking new V1 confirm', async () => {
+      const trelloPlugin: ServicePlugin = {
+        id: 'trello',
+        kind: 'native',
+        displayName: 'Trello',
+        description: 'Trello source',
+        ui: { category: 'pm', iconKey: 'trello', connectMode: 'oauth2' },
+        resolveRuntime: async () => null,
+        digestSource: {
+          supportedWorkspaceModes: ['personal', 'organization'],
+          validateParams: () => null,
+          readItems: async () => ({ items: [] }),
+        },
+      };
+      const slackPlugin: ServicePlugin = {
+        id: 'slack',
+        kind: 'native',
+        displayName: 'Slack',
+        description: 'Slack destination',
+        ui: { category: 'chat', iconKey: 'slack', connectMode: 'oauth2' },
+        resolveRuntime: async () => null,
+        digestDestination: {
+          supportedWorkspaceModes: ['personal', 'organization'],
+          validateTarget: (t) => (typeof t.channelId === 'string' && t.channelId ? null : 'Missing channelId'),
+          deliver: async () => ({ externalId: '1700000000.000100' }),
+        },
+      };
+      const registry = new PluginRegistry();
+      registry.register(trelloPlugin);
+      registry.register(slackPlugin);
+
+      const bindingResolver: GenericDigestBindingResolver = {
+        async resolveSource(req) {
+          return {
+            ok: true,
+            binding: {
+              pluginId: req.plugin.id,
+              bindingKey: `native:${req.plugin.id}`,
+              credentialId: 'cred-trello-off',
+              identityVersion: 1,
+              scopeHash: 'scope-trello-off',
+            },
+            params: {},
+          };
+        },
+        async resolveDestination(req) {
+          return {
+            ok: true,
+            binding: {
+              pluginId: req.plugin.id,
+              bindingKey: `native:${req.plugin.id}`,
+              credentialId: 'cred-slack-off',
+              identityVersion: 1,
+              scopeHash: 'scope-slack-off',
+            },
+            target: { channelId: 'C_OFF_1' },
+          };
+        },
+      };
+
+      const offService = new ScheduleService({
+        pool: db.pool,
+        timeZone: VN,
+        runner: { planNow: async (id) => { planned.push(id); } },
+        genericDigestCreateEnabled: false,
+        pluginRegistry: registry,
+        genericDigestBindingResolver: bindingResolver,
+        clock: () => now,
+      });
+      const offApp = createApp({
+        jwtSecret: secret,
+        userRepo: db.users,
+        pool: db.pool,
+        schedules: {
+          service: offService,
+          pool: db.pool,
+          clock: () => now,
+        },
+      } as any);
+
+      const proposal = create();
+      const candidate = buildGenericDigestCandidate({
+        config: {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [
+            {
+              pluginId: 'trello',
+              binding: {
+                pluginId: 'trello',
+                bindingKey: 'native:trello',
+                credentialId: 'cred-trello-off',
+                identityVersion: 1,
+                scopeHash: 'scope-trello-off',
+              },
+              params: {},
+            },
+          ],
+          destination: {
+            pluginId: 'slack',
+            binding: {
+              pluginId: 'slack',
+              bindingKey: 'native:slack',
+              credentialId: 'cred-slack-off',
+              identityVersion: 1,
+              scopeHash: 'scope-slack-off',
+            },
+            target: { channelId: 'C_OFF_1' },
+          },
+          includeAiSummary: false,
+        },
+        recurrence: proposal.recurrence!,
+        plugins: registry.list(),
+        now: new Date(NOW),
+        timeZone: VN,
+      });
+      expect(candidate.canAutoDigest).toBe(true);
+      if (!candidate.canAutoDigest) return;
+
+      // 1. Direct HTTP confirm of a NEW V1 proposal -> 409 DIGEST_NOT_ELIGIBLE, 0 schedules created
+      const newConvId = await conversation(alice);
+      const newMsgId = (
+        await new MessageRepo(db.pool).createMessage(newConvId, 'assistant', proposal.summary, {
+          type: 'schedule_proposal',
+          proposal,
+          scheduleId: null,
+          baseVersion: null,
+          services: ['trello', 'slack'],
+          nextRuns: [],
+          timeZone: VN,
+          previous: null,
+          digestCandidate: candidate,
+          expiresAt: new Date(NOW.getTime() + 15 * 60_000).toISOString(),
+        } satisfies ScheduleProposalMetadata)
+      ).id;
+      const blockedCreate = await request(offApp)
+        .post(`/api/conversations/${newConvId}/schedule-proposals/${newMsgId}/confirm`)
+        .set('Authorization', bearer(alice))
+        .send({ approvalMode: 'auto_digest', expectedConfigHash: candidate.configHash });
+      expect(blockedCreate.status).toBe(409);
+      expect(blockedCreate.body.error.code).toBe('DIGEST_NOT_ELIGIBLE');
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [newConvId])).rows[0].n).toBe(0);
+
+      // 2. Existing V1 schedule: reauthorize -> refresh-preview -> confirm succeeds over HTTP
+      const existingConvId = await conversation(alice);
+      const scheduleId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedules(
+             user_id, conv_id, name, request, recurrence, services, status, next_run_at,
+             workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at
+           )
+           VALUES (
+             $1, $2, 'Lịch V1 Off', 'Gửi báo cáo V1', $3::jsonb, ARRAY['trello','slack'],
+             'active', $4, 'personal', NULL, 'digest', $5::jsonb, $6, now()
+           )
+           RETURNING id`,
+          [alice.id, existingConvId, JSON.stringify(proposal.recurrence), new Date(NOW.getTime() + 86_400_000), JSON.stringify(candidate.config), candidate.configHash],
+        )
+      ).rows[0]!.id;
+
+      const reauthRes = await request(offApp)
+        .post(`/api/schedules/${scheduleId}/reauthorize-preview`)
+        .set('Authorization', bearer(alice))
+        .send({});
+      expect(reauthRes.status, JSON.stringify(reauthRes.body)).toBe(200);
+
+      const refreshRes = await request(offApp)
+        .post(`/api/conversations/${existingConvId}/schedule-proposals/${reauthRes.body.proposalMessageId}/refresh-preview`)
+        .set('Authorization', bearer(alice))
+        .send({
+          expectedConfigHash: reauthRes.body.candidate.configHash,
+          includeAiSummary: true,
+          focus: 'Chỉ mục quan trọng',
+        });
+      expect(refreshRes.status, JSON.stringify(refreshRes.body)).toBe(200);
+      const refreshedHash = refreshRes.body.metadata?.digestCandidate?.configHash;
+      expect(refreshedHash).toBeTruthy();
+      expect(refreshedHash).not.toBe(candidate.configHash);
+
+      const confirmRes = await request(offApp)
+        .post(`/api/conversations/${existingConvId}/schedule-proposals/${refreshRes.body.proposalMessageId}/confirm`)
+        .set('Authorization', bearer(alice))
+        .send({
+          approvalMode: 'auto_digest',
+          expectedConfigHash: refreshedHash,
+        });
+      expect(confirmRes.status, JSON.stringify(confirmRes.body)).toBe(200);
+      expect(confirmRes.body.schedule.id).toBe(scheduleId);
+      expect(confirmRes.body.schedule.digest?.config?.configHash).toBe(refreshedHash);
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [existingConvId])).rows[0].n).toBe(1);
+
+      // 3. Uncertain V1 delivery: retry_new_run succeeds over HTTP even when flag is OFF
+      const runConvId = await conversation(alice);
+      const updatedRow = (
+        await db.pool.query('SELECT version, digest_config, digest_config_hash FROM schedules WHERE id=$1', [scheduleId])
+      ).rows[0];
+      const runId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedule_runs(
+             schedule_id, schedule_version, trigger, due_at, status, conv_id,
+             delivery_started_at, dispatched_config, dispatched_config_hash, error
+           )
+           VALUES ($1, $2, 'scheduled', $3, 'needs_attention', $4, $3, $5::jsonb, $6, 'DIGEST_DELIVERY_UNKNOWN: uncertain')
+           RETURNING id`,
+          [scheduleId, updatedRow.version, NOW, runConvId, JSON.stringify(updatedRow.digest_config), updatedRow.digest_config_hash],
+        )
+      ).rows[0]!.id;
+
+      const retryRes = await request(offApp)
+        .post(`/api/schedule-runs/${runId}/resolve-delivery`)
+        .set('Authorization', bearer(alice))
+        .send({ resolution: 'retry_new_run', confirmDuplicateRisk: true });
+      expect(retryRes.status, JSON.stringify(retryRes.body)).toBe(200);
+      expect(retryRes.body.followUpRun?.id).toBeTruthy();
+      expect(planned).toContain(retryRes.body.followUpRun.id);
+    }, 15_000);
+
+    it('exposes strictly filtered dispatchedTarget on needs_attention and retried_new_run V1 runs without leaking config, bindings, or secrets', async () => {
+      const trelloPlugin: ServicePlugin = {
+        id: 'trello',
+        kind: 'native',
+        displayName: 'Trello',
+        description: 'Trello source',
+        ui: { category: 'pm', iconKey: 'trello', connectMode: 'oauth2' },
+        resolveRuntime: async () => null,
+        digestSource: {
+          supportedWorkspaceModes: ['personal', 'organization'],
+          validateParams: () => null,
+          readItems: async () => ({ items: [] }),
+        },
+      };
+      const slackPlugin: ServicePlugin = {
+        id: 'slack',
+        kind: 'native',
+        displayName: 'Slack',
+        description: 'Slack destination',
+        ui: { category: 'chat', iconKey: 'slack', connectMode: 'oauth2' },
+        resolveRuntime: async () => null,
+        digestDestination: {
+          supportedWorkspaceModes: ['personal', 'organization'],
+          validateTarget: (t) => (typeof t.channelId === 'string' && t.channelId ? null : 'Missing channelId'),
+          deliver: async () => ({ externalId: '1700000000.000200' }),
+        },
+      };
+      const registry = new PluginRegistry();
+      registry.register(trelloPlugin);
+      registry.register(slackPlugin);
+
+      const bindingResolver: GenericDigestBindingResolver = {
+        async resolveSource(req) {
+          return {
+            ok: true,
+            binding: {
+              pluginId: req.plugin.id,
+              bindingKey: `native:${req.plugin.id}`,
+              credentialId: 'cred-trello-snap',
+              identityVersion: 1,
+              scopeHash: 'scope-trello-snap',
+            },
+            params: {},
+          };
+        },
+        async resolveDestination(req) {
+          return {
+            ok: true,
+            binding: {
+              pluginId: req.plugin.id,
+              bindingKey: `native:${req.plugin.id}`,
+              credentialId: 'cred-slack-snap',
+              identityVersion: 1,
+              scopeHash: 'scope-slack-snap',
+            },
+            target: { channelId: 'C_SNAP_ORIG', channelName: 'kenh-goc' },
+          };
+        },
+      };
+
+      const snapService = new ScheduleService({
+        pool: db.pool,
+        timeZone: VN,
+        runner: { planNow: async (id) => { planned.push(id); } },
+        genericDigestCreateEnabled: true,
+        pluginRegistry: registry,
+        genericDigestBindingResolver: bindingResolver,
+        clock: () => now,
+      });
+      const snapApp = createApp({
+        jwtSecret: secret,
+        userRepo: db.users,
+        pool: db.pool,
+        schedules: {
+          service: snapService,
+          pool: db.pool,
+          clock: () => now,
+        },
+      } as any);
+
+      const proposal = create();
+      const candidate = buildGenericDigestCandidate({
+        config: {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [
+            {
+              pluginId: 'trello',
+              binding: {
+                pluginId: 'trello',
+                bindingKey: 'native:trello',
+                credentialId: 'cred-trello-snap',
+                identityVersion: 1,
+                scopeHash: 'scope-trello-snap',
+              },
+              params: {},
+            },
+          ],
+          destination: {
+            pluginId: 'slack',
+            binding: {
+              pluginId: 'slack',
+              bindingKey: 'native:slack',
+              credentialId: 'cred-slack-snap',
+              identityVersion: 1,
+              scopeHash: 'scope-slack-snap',
+            },
+            target: { channelId: 'C_SNAP_ORIG', channelName: 'kenh-goc' },
+          },
+          includeAiSummary: false,
+        },
+        recurrence: proposal.recurrence!,
+        plugins: registry.list(),
+        now: new Date(NOW),
+        timeZone: VN,
+      });
+      expect(candidate.canAutoDigest).toBe(true);
+      if (!candidate.canAutoDigest) return;
+
+      const convId = await conversation(alice);
+      const scheduleId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedules(
+             user_id, conv_id, name, request, recurrence, services, status, next_run_at,
+             workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at
+           )
+           VALUES (
+             $1, $2, 'Lịch V1 Snapshot', 'Gửi báo cáo V1', $3::jsonb, ARRAY['trello','slack'],
+             'active', $4, 'personal', NULL, 'digest', $5::jsonb, $6, now()
+           )
+           RETURNING id`,
+          [alice.id, convId, JSON.stringify(proposal.recurrence), new Date(NOW.getTime() + 86_400_000), JSON.stringify(candidate.config), candidate.configHash],
+        )
+      ).rows[0]!.id;
+
+      // Insert a needs_attention run whose dispatched_config has extra secret fields in target & binding
+      const runConvId = await conversation(alice);
+      const noisySnapshot = {
+        ...candidate.config,
+        destination: {
+          ...candidate.config.destination,
+          target: {
+            channelId: 'C_SNAP_ORIG',
+            channelName: 'kenh-goc',
+            token: 'xoxb-secret-never-leak',
+            binding: { credentialId: 'cred-secret-leak' },
+            displayName: 'Bearer super_secret_token_value',
+          },
+        },
+      };
+      const runIdNoisy = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedule_runs(
+             schedule_id, schedule_version, trigger, due_at, status, conv_id,
+             delivery_started_at, dispatched_config, dispatched_config_hash, error
+           )
+           VALUES ($1, 1, 'scheduled', $2, 'needs_attention', $3, $2, $4::jsonb, $5, 'DIGEST_DELIVERY_UNKNOWN: uncertain')
+           RETURNING id`,
+          [scheduleId, NOW, runConvId, JSON.stringify(noisySnapshot), candidate.configHash],
+        )
+      ).rows[0]!.id;
+
+      // 1. GET /api/schedules/:id/runs returns filtered dispatchedTarget even while delivery is null
+      const runsRes = await request(snapApp)
+        .get(`/api/schedules/${scheduleId}/runs`)
+        .set('Authorization', bearer(alice));
+      expect(runsRes.status).toBe(200);
+      const noisyView = runsRes.body.runs.find((r: any) => r.id === runIdNoisy);
+      expect(noisyView).toBeTruthy();
+      expect(noisyView.delivery).toBeNull();
+      expect(noisyView.dispatchedTarget).toEqual({
+        destinationPluginId: 'slack',
+        target: {
+          channelName: 'kenh-goc',
+          channelId: 'C_SNAP_ORIG',
+        },
+      });
+      const serialized = JSON.stringify(noisyView);
+      expect(serialized).not.toContain('xoxb-secret-never-leak');
+      expect(serialized).not.toContain('cred-secret-leak');
+      expect(serialized).not.toContain('super_secret_token_value');
+      expect(serialized).not.toContain('cred-trello-snap');
+
+      // 2. Clean snapshot run resolved via retry_new_run keeps dispatchedTarget while delivery remains null
+      const cleanRunId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedule_runs(
+             schedule_id, schedule_version, trigger, due_at, status, conv_id,
+             delivery_started_at, dispatched_config, dispatched_config_hash, error
+           )
+           VALUES ($1, 1, 'scheduled', $2, 'needs_attention', $3, $2, $4::jsonb, $5, 'DIGEST_DELIVERY_UNKNOWN: uncertain')
+           RETURNING id`,
+          [scheduleId, new Date(NOW.getTime() + 60_000), runConvId, JSON.stringify(candidate.config), candidate.configHash],
+        )
+      ).rows[0]!.id;
+
+      const retryRes = await request(snapApp)
+        .post(`/api/schedule-runs/${cleanRunId}/resolve-delivery`)
+        .set('Authorization', bearer(alice))
+        .send({ resolution: 'retry_new_run', confirmDuplicateRisk: true });
+      expect(retryRes.status, JSON.stringify(retryRes.body)).toBe(200);
+      expect(retryRes.body.run.delivery).toBeNull();
+      expect(retryRes.body.run.deliveryResolution).toBe('retried_new_run');
+      expect(retryRes.body.run.dispatchedTarget).toEqual({
+        destinationPluginId: 'slack',
+        target: {
+          channelName: 'kenh-goc',
+          channelId: 'C_SNAP_ORIG',
+        },
+      });
+    }, 15_000);
+
+    it('F4 · P2-04: real wireServerGenericDigestRuntime resolver enforces pinned target verification on HTTP reauthorize while flag is off', async () => {
+      const encKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+      const alice = await db.person('F4 Route Alice');
+      const credId = randomUUID();
+      await db.pool.query(
+        `INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status)
+         VALUES ($1, 'telegram', $2, NULL, $3, 'active')`,
+        [
+          credId,
+          alice.id,
+          encryptCredentials(
+            {
+              telegramUserId: '500001',
+              username: 'route_alice',
+              selectedChats: [
+                { chatId: '500001', title: 'Private', type: 'private' },
+                { chatId: '-100555666777', title: 'Ops Team', type: 'supergroup' },
+              ],
+            },
+            encKey,
+          ),
+        ],
+      );
+
+      let allowGroup = true;
+      const wired = wireServerGenericDigestRuntime({
+        pool: db.pool,
+        encryptionKey: encKey,
+        telegramConnection: async () => ({
+          status: 'connected',
+          selectedChats: allowGroup
+            ? [
+                { chatId: '500001', title: 'Private', type: 'private' },
+                { chatId: '-100555666777', title: 'Ops Team', type: 'supergroup' },
+              ]
+            : [{ chatId: '500001', title: 'Private', type: 'private' }],
+          connection: {
+            credentialId: credId,
+            telegramUserId: '500001',
+            username: 'route_alice',
+            chatIds: allowGroup ? ['-100555666777', '500001'] : ['500001'],
+          },
+        }),
+      });
+
+      const registry = new PluginRegistry();
+      registry.register({
+        id: 'trello',
+        kind: 'native',
+        displayName: 'Trello',
+        description: 'Trello source',
+        ui: { category: 'pm', iconKey: 'trello', connectMode: 'oauth2' },
+        resolveRuntime: async () => ({
+          pluginId: 'trello',
+          tools: [],
+          bindings: {
+            'native:trello': {
+              pluginId: 'trello',
+              bindingKey: 'native:trello',
+              credentialId: 'cred-trello-f4-route',
+              identityVersion: 1,
+              scopeHash: 'scope-trello-f4-route',
+            },
+          },
+          toolBindings: {},
+          createAdapter: async () => {
+            throw new Error('not used');
+          },
+        }),
+        digestSource: {
+          supportedWorkspaceModes: ['personal'],
+          validateParams: () => null,
+          readItems: async () => ({ items: [] }),
+        },
+      });
+      registry.register({
+        id: 'telegram',
+        kind: 'native',
+        displayName: 'Telegram',
+        description: 'Telegram destination',
+        ui: { category: 'chat', iconKey: 'telegram', connectMode: 'oauth2' },
+        resolveRuntime: async () => ({
+          pluginId: 'telegram',
+          tools: [],
+          bindings: {
+            'native:telegram': {
+              pluginId: 'telegram',
+              bindingKey: 'native:telegram',
+              credentialId: credId,
+              identityVersion: 1,
+              scopeHash: 'scope-tg-f4-route',
+            },
+          },
+          toolBindings: {},
+          createAdapter: async () => {
+            throw new Error('not used');
+          },
+        }),
+        digestDestination: wired.digestDestinations.get('telegram')!,
+      });
+
+      const resolved = await resolveGenericDigestCandidate({
+        userId: alice.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'telegram',
+        request: 'Gửi bản tin Trello vào nhóm Ops Team',
+        services: ['trello', 'telegram'],
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins: registry.list(),
+        bindingResolver: wired.bindingResolver,
+        includeAiSummary: false,
+        timeZone: VN,
+      });
+      expect(resolved.canAutoDigest).toBe(true);
+      if (!resolved.canAutoDigest) return;
+      expect(resolved.config.destination.target).toEqual({ chatId: '-100555666777' });
+
+      const convId = await conversation(alice);
+      const scheduleId = (
+        await db.pool.query<{ id: string }>(
+          `INSERT INTO schedules(
+             user_id, conv_id, name, request, recurrence, services, status, next_run_at,
+             workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at
+           )
+           VALUES (
+             $1, $2, 'Lịch TG F4', 'Gửi bản tin Trello vào nhóm Ops Team',
+             '{"type":"daily","time":"08:00"}'::jsonb, ARRAY['trello','telegram'],
+             'paused', NULL, 'personal', NULL, 'digest', $3::jsonb, $4, now()
+           )
+           RETURNING id`,
+          [alice.id, convId, JSON.stringify(resolved.config), resolved.configHash],
+        )
+      ).rows[0]!.id;
+
+      const svc = new ScheduleService({
+        pool: db.pool,
+        timeZone: VN,
+        pluginRegistry: registry,
+        genericDigestCreateEnabled: false,
+        genericDigestBindingResolver: wired.bindingResolver,
+        clock: () => new Date(NOW),
+      });
+      const routeApp = createApp({
+        jwtSecret: secret,
+        userRepo: db.users,
+        schedules: { service: svc, clock: () => new Date(NOW), emit: () => {} },
+      } as any);
+
+      // With pinned group still allowed -> reauthorize-preview succeeds even with create flag OFF.
+      const okRes = await request(routeApp)
+        .post(`/api/schedules/${scheduleId}/reauthorize-preview`)
+        .set('Authorization', bearer(alice))
+        .send({});
+      expect(okRes.status, JSON.stringify(okRes.body)).toBe(200);
+      expect(okRes.body.candidate.config.destination.target).toEqual({ chatId: '-100555666777' });
+
+      // Remove pinned group -> verify MUST fail closed (never falls back to private chat 500001).
+      allowGroup = false;
+      const deniedRes = await request(routeApp)
+        .post(`/api/schedules/${scheduleId}/reauthorize-preview`)
+        .set('Authorization', bearer(alice))
+        .send({});
+      expect(deniedRes.status).toBe(409);
+      expect(deniedRes.body.code).toBe('REAUTHORIZATION_NOT_READY');
     }, 15_000);
   });
 });

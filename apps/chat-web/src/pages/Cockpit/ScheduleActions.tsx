@@ -17,6 +17,7 @@ function CancelDialog({ name, busy, onClose, onConfirm }: { name: string; busy: 
   </div></div>, document.body);
 }
 const REAUTH_PAUSE_REASON_RE = /REAUTH_REQUIRED|cấp quyền lại|xác nhận lại lịch|phiên bản cũ\s*\(v1\)|kết nối lại|hộp thư đã xác nhận|bị ngắt hoặc thay đổi/iu;
+const REAUTH_SUPPORTED_KINDS = new Set(['digest', 'sheets_digest', 'telegram_digest', 'slack_digest']);
 
 export function ScheduleActions({ schedule, navigate, onChanged, onConflict }: { schedule: ScheduleView; navigate: (path: string) => void; onChanged: (schedule: ScheduleView) => void; onConflict: () => Promise<void> }) {
   const [busy, setBusy] = useState(false), [cancel, setCancel] = useState(false), [error, setError] = useState(''), [needsReauth, setNeedsReauth] = useState(false);
@@ -36,7 +37,8 @@ export function ScheduleActions({ schedule, navigate, onChanged, onConflict }: {
       setCancel(false);
       if (
         kind === 'resume' &&
-        (schedule.kind === 'sheets_digest' || schedule.kind === 'telegram_digest' || schedule.kind === 'slack_digest') &&
+        schedule.kind &&
+        REAUTH_SUPPORTED_KINDS.has(schedule.kind) &&
         reason?.status === 409 &&
         (reason?.code === 'REAUTHORIZATION_REQUIRED' ||
           /cấp quyền lại|REAUTHORIZATION_REQUIRED|xác nhận lại/iu.test(reason?.message ?? ''))
@@ -65,7 +67,8 @@ export function ScheduleActions({ schedule, navigate, onChanged, onConflict }: {
   };
   const closed = schedule.status === 'cancelled' || schedule.status === 'completed';
   const requiresReauth =
-    (schedule.kind === 'sheets_digest' || schedule.kind === 'telegram_digest' || schedule.kind === 'slack_digest') &&
+    !closed &&
+    Boolean(schedule.kind && REAUTH_SUPPORTED_KINDS.has(schedule.kind)) &&
     schedule.status === 'paused' &&
     (needsReauth || REAUTH_PAUSE_REASON_RE.test(schedule.pauseReason ?? ''));
   return <><div className="flex flex-wrap gap-2">

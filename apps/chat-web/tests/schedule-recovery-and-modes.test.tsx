@@ -357,4 +357,250 @@ describe('FLOW-06 Web: Schedule approval modes, timezone, next run, and recovery
     expect(card.textContent).not.toContain('giờ Việt Nam');
     expect(card.textContent).not.toContain('15:00');
   });
+
+  it('handles DIGEST_DELIVERY_UNKNOWN with separated mark_sent vs retry_new_run, in-flight locking, 409/network reload without auto-retry, and consistent Cockpit/History rendering', async () => {
+    const unknownRun: ScheduleRunView = {
+      id: 'run-v1-unknown-1',
+      scheduleId: 'sched-v1-rec',
+      dueAt: '2026-12-20T01:00:00.000Z',
+      createdAt: '2026-12-20T01:00:05.000Z',
+      trigger: 'scheduled',
+      state: 'needs_attention',
+      convId: 'conv-v1-run-1',
+      planId: null,
+      planStatus: null,
+      missedCount: 0,
+      deliveryStartedAt: '2026-12-20T01:00:08.000Z',
+      delivery: null,
+      dispatchedTarget: {
+        destinationPluginId: 'slack',
+        target: { channelId: 'C_SNAP_1', channelName: 'bao-cao-goc' },
+      },
+      error: 'DIGEST_DELIVERY_UNKNOWN: Đã bắt đầu gửi bản tin nhưng chưa nhận được xác nhận hoàn tất.',
+      canRetryDelivery: true,
+    };
+    const schedule: ScheduleView = {
+      id: 'sched-v1-rec',
+      convId: 'conv-v1-sched',
+      name: 'Bản tin V1 phục hồi',
+      request: 'Tổng hợp GitHub gửi Slack',
+      recurrence: { type: 'daily', time: '08:00' },
+      services: ['github', 'slack'],
+      status: 'active',
+      pauseReason: null,
+      version: 2,
+      nextRuns: ['2026-12-21T01:00:00.000Z'],
+      kind: 'digest',
+      lastRun: unknownRun,
+    };
+    const message: ChatMessage = {
+      id: 'msg-v1-unknown',
+      role: 'system',
+      content: 'Lượt chạy cần bạn xem',
+      metadata: { type: 'schedule_run', scheduleId: schedule.id, runId: unknownRun.id },
+    };
+
+    vi.spyOn(useSchedulesHook, 'useSchedulesEnabled').mockReturnValue(true);
+    const getSchedulesSpy = vi.spyOn(apiClient, 'getSchedules').mockResolvedValue({ schedules: [schedule] });
+    const getRunsSpy = vi.spyOn(apiClient, 'getScheduleRuns').mockResolvedValue({ runs: [unknownRun] });
+
+    // Subcase 1: In-flight pending disables controls + double-click sends strictly 1 POST; 409 reloads state without auto-retry
+    let rejectResolve!: (err: unknown) => void;
+    const resolveSpy = vi.spyOn(apiClient, 'resolveScheduleRunDelivery').mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          rejectResolve = reject;
+        }),
+    );
+
+    const cockpitMount = render(<ScheduleRunRecovery message={message} navigate={vi.fn()} />);
+    expect(await screen.findByTestId('sheets-delivery-recovery-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('delivery-snapshot-target')).toHaveTextContent('#bao-cao-goc');
+    expect(screen.getByTestId('delivery-snapshot-target')).toHaveTextContent('C_SNAP_1');
+    expect(screen.queryByRole('button', { name: 'Lập lại kế hoạch' })).toBeNull();
+    expect(screen.getByTestId('recovery-option-mark-sent')).toBeInTheDocument();
+    expect(screen.getByTestId('recovery-option-retry-new-run')).toBeInTheDocument();
+
+    const confirmBox = screen.getByTestId('checkbox-confirm-duplicate-risk');
+    const retryBtn = screen.getByTestId('btn-resolve-retry-new-run');
+    const markSentBtn = screen.getByTestId('btn-resolve-mark-sent');
+
+    expect(retryBtn).toBeDisabled();
+    fireEvent.click(confirmBox);
+    expect(retryBtn).toBeEnabled();
+
+    const runsCallsBefore = getRunsSpy.mock.calls.length;
+    fireEvent.click(retryBtn);
+    fireEvent.click(retryBtn);
+    expect(resolveSpy).toHaveBeenCalledTimes(1);
+    expect(resolveSpy).toHaveBeenCalledWith('run-v1-unknown-1', {
+      resolution: 'retry_new_run',
+      confirmDuplicateRisk: true,
+    });
+    expect(retryBtn).toBeDisabled();
+    expect(markSentBtn).toBeDisabled();
+    expect(confirmBox).toBeDisabled();
+
+    rejectResolve(
+      Object.assign(new Error('Lượt chạy này đã được xử lý trạng thái gửi trước đó.'), {
+        status: 409,
+        code: 'DELIVERY_ALREADY_RESOLVED',
+      }),
+    );
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/đã được xử lý/);
+    // Reloaded from server on 409, and strictly 1 POST (0 auto-retries)
+    expect(getRunsSpy.mock.calls.length).toBeGreaterThan(runsCallsBefore);
+    expect(resolveSpy).toHaveBeenCalledTimes(1);
+    expect(confirmBox).not.toBeChecked();
+
+    // Subcase 2: Network failure also reloads cleanly, resets duplicate-risk confirmation, and sends 0 auto-retries
+    fireEvent.click(confirmBox);
+    expect(confirmBox).toBeChecked();
+    resolveSpy.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    const runsCallsBeforeNet = getRunsSpy.mock.calls.length;
+    fireEvent.click(retryBtn);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Failed to fetch/);
+    expect(getRunsSpy.mock.calls.length).toBeGreaterThan(runsCallsBeforeNet);
+    expect(resolveSpy).toHaveBeenCalledTimes(2);
+    expect(confirmBox).not.toBeChecked();
+    cockpitMount.unmount();
+
+    // Subcase 2b: Cancelled schedule shows accurate warning (never tells user to resume a cancelled schedule)
+    getSchedulesSpy.mockResolvedValueOnce({ schedules: [{ ...schedule, status: 'cancelled' }] });
+    getRunsSpy.mockResolvedValueOnce({ runs: [{ ...unknownRun, canRetryDelivery: false }] });
+    const cancelledCockpit = render(<ScheduleRunRecovery message={message} navigate={vi.fn()} />);
+    const cancelledNote = await screen.findByTestId('paused-schedule-retry-warning');
+    expect(cancelledNote).toHaveTextContent(/Lịch đã hủy/);
+    expect(cancelledNote).not.toHaveTextContent(/Chạy tiếp/);
+    cancelledCockpit.unmount();
+
+    // Subcase 3: apiClient.resolveScheduleRunDelivery never auto-replays POST on 401
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ error: 'Unauthorized' }), {
+        status: 401,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    resolveSpy.mockRestore();
+    await expect(
+      apiClient.resolveScheduleRunDelivery('run-v1-unknown-1', {
+        resolution: 'retry_new_run',
+        confirmDuplicateRisk: true,
+      }),
+    ).rejects.toMatchObject({ status: 401 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    vi.unstubAllGlobals();
+
+    // Subcase 4: Consistent Cockpit & History rendering for real receipt, manual confirmation (deliveryResolvedBy), and follow-up run link
+    const confirmedManualRun: ScheduleRunView = {
+      ...unknownRun,
+      id: 'run-v1-manual',
+      state: 'digest_sent',
+      error: null,
+      deliveryResolution: 'confirmed_sent',
+      deliveryResolvedAt: '2026-12-20T01:15:00.000Z',
+      deliveryResolvedBy: 'user-auditor-42',
+      delivery: {
+        kind: 'digest',
+        destinationPluginId: 'slack',
+        target: { channelId: 'C_SNAP_1', channelName: 'bao-cao-goc' },
+        scheduleVersion: 2,
+        configHash: 'a'.repeat(64),
+        manualConfirmedAt: '2026-12-20T01:15:00.000Z',
+        manualResolution: {
+          status: 'confirmed_sent',
+          resolvedAt: '2026-12-20T01:15:00.000Z',
+          resolvedBy: 'user-auditor-42',
+        },
+      },
+    };
+    const retriedRun: ScheduleRunView = {
+      ...unknownRun,
+      id: 'run-v1-retried',
+      deliveryResolution: 'retried_new_run',
+      deliveryResolvedAt: '2026-12-20T01:20:00.000Z',
+      deliveryResolvedBy: 'user-operator-7',
+      deliveryFollowupRunId: 'run-v1-followup-99',
+    };
+    const followUpRun: ScheduleRunView = {
+      ...unknownRun,
+      id: 'run-v1-followup-99',
+      trigger: 'manual',
+      state: 'digest_sent',
+      error: null,
+      convId: 'conv-followup-99',
+      delivery: {
+        kind: 'digest',
+        externalId: '1700001234.567',
+        permalink: 'https://slack.com/archives/C_SNAP_1/p1700001234567',
+        destinationPluginId: 'slack',
+        target: { channelId: 'C_SNAP_1', channelName: 'bao-cao-goc' },
+        scheduleVersion: 2,
+        configHash: 'a'.repeat(64),
+        sentAt: '2026-12-20T01:21:00.000Z',
+      },
+    };
+
+    // Cockpit manual confirmation view: shows snapshot target + manual badge with deliveryResolvedBy, NO fabricated delivery-receipt
+    getRunsSpy.mockResolvedValue({ runs: [confirmedManualRun] });
+    getSchedulesSpy.mockResolvedValue({ schedules: [{ ...schedule, lastRun: confirmedManualRun }] });
+    const manualCockpit = render(
+      <ScheduleRunRecovery
+        message={{ ...message, id: 'msg-manual', metadata: { ...message.metadata, runId: confirmedManualRun.id } }}
+        navigate={vi.fn()}
+      />,
+    );
+    expect(await screen.findByTestId('delivery-resolution-badge')).toHaveTextContent('user-auditor-42');
+    expect(screen.getByTestId('delivery-snapshot-target')).toHaveTextContent('#bao-cao-goc');
+    expect(screen.queryByTestId('delivery-receipt')).toBeNull();
+    manualCockpit.unmount();
+
+    // Cockpit follow-up run link + real receipt view
+    const navigateCockpit = vi.fn();
+    getRunsSpy.mockResolvedValue({ runs: [retriedRun, followUpRun] });
+    getSchedulesSpy.mockResolvedValue({ schedules: [{ ...schedule, lastRun: retriedRun }] });
+    const retriedCockpit = render(
+      <ScheduleRunRecovery
+        message={{ ...message, id: 'msg-retried', metadata: { ...message.metadata, runId: retriedRun.id } }}
+        navigate={navigateCockpit}
+      />,
+    );
+    const cockpitFollowup = await screen.findByTestId('delivery-followup-run');
+    expect(screen.getByTestId('delivery-snapshot-target')).toHaveTextContent('#bao-cao-goc');
+    expect(cockpitFollowup).toHaveAttribute('data-followup-run-id', 'run-v1-followup-99');
+    const cockpitFollowupLink = within(cockpitFollowup).getByRole('link', { name: 'run-v1-followup-99' });
+    expect(cockpitFollowupLink).toHaveAttribute('href', '/c/conv-followup-99');
+    fireEvent.click(cockpitFollowupLink);
+    expect(navigateCockpit).toHaveBeenCalledWith('/c/conv-followup-99');
+    retriedCockpit.unmount();
+
+    // History view: shows manual deliveryResolvedBy, follow-up run link, and real receipt with https: permalink
+    const navigateHistory = vi.fn();
+    getSchedulesSpy.mockResolvedValue({ schedules: [{ ...schedule, lastRun: confirmedManualRun }] });
+    getRunsSpy.mockResolvedValue({ runs: [confirmedManualRun, retriedRun, followUpRun] });
+    render(<ScheduleSection user={user} navigate={navigateHistory} />);
+    const historyCard = (await screen.findByText('Bản tin V1 phục hồi')).closest('article')!;
+    expect(within(historyCard).getByTestId('delivery-manual-resolution')).toHaveTextContent('user-auditor-42');
+    expect(within(historyCard).getByTestId('delivery-snapshot-target')).toHaveTextContent('#bao-cao-goc');
+
+    fireEvent.click(within(historyCard).getByRole('button', { name: 'Xem 10 lượt gần nhất' }));
+    const historyFollowups = await within(historyCard).findAllByTestId('delivery-followup-run');
+    expect(historyFollowups.length).toBeGreaterThanOrEqual(1);
+    for (const el of historyFollowups) {
+      expect(el).toHaveAttribute('data-followup-run-id', 'run-v1-followup-99');
+    }
+    const historyFollowupLink = within(historyFollowups[0]).getByRole('link', { name: 'run-v1-followup-99' });
+    expect(historyFollowupLink).toHaveAttribute('href', '/c/conv-followup-99');
+    fireEvent.click(historyFollowupLink);
+    expect(navigateHistory).toHaveBeenCalledWith('/c/conv-followup-99');
+
+    const historyReceipt = within(historyCard).getByTestId('delivery-receipt');
+    expect(historyReceipt).toHaveTextContent('1700001234.567');
+    expect(within(historyReceipt).getByRole('link', { name: /Xem bản tin/i })).toHaveAttribute(
+      'href',
+      'https://slack.com/archives/C_SNAP_1/p1700001234567',
+    );
+  });
 });

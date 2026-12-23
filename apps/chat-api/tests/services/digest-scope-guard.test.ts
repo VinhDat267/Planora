@@ -2,8 +2,9 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { randomUUID, createHash } from 'node:crypto';
 import type pg from 'pg';
 import { encryptCredentials } from '@wap/tool-adapters';
-import { GMAIL_MODIFY_SCOPE } from '@wap/tool-schemas';
+import { GMAIL_MODIFY_SCOPE, type ServicePlugin } from '@wap/tool-schemas';
 import { computeTelegramDigestConfigHash } from '../../src/services/schedules/telegram-digest-candidate.js';
+import { digestHash } from '../../src/services/schedules/generic-digest-candidate.js';
 import {
   createSyntheticUser,
 } from '../helpers/jira-test-db.js';
@@ -34,6 +35,7 @@ describe('PR-R1-C1: Digest Runner Live Scope, Membership & Telegram Binding Guar
     // keyed by Planora workspace UUID. On main the CHECK pins id = 'default', so no workspace scope can exist.
     await pool.query('ALTER TABLE github_team_repos DROP CONSTRAINT IF EXISTS github_team_repos_scope_id_check');
     await pool.query('ALTER TABLE github_team_scope DROP CONSTRAINT IF EXISTS github_team_scope_id_check');
+    await pool.query('ALTER TABLE schedules DROP CONSTRAINT IF EXISTS schedules_kind_digest_check');
   });
 
   afterAll(async () => {
@@ -661,6 +663,230 @@ describe('PR-R1-C1: Digest Runner Live Scope, Membership & Telegram Binding Guar
         },
       });
       expect((await gmailGuard(wsPinnedSched)).allowed).toBe(false);
+    });
+  });
+
+  describe('T6: V1 generic digest (kind = digest) authority guard in assertDigestScheduleLiveScopeAndAuth', () => {
+    async function seedGenericDigestSchedule(options: {
+      userId: string;
+      workspaceId?: string | null;
+      workspaceMode?: 'personal' | 'organization';
+      config: Record<string, unknown>;
+      hash?: string;
+      approved?: boolean;
+      recurrence?: Record<string, unknown>;
+    }): Promise<string> {
+      const convId = randomUUID();
+      const wsId = options.workspaceId ?? null;
+      const wsMode = options.workspaceMode ?? 'personal';
+      const recurrence = options.recurrence ?? { type: 'daily', time: '08:00' };
+      await pool.query(
+        `INSERT INTO conversations (id, user_id, status, workspace_id, workspace_mode) VALUES ($1, $2, 'chatting', $3, $4)`,
+        [convId, options.userId, wsId, wsMode],
+      );
+      const scheduleId = randomUUID();
+      const configHash =
+        options.hash ??
+        (typeof options.config.configHash === 'string'
+          ? options.config.configHash
+          : createHash('sha256').update(JSON.stringify(options.config)).digest('hex'));
+      await pool.query(
+        `INSERT INTO schedules (
+           id, conv_id, user_id, workspace_id, workspace_mode,
+           name, request, services, recurrence, status, next_run_at,
+           kind, digest_config, digest_config_hash, digest_approved_at
+         ) VALUES ($1, $2, $3, $4, $5, 'V1 Digest', 'Tóm tắt GitHub + Trello lên Slack', ARRAY['trello','github','slack'], $6::jsonb, 'active',
+                   now() + interval '1 day', 'digest', $7::jsonb, $8, $9)`,
+        [
+          scheduleId,
+          convId,
+          options.userId,
+          wsId,
+          wsMode,
+          JSON.stringify(recurrence),
+          JSON.stringify(options.config),
+          configHash,
+          options.approved === false ? null : new Date(),
+        ],
+      );
+      return scheduleId;
+    }
+
+    it('T6-SG1: allows valid approved V1 generic digest and rejects missing approval, hash/recurrence mismatch, inactive credential, and wrong-service credential', async () => {
+      const ownerId = await createSyntheticUser(pool, 'V1 Guard Owner', 'v1-guard-own');
+      const trelloId = await trelloCredential(ownerId);
+      const ghId = await githubCredential(ownerId);
+      const slackId = (
+        await pool.query<{ id: string }>(
+          `INSERT INTO service_credentials (service, user_id, workspace_id, config, status)
+           VALUES ('slack', $1, NULL, 'fixture', 'active') RETURNING id`,
+          [ownerId],
+        )
+      ).rows[0]!.id;
+
+      const recurrence = { type: 'daily' as const, time: '08:00' };
+      const baseInput = {
+        version: 1 as const,
+        workspaceMode: 'personal' as const,
+        workspaceId: null,
+        sources: [
+          {
+            pluginId: 'trello',
+            binding: { pluginId: 'trello', bindingKey: 'native:trello', credentialId: trelloId, identityVersion: 1 },
+            params: { boardId: 'BOARD1' },
+          },
+          {
+            pluginId: 'github',
+            binding: { pluginId: 'github', bindingKey: 'native:github', credentialId: ghId, identityVersion: 1 },
+            params: { repo: 'acme/api' },
+          },
+        ],
+        destination: {
+          pluginId: 'slack',
+          binding: { pluginId: 'slack', bindingKey: 'native:slack', credentialId: slackId, identityVersion: 1 },
+          target: { channelId: 'C12345' },
+        },
+        includeAiSummary: false,
+      };
+      const configHash = digestHash(baseInput, recurrence);
+      const validConfig = { ...baseInput, configHash };
+
+      const makeV1Plugins = (overrides: { externalGithub?: boolean; dropGithub?: boolean; invalidParams?: boolean; invalidTarget?: boolean } = {}): ServicePlugin[] => {
+        const list: ServicePlugin[] = [
+          {
+            id: 'trello',
+            kind: 'native',
+            displayName: 'Trello',
+            description: 'Trello source',
+            ui: { category: 'pm', iconKey: 'trello', connectMode: 'oauth2' },
+            resolveRuntime: async () => null,
+            digestSource: {
+              supportedWorkspaceModes: ['personal', 'organization'],
+              validateParams: (params) =>
+                overrides.invalidParams
+                  ? 'Invalid boardId'
+                  : typeof params.boardId === 'string' && params.boardId.length > 0
+                    ? null
+                    : 'Invalid boardId',
+              readItems: async () => ({ items: [] }),
+            },
+          },
+          {
+            id: 'slack',
+            kind: 'native',
+            displayName: 'Slack',
+            description: 'Slack destination',
+            ui: { category: 'chat', iconKey: 'slack', connectMode: 'oauth2' },
+            resolveRuntime: async () => null,
+            digestDestination: {
+              supportedWorkspaceModes: ['personal', 'organization'],
+              validateTarget: (target) =>
+                overrides.invalidTarget
+                  ? 'Invalid channelId'
+                  : typeof target.channelId === 'string' && /^C[A-Z0-9]+$/.test(target.channelId)
+                    ? null
+                    : 'Invalid channelId',
+              deliver: async () => ({ externalId: 'ts-1' }),
+            },
+          },
+        ];
+        if (!overrides.dropGithub) {
+          list.push({
+            id: 'github',
+            kind: overrides.externalGithub ? 'external' : 'native',
+            displayName: 'GitHub',
+            description: 'GitHub source',
+            ui: { category: 'dev', iconKey: 'github', connectMode: 'oauth2' },
+            resolveRuntime: async () => null,
+            digestSource: {
+              supportedWorkspaceModes: ['personal', 'organization'],
+              validateParams: (params) =>
+                typeof params.repo === 'string' && params.repo.includes('/') ? null : 'Invalid repo',
+              readItems: async () => ({ items: [] }),
+            },
+          });
+        }
+        return list;
+      };
+
+      const v1Plugins = makeV1Plugins();
+      const v1Guard = (scheduleId: string, plugins: ServicePlugin[] | undefined = v1Plugins) =>
+        assertDigestScheduleLiveScopeAndAuth({ pool, scheduleId, plugins });
+
+      const validId = await seedGenericDigestSchedule({ userId: ownerId, config: validConfig, hash: configHash, recurrence });
+      expect((await v1Guard(validId)).allowed).toBe(true);
+
+      // Omitted plugins -> fail closed!
+      expect(await assertDigestScheduleLiveScopeAndAuth({ pool, scheduleId: validId })).toMatchObject({
+        allowed: false,
+        code: 'DIGEST_GENERIC_CONFIG_INVALID',
+      });
+
+      // Vanished plugin -> fail closed!
+      expect(await v1Guard(validId, makeV1Plugins({ dropGithub: true }))).toMatchObject({
+        allowed: false,
+        code: 'DIGEST_GENERIC_CONFIG_INVALID',
+      });
+
+      // External plugin -> fail closed!
+      expect(await v1Guard(validId, makeV1Plugins({ externalGithub: true }))).toMatchObject({
+        allowed: false,
+        code: 'DIGEST_GENERIC_CONFIG_INVALID',
+      });
+
+      // Invalid params / invalid target -> fail closed!
+      expect(await v1Guard(validId, makeV1Plugins({ invalidParams: true }))).toMatchObject({
+        allowed: false,
+        code: 'DIGEST_GENERIC_CONFIG_INVALID',
+      });
+      expect(await v1Guard(validId, makeV1Plugins({ invalidTarget: true }))).toMatchObject({
+        allowed: false,
+        code: 'DIGEST_GENERIC_CONFIG_INVALID',
+      });
+
+      // Missing digest_approved_at -> fail closed
+      const unapprovedId = await seedGenericDigestSchedule({
+        userId: ownerId,
+        config: validConfig,
+        hash: configHash,
+        recurrence,
+        approved: false,
+      });
+      expect((await v1Guard(unapprovedId)).allowed).toBe(false);
+
+      // Mutated recurrence -> hash mismatch -> fail closed
+      const mutatedRecId = await seedGenericDigestSchedule({
+        userId: ownerId,
+        config: validConfig,
+        hash: configHash,
+        recurrence: { type: 'daily', time: '09:00' },
+      });
+      expect((await v1Guard(mutatedRecId)).allowed).toBe(false);
+
+      // Wrong-service credential pinned as github -> fail closed
+      const spoofInput = {
+        ...baseInput,
+        sources: [
+          baseInput.sources[0]!,
+          {
+            pluginId: 'github',
+            binding: { pluginId: 'github', bindingKey: 'native:github', credentialId: trelloId, identityVersion: 1 },
+            params: { repo: 'acme/api' },
+          },
+        ],
+      };
+      const spoofHash = digestHash(spoofInput, recurrence);
+      const spoofId = await seedGenericDigestSchedule({
+        userId: ownerId,
+        config: { ...spoofInput, configHash: spoofHash },
+        hash: spoofHash,
+        recurrence,
+      });
+      expect(await v1Guard(spoofId)).toMatchObject({ allowed: false, code: 'DIGEST_CREDENTIAL_SERVICE_MISMATCH' });
+
+      // Revoked credential -> fail closed
+      await credentialRepo.markReconnectRequired('github', ownerId, ghId);
+      expect(await v1Guard(validId)).toMatchObject({ allowed: false, code: 'DIGEST_CREDENTIAL_INACTIVE' });
     });
   });
 });

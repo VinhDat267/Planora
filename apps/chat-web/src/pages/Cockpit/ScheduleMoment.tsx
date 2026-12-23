@@ -135,6 +135,7 @@ export function ScheduleMoment(props: {
   const refreshLocked = useRef(false);
   const refreshRequestSeq = useRef(0);
   const preserveAutoDigestMessageId = useRef<string | null>(null);
+  const preserveConflictErrorConvId = useRef<string | null>(null);
   const isMounted = useRef(true);
   const currentMessage = useRef(message.id); currentMessage.current = message.id;
   const currentConvId = useRef(convId); currentConvId.current = convId;
@@ -152,7 +153,12 @@ export function ScheduleMoment(props: {
     lastResetKey.current = resetKey;
     setIgnored(false);
     setConfirmed(null);
-    setError('');
+    if (preserveConflictErrorConvId.current === convId) {
+      preserveConflictErrorConvId.current = null;
+    } else {
+      preserveConflictErrorConvId.current = null;
+      setError('');
+    }
     setConflictLocked(false);
     setRefreshing(false);
     refreshLocked.current = false;
@@ -600,6 +606,7 @@ export function ScheduleMoment(props: {
         } else {
           setError(reason?.message || 'Không thể xác nhận lịch.');
         }
+        preserveConflictErrorConvId.current = requestConvId;
         await reloadScheduleConversation(requestConvId).catch(() => {});
       } else {
         setError(reason?.message || 'Không thể xác nhận lịch.');

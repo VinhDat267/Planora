@@ -2,6 +2,12 @@ import type pg from 'pg';
 import { decryptCredentials, detectCalendarConflicts, SlackAdapter, StepError, TelegramAdapter, type CalendarEventWithConflict } from '@wap/tool-adapters';
 import type { CalendarDigestConfig, CalendarDigestDelivery } from '@wap/tool-schemas';
 import { computeCalendarDigestHash } from './calendar-digest-candidate.js';
+import {
+  clearDigestDeliveryMarker,
+  isScheduleRunStatusEligible,
+  lockDigestRunWithContext,
+  withDigestLockRetry,
+} from './digest-locks.js';
 import { findSlackDigestCredential } from './multi-source-digest-candidate.js';
 import { localLabel } from './next-occurrence.js';
 import type { RunToPlan } from './schedule-runner.js';
@@ -739,6 +745,7 @@ export function createCalendarDigestExecutor(options: CalendarDigestExecutorOpti
 
     // 6. Send to locked Slack channel or Telegram chat
     let deliveryStarted = false;
+    let claimedDeliveryStartedAt: string | undefined;
     let discarded = false;
     try {
       const destAdapter = await options.getAdapter(destService, {
@@ -757,44 +764,140 @@ export function createCalendarDigestExecutor(options: CalendarDigestExecutorOpti
       const claimDelivery = async () => {
         signal.throwIfAborted();
         const expectedCredential = slackDestContext?.expectedCredential;
-        const marked = await options.pool.query(
-          `UPDATE schedule_runs r SET delivery_started_at=now(), updated_at=now(),
-               dispatched_config=COALESCE(r.dispatched_config, $4::jsonb),
-               dispatched_config_hash=COALESCE(r.dispatched_config_hash, $5)
-           FROM schedules s WHERE r.id=$1 AND r.schedule_id=s.id AND s.id=$2
-             AND r.status='planning' AND r.delivery_started_at IS NULL AND r.schedule_version=$3
-             AND s.version=$3 AND s.kind='calendar_digest' AND s.user_id=$6
-             AND s.digest_config=$4::jsonb AND s.digest_config_hash=$5
-             AND (s.status='active' OR (s.status='completed' AND s.recurrence->>'type'='once'))
-             AND (r.dispatched_config IS NULL OR r.dispatched_config=$4::jsonb)
-             AND (r.dispatched_config_hash IS NULL OR r.dispatched_config_hash=$5)
-             AND ($7::uuid IS NULL OR EXISTS (
-               SELECT 1 FROM service_credentials sc
-               WHERE sc.id=$7 AND sc.config=$8 AND sc.status='active'
-               FOR SHARE NOWAIT
-             ))
-           RETURNING r.id`,
-          [run.runId, run.scheduleId, run.scheduleVersion, JSON.stringify(config), expectedHash, run.userId,
-            expectedCredential?.id ?? null, expectedCredential?.config ?? null],
-        );
-        if (!marked.rowCount) {
-          if (expectedCredential) {
-            const liveCredential = await options.pool.query(
-              "SELECT 1 FROM service_credentials WHERE id=$1 AND config=$2 AND status='active'",
-              [expectedCredential.id, expectedCredential.config],
-            );
-            if (!liveCredential.rowCount) {
-              throw new StepError({
-                category: 'VALIDATION',
-                message: 'Kết nối hoặc phạm vi kênh Slack vừa thay đổi.',
-                details: { requestSent: false },
-              });
+        const configJson = JSON.stringify(config);
+        if (typeof (options.pool as { connect?: unknown }).connect !== 'function') {
+          const marked = await options.pool.query(
+            `UPDATE schedule_runs r SET delivery_started_at=now(), updated_at=now(),
+                 dispatched_config=COALESCE(r.dispatched_config, $4::jsonb),
+                 dispatched_config_hash=COALESCE(r.dispatched_config_hash, $5)
+             FROM schedules s WHERE r.id=$1 AND r.schedule_id=s.id AND s.id=$2
+               AND r.status='planning' AND r.delivery_started_at IS NULL AND r.schedule_version=$3
+               AND s.version=$3 AND s.kind='calendar_digest' AND s.user_id=$6
+               AND s.digest_config=$4::jsonb AND s.digest_config_hash=$5
+               AND (
+                 s.status='active'
+                 OR (
+                   s.status='completed' AND s.recurrence->>'type'='once'
+                   AND (
+                     r.trigger IN ('scheduled', 'replan')
+                     OR EXISTS (
+                       SELECT 1 FROM schedule_runs prev
+                        WHERE prev.schedule_id = s.id AND prev.delivery_followup_run_id = r.id
+                     )
+                   )
+                 )
+               )
+               AND (r.dispatched_config IS NULL OR r.dispatched_config=$4::jsonb)
+               AND (r.dispatched_config_hash IS NULL OR r.dispatched_config_hash=$5)
+               AND ($7::uuid IS NULL OR EXISTS (
+                 SELECT 1 FROM service_credentials sc
+                 WHERE sc.id=$7 AND sc.config=$8 AND sc.status='active'
+                 FOR SHARE NOWAIT
+               ))
+             RETURNING r.id, r.delivery_started_at::text AS delivery_started_at`,
+            [run.runId, run.scheduleId, run.scheduleVersion, configJson, expectedHash, run.userId,
+              expectedCredential?.id ?? null, expectedCredential?.config ?? null],
+          );
+          if (!marked.rowCount) {
+            if (expectedCredential) {
+              const liveCredential = await options.pool.query(
+                "SELECT 1 FROM service_credentials WHERE id=$1 AND config=$2 AND status='active'",
+                [expectedCredential.id, expectedCredential.config],
+              );
+              if (!liveCredential.rowCount) {
+                throw new StepError({
+                  category: 'VALIDATION',
+                  message: 'Kết nối hoặc phạm vi kênh Slack vừa thay đổi.',
+                  details: { requestSent: false },
+                });
+              }
             }
+            discarded = true;
+            throw new Error('Calendar digest delivery was not claimed');
           }
+          deliveryStarted = true;
+          claimedDeliveryStartedAt = (marked.rows[0] as { delivery_started_at?: string } | undefined)?.delivery_started_at;
+          return;
+        }
+
+        const claimed = await withDigestLockRetry(options.pool, async (client) => {
+          let credentialChanged = false;
+          const locked = await lockDigestRunWithContext(client, run.runId, {
+            lockRunConv: false,
+            afterScheduleLock: async () => {
+              if (expectedCredential) {
+                const liveCred = await client.query(
+                  "SELECT 1 FROM service_credentials WHERE id = $1 AND config = $2 AND status = 'active' FOR SHARE NOWAIT",
+                  [expectedCredential.id, expectedCredential.config],
+                );
+                if (!liveCred.rowCount) {
+                  credentialChanged = true;
+                }
+              }
+            },
+          });
+          signal.throwIfAborted();
+          if (credentialChanged) {
+            throw new StepError({
+              category: 'VALIDATION',
+              message: 'Kết nối hoặc phạm vi kênh Slack vừa thay đổi.',
+              details: { requestSent: false },
+            });
+          }
+          if (!locked) return { claimed: false as const };
+          const { schedule, run: currentRun } = locked;
+          if (
+            schedule.id !== run.scheduleId ||
+            schedule.kind !== 'calendar_digest' ||
+            schedule.user_id !== run.userId ||
+            schedule.version !== run.scheduleVersion ||
+            schedule.digest_config_hash !== expectedHash ||
+            currentRun.status !== 'planning' ||
+            currentRun.delivery_started_at !== null ||
+            currentRun.schedule_version !== run.scheduleVersion
+          ) {
+            return { claimed: false as const };
+          }
+          const sameConfig = (
+            await client.query<{ same: boolean }>(
+              'SELECT (digest_config = $2::jsonb) AS same FROM schedules WHERE id = $1',
+              [schedule.id, configJson],
+            )
+          ).rows[0]?.same;
+          if (!sameConfig) return { claimed: false as const };
+          if (!(await isScheduleRunStatusEligible(client, schedule, currentRun))) {
+            return { claimed: false as const };
+          }
+          const marked = await client.query<{ id: string; delivery_started_at?: string }>(
+            `UPDATE schedule_runs
+                SET delivery_started_at = now(), updated_at = now(),
+                    dispatched_config = COALESCE(dispatched_config, $4::jsonb),
+                    dispatched_config_hash = COALESCE(dispatched_config_hash, $5)
+              WHERE id = $1
+                AND schedule_id = $2
+                AND schedule_version = $3
+                AND status = 'planning'
+                AND delivery_started_at IS NULL
+                AND (dispatched_config IS NULL OR dispatched_config = $4::jsonb)
+                AND (dispatched_config_hash IS NULL OR dispatched_config_hash = $5)
+             RETURNING id, delivery_started_at::text AS delivery_started_at`,
+            [run.runId, run.scheduleId, run.scheduleVersion, configJson, expectedHash],
+          );
+          if ((marked.rowCount ?? 0) === 0) {
+            return { claimed: false as const };
+          }
+          return {
+            claimed: true as const,
+            deliveryStartedAt: marked.rows[0]?.delivery_started_at,
+          };
+        });
+
+        if (!claimed.claimed) {
           discarded = true;
           throw new Error('Calendar digest delivery was not claimed');
         }
         deliveryStarted = true;
+        claimedDeliveryStartedAt = claimed.deliveryStartedAt;
       };
       const nativeSlack = destService === 'slack' && destAdapter instanceof SlackAdapter;
       if (!nativeSlack) {
@@ -826,7 +929,11 @@ export function createCalendarDigestExecutor(options: CalendarDigestExecutorOpti
         return { state: 'delivery_unknown', error: CALENDAR_DELIVERY_UNKNOWN };
       }
       if (deliveryStarted) {
-        await options.pool.query("UPDATE schedule_runs SET delivery_started_at=NULL WHERE id=$1 AND status='planning'", [run.runId]);
+        await clearDigestDeliveryMarker(
+          options.pool,
+          run.runId,
+          claimedDeliveryStartedAt ? { expectedDeliveryStartedAt: claimedDeliveryStartedAt } : undefined,
+        );
       }
       return {
         state: 'digest_failed',

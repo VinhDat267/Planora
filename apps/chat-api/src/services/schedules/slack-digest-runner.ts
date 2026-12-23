@@ -1,6 +1,9 @@
 import type pg from 'pg';
 import { decryptCredentials, SlackAdapter } from '@wap/tool-adapters';
 import type {
+  DeliveryReceipt,
+  DigestDeliverContext,
+  DigestDestinationCapability,
   SlackDigestConfig,
   SlackDigestDelivery,
 } from '@wap/tool-schemas';
@@ -33,8 +36,315 @@ import { buildSlackDigestBlocks } from '../slack/slack-digest-blocks.js';
 import { fetchSlackMentionIndexSafe, type SlackMentionIndex } from '../slack/slack-mention-resolver.js';
 import { escapeSlackMrkdwn } from './github-digest-runner.js';
 import { SLACK_DIGEST_DELIVERY_UNKNOWN } from './run-state.js';
+import {
+  clearDigestDeliveryMarker,
+  DigestLockLinkageChangedError,
+  isScheduleRunStatusEligible,
+  lockDigestRunWithContext,
+} from './digest-locks.js';
 
 export { SLACK_DIGEST_DELIVERY_UNKNOWN };
+
+export const SLACK_DIGEST_MAX_CHARS = 3500;
+const SLACK_CHANNEL_ID_PATTERN = /^[CGD][A-Z0-9]{2,64}$/;
+const MAX_PERMALINK_LEN = 2048;
+const WHITESPACE_OR_CONTROL_RE = /[\u0000-\u0020\u007F]/;
+
+function allowsSlackChannelInEncryptedConfig(
+  encryptedConfig: string,
+  encryptionKey: string,
+  channelId: string,
+): boolean {
+  const channels = decryptCredentials(encryptedConfig, encryptionKey)?.allowedScope?.channels;
+  return Array.isArray(channels) && channels.includes(channelId);
+}
+
+function extractSafeHttpsPermalink(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > MAX_PERMALINK_LEN ||
+    WHITESPACE_OR_CONTROL_RE.test(trimmed)
+  ) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) {
+      return undefined;
+    }
+    return trimmed;
+  } catch {
+    return undefined;
+  }
+}
+
+interface VerifiedPinnedSlackCredential {
+  id: string;
+  config: string;
+  botToken?: string;
+}
+
+async function loadAndVerifyPinnedSlackCredential(
+  pool: pg.Pool | Pick<pg.Pool, 'query'>,
+  encryptionKey: string,
+  input: {
+    credentialId: string;
+    channelId: string;
+    userId: string;
+    workspaceMode: 'personal' | 'organization';
+    workspaceId: string | null;
+  },
+): Promise<VerifiedPinnedSlackCredential> {
+  const expectedWorkspaceId = input.workspaceMode === 'organization' ? input.workspaceId : null;
+  const credRes = await pool.query<{
+    id: string;
+    service: string;
+    user_id: string | null;
+    workspace_id: string | null;
+    status: string;
+    config: string;
+  }>(
+    `SELECT id, service, user_id, workspace_id, status, config
+       FROM service_credentials
+      WHERE id = $1`,
+    [input.credentialId],
+  );
+  const slackCred = credRes.rows[0];
+  if (
+    !slackCred ||
+    slackCred.status !== 'active' ||
+    !matchesSlackDigestCredentialOwner(slackCred, {
+      userId: input.userId,
+      workspaceMode: input.workspaceMode,
+      trustedWorkspaceId: expectedWorkspaceId,
+    })
+  ) {
+    throw new Error('Kết nối Slack đã thay đổi hoặc bị ngắt. Hãy kết nối lại.');
+  }
+
+  let decrypted: Record<string, any>;
+  try {
+    decrypted = decryptCredentials(slackCred.config, encryptionKey);
+  } catch {
+    throw new Error('Không đọc được thông tin kết nối Slack. Hãy kết nối lại.');
+  }
+
+  const channels = decrypted?.allowedScope?.channels;
+  if (!Array.isArray(channels) || !channels.includes(input.channelId)) {
+    throw new Error('Kênh Slack nhận báo cáo đã bị gỡ khỏi phạm vi cho phép.');
+  }
+
+  const botToken = typeof decrypted?.botToken === 'string' && decrypted.botToken.trim()
+    ? decrypted.botToken.trim()
+    : undefined;
+  return {
+    id: slackCred.id,
+    config: slackCred.config,
+    ...(botToken ? { botToken } : {}),
+  };
+}
+
+export interface SlackDigestDestinationCapabilityOptions {
+  pool: pg.Pool | Pick<pg.Pool, 'query'>;
+  encryptionKey: string;
+  adapterFactory?: {
+    getAdapterForService(serviceName: string, context?: AdapterContext): Promise<any> | any;
+  };
+  baseUrl?: string;
+  fetchFn?: typeof fetch;
+  verifyChannel?: boolean;
+  includePermalink?: boolean;
+  maxRenderedChars?: number;
+}
+
+/**
+ * Creates the V1 `DigestDestinationCapability` for Slack using the shared pinned
+ * credential, scope, and receipt verification rules. Never performs a second DB
+ * dispatch claim (T7 already claimed) and never auto-splits messages.
+ */
+export function createSlackDigestDestinationCapability(
+  options: SlackDigestDestinationCapabilityOptions,
+): DigestDestinationCapability {
+  const requestedMax =
+    typeof options.maxRenderedChars === 'number' && Number.isFinite(options.maxRenderedChars)
+      ? Math.floor(options.maxRenderedChars)
+      : SLACK_DIGEST_MAX_CHARS;
+  const maxChars = Math.min(SLACK_DIGEST_MAX_CHARS, Math.max(1, requestedMax));
+
+  return {
+    supportedWorkspaceModes: ['personal', 'organization'],
+    normalizeTarget(target: Record<string, unknown>): Record<string, unknown> {
+      if (typeof target.channelId === 'string') {
+        return { ...target, channelId: target.channelId.trim().toUpperCase() };
+      }
+      return target;
+    },
+    validateTarget(target: Record<string, unknown>): string | null {
+      if (typeof target.channelId !== 'string') {
+        return 'Slack destination requires a non-empty channelId string.';
+      }
+      const channelId = target.channelId.trim().toUpperCase();
+      if (!SLACK_CHANNEL_ID_PATTERN.test(channelId)) {
+        return `Invalid Slack channelId '${channelId}'.`;
+      }
+      return null;
+    },
+    async deliver(ctx: DigestDeliverContext): Promise<DeliveryReceipt> {
+      if (ctx.signal.aborted) {
+        throw ctx.signal.reason instanceof Error
+          ? ctx.signal.reason
+          : new Error('Slack digest delivery aborted before dispatch.');
+      }
+
+      if (typeof ctx.assertDispatchAuthority !== 'function') {
+        throw new Error('Slack digest delivery requires assertDispatchAuthority guard.');
+      }
+
+      const rawText = typeof ctx.renderedText === 'string' ? ctx.renderedText : '';
+      const codepointLength = Array.from(rawText).length;
+      if (rawText.trim().length === 0 || codepointLength < 1 || codepointLength > maxChars) {
+        throw new Error(
+          `Slack digest message length (${codepointLength}) must be non-empty and at most ${maxChars} codepoints.`,
+        );
+      }
+
+      const rawChannelId = ctx.config.destination.target?.channelId;
+      if (typeof rawChannelId !== 'string') {
+        throw new Error('Slack digest destination target is missing channelId.');
+      }
+      const pinnedChannelId = rawChannelId.trim().toUpperCase();
+      if (!SLACK_CHANNEL_ID_PATTERN.test(pinnedChannelId)) {
+        throw new Error(`Invalid pinned Slack channelId '${pinnedChannelId}'.`);
+      }
+
+      const userId = ctx.userId ?? '';
+      const credentialId = ctx.config.destination.binding.credentialId;
+      const expectedWorkspaceId = ctx.workspaceMode === 'organization' ? (ctx.workspaceId ?? null) : null;
+
+      const verifiedCred = await loadAndVerifyPinnedSlackCredential(
+        options.pool,
+        options.encryptionKey,
+        {
+          credentialId,
+          channelId: pinnedChannelId,
+          userId,
+          workspaceMode: ctx.workspaceMode,
+          workspaceId: expectedWorkspaceId,
+        },
+      );
+
+      let slackAdapter: any;
+      if (options.adapterFactory) {
+        slackAdapter = await options.adapterFactory.getAdapterForService('slack', {
+          userId,
+          phase: 'execution',
+          workspaceMode: ctx.workspaceMode,
+          workspaceId: expectedWorkspaceId,
+          expectedCredential: { id: verifiedCred.id, config: verifiedCred.config },
+          binding: ctx.config.destination.binding,
+          signal: ctx.signal,
+        });
+      } else {
+        if (!verifiedCred.botToken) {
+          throw new Error('Pinned Slack credential is missing botToken.');
+        }
+        const baseFetch = options.fetchFn ?? globalThis.fetch;
+        let postDispatched = false;
+        const singleShotFetch: typeof fetch = async (input, init) => {
+          const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+          if (urlStr.includes('/chat.postMessage')) {
+            if (postDispatched) {
+              throw new Error('Automatic retry of Slack chat.postMessage after dispatch is forbidden.');
+            }
+            postDispatched = true;
+          }
+          return baseFetch(input, init);
+        };
+        slackAdapter = new SlackAdapter({
+          credentials: { botToken: verifiedCred.botToken },
+          allowedScope: { channels: [pinnedChannelId] },
+          ...(options.baseUrl ? { baseUrl: options.baseUrl } : {}),
+          fetchFn: singleShotFetch,
+        });
+      }
+
+      if (!slackAdapter || typeof slackAdapter.execute !== 'function') {
+        throw new Error('Không khởi tạo được bộ kết nối Slack.');
+      }
+
+      if (options.verifyChannel !== false) {
+        const channels = await slackAdapter.execute(
+          'slack.search_channels',
+          { query: '', channelId: pinnedChannelId },
+          { signal: ctx.signal },
+        );
+        if (!Array.isArray(channels) || !channels.some((c: any) => String(c?.id) === pinnedChannelId)) {
+          throw new Error('Kênh Slack nhận bản tin không còn nằm trong phạm vi cho phép.');
+        }
+      }
+
+      // Live re-check right before HTTP dispatch (NO second DB claim — T7 already claimed).
+      const beforeDispatch = async () => {
+        if (ctx.signal.aborted) {
+          throw ctx.signal.reason instanceof Error
+            ? ctx.signal.reason
+            : new Error('Slack digest delivery aborted before dispatch.');
+        }
+        const live = await loadAndVerifyPinnedSlackCredential(
+          options.pool,
+          options.encryptionKey,
+          {
+            credentialId,
+            channelId: pinnedChannelId,
+            userId,
+            workspaceMode: ctx.workspaceMode,
+            workspaceId: expectedWorkspaceId,
+          },
+        );
+        if (live.config !== verifiedCred.config) {
+          throw new Error('Kết nối hoặc phạm vi Slack vừa thay đổi ngay trước khi gửi.');
+        }
+        await ctx.assertDispatchAuthority();
+        if (ctx.signal.aborted) {
+          throw ctx.signal.reason instanceof Error
+            ? ctx.signal.reason
+            : new Error('Slack digest delivery aborted before dispatch.');
+        }
+      };
+
+      const isNativeSlack = slackAdapter instanceof SlackAdapter;
+      if (!isNativeSlack) {
+        await beforeDispatch();
+      }
+
+      const sendRes = await slackAdapter.execute(
+        'slack.send_message',
+        { channel: pinnedChannelId, text: ctx.renderedText },
+        {
+          signal: ctx.signal,
+          includePermalink: options.includePermalink !== false,
+          ...(isNativeSlack ? { beforeDispatch } : {}),
+        },
+      );
+
+      const resChannel = typeof sendRes?.channel === 'string' ? sendRes.channel.trim() : '';
+      const resTs = typeof sendRes?.ts === 'string' ? sendRes.ts.trim() : '';
+      if (resChannel !== pinnedChannelId || !isSlackMessageTimestamp(resTs)) {
+        throw new Error(
+          `Slack chat.postMessage returned unverified receipt (expected channel=${pinnedChannelId}, got channel=${resChannel || 'missing'}, ts=${resTs || 'missing'}).`,
+        );
+      }
+
+      const safePermalink = extractSafeHttpsPermalink(sendRes?.permalink);
+      return {
+        externalId: `slack:${pinnedChannelId}:${resTs}`,
+        ...(safePermalink ? { permalink: safePermalink } : {}),
+      };
+    },
+  };
+}
 
 function isDefiniteSlackRejection(error: unknown): boolean {
   const details = (error as { details?: { requestSent?: unknown } } | null)?.details;
@@ -104,8 +414,7 @@ export class SlackDigestRunner {
   constructor(private options: SlackDigestRunnerOptions) {}
 
   private allowsSlackChannel(config: string, channelId: string): boolean {
-    const channels = decryptCredentials(config, this.options.encryptionKey)?.allowedScope?.channels;
-    return Array.isArray(channels) && channels.includes(channelId);
+    return allowsSlackChannelInEncryptedConfig(config, this.options.encryptionKey, channelId);
   }
 
   private async verifyAuthorityAndMaybeClaim(
@@ -116,7 +425,10 @@ export class SlackDigestRunner {
       : null,
     slackCredential: AdapterContext['expectedCredential'],
     signal: AbortSignal,
-  ): Promise<{ allowed: true; claimedInDb: boolean } | { allowed: false; outcome: SlackDigestRunOutcome }> {
+  ): Promise<
+    | { allowed: true; claimedInDb: boolean; deliveryStartedAt?: string }
+    | { allowed: false; outcome: SlackDigestRunOutcome }
+  > {
     const pool = this.options.pool;
     if (!pool) {
       if (gmailBinding) {
@@ -159,166 +471,186 @@ export class SlackDigestRunner {
       return { allowed: true, claimedInDb: false };
     }
 
-    const client = await (pool as pg.Pool).connect();
-    try {
-      await client.query('BEGIN');
-      await client.query("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s';");
-
-      const userRow = (
-        await client.query<{ status: string }>('SELECT status FROM users WHERE id = $1 FOR SHARE NOWAIT', [run.userId])
-      ).rows[0];
-      if (!userRow || userRow.status !== 'active') {
-        await client.query('COMMIT');
-        return {
-          allowed: false,
-          outcome: { status: 'blocked', error: 'Tài khoản không còn hoạt động.', pauseSchedule: true },
-        };
+    class SlackEarlyOutcomeAbort extends Error {
+      constructor(readonly outcome: SlackDigestRunOutcome) {
+        super('Slack digest early outcome');
       }
+    }
 
-      if (gmailBinding) {
-        const gmailCheck = await assertGmailDigestBinding(
-          client,
-          run.userId,
-          gmailBinding,
-          this.options.gmailOAuthClientId,
-          { encryptionKey: this.options.encryptionKey, lock: 'share_nowait' },
-        );
-        if (!gmailCheck.allowed) {
-          await client.query('COMMIT');
-          return {
-            allowed: false,
-            outcome: { status: 'blocked', error: gmailCheck.reason, pauseSchedule: true },
-          };
-        }
-      }
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const client = await (pool as pg.Pool).connect();
+      try {
+        await client.query('BEGIN');
+        await client.query("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s';");
 
-      const convRow = (
-        await client.query(
-          'SELECT id, user_id, workspace_id, workspace_mode FROM conversations WHERE id = (SELECT conv_id FROM schedules WHERE id = $1) FOR UPDATE NOWAIT',
-          [run.scheduleId],
-        )
-      ).rows[0];
-      const schedule = (
-        await client.query('SELECT * FROM schedules WHERE id = $1 FOR UPDATE NOWAIT', [run.scheduleId])
-      ).rows[0];
-      const currentRun = (
-        await client.query(
-          'SELECT id, status, delivery_started_at FROM schedule_runs WHERE id = $1 AND schedule_id = $2 FOR UPDATE NOWAIT',
-          [run.runId, run.scheduleId],
-        )
-      ).rows[0];
+        // Canonical H-13 lock order: conversations(schedule.conv_id) -> schedules ->
+        // [users -> workspace_members -> service_credentials] -> schedule_runs (all NOWAIT).
+        const locked = await lockDigestRunWithContext(client, run.runId, {
+          nowait: true,
+          lockRunConv: false,
+          afterScheduleLock: async ({ schedule }) => {
+            const userRow = (
+              await client.query<{ status: string }>('SELECT status FROM users WHERE id = $1 FOR SHARE NOWAIT', [run.userId])
+            ).rows[0];
+            if (!userRow || userRow.status !== 'active') {
+              throw new SlackEarlyOutcomeAbort({
+                status: 'blocked',
+                error: 'Tài khoản không còn hoạt động.',
+                pauseSchedule: true,
+              });
+            }
 
-      signal.throwIfAborted();
+            if (gmailBinding) {
+              const gmailCheck = await assertGmailDigestBinding(
+                client,
+                run.userId,
+                gmailBinding,
+                this.options.gmailOAuthClientId,
+                { encryptionKey: this.options.encryptionKey, lock: 'share_nowait' },
+              );
+              if (!gmailCheck.allowed) {
+                throw new SlackEarlyOutcomeAbort({
+                  status: 'blocked',
+                  error: gmailCheck.reason,
+                  pauseSchedule: true,
+                });
+              }
+            }
 
-      const validCompletedOnce =
-        schedule?.status === 'completed' &&
-        schedule?.recurrence?.type === 'once';
-      if (
-        !convRow ||
-        !schedule ||
-        currentRun?.status !== 'planning' ||
-        currentRun.delivery_started_at != null ||
-        schedule.user_id !== run.userId ||
-        schedule.kind !== 'slack_digest' ||
-        schedule.version !== run.scheduleVersion ||
-        schedule.digest_config_hash !== run.digestConfigHash ||
-        (!validCompletedOnce && schedule.status !== 'active')
-      ) {
-        await client.query('COMMIT');
-        return { allowed: false, outcome: { status: 'discarded' } };
-      }
+            if (
+              schedule.id !== run.scheduleId ||
+              schedule.user_id !== run.userId ||
+              schedule.kind !== 'slack_digest' ||
+              schedule.version !== run.scheduleVersion ||
+              schedule.digest_config_hash !== run.digestConfigHash
+            ) {
+              throw new SlackEarlyOutcomeAbort({ status: 'discarded' });
+            }
 
-      const hasJira = run.digestConfig?.sources.some((s) => s.service === 'myjira');
-      const guard = await assertDigestScheduleLiveScopeAndAuth({
-        pool: client,
-        scheduleId: run.scheduleId,
-        claimedWorkspaceId: run.workspaceId,
-        encryptionKey: this.options.encryptionKey,
-        gmailOAuthClientId: this.options.gmailOAuthClientId,
-        mycalendarOAuthClientId: this.options.mycalendarOAuthClientId,
-        mysheetsOAuthClientId: this.options.mysheetsOAuthClientId,
-        lockTelegramJiraAuthority: hasJira,
-        lockMyCalendarAuthority: 'nowait',
-        lockMySheetsAuthority: 'nowait',
-        lockOrgSheetsAuthority: 'nowait',
-      });
-      if (!guard.allowed) {
-        await client.query('COMMIT');
-        return {
-          allowed: false,
-          outcome: {
-            status: 'blocked',
-            error: guard.pauseReason ?? 'Kết nối hoặc phạm vi lịch chạy không còn hợp lệ.',
-            pauseSchedule: true,
+            const hasJira = run.digestConfig?.sources.some((s) => s.service === 'myjira');
+            const guard = await assertDigestScheduleLiveScopeAndAuth({
+              pool: client,
+              scheduleId: run.scheduleId,
+              claimedWorkspaceId: run.workspaceId,
+              encryptionKey: this.options.encryptionKey,
+              gmailOAuthClientId: this.options.gmailOAuthClientId,
+              mycalendarOAuthClientId: this.options.mycalendarOAuthClientId,
+              mysheetsOAuthClientId: this.options.mysheetsOAuthClientId,
+              lockTelegramJiraAuthority: hasJira,
+              lockMyCalendarAuthority: 'nowait',
+              lockMySheetsAuthority: 'nowait',
+              lockOrgSheetsAuthority: 'nowait',
+            });
+            if (!guard.allowed) {
+              throw new SlackEarlyOutcomeAbort({
+                status: 'blocked',
+                error: guard.pauseReason ?? 'Kết nối hoặc phạm vi lịch chạy không còn hợp lệ.',
+                pauseSchedule: true,
+              });
+            }
+
+            if (claimDelivery) {
+              const liveCredential = slackCredential && (
+                await client.query<{ config: string }>(
+                  "SELECT config FROM service_credentials WHERE id = $1 AND status = 'active' FOR SHARE NOWAIT",
+                  [slackCredential.id],
+                )
+              ).rows[0];
+              // The adapter is bound to the ciphertext checked before reading sources. Settings can
+              // change that ciphertext without changing the credential ID or the schedule's version.
+              if (!liveCredential || liveCredential.config !== slackCredential?.config) {
+                let allowed = false;
+                try {
+                  allowed = Boolean(liveCredential && this.allowsSlackChannel(liveCredential.config, run.digestConfig!.channelId));
+                } catch {
+                  // Unreadable credentials cannot authorize a send.
+                }
+                throw new SlackEarlyOutcomeAbort(
+                  allowed
+                    ? { status: 'digest_failed', error: 'Kết nối hoặc phạm vi Slack vừa thay đổi trong lúc tổng hợp bản tin.' }
+                    : { status: 'blocked', error: 'Kênh Slack nhận bản tin không còn nằm trong phạm vi cho phép.', pauseSchedule: true },
+                );
+              }
+            }
           },
-        };
-      }
-
-      if (claimDelivery) {
-        const liveCredential = slackCredential && (
-          await client.query<{ config: string }>(
-            "SELECT config FROM service_credentials WHERE id = $1 AND status = 'active' FOR SHARE NOWAIT",
-            [slackCredential.id],
-          )
-        ).rows[0];
-        // The adapter is bound to the ciphertext checked before reading sources. Settings can
-        // change that ciphertext without changing the credential ID or the schedule's version.
-        if (!liveCredential || liveCredential.config !== slackCredential?.config) {
-          let allowed = false;
-          try {
-            allowed = Boolean(liveCredential && this.allowsSlackChannel(liveCredential.config, run.digestConfig!.channelId));
-          } catch {
-            // Unreadable credentials cannot authorize a send.
-          }
-          await client.query('COMMIT');
-          return {
-            allowed: false,
-            outcome: allowed
-              ? { status: 'digest_failed', error: 'Kết nối hoặc phạm vi Slack vừa thay đổi trong lúc tổng hợp bản tin.' }
-              : { status: 'blocked', error: 'Kênh Slack nhận bản tin không còn nằm trong phạm vi cho phép.', pauseSchedule: true },
-          };
-        }
+        });
 
         signal.throwIfAborted();
-        const claimed = await client.query(
-          `UPDATE schedule_runs
-           SET delivery_started_at = now(), updated_at = now(),
-               dispatched_config = COALESCE($3::jsonb, dispatched_config),
-               dispatched_config_hash = COALESCE($4, dispatched_config_hash)
-           WHERE id = $1 AND schedule_id = $2 AND status = 'planning' AND delivery_started_at IS NULL
-           RETURNING id`,
-          [
-            run.runId,
-            run.scheduleId,
-            schedule.digest_config ? JSON.stringify(schedule.digest_config) : null,
-            schedule.digest_config_hash ?? null,
-          ],
-        );
-        if (claimed.rowCount === 0) {
+
+        if (
+          !locked ||
+          locked.run.status !== 'planning' ||
+          locked.run.delivery_started_at != null ||
+          !(await isScheduleRunStatusEligible(client, locked.schedule, locked.run))
+        ) {
           await client.query('COMMIT');
           return { allowed: false, outcome: { status: 'discarded' } };
         }
-      }
 
-      await client.query('COMMIT');
-      return { allowed: true, claimedInDb: claimDelivery };
-    } catch (error: any) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      if (signal.aborted) throw error;
-      if (error?.code === '55P03') {
+        let claimedDeliveryStartedAt: string | undefined;
+        if (claimDelivery) {
+          signal.throwIfAborted();
+          const claimed = await client.query<{ id: string; delivery_started_at?: string }>(
+            `UPDATE schedule_runs
+             SET delivery_started_at = now(), updated_at = now(),
+                 dispatched_config = COALESCE($3::jsonb, dispatched_config),
+                 dispatched_config_hash = COALESCE($4, dispatched_config_hash)
+             WHERE id = $1 AND schedule_id = $2 AND status = 'planning' AND delivery_started_at IS NULL
+             RETURNING id, delivery_started_at::text AS delivery_started_at`,
+            [
+              run.runId,
+              run.scheduleId,
+              locked.schedule.digest_config ? JSON.stringify(locked.schedule.digest_config) : null,
+              locked.schedule.digest_config_hash ?? null,
+            ],
+          );
+          if (claimed.rowCount === 0) {
+            await client.query('COMMIT');
+            return { allowed: false, outcome: { status: 'discarded' } };
+          }
+          claimedDeliveryStartedAt = claimed.rows[0]?.delivery_started_at;
+        }
+
+        await client.query('COMMIT');
         return {
-          allowed: false,
-          outcome: {
-            status: 'digest_failed',
-            error: 'Tài nguyên kết nối hoặc lịch đang bận cập nhật (chưa gửi bản tin).',
-            pauseSchedule: false,
-          },
+          allowed: true,
+          claimedInDb: claimDelivery,
+          ...(claimedDeliveryStartedAt ? { deliveryStartedAt: claimedDeliveryStartedAt } : {}),
         };
+      } catch (error: any) {
+        if (error instanceof SlackEarlyOutcomeAbort) {
+          await client.query('COMMIT').catch(() => client.query('ROLLBACK').catch(() => undefined));
+          return { allowed: false, outcome: error.outcome };
+        }
+        await client.query('ROLLBACK').catch(() => undefined);
+        if (signal.aborted) throw error;
+        if (error instanceof DigestLockLinkageChangedError && attempt < maxAttempts) {
+          continue;
+        }
+        if (error?.code === '55P03') {
+          return {
+            allowed: false,
+            outcome: {
+              status: 'digest_failed',
+              error: 'Tài nguyên kết nối hoặc lịch đang bận cập nhật (chưa gửi bản tin).',
+              pauseSchedule: false,
+            },
+          };
+        }
+        throw error;
+      } finally {
+        client.release();
       }
-      throw error;
-    } finally {
-      client.release();
     }
+    return {
+      allowed: false,
+      outcome: {
+        status: 'digest_failed',
+        error: 'Tài nguyên kết nối hoặc lịch đang bận cập nhật (chưa gửi bản tin).',
+        pauseSchedule: false,
+      },
+    };
   }
 
   async execute(run: SlackDigestRunInput, signal: AbortSignal): Promise<SlackDigestRunOutcome> {
@@ -672,6 +1004,7 @@ export class SlackDigestRunner {
 
     let preventedOutcome: SlackDigestRunOutcome | undefined;
     let deliveryStarted = false;
+    let claimedDeliveryStartedAt: string | undefined;
     let dispatchApproved = false;
     let sendDispatched = false;
     const nativeSlack = slackAdapter instanceof SlackAdapter;
@@ -683,6 +1016,7 @@ export class SlackDigestRunner {
         throw new Error('Slack digest delivery was not claimed');
       }
       deliveryStarted = claim.claimedInDb;
+      claimedDeliveryStartedAt = claim.deliveryStartedAt;
       dispatchApproved = true;
     };
     try {
@@ -732,12 +1066,11 @@ export class SlackDigestRunner {
       }
       if (deliveryStarted && sendDispatched) {
         if (isDefiniteSlackRejection(err) && this.options.pool) {
-          await this.options.pool
-            .query(
-              "UPDATE schedule_runs SET delivery_started_at = NULL, updated_at = now() WHERE id = $1 AND status = 'planning'",
-              [run.runId],
-            )
-            .catch(() => undefined);
+          await clearDigestDeliveryMarker(
+            this.options.pool,
+            run.runId,
+            claimedDeliveryStartedAt ? { expectedDeliveryStartedAt: claimedDeliveryStartedAt } : undefined,
+          ).catch(() => undefined);
           return {
             status: 'digest_failed',
             error: 'Không gửi được bản tin tổng hợp tới Slack.',

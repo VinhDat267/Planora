@@ -2,6 +2,7 @@ import {PlanRepo} from './plan-repo.js';
 import type pg from 'pg';
 import type { CalendarDigestConfig, GenericDigestConfigV1, GithubDigestConfig, NotionDigestConfig, ScheduleKind, ScheduleRecurrence, ScheduleStatus, ScheduleView, SheetsDigestConfig, SlackDigestConfig, TelegramDigestConfig, TrelloDigestConfig } from '@wap/tool-schemas';
 import { RUN_SELECT, runView, type RunRow } from '../../services/schedules/run-state.js';
+import { lockDigestSchedule } from '../../services/schedules/digest-locks.js';
 import { localLabel, nextRuns } from '../../services/schedules/next-occurrence.js';
 import { readScheduleArtifact,scheduleSourceContext,tagScheduleContext,maskScheduleArtifact } from '../../services/slack/slack-schedule-lineage.js';
 import { isUuid } from './uuid.js';
@@ -242,6 +243,10 @@ export class ScheduleRepo {
       }
       return row;
     }
+    if (lock) {
+      const locked = await lockDigestSchedule(db as pg.PoolClient, id, { userId, scope });
+      return locked?.schedule ?? null;
+    }
     let scopeClause = '';
     const args: any[] = [id, userId];
     if (scope) {
@@ -254,14 +259,8 @@ export class ScheduleRepo {
         scopeClause = " AND workspace_id IS NULL";
       }
     }
-    if (lock) {
-      // conv_id never changes, so it can be read before the locks.
-      const found = await db.query(`SELECT conv_id FROM schedules WHERE id = $1 AND user_id = $2${scopeClause}`, args);
-      if (!found.rowCount) return null;
-      await db.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [found.rows[0].conv_id]);
-    }
     const res = await db.query(
-      `SELECT * FROM schedules WHERE id = $1 AND user_id = $2${scopeClause}${lock ? ' FOR UPDATE' : ''}`,
+      `SELECT * FROM schedules WHERE id = $1 AND user_id = $2${scopeClause}`,
       args
     );
     return res.rows[0] ?? null;
@@ -281,10 +280,49 @@ export class ScheduleRepo {
     return res.rows[0] ? (db===this.pool?this.safeRun(res.rows[0]):res.rows[0]) : null;
   }
 
+  async findDueCandidateIds(
+    now: Date,
+    limit: number,
+    cursor?: { at: string; id: string } | null,
+    db: Queryable = this.pool,
+  ): Promise<Array<{ id: string; cursor_at: string }>> {
+    const res = await db.query<{ id: string; cursor_at: string }>(
+      `SELECT id, next_run_at::text AS cursor_at
+         FROM schedules
+        WHERE status = 'active'
+          AND next_run_at IS NOT NULL
+          AND next_run_at <= $1
+          AND ($2::timestamptz IS NULL OR (next_run_at, id) > ($2::timestamptz, $3::uuid))
+        ORDER BY next_run_at ASC, id ASC
+        LIMIT $4`,
+      [now, cursor?.at ?? null, cursor?.id ?? null, limit],
+    );
+    return res.rows;
+  }
+
+  async findPlanningRunIdsForReconcile(
+    limit: number,
+    cursor?: { scheduleId: string; id: string } | null,
+    db: Queryable = this.pool,
+  ): Promise<Array<{ id: string; schedule_id: string }>> {
+    const res = await db.query<{ id: string; schedule_id: string }>(
+      `SELECT id, schedule_id
+         FROM schedule_runs
+        WHERE status = 'planning'
+          AND ($1::uuid IS NULL OR (schedule_id, id) > ($1::uuid, $2::uuid))
+        ORDER BY schedule_id ASC, id ASC
+        LIMIT $3`,
+      [cursor?.scheduleId ?? null, cursor?.id ?? null, limit],
+    );
+    return res.rows;
+  }
+
   async runForUpdate(runId: string, client: pg.PoolClient): Promise<RunRow | null> {
     if (!isUuid(runId)) return null;
     const res = await client.query<RunRow>(
       `SELECT r.*,
+              r.dispatched_config,
+              r.dispatched_config_hash,
               r.delivery_started_at,
               r.delivery_resolution,
               r.delivery_resolved_at,

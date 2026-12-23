@@ -2254,4 +2254,383 @@ describe('Task 5A.3: Generic digest v1 preview & history UI', () => {
       expect('kind' in res.candidate && res.candidate.kind === 'digest').toBe(true);
     });
   });
+
+  describe('T12: V1 digest reauthorization, delivery recovery, receipt/manual separation & snapshot isolation', () => {
+    it('exposes V1 digest reauthorization button for paused schedules needing reauth and catches 409 REAUTHORIZATION_REQUIRED on resume', async () => {
+      vi.spyOn(useSchedulesHook, 'useSchedulesEnabled').mockReturnValue(true);
+      const navigate = vi.fn();
+      const cfg = makeGenericConfig({ configHash: HASH_A });
+
+      const pausedReauthSchedule: ScheduleView = {
+        id: 'sched-v1-reauth-1',
+        convId: 'conv-v1-reauth-1',
+        version: 3,
+        name: 'Bản tin V1 cần cấp quyền lại',
+        request: 'Tổng hợp GitHub và Trello',
+        recurrence: { type: 'daily', time: '08:00' },
+        services: ['github', 'trello', 'slack'],
+        status: 'paused',
+        pauseReason: 'REAUTH_REQUIRED: Kết nối nguồn đã thay đổi.',
+        nextRuns: [],
+        lastRun: null,
+        kind: 'digest',
+        approvalMode: 'auto_digest',
+        digestConfig: cfg,
+        digest: { config: cfg, approvedAt: NEXT_RUN_1 },
+      };
+
+      const pausedPlainSchedule: ScheduleView = {
+        ...pausedReauthSchedule,
+        id: 'sched-v1-reauth-2',
+        convId: 'conv-v1-reauth-2',
+        name: 'Bản tin V1 tạm dừng thường',
+        pauseReason: null,
+      };
+
+      vi.spyOn(apiClient, 'getSchedules').mockResolvedValue({
+        schedules: [pausedReauthSchedule, pausedPlainSchedule],
+      });
+      const reauthSpy = vi.spyOn(apiClient, 'reauthorizeSchedulePreview').mockResolvedValue({
+        proposalMessageId: 'msg-reauth-preview-1',
+        convId: 'conv-v1-reauth-1',
+        scheduleId: 'sched-v1-reauth-1',
+        baseVersion: 3,
+        expiresAt: '2026-12-23T01:00:00.000Z',
+        candidate: { kind: 'digest', canAutoDigest: true, config: cfg, configHash: HASH_A },
+        metadata: {
+          type: 'schedule_proposal',
+          proposal: {
+            kind: 'schedule',
+            action: 'update',
+            name: pausedReauthSchedule.name,
+            request: pausedReauthSchedule.request,
+            recurrence: pausedReauthSchedule.recurrence,
+            summary: 'Cấp quyền lại',
+          },
+          scheduleId: pausedReauthSchedule.id,
+          baseVersion: 3,
+          services: pausedReauthSchedule.services,
+          nextRuns: [NEXT_RUN_1],
+          previous: null,
+          reauthorize: true,
+        },
+      });
+      const changeSpy = vi.spyOn(apiClient, 'changeSchedule').mockRejectedValue(
+        Object.assign(new Error('Vui lòng cấp quyền lại trước khi bật lịch.'), {
+          status: 409,
+          code: 'REAUTHORIZATION_REQUIRED',
+        }),
+      );
+
+      render(<ScheduleSection user={user} navigate={navigate} />);
+
+      const card1 = (await screen.findByText('Bản tin V1 cần cấp quyền lại')).closest('article')!;
+      const reauthBtn1 = within(card1).getByTestId('btn-reauthorize-schedule-preview');
+      expect(reauthBtn1).toBeEnabled();
+      fireEvent.click(reauthBtn1);
+      await waitFor(() => {
+        expect(reauthSpy).toHaveBeenCalledWith('sched-v1-reauth-1');
+        expect(navigate).toHaveBeenCalledWith('/c/conv-v1-reauth-1');
+      });
+      expect(changeSpy).not.toHaveBeenCalled();
+
+      // Second paused V1 schedule has no pauseReason initially -> clicking resume hits 409 REAUTHORIZATION_REQUIRED -> exposes reauth button
+      const card2 = screen.getByText('Bản tin V1 tạm dừng thường').closest('article')!;
+      expect(within(card2).queryByTestId('btn-reauthorize-schedule-preview')).toBeNull();
+      fireEvent.click(within(card2).getByRole('button', { name: 'Chạy tiếp' }));
+
+      await waitFor(() => {
+        expect(within(card2).getByTestId('btn-reauthorize-schedule-preview')).toBeInTheDocument();
+      });
+      expect(changeSpy).toHaveBeenCalledWith('sched-v1-reauth-2', 'resume', 3);
+    });
+
+    it('hides all schedule actions for closed V1 schedules and does not expose reauth on 403 permission error', async () => {
+      vi.spyOn(useSchedulesHook, 'useSchedulesEnabled').mockReturnValue(true);
+      const cfg = makeGenericConfig({ configHash: HASH_A });
+
+      const cancelledSchedule: ScheduleView = {
+        id: 'sched-v1-cancelled',
+        convId: 'conv-v1-cancelled',
+        version: 2,
+        name: 'Bản tin V1 đã hủy',
+        request: 'Tổng hợp',
+        recurrence: { type: 'daily', time: '08:00' },
+        services: ['github', 'slack'],
+        status: 'cancelled',
+        pauseReason: 'REAUTH_REQUIRED',
+        nextRuns: [],
+        lastRun: null,
+        kind: 'digest',
+        digestConfig: cfg,
+        digest: { config: cfg, approvedAt: NEXT_RUN_1 },
+      };
+      const completedSchedule: ScheduleView = {
+        ...cancelledSchedule,
+        id: 'sched-v1-completed',
+        convId: 'conv-v1-completed',
+        name: 'Bản tin V1 đã xong',
+        status: 'completed',
+      };
+      const pausedForbiddenSchedule: ScheduleView = {
+        ...cancelledSchedule,
+        id: 'sched-v1-forbidden',
+        convId: 'conv-v1-forbidden',
+        name: 'Bản tin V1 lỗi quyền',
+        status: 'paused',
+        pauseReason: null,
+      };
+
+      vi.spyOn(apiClient, 'getSchedules').mockResolvedValue({
+        schedules: [cancelledSchedule, completedSchedule, pausedForbiddenSchedule],
+      });
+      vi.spyOn(apiClient, 'changeSchedule').mockRejectedValue(
+        Object.assign(new Error('Bạn không có quyền thao tác lịch này.'), {
+          status: 403,
+          code: 'WORKSPACE_ACCESS_DENIED',
+        }),
+      );
+
+      render(<ScheduleSection user={user} navigate={vi.fn()} />);
+
+      for (const title of ['Bản tin V1 đã hủy', 'Bản tin V1 đã xong']) {
+        const card = (await screen.findByText(title)).closest('article')!;
+        expect(within(card).queryByTestId('btn-reauthorize-schedule-preview')).toBeNull();
+        expect(within(card).queryByRole('button', { name: 'Chạy tiếp' })).toBeNull();
+        expect(within(card).queryByRole('button', { name: 'Tạm dừng' })).toBeNull();
+        expect(within(card).queryByRole('button', { name: 'Chạy lượt này ngay' })).toBeNull();
+        expect(within(card).queryByRole('button', { name: 'Hủy lịch' })).toBeNull();
+      }
+
+      const forbiddenCard = screen.getByText('Bản tin V1 lỗi quyền').closest('article')!;
+      fireEvent.click(within(forbiddenCard).getByRole('button', { name: 'Chạy tiếp' }));
+      await waitFor(() => {
+        expect(within(forbiddenCard).getByRole('alert')).toHaveTextContent(
+          'Bạn không có quyền thao tác lịch này.',
+        );
+      });
+      expect(within(forbiddenCard).queryByTestId('btn-reauthorize-schedule-preview')).toBeNull();
+    });
+
+    it('rejects non-https, C1 control chars, and credential-bearing/empty-userinfo permalinks in sanitizeDigestPermalink', () => {
+      expect(useSchedulesHook.sanitizeDigestPermalink('https://slack.com/archives/C1/p123')).toBe(
+        'https://slack.com/archives/C1/p123',
+      );
+      expect(useSchedulesHook.sanitizeDigestPermalink('http://slack.com/archives/C1/p123')).toBeUndefined();
+      expect(useSchedulesHook.sanitizeDigestPermalink('javascript:alert(1)')).toBeUndefined();
+      expect(useSchedulesHook.sanitizeDigestPermalink('data:text/html,<script>1</script>')).toBeUndefined();
+      expect(useSchedulesHook.sanitizeDigestPermalink('https://user:pass@slack.com/archives/C1')).toBeUndefined();
+      expect(useSchedulesHook.sanitizeDigestPermalink('https://@slack.com/archives/C1')).toBeUndefined();
+      expect(useSchedulesHook.sanitizeDigestPermalink('https://slack.com/archives/C1\u0085')).toBeUndefined();
+      expect(useSchedulesHook.sanitizeDigestPermalink('https://slack.com/path with space')).toBeUndefined();
+    });
+
+    it('allows paused existing V1 digest reauthorization and preview approval even when V1 creation flag is off', async () => {
+      vi.spyOn(useSchedulesHook, 'useSchedulesEnabled').mockReturnValue(true);
+      vi.spyOn(apiClient, 'getRuntime').mockResolvedValue({
+        runtimeMode: 'live',
+        schedulesEnabled: true,
+      });
+      const cfg = makeGenericConfig({ configHash: HASH_A });
+      const pausedV1: ScheduleView = {
+        id: 'sched-v1-flag-off',
+        convId: 'conv-v1-flag-off',
+        version: 4,
+        name: 'Bản tin V1 khi tắt cờ tạo mới',
+        request: 'Tổng hợp GitHub và Trello',
+        recurrence: { type: 'daily', time: '08:00' },
+        services: ['github', 'trello', 'slack'],
+        status: 'paused',
+        pauseReason: 'REAUTH_REQUIRED: Cần cấp quyền lại lịch.',
+        nextRuns: [],
+        lastRun: null,
+        kind: 'digest',
+        approvalMode: 'auto_digest',
+        digestConfig: cfg,
+        digest: { config: cfg, approvedAt: NEXT_RUN_1 },
+      };
+
+      const reauthMetadata: ScheduleProposalMetadata = {
+        type: 'schedule_proposal',
+        proposal: {
+          kind: 'schedule',
+          action: 'update',
+          name: pausedV1.name,
+          request: pausedV1.request,
+          recurrence: pausedV1.recurrence,
+          summary: 'Cấp quyền lại lịch bản tin tổng hợp (v1)',
+        },
+        scheduleId: pausedV1.id,
+        baseVersion: 4,
+        services: pausedV1.services,
+        nextRuns: [NEXT_RUN_1],
+        previous: {
+          name: pausedV1.name,
+          request: pausedV1.request,
+          recurrence: pausedV1.recurrence,
+          status: 'paused',
+        },
+        reauthorize: true,
+        digestCandidate: {
+          kind: 'digest',
+          canAutoDigest: true,
+          config: cfg,
+          configHash: HASH_A,
+        },
+      };
+
+      vi.spyOn(apiClient, 'getSchedules').mockResolvedValue({ schedules: [pausedV1] });
+      const reauthSpy = vi.spyOn(apiClient, 'reauthorizeSchedulePreview').mockResolvedValue({
+        proposalMessageId: 'msg-reauth-off-1',
+        convId: 'conv-v1-flag-off',
+        scheduleId: pausedV1.id,
+        baseVersion: 4,
+        expiresAt: '2026-12-23T01:00:00.000Z',
+        candidate: { kind: 'digest', canAutoDigest: true, config: cfg, configHash: HASH_A },
+        metadata: reauthMetadata,
+      });
+      const confirmSpy = vi.spyOn(apiClient, 'confirmSchedule').mockResolvedValue({
+        schedule: { ...pausedV1, status: 'active', pauseReason: null, version: 5 },
+      });
+
+      const navigate = vi.fn();
+      const historyMount = render(<ScheduleSection user={user} navigate={navigate} />);
+      const reauthBtn = await screen.findByTestId('btn-reauthorize-schedule-preview');
+      fireEvent.click(reauthBtn);
+      await waitFor(() => {
+        expect(reauthSpy).toHaveBeenCalledWith('sched-v1-flag-off');
+        expect(navigate).toHaveBeenCalledWith('/c/conv-v1-flag-off');
+      });
+      historyMount.unmount();
+
+      // Reauthorization preview opens in ScheduleMoment requiring explicit approval before resume
+      const reauthMsg: ChatMessage = {
+        id: 'msg-reauth-off-1',
+        role: 'assistant',
+        content: 'Đề xuất cấp quyền lại',
+        metadata: reauthMetadata,
+      };
+      render(<ScheduleMoment message={reauthMsg} convId="conv-v1-flag-off" navigate={vi.fn()} />);
+      expect(screen.getByTestId('reauthorize-proposal-banner')).toBeInTheDocument();
+      expect(screen.getByTestId('generic-digest-v1-preview')).toBeInTheDocument();
+      expect(confirmSpy).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Xác nhận và bật tự gửi' }));
+      await waitFor(() => {
+        expect(confirmSpy).toHaveBeenCalledWith('conv-v1-flag-off', 'msg-reauth-off-1', {
+          approvalMode: 'auto_digest',
+          expectedConfigHash: HASH_A,
+        });
+      });
+    });
+
+    it('renders immutable snapshot target from dispatchedTarget during needs_attention and retried_new_run without falling back to mutated schedule target', async () => {
+      vi.spyOn(useSchedulesHook, 'useSchedulesEnabled').mockReturnValue(true);
+      const mutatedCfg = makeGenericConfig({
+        configHash: HASH_B,
+        destination: {
+          pluginId: 'slack',
+          binding: {
+            pluginId: 'slack',
+            bindingKey: 'native:slack',
+            credentialId: 'cred-slack-new',
+            identityVersion: 4,
+            metadata: { workspaceMode: 'organization', workspaceId: ORG_WS_ID },
+          },
+          target: { channelId: 'C_MUTATED_999', channelName: 'kenh-da-doi' },
+        },
+      });
+
+      const unknownWithDispatchedTarget: ScheduleView['lastRun'] = {
+        id: 'run-v1-unknown-snap',
+        scheduleId: 'sched-v1-snap',
+        trigger: 'scheduled',
+        dueAt: '2026-12-20T01:00:00.000Z',
+        createdAt: '2026-12-20T01:00:05.000Z',
+        state: 'needs_attention',
+        missedCount: 0,
+        convId: null,
+        planId: null,
+        planStatus: null,
+        error: 'DIGEST_DELIVERY_UNKNOWN',
+        delivery: null,
+        dispatchedTarget: {
+          destinationPluginId: 'slack',
+          target: { channelId: 'C_ORIGINAL_111', channelName: 'kenh-goc' },
+        },
+        deliveryStartedAt: '2026-12-20T01:00:08.000Z',
+        canRetryDelivery: false,
+      };
+
+      const retriedWithDispatchedTarget: ScheduleView['lastRun'] = {
+        ...unknownWithDispatchedTarget,
+        id: 'run-v1-retried-snap',
+        deliveryResolution: 'retried_new_run',
+        deliveryResolvedAt: '2026-12-20T01:10:00.000Z',
+        deliveryFollowupRunId: 'run-v1-follow-1',
+      };
+
+      const runWithoutAnySnapshot: ScheduleView['lastRun'] = {
+        id: 'run-v1-no-snapshot',
+        scheduleId: 'sched-v1-snap',
+        trigger: 'scheduled',
+        dueAt: '2026-12-19T01:00:00.000Z',
+        createdAt: '2026-12-19T01:00:05.000Z',
+        state: 'needs_attention',
+        missedCount: 0,
+        convId: null,
+        planId: null,
+        planStatus: null,
+        error: 'DIGEST_DELIVERY_UNKNOWN',
+        delivery: null,
+        dispatchedTarget: null,
+        deliveryStartedAt: '2026-12-19T01:00:08.000Z',
+        canRetryDelivery: false,
+      };
+
+      const scheduleWithSnapshot: ScheduleView = {
+        id: 'sched-v1-snap',
+        convId: 'conv-v1-snap',
+        version: 5,
+        name: 'Bản tin V1 kiểm tra bản chụp',
+        request: 'Tổng hợp',
+        recurrence: { type: 'daily', time: '08:00' },
+        services: ['github', 'slack'],
+        status: 'active',
+        pauseReason: null,
+        nextRuns: [NEXT_RUN_1],
+        kind: 'digest',
+        approvalMode: 'auto_digest',
+        digestConfig: mutatedCfg,
+        digest: { config: mutatedCfg, approvedAt: NEXT_RUN_1 },
+        lastRun: unknownWithDispatchedTarget,
+      };
+
+      vi.spyOn(apiClient, 'getSchedules').mockResolvedValue({ schedules: [scheduleWithSnapshot] });
+      vi.spyOn(apiClient, 'getScheduleRuns').mockResolvedValue({
+        runs: [unknownWithDispatchedTarget, retriedWithDispatchedTarget, runWithoutAnySnapshot],
+      });
+
+      render(<ScheduleSection user={user} navigate={vi.fn()} />);
+
+      const card = (await screen.findByText('Bản tin V1 kiểm tra bản chụp')).closest('article')!;
+      // needs_attention with delivery: null still renders snapshot target from dispatchedTarget
+      const initialSnapTarget = within(card).getByTestId('delivery-snapshot-target');
+      expect(initialSnapTarget).toHaveTextContent('#kenh-goc');
+      expect(initialSnapTarget).toHaveTextContent('C_ORIGINAL_111');
+      expect(initialSnapTarget).not.toHaveTextContent('kenh-da-doi');
+      expect(initialSnapTarget).not.toHaveTextContent('C_MUTATED_999');
+
+      // Expand runs: unknownWithDispatchedTarget + retriedWithDispatchedTarget show #kenh-goc; runWithoutAnySnapshot shows NONE
+      fireEvent.click(within(card).getByRole('button', { name: 'Xem 10 lượt gần nhất' }));
+      await waitFor(() => {
+        // 1 in lastRun + 2 in expanded list = 3 total (NOT 4 — runWithoutAnySnapshot must have none)
+        expect(within(card).getAllByTestId('delivery-snapshot-target')).toHaveLength(3);
+      });
+      for (const el of within(card).getAllByTestId('delivery-snapshot-target')) {
+        expect(el).toHaveTextContent('#kenh-goc');
+        expect(el).not.toHaveTextContent('#kenh-da-doi');
+      }
+    });
+  });
 });

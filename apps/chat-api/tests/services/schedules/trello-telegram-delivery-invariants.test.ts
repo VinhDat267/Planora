@@ -371,6 +371,84 @@ describe('Trello & Telegram Digest Delivery, Scope, Preflight & Recovery Invaria
     expect(row.delivery?.messageId).toBe(801);
   });
 
+  it('TRELLO-AUDIT-14 (In-Process Loser Pre-Dispatch Failure): losing worker returning digest_failed while winner holds delivery_started_at does not clobber digest_sent', async () => {
+    const s = await seedTelegramSchedule('777009');
+    let winnerEnteredSend!: () => void;
+    const winnerInSend = new Promise<void>((resolve) => {
+      winnerEnteredSend = resolve;
+    });
+    let releaseWinnerSend!: () => void;
+    const winnerCanFinish = new Promise<void>((resolve) => {
+      releaseWinnerSend = resolve;
+    });
+    let sends = 0;
+
+    const makeRunner = (
+      executeDigestRun: (
+        run: any,
+        signal: AbortSignal,
+      ) => Promise<any>,
+    ) => {
+      const service = new ScheduleService({ pool: db.pool, timeZone: TZ });
+      return new ScheduleRunner({
+        pool: db.pool,
+        timeZone: TZ,
+        now: () => NOW,
+        planRun: async () => {
+          throw new Error('Unexpected planRun');
+        },
+        executeDigestRun,
+        recordState: (client, row, at) => service.recordState(client, row, at),
+      });
+    };
+
+    const winner = makeRunner(async () => {
+      // Claim delivery_started_at just like TelegramDigestRunner does before outbound HTTP.
+      await db.pool.query(
+        "UPDATE schedule_runs SET delivery_started_at = now(), updated_at = now() WHERE id = $1 AND status = 'planning' AND delivery_started_at IS NULL",
+        [s.runId],
+      );
+      winnerEnteredSend();
+      await winnerCanFinish;
+      sends++;
+      return {
+        status: 'digest_sent',
+        digestText: 'Bản tin Trello',
+        delivery: {
+          chatId: '777009',
+          chatTitle: 'Telegram Trello',
+          messageId: 809,
+          sentAt: NOW.toISOString(),
+          sources: [],
+        },
+      };
+    });
+
+    const loser = makeRunner(async () => {
+      await winnerInSend;
+      // Simulate 55P03 NOWAIT contention outcome returned without throwing before HTTP dispatch.
+      return {
+        status: 'digest_failed',
+        error: 'Tài nguyên kết nối hoặc lịch đang bận cập nhật (chưa gửi bản tin).',
+        pauseSchedule: false,
+      };
+    });
+
+    const winnerPromise = winner.planNow(s.runId);
+    await winnerInSend;
+    await loser.planNow(s.runId);
+    releaseWinnerSend();
+    await winnerPromise;
+
+    expect(sends).toBe(1);
+    const row = (
+      await db.pool.query('SELECT status, delivery_started_at, delivery FROM schedule_runs WHERE id = $1', [s.runId])
+    ).rows[0];
+    expect(row.status).toBe('digest_sent');
+    expect(row.delivery_started_at).not.toBeNull();
+    expect(row.delivery?.messageId).toBe(809);
+  });
+
   it('TRELLO-AUDIT-15 (Accepted POST + Real AbortSignal Timeout & Re-entry Block): accepted POST followed by AbortSignal timeout marks run needs_attention with delivery_started_at and blocks replan + re-entry', async () => {
     const s = await seedTelegramSchedule('777003');
     let acceptedPosts = 0;

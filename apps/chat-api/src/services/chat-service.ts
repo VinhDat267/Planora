@@ -283,6 +283,8 @@ export interface ChatServiceOptions {
     emitV2?: boolean;
     genericDigestCreateEnabled?: boolean;
     genericDigestBindingResolver?: GenericDigestBindingResolver;
+    getPluginRegistry?: () => Pick<PluginRegistry, 'get' | 'list'> | undefined;
+    getGenericDigestBindingResolver?: () => GenericDigestBindingResolver | undefined;
     fetchOrgSheetsMetadata?: FetchOrgSheetsMetadataFn;
     evaluateDigestCandidate?: (input: {
       userId: string;
@@ -2232,8 +2234,10 @@ export class ChatService {
 
     const selection = await selectScheduleDigestCandidate({
       genericDigestCreateEnabled: this.schedules.genericDigestCreateEnabled,
-      pluginRegistry: this.pluginRegistry,
-      genericDigestBindingResolver: this.schedules.genericDigestBindingResolver,
+      pluginRegistry: this.pluginRegistry ?? this.schedules.getPluginRegistry?.(),
+      genericDigestBindingResolver:
+        this.schedules.genericDigestBindingResolver ??
+        this.schedules.getGenericDigestBindingResolver?.(),
       proposal,
       services,
       uniqueServices,

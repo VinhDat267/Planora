@@ -544,4 +544,18 @@ describe('createScheduleRuntime clock wiring', () => {
     expect(withoutClock).toBeDefined();
     expect((withoutClock!.service as unknown as { clock?: () => Date }).clock).toBeUndefined();
   });
+
+  it('rejects decisionAt === expiresAt through checkDigestExpiryAtWrite for both default and custom reauthorization messages', () => {
+    const expiresAt = '2026-12-20T01:15:00.000Z';
+    const exactClock = vi.fn(() => new Date(expiresAt));
+    expect(() => checkDigestExpiryAtWrite(expiresAt, exactClock)).toThrowError(ScheduleConflict);
+    try {
+      checkDigestExpiryAtWrite(expiresAt, exactClock, 'Reauth expired');
+      expect.unreachable('expected STALE_PROPOSAL');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ScheduleConflict);
+      expect((err as ScheduleConflict).code).toBe('STALE_PROPOSAL');
+      expect((err as ScheduleConflict).message).toBe('Reauth expired');
+    }
+  });
 });

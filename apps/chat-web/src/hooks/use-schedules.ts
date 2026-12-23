@@ -218,15 +218,84 @@ export function maskCredentialId(credentialId: string): string {
 export function sanitizeDigestPermalink(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
-  if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return undefined;
+  if (!trimmed || trimmed.length > 2048 || /[\s\u0000-\u001F\u007F-\u009F]/.test(trimmed)) return undefined;
+  if (/^https:\/\/[^/?#]*@/i.test(trimmed)) return undefined;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    if (parsed.protocol !== 'https:' || !parsed.hostname) return undefined;
     if (parsed.username || parsed.password) return undefined;
     return parsed.href;
   } catch {
     return undefined;
   }
+}
+
+export interface DigestSnapshotTargetDisplay {
+  pluginId: string;
+  label: string;
+  id: string | null;
+}
+
+function extractTargetDisplayFields(
+  pluginIdRaw: unknown,
+  targetRaw: unknown,
+): DigestSnapshotTargetDisplay | null {
+  const pluginId = cleanText(pluginIdRaw);
+  if (!pluginId || pluginId === '[đã ẩn]' || pluginId === 'unknown') return null;
+  const target = isRecord(targetRaw) ? targetRaw : null;
+  if (!target) return null;
+
+  let rawLabel: string | null = null;
+  for (const key of DEST_LABEL_KEYS) {
+    const candidate = cleanText(target[key]);
+    if (candidate && candidate !== '[đã ẩn]') {
+      rawLabel = key === 'channelName' ? `#${candidate.replace(/^#/, '')}` : candidate;
+      break;
+    }
+  }
+
+  let rawId: string | null = null;
+  for (const key of DEST_ID_KEYS) {
+    const candidate = cleanDestinationId(target[key]);
+    if (candidate && candidate !== '[đã ẩn]') {
+      rawId = candidate;
+      break;
+    }
+  }
+
+  if (!rawLabel && !rawId) return null;
+  return {
+    pluginId,
+    label: rawLabel ?? rawId!,
+    id: rawId && rawId !== rawLabel ? rawId : null,
+  };
+}
+
+/**
+ * Extracts a strictly whitelisted, secret-free display target from an immutable
+ * V1 run snapshot (`run.dispatchedTarget`, falling back to `run.delivery` when
+ * `delivery.kind === 'digest'`). Never reads from the mutable schedule row and
+ * never exposes raw config, bindings, tokens, or unwhitelisted keys.
+ */
+export function extractGenericDigestSnapshotTargetDisplay(
+  runOrDelivery: unknown,
+): DigestSnapshotTargetDisplay | null {
+  if (!isRecord(runOrDelivery)) return null;
+
+  if ('dispatchedTarget' in runOrDelivery && isRecord(runOrDelivery.dispatchedTarget)) {
+    const fromDispatched = extractTargetDisplayFields(
+      runOrDelivery.dispatchedTarget.destinationPluginId,
+      runOrDelivery.dispatchedTarget.target,
+    );
+    if (fromDispatched) return fromDispatched;
+  }
+
+  const delivery = 'delivery' in runOrDelivery ? runOrDelivery.delivery : runOrDelivery;
+  if (isRecord(delivery) && delivery.kind === 'digest') {
+    return extractTargetDisplayFields(delivery.destinationPluginId, delivery.target);
+  }
+
+  return null;
 }
 
 export function formatGenericDigestWorkspace(config: Pick<GenericDigestConfigV1, 'workspaceMode' | 'workspaceId'>): {

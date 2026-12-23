@@ -2,22 +2,39 @@ import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
-import type {
-  DigestInput,
-  GenericConnectionBinding,
-  GenericDigestCandidate,
-  GenericDigestConfigV1,
-  ScheduleProposalMetadata,
-  ScheduleRecurrence,
-  ScheduleResponse,
-  ServicePlugin,
+import {
+  GMAIL_MODIFY_SCOPE,
+  validateGenericDigestConfigV1,
+  type DigestInput,
+  type GenericConnectionBinding,
+  type GenericDigestCandidate,
+  type GenericDigestConfigV1,
+  type ScheduleProposalMetadata,
+  type ScheduleRecurrence,
+  type ScheduleResponse,
+  type ScheduleView,
+  type ServicePlugin,
 } from '@wap/tool-schemas';
+import { encryptCredentials } from '@wap/tool-adapters';
 import {
   buildGenericDigestCandidate,
+  canCreateOrMaintainV1,
   digestHash,
+  GENERIC_DIGEST_DISABLED_ON_SERVER,
+  GENERIC_DIGEST_REGISTRY_UNAVAILABLE,
+  resolveGenericDigestCandidate,
+  verifyGenericDigestLiveAuthority,
+  type GenericDigestBindingPurpose,
   type GenericDigestBindingResolver,
 } from '../../../src/services/schedules/generic-digest-candidate.js';
+import { createGenericDigestBindingResolver } from '../../../src/services/schedules/generic-digest-binding-resolver.js';
+import { LEGACY_DIGEST_KINDS } from '../../../src/services/schedules/legacy-digest-bridge.js';
 import { selectScheduleDigestCandidate } from '../../../src/services/schedules/multi-source-digest-candidate.js';
+import {
+  createTelegramDigestTargetResolver,
+  parseTelegramGroupIntent,
+  resolveNamedGroupIntent,
+} from '../../../src/services/schedules/telegram-digest-candidate.js';
 import { ScheduleService } from '../../../src/services/schedules/schedule-service.js';
 import { PluginRegistry } from '../../../src/services/plugins/registry.js';
 import { MessageRepo } from '../../../src/db/repositories/message-repo.js';
@@ -26,7 +43,6 @@ import { ChatService } from '../../../src/services/chat-service.js';
 import { createApp } from '../../../src/app.js';
 import { generateAccessToken } from '../../../src/auth/jwt.js';
 import { nextOccurrence } from '../../../src/services/schedules/next-occurrence.js';
-import { validateGenericDigestConfigV1 } from '@wap/tool-schemas';
 import { createMigratedSchema } from '../../helpers/gmail-test-db.js';
 
 const APP_TIME_ZONE = 'Asia/Ho_Chi_Minh';
@@ -949,8 +965,8 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
     expect(noDest.digestCandidate).toMatchObject({ kind: 'digest', canAutoDigest: false });
     expect((noDest.digestCandidate as { disabledReason?: string }).disabledReason).toMatch(/legacy_chat/);
 
-    // All unmigrated plugins -> calls legacyFallback untouched
-    let legacyCalled = false;
+    // All unmigrated plugins -> calls legacyFallback untouched (1 call)
+    let legacyCalls = 0;
     const legacy = await selectScheduleDigestCandidate({
       genericDigestCreateEnabled: true,
       pluginRegistry: new PluginRegistry(),
@@ -964,16 +980,39 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
       timeZone: APP_TIME_ZONE,
       now,
       legacyFallback: async () => {
-        legacyCalled = true;
+        legacyCalls += 1;
         return { services: ['calendar', 'slack'], digestCandidate: { canAutoDigest: false, disabledReason: 'legacy' } };
       },
     });
-    expect(legacyCalled).toBe(true);
+    expect(legacyCalls).toBe(1);
     expect(legacy.digestCandidate).toEqual({ canAutoDigest: false, disabledReason: 'legacy' });
 
-    // Disabled flag (real server default) -> calls legacyFallback and never builds V1
-    let disabledFallback = false;
-    const disabled = await selectScheduleDigestCandidate({
+    // Disabled flag with unmigrated source (only destination migrated) -> preserves legacyFallback (1 call)
+    let unmigratedOffCalls = 0;
+    const unmigratedOff = await selectScheduleDigestCandidate({
+      genericDigestCreateEnabled: false,
+      pluginRegistry: registry,
+      genericDigestBindingResolver: bindingResolver,
+      proposal: { ...proposal, request: 'Tổng hợp Gmail gửi Slack' },
+      services: ['gmail', 'slack'],
+      uniqueServices: ['gmail', 'slack'],
+      recurrence: baseRecurrence,
+      actor: { userId: alice.id, workspaceMode: 'personal', workspaceId: null },
+      trustedScope: { workspaceMode: 'personal', workspaceId: null },
+      current: null,
+      timeZone: APP_TIME_ZONE,
+      now,
+      legacyFallback: async () => {
+        unmigratedOffCalls += 1;
+        return { services: ['gmail', 'slack'], digestCandidate: { canAutoDigest: false, disabledReason: 'legacy_gmail_slack' } };
+      },
+    });
+    expect(unmigratedOffCalls).toBe(1);
+    expect(unmigratedOff.digestCandidate).toEqual({ canAutoDigest: false, disabledReason: 'legacy_gmail_slack' });
+
+    // Disabled flag with migrated sources creating new schedule -> blocks auto (0 legacyFallback calls) and explains manual option
+    let migratedOffCalls = 0;
+    const migratedOff = await selectScheduleDigestCandidate({
       genericDigestCreateEnabled: false,
       pluginRegistry: registry,
       genericDigestBindingResolver: bindingResolver,
@@ -987,12 +1026,679 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
       timeZone: APP_TIME_ZONE,
       now,
       legacyFallback: async () => {
-        disabledFallback = true;
+        migratedOffCalls += 1;
         return { services: ['trello', 'github', 'slack'] };
       },
     });
-    expect(disabledFallback).toBe(true);
-    expect(disabled.digestCandidate).toBeUndefined();
+    expect(migratedOffCalls).toBe(0);
+    expect(migratedOff.digestCandidate).toMatchObject({ kind: 'digest', canAutoDigest: false });
+    expect((migratedOff.digestCandidate as { disabledReason?: string }).disabledReason).toContain(
+      GENERIC_DIGEST_DISABLED_ON_SERVER,
+    );
+    expect((migratedOff.digestCandidate as { disabledReason?: string }).disabledReason).toMatch(/thủ công/i);
+  });
+
+  it('enforces the 7-row role-based source/destination decision matrix for selectScheduleDigestCandidate', async () => {
+    const baseProposal: ScheduleResponse = {
+      kind: 'schedule',
+      action: 'create',
+      name: 'Bản tin ma trận',
+      request: 'Tổng hợp báo cáo gửi kênh',
+      recurrence: baseRecurrence,
+      summary: 'Mỗi sáng gửi báo cáo.',
+    };
+    const makeCurrent = (kind: ScheduleView['kind']): ScheduleView => ({
+      id: randomUUID(),
+      convId: randomUUID(),
+      version: 1,
+      name: 'Existing',
+      request: 'Tổng hợp báo cáo cũ',
+      services: ['trello', 'slack'],
+      recurrence: baseRecurrence,
+      timeZone: APP_TIME_ZONE,
+      status: 'active',
+      pauseReason: null,
+      nextRuns: [NOW.toISOString()],
+      lastRun: null,
+      kind,
+      approvalMode: kind === 'plan' ? 'manual' : 'auto_digest',
+    });
+
+    const telegramDestPlugin: ServicePlugin = {
+      id: 'telegram',
+      kind: 'native',
+      displayName: 'Telegram',
+      description: 'Telegram destination',
+      ui: { category: 'chat', iconKey: 'telegram', connectMode: 'oauth2' },
+      resolveRuntime: async () => null,
+      digestDestination: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        deliver: async () => ({ externalId: 'tg-1' }),
+      },
+    };
+    const dualSlackPlugin: ServicePlugin = {
+      ...registry.get('slack')!,
+      digestSource: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        readItems: async () => ({ items: [] }),
+      },
+    };
+    const dualTelegramPlugin: ServicePlugin = {
+      ...telegramDestPlugin,
+      digestSource: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        readItems: async () => ({ items: [] }),
+      },
+    };
+    const externalPlugin: ServicePlugin = {
+      id: 'ext_crm',
+      kind: 'external',
+      displayName: 'External CRM',
+      description: 'External connector',
+      ui: { category: 'crm', iconKey: 'crm', connectMode: 'external_connector' },
+      resolveRuntime: async () => null,
+      digestSource: { readItems: async () => ({ items: [] }) },
+    };
+
+    const makeReg = (...plugins: ServicePlugin[]): PluginRegistry => {
+      const reg = new PluginRegistry();
+      for (const p of plugins) reg.register(p);
+      return reg;
+    };
+
+    const destOnlyReg = makeReg(registry.get('trello')!, registry.get('github')!, registry.get('slack')!, telegramDestPlugin);
+    const dualDestReg = makeReg(registry.get('trello')!, registry.get('github')!, dualSlackPlugin, dualTelegramPlugin);
+    const extReg = makeReg(registry.get('trello')!, registry.get('slack')!, externalPlugin);
+    const lostSourceReg = makeReg(registry.get('slack')!);
+    const lostDestReg = makeReg(registry.get('trello')!);
+
+    type MatrixCase = {
+      label: string;
+      flags: readonly boolean[];
+      pluginRegistry?: PluginRegistry;
+      services: string[];
+      current: ScheduleView | null;
+      action?: 'create' | 'update';
+      expectedFallbackCalls: 0 | 1;
+      expectCanAutoDigest?: boolean;
+      expectKind?: 'digest' | 'legacy_sentinel';
+      expectReasonPattern?: RegExp;
+    };
+
+    const cases: MatrixCase[] = [
+      // Row 1: Persisted valid legacy *_digest (all 8 kinds) -> keep legacy by kind (1 fallback)
+      ...LEGACY_DIGEST_KINDS.map(
+        (legacyKind): MatrixCase => ({
+          label: `Row 1: persisted legacy ${legacyKind}`,
+          flags: [true, false],
+          pluginRegistry: destOnlyReg,
+          services: ['trello', 'slack'],
+          current: makeCurrent(legacyKind),
+          action: 'update',
+          expectedFallbackCalls: 1,
+          expectKind: 'legacy_sentinel',
+        }),
+      ),
+
+      // Row 2: Only destination has digestDestination (or BOTH digestSource + digestDestination),
+      // tested in BOTH services orders -> evaluate legacy (1 fallback)
+      {
+        label: 'Row 2: Gmail -> Slack (dest-only plugin, [gmail, slack])',
+        flags: [true, false],
+        pluginRegistry: destOnlyReg,
+        services: ['gmail', 'slack'],
+        current: null,
+        expectedFallbackCalls: 1,
+        expectKind: 'legacy_sentinel',
+      },
+      {
+        label: 'Row 2: Gmail -> Slack (dest-only plugin, [slack, gmail])',
+        flags: [true, false],
+        pluginRegistry: destOnlyReg,
+        services: ['slack', 'gmail'],
+        current: null,
+        expectedFallbackCalls: 1,
+        expectKind: 'legacy_sentinel',
+      },
+      {
+        label: 'Row 2: Gmail -> Slack (dual-capability dest, [gmail, slack])',
+        flags: [true, false],
+        pluginRegistry: dualDestReg,
+        services: ['gmail', 'slack'],
+        current: null,
+        expectedFallbackCalls: 1,
+        expectKind: 'legacy_sentinel',
+      },
+      {
+        label: 'Row 2: Gmail -> Slack (dual-capability dest, [slack, gmail])',
+        flags: [true, false],
+        pluginRegistry: dualDestReg,
+        services: ['slack', 'gmail'],
+        current: null,
+        expectedFallbackCalls: 1,
+        expectKind: 'legacy_sentinel',
+      },
+      {
+        label: 'Row 2: Notion -> Telegram (dest-only plugin, [notion, telegram])',
+        flags: [true, false],
+        pluginRegistry: destOnlyReg,
+        services: ['notion', 'telegram'],
+        current: null,
+        expectedFallbackCalls: 1,
+        expectKind: 'legacy_sentinel',
+      },
+      {
+        label: 'Row 2: Notion -> Telegram (dest-only plugin, [telegram, notion])',
+        flags: [true, false],
+        pluginRegistry: destOnlyReg,
+        services: ['telegram', 'notion'],
+        current: null,
+        expectedFallbackCalls: 1,
+        expectKind: 'legacy_sentinel',
+      },
+      {
+        label: 'Row 2: Notion -> Telegram (dual-capability dest, [notion, telegram])',
+        flags: [true, false],
+        pluginRegistry: dualDestReg,
+        services: ['notion', 'telegram'],
+        current: null,
+        expectedFallbackCalls: 1,
+        expectKind: 'legacy_sentinel',
+      },
+      {
+        label: 'Row 2: Notion -> Telegram (dual-capability dest, [telegram, notion])',
+        flags: [true, false],
+        pluginRegistry: dualDestReg,
+        services: ['telegram', 'notion'],
+        current: null,
+        expectedFallbackCalls: 1,
+        expectKind: 'legacy_sentinel',
+      },
+
+      // Row 3: Migrated sources + destination, flag ON (both orders & dual-capability dest) -> V1 (0 fallback)
+      {
+        label: 'Row 3: Trello -> Slack (flag on, [trello, slack])',
+        flags: [true],
+        pluginRegistry: destOnlyReg,
+        services: ['trello', 'slack'],
+        current: null,
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: true,
+      },
+      {
+        label: 'Row 3: Trello -> Slack (flag on, [slack, trello])',
+        flags: [true],
+        pluginRegistry: destOnlyReg,
+        services: ['slack', 'trello'],
+        current: null,
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: true,
+      },
+      {
+        label: 'Row 3: Trello -> Slack dual dest (flag on, [slack, trello])',
+        flags: [true],
+        pluginRegistry: dualDestReg,
+        services: ['slack', 'trello'],
+        current: null,
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: true,
+      },
+
+      // Row 4: Migrated source, creating new schedule (or plan -> V1), flag OFF -> block auto (0 fallback)
+      {
+        label: 'Row 4: Trello -> Slack new schedule (flag off)',
+        flags: [false],
+        pluginRegistry: destOnlyReg,
+        services: ['trello', 'slack'],
+        current: null,
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /chưa được bật|thủ công/i,
+      },
+      {
+        label: 'Row 4: Trello -> Slack dual dest new schedule (flag off, [slack, trello])',
+        flags: [false],
+        pluginRegistry: dualDestReg,
+        services: ['slack', 'trello'],
+        current: null,
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /chưa được bật|thủ công/i,
+      },
+      {
+        label: 'Row 4: Trello -> Slack converting plan schedule (flag off)',
+        flags: [false],
+        pluginRegistry: destOnlyReg,
+        services: ['trello', 'slack'],
+        current: makeCurrent('plan'),
+        action: 'update',
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /chưa được bật|thủ công/i,
+      },
+
+      // Row 5: Persisted V1 (existingKind === 'digest'), both on & off, even if capability or registry lost -> 0 fallback
+      {
+        label: 'Row 5: persisted V1 healthy capabilities',
+        flags: [true, false],
+        pluginRegistry: destOnlyReg,
+        services: ['trello', 'slack'],
+        current: makeCurrent('digest'),
+        action: 'update',
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: true,
+      },
+      {
+        label: 'Row 5: persisted V1 lost source capability',
+        flags: [true, false],
+        pluginRegistry: lostSourceReg,
+        services: ['trello', 'slack'],
+        current: makeCurrent('digest'),
+        action: 'update',
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /trello.*digestSource/i,
+      },
+      {
+        label: 'Row 5: persisted V1 lost destination capability',
+        flags: [true, false],
+        pluginRegistry: lostDestReg,
+        services: ['trello', 'slack'],
+        current: makeCurrent('digest'),
+        action: 'update',
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /slack.*digestDestination/i,
+      },
+      {
+        label: 'Row 5: persisted V1 missing pluginRegistry',
+        flags: [true, false],
+        pluginRegistry: undefined,
+        services: ['trello', 'slack'],
+        current: makeCurrent('digest'),
+        action: 'update',
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: new RegExp(GENERIC_DIGEST_REGISTRY_UNAVAILABLE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+      },
+
+      // Row 6: Mixed sources, ambiguous destination, or missing V1 capability -> block auto (0 fallback)
+      {
+        label: 'Row 6: mixed sources [trello, gmail, slack]',
+        flags: [true, false],
+        pluginRegistry: destOnlyReg,
+        services: ['trello', 'gmail', 'slack'],
+        current: null,
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /gmail.*digestSource/i,
+      },
+      {
+        label: 'Row 6: ambiguous destination [trello, slack, telegram]',
+        flags: [true, false],
+        pluginRegistry: destOnlyReg,
+        services: ['trello', 'slack', 'telegram'],
+        current: null,
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /1 dịch vụ đích/i,
+      },
+      {
+        label: 'Row 6: ambiguous destination with unmigrated source [gmail, slack, telegram]',
+        flags: [true, false],
+        pluginRegistry: destOnlyReg,
+        services: ['gmail', 'slack', 'telegram'],
+        current: null,
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /1 dịch vụ đích/i,
+      },
+      {
+        label: 'Row 6: missing destination capability [trello, legacy_chat]',
+        flags: [true, false],
+        pluginRegistry: lostDestReg,
+        services: ['trello', 'legacy_chat'],
+        current: null,
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /legacy_chat.*digestDestination/i,
+      },
+
+      // Row 7: External connector in auto request -> block auto BEFORE fallback (0 fallback)
+      {
+        label: 'Row 7: external connector on new schedule [gmail, ext_crm, slack]',
+        flags: [true, false],
+        pluginRegistry: extReg,
+        services: ['gmail', 'ext_crm', 'slack'],
+        current: null,
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /Dịch vụ ngoài.*ext_crm/i,
+      },
+      {
+        label: 'Row 7: external connector on persisted legacy slack_digest',
+        flags: [true, false],
+        pluginRegistry: extReg,
+        services: ['gmail', 'ext_crm', 'slack'],
+        current: makeCurrent('slack_digest'),
+        action: 'update',
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /Dịch vụ ngoài.*ext_crm/i,
+      },
+      {
+        label: 'Row 7: external connector on persisted V1 digest',
+        flags: [true, false],
+        pluginRegistry: extReg,
+        services: ['trello', 'ext_crm', 'slack'],
+        current: makeCurrent('digest'),
+        action: 'update',
+        expectedFallbackCalls: 0,
+        expectKind: 'digest',
+        expectCanAutoDigest: false,
+        expectReasonPattern: /Dịch vụ ngoài.*ext_crm/i,
+      },
+    ];
+
+    for (const testCase of cases) {
+      for (const flag of testCase.flags) {
+        let fallbackCalls = 0;
+        const result = await selectScheduleDigestCandidate({
+          genericDigestCreateEnabled: flag,
+          pluginRegistry: testCase.pluginRegistry,
+          genericDigestBindingResolver: bindingResolver,
+          proposal: { ...baseProposal, action: testCase.action ?? 'create' },
+          services: testCase.services,
+          uniqueServices: [...new Set(testCase.services)],
+          recurrence: baseRecurrence,
+          actor: { userId: alice.id, workspaceMode: 'personal', workspaceId: null },
+          trustedScope: { workspaceMode: 'personal', workspaceId: null },
+          current: testCase.current,
+          timeZone: APP_TIME_ZONE,
+          now,
+          legacyFallback: async () => {
+            fallbackCalls += 1;
+            return {
+              services: testCase.services,
+              digestCandidate: { canAutoDigest: false, disabledReason: 'legacy_sentinel' },
+            };
+          },
+        });
+
+        expect(fallbackCalls, `${testCase.label} [flag=${flag}] fallbackCalls`).toBe(testCase.expectedFallbackCalls);
+        if (testCase.expectKind === 'legacy_sentinel') {
+          expect(result.digestCandidate, `${testCase.label} [flag=${flag}]`).toEqual({
+            canAutoDigest: false,
+            disabledReason: 'legacy_sentinel',
+          });
+        } else {
+          expect(result.digestCandidate, `${testCase.label} [flag=${flag}]`).toMatchObject({
+            kind: 'digest',
+            canAutoDigest: testCase.expectCanAutoDigest,
+          });
+          if (testCase.expectReasonPattern) {
+            expect(
+              (result.digestCandidate as { disabledReason?: string }).disabledReason,
+              `${testCase.label} [flag=${flag}] disabledReason`,
+            ).toMatch(testCase.expectReasonPattern);
+          }
+        }
+      }
+    }
+  });
+
+  it('preserves legacy Gmail->Slack and Notion->Telegram proposals in ChatService.prepareProposal when only destinations migrate, and keeps manual plan path for blocked auto', async () => {
+    const encryptionKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const gmailClientId = 'test-gmail-client-id';
+    const gmailCredId = randomUUID();
+    const slackCredId = randomUUID();
+
+    await db.pool.query(
+      `INSERT INTO service_credentials (id, service, user_id, workspace_id, config, status)
+       VALUES ($1, 'gmail', $2, NULL, $3, 'active'),
+              ($4, 'slack', $2, NULL, $5, 'active')`,
+      [
+        gmailCredId,
+        alice.id,
+        encryptCredentials(
+          {
+            email: alice.email,
+            oauthClientId: gmailClientId,
+            refreshToken: 'refresh-token-1',
+            scopes: [GMAIL_MODIFY_SCOPE],
+          },
+          encryptionKey,
+        ),
+        slackCredId,
+        encryptCredentials({ token: 'xoxb-test' }, encryptionKey),
+      ],
+    );
+
+    // Destination plugins that declare BOTH digestSource and digestDestination
+    const destOnlyAndDualRegistry = new PluginRegistry();
+    destOnlyAndDualRegistry.register(registry.get('trello')!);
+    destOnlyAndDualRegistry.register({
+      ...registry.get('slack')!,
+      digestSource: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        readItems: async () => ({ items: [] }),
+      },
+    });
+    destOnlyAndDualRegistry.register({
+      id: 'telegram',
+      kind: 'native',
+      displayName: 'Telegram',
+      description: 'Telegram destination',
+      ui: { category: 'chat', iconKey: 'telegram', connectMode: 'oauth2' },
+      resolveRuntime: async () => null,
+      digestSource: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        readItems: async () => ({ items: [] }),
+      },
+      digestDestination: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        deliver: async () => ({ externalId: 'tg-2' }),
+      },
+    });
+
+    const svc = makeService({ pluginRegistry: destOnlyAndDualRegistry });
+    const buildChat = (genericDigestCreateEnabled: boolean, routedServices: string[]) =>
+      new ChatService({
+        msgRepo: new MessageRepo(db.pool),
+        convRepo: {} as any,
+        planRepo: {} as any,
+        planner: {
+          routeSchedule: async () => ({ services: routedServices, unavailable: [] }),
+        } as any,
+        eventEmitter: { emit: () => undefined },
+        pluginRegistry: destOnlyAndDualRegistry,
+        getAdapter: async (serviceName: string) => {
+          if (serviceName === 'slack') {
+            return {
+              execute: async (tool: string) => {
+                if (tool === 'slack.search_channels') {
+                  return [{ id: 'C12345', name: 'eng' }];
+                }
+                return {};
+              },
+            };
+          }
+          return null;
+        },
+        telegramConnection: async () => ({
+          status: 'connected' as const,
+          connection: {
+            telegramUserId: '998877',
+            chatId: '998877',
+            chatTitle: 'Alice DM',
+            botToken: 'bot-token',
+          } as any,
+          selectedChats: [{ chatId: '998877', title: 'Alice DM', type: 'private' as const }],
+        }),
+        notionDigestSources: {
+          prepare: async () => ({
+            version: 1 as const,
+            ownerId: alice.id,
+            credentialId: randomUUID(),
+            appId: 'notion-app-1',
+            workspaceId: 'notion-ws-1',
+            workspaceName: 'Alice Notion',
+            actorId: 'notion-actor-1',
+            botId: 'notion-bot-1',
+            identityVersion: 1,
+            databases: [
+              {
+                databaseId: '11111111-1111-4111-8111-111111111111',
+                dataSourceId: '22222222-2222-4222-8222-222222222222',
+                title: 'Tasks DB',
+              },
+            ],
+          }),
+        } as any,
+        schedules: {
+          repo: svc.repo,
+          pool: db.pool,
+          timeZone: APP_TIME_ZONE,
+          now: () => now,
+          encryptionKey,
+          gmailOAuthClientId: gmailClientId,
+          genericDigestCreateEnabled,
+          genericDigestBindingResolver: bindingResolver,
+        },
+      });
+
+    for (const flag of [false, true]) {
+      // 1. Gmail -> Slack preserves legacy Slack digest candidate (params + destination)
+      const gmailSlackChat = buildChat(flag, ['gmail', 'slack']);
+      const gmailSlackMeta = await (gmailSlackChat as any).prepareProposal(
+        {
+          kind: 'schedule',
+          action: 'create',
+          name: 'Bản tin Gmail Slack',
+          request: 'Tổng hợp email chưa đọc từ Gmail gửi vào kênh #eng trên Slack',
+          recurrence: baseRecurrence,
+          summary: 'Mỗi sáng gửi email chưa đọc lên #eng.',
+        },
+        { userId: alice.id, workspaceMode: 'personal', workspaceId: null },
+        null,
+        ['Tổng hợp email chưa đọc từ Gmail gửi vào kênh #eng trên Slack'],
+        { workspace_mode: 'personal', workspace_id: null },
+      );
+      expect(gmailSlackMeta.type).toBe('schedule_proposal');
+      expect(gmailSlackMeta.digestCandidate?.canAutoDigest).toBe(true);
+      expect(gmailSlackMeta.digestCandidate?.kind).toBeUndefined();
+      expect(gmailSlackMeta.digestCandidate?.config?.destination).toBe('slack');
+      expect(gmailSlackMeta.digestCandidate?.config?.channelId).toBe('C12345');
+      expect(gmailSlackMeta.digestCandidate?.config?.sources).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            service: 'gmail',
+            args: expect.objectContaining({ query: expect.stringContaining('in:inbox') }),
+            binding: expect.objectContaining({ credentialId: gmailCredId, email: alice.email }),
+          }),
+        ]),
+      );
+
+      // 2. Notion -> Telegram preserves legacy Telegram digest candidate (params + destination)
+      const notionTgChat = buildChat(flag, ['notion', 'telegram']);
+      const notionTgMeta = await (notionTgChat as any).prepareProposal(
+        {
+          kind: 'schedule',
+          action: 'create',
+          name: 'Bản tin Notion Telegram',
+          request: 'Tổng hợp bảng Tasks DB trên Notion gửi Telegram',
+          recurrence: baseRecurrence,
+          summary: 'Mỗi sáng gửi Notion qua Telegram.',
+        },
+        { userId: alice.id, workspaceMode: 'personal', workspaceId: null },
+        null,
+        ['Tổng hợp bảng Tasks DB trên Notion gửi Telegram'],
+        { workspace_mode: 'personal', workspace_id: null },
+      );
+      expect(notionTgMeta.type).toBe('schedule_proposal');
+      expect(notionTgMeta.digestCandidate?.canAutoDigest).toBe(true);
+      expect(notionTgMeta.digestCandidate?.kind).toBeUndefined();
+      expect(notionTgMeta.digestCandidate?.config?.chatId).toBe('998877');
+      expect(notionTgMeta.digestCandidate?.config?.sources).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            service: 'notion',
+            notionBinding: expect.objectContaining({
+              version: 1,
+              databases: expect.arrayContaining([
+                expect.objectContaining({ databaseId: '11111111-1111-4111-8111-111111111111', title: 'Tasks DB' }),
+              ]),
+            }),
+          }),
+        ]),
+      );
+    }
+
+    // 3. Blocked auto request (migrated source with flag OFF) is NEVER silently converted to another auto schedule,
+    //    and manual plan path still works when explicitly chosen.
+    const blockedChat = buildChat(false, ['trello', 'slack']);
+    const blockedMeta = await (blockedChat as any).prepareProposal(
+      {
+        kind: 'schedule',
+        action: 'create',
+        name: 'Bản tin Trello Slack',
+        request: 'Tổng hợp Trello gửi Slack',
+        recurrence: baseRecurrence,
+        summary: 'Mỗi sáng gửi Trello lên Slack.',
+      },
+      { userId: alice.id, workspaceMode: 'personal', workspaceId: null },
+      null,
+      ['Tổng hợp Trello gửi Slack'],
+      { workspace_mode: 'personal', workspace_id: null },
+    );
+    expect(blockedMeta.type).toBe('schedule_proposal');
+    expect(blockedMeta.digestCandidate).toMatchObject({ kind: 'digest', canAutoDigest: false });
+    expect(blockedMeta.digestCandidate.disabledReason).toContain(GENERIC_DIGEST_DISABLED_ON_SERVER);
+
+    const convId = await makeConversation(alice);
+    const propMsg = await new MessageRepo(db.pool).createMessage(
+      convId,
+      'assistant',
+      blockedMeta.proposal.summary,
+      blockedMeta,
+    );
+    const app = buildApp(makeService({ genericDigestCreateEnabled: false, pluginRegistry: destOnlyAndDualRegistry }));
+
+    // Attempting auto_digest on blocked proposal fails closed (409) and creates 0 schedules
+    const autoRes = await apiFor(app, alice).post(
+      `/api/conversations/${convId}/schedule-proposals/${propMsg.id}/confirm`,
+      { approvalMode: 'auto_digest' },
+    );
+    expect(autoRes.status).toBe(409);
+    expect(autoRes.body.error?.code).toBe('DIGEST_NOT_ELIGIBLE');
+    expect(
+      (await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convId])).rows[0].n,
+    ).toBe(0);
+
+    // Explicitly choosing manual creates a 'plan' schedule
+    const manualRes = await apiFor(app, alice).post(
+      `/api/conversations/${convId}/schedule-proposals/${propMsg.id}/confirm`,
+      { approvalMode: 'manual' },
+    );
+    expect(manualRes.status).toBe(200);
+    expect(manualRes.body.schedule.kind).toBe('plan');
+    expect(manualRes.body.schedule.approvalMode).toBe('manual');
   });
 
   it('refuses creating kind=digest when genericDigestCreateEnabled is disabled (real server default)', async () => {
@@ -4185,5 +4891,1552 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
         vi.useRealTimers();
       }
     }, 15_000);
+  });
+
+  describe('P2-04: GENERIC_DIGEST_CREATE_ENABLED=off blocks only new V1 creation, keeps existing V1 manageable', () => {
+    it('canCreateOrMaintainV1 allows existing digest schedules when createEnabled=false and blocks non-digest/null', () => {
+      expect(canCreateOrMaintainV1(false, null)).toBe(false);
+      expect(canCreateOrMaintainV1(false, 'plan')).toBe(false);
+      expect(canCreateOrMaintainV1(false, 'slack_digest')).toBe(false);
+      expect(canCreateOrMaintainV1(false, 'digest')).toBe(true);
+      expect(canCreateOrMaintainV1(true, null)).toBe(true);
+      expect(canCreateOrMaintainV1(true, 'plan')).toBe(true);
+      expect(canCreateOrMaintainV1(true, 'digest')).toBe(true);
+    });
+
+    it('selectScheduleDigestCandidate allows editing existing V1 when flag is off, and fails closed without fallback when pluginRegistry is missing', async () => {
+      const proposal: ScheduleResponse = {
+        kind: 'schedule',
+        action: 'update',
+        name: 'Daily digest',
+        request: 'Tóm tắt Trello và GitHub gửi lên Slack',
+        recurrence: baseRecurrence,
+        summary: 'Cập nhật lịch',
+      };
+      const existingDigestView = {
+        id: randomUUID(),
+        convId: randomUUID(),
+        name: 'Daily digest',
+        request: proposal.request!,
+        recurrence: baseRecurrence,
+        services: ['trello', 'github', 'slack'],
+        status: 'active' as const,
+        pauseReason: null,
+        nextRunAt: new Date(now.getTime() + 3_600_000).toISOString(),
+        nextRuns: [],
+        lastRun: null,
+        version: 1,
+        kind: 'digest' as const,
+        digestConfig: null,
+      };
+
+      let fallbackCalls = 0;
+      const maintained = await selectScheduleDigestCandidate({
+        genericDigestCreateEnabled: false,
+        pluginRegistry: registry,
+        genericDigestBindingResolver: bindingResolver,
+        proposal,
+        services: ['trello', 'github', 'slack'],
+        uniqueServices: ['trello', 'github', 'slack'],
+        recurrence: baseRecurrence,
+        actor: { userId: alice.id, workspaceMode: 'personal', workspaceId: null },
+        trustedScope: { workspaceMode: 'personal', workspaceId: null },
+        current: existingDigestView,
+        timeZone: APP_TIME_ZONE,
+        now,
+        legacyFallback: async () => {
+          fallbackCalls += 1;
+          return { services: ['trello', 'github', 'slack'] };
+        },
+      });
+      expect(fallbackCalls).toBe(0);
+      expect(maintained.digestCandidate).toMatchObject({ kind: 'digest', canAutoDigest: true });
+
+      // Missing pluginRegistry for existing V1 -> clear error, NEVER falls back to legacy
+      const missingReg = await selectScheduleDigestCandidate({
+        genericDigestCreateEnabled: false,
+        pluginRegistry: undefined,
+        genericDigestBindingResolver: bindingResolver,
+        proposal,
+        services: ['trello', 'github', 'slack'],
+        uniqueServices: ['trello', 'github', 'slack'],
+        recurrence: baseRecurrence,
+        actor: { userId: alice.id, workspaceMode: 'personal', workspaceId: null },
+        trustedScope: { workspaceMode: 'personal', workspaceId: null },
+        current: existingDigestView,
+        timeZone: APP_TIME_ZONE,
+        now,
+        legacyFallback: async () => {
+          fallbackCalls += 1;
+          return { services: ['trello', 'github', 'slack'] };
+        },
+      });
+      expect(fallbackCalls).toBe(0);
+      expect(missingReg.digestCandidate).toEqual({
+        kind: 'digest',
+        canAutoDigest: false,
+        disabledReason: GENERIC_DIGEST_REGISTRY_UNAVAILABLE,
+      });
+    });
+
+    it('allows edit -> refresh-preview -> confirm and pause -> reauthorize-preview -> confirm -> resume on existing V1 when flag is off, with same ID and 0 extra schedules', async () => {
+      const convId = await makeConversation(alice);
+      const { messageId: createMsgId, candidate: createCand } = await proposeV1(convId, {
+        includeAiSummary: false,
+      });
+
+      // 1. Create while flag is ON
+      const onSvc = makeService({ genericDigestCreateEnabled: true, clock: () => now });
+      const created = await onSvc.confirmProposal({
+        userId: alice.id,
+        convId,
+        messageId: createMsgId,
+        now,
+        approvalMode: 'auto_digest',
+        expectedConfigHash: createCand.configHash,
+      });
+      const scheduleId = created.schedule.id;
+      const originalHash = (created.schedule.digest as { config?: GenericDigestConfigV1 } | undefined)?.config?.configHash;
+      expect(created.schedule.kind).toBe('digest');
+      expect(originalHash).toBe(createCand.configHash);
+
+      // 2. Re-instantiate service on the SAME PostgreSQL DB with flag OFF
+      const offSvc = makeService({ genericDigestCreateEnabled: false, clock: () => now });
+
+      // 3. Edit -> refresh-preview -> confirm (toggle AI summary & focus)
+      const { messageId: editMsgId, candidate: editCand } = await proposeV1(convId, {
+        action: 'update',
+        scheduleId,
+        baseVersion: created.schedule.version,
+        includeAiSummary: false,
+      });
+      const refreshed = await offSvc.refreshGenericDigestPreview({
+        userId: alice.id,
+        convId,
+        messageId: editMsgId,
+        expectedConfigHash: editCand.configHash,
+        includeAiSummary: true,
+        focus: 'Ưu tiên thẻ quá hạn',
+        now,
+      });
+      const refreshedCand = refreshed.metadata.digestCandidate as Extract<GenericDigestCandidate, { canAutoDigest: true }>;
+      expect(refreshedCand.configHash).not.toBe(originalHash);
+
+      const edited = await offSvc.confirmProposal({
+        userId: alice.id,
+        convId,
+        messageId: refreshed.proposalMessageId,
+        now,
+        approvalMode: 'auto_digest',
+        expectedConfigHash: refreshedCand.configHash,
+      });
+      expect(edited.schedule.id).toBe(scheduleId);
+      expect(edited.schedule.kind).toBe('digest');
+      expect((edited.schedule.digest as { config?: GenericDigestConfigV1 } | undefined)?.config?.configHash).toBe(refreshedCand.configHash);
+      expect((edited.schedule.digest as { config?: GenericDigestConfigV1 } | undefined)?.config?.configHash).not.toBe(originalHash);
+      expect(edited.schedule.version).toBe(created.schedule.version + 1);
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convId])).rows[0].n).toBe(1);
+
+      // 4. Pause -> reauthorize-preview -> confirm -> resume
+      const paused = await offSvc.setStatus({
+        userId: alice.id,
+        scheduleId,
+        action: 'pause',
+        version: edited.schedule.version,
+        now,
+      });
+      expect(paused.schedule.status).toBe('paused');
+
+      const reauth = await offSvc.createReauthorizePreview({
+        userId: alice.id,
+        scheduleId,
+        now,
+      });
+      expect(reauth.candidate.canAutoDigest).toBe(true);
+      const reauthHash = (reauth.candidate as Extract<GenericDigestCandidate, { canAutoDigest: true }>).configHash;
+
+      const reauthed = await offSvc.confirmProposal({
+        userId: alice.id,
+        convId,
+        messageId: reauth.proposalMessageId,
+        now,
+        approvalMode: 'auto_digest',
+        expectedConfigHash: reauthHash,
+      });
+      expect(reauthed.schedule.id).toBe(scheduleId);
+      expect(reauthed.schedule.kind).toBe('digest');
+
+      const pausedAgain = await offSvc.setStatus({
+        userId: alice.id,
+        scheduleId,
+        action: 'pause',
+        version: reauthed.schedule.version,
+        now,
+      });
+      expect(pausedAgain.schedule.status).toBe('paused');
+      const resumed = await offSvc.setStatus({
+        userId: alice.id,
+        scheduleId,
+        action: 'resume',
+        version: pausedAgain.schedule.version,
+        now,
+      });
+      expect(resumed.schedule.id).toBe(scheduleId);
+      expect(resumed.schedule.status).toBe('active');
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convId])).rows[0].n).toBe(1);
+    }, 15_000);
+
+    it('rejects new V1 proposal created while ON, create disguised as update, plan->V1 upgrade, and missing pluginRegistry when flag is OFF', async () => {
+      const offSvc = makeService({ genericDigestCreateEnabled: false, clock: () => now });
+
+      // (a) Proposal created while flag was ON -> confirm rejected when OFF, 0 schedules created
+      const convOn = await makeConversation(alice);
+      const propOn = await proposeV1(convOn);
+      await expect(
+        offSvc.confirmProposal({
+          userId: alice.id,
+          convId: convOn,
+          messageId: propOn.messageId,
+          now,
+          approvalMode: 'auto_digest',
+          expectedConfigHash: propOn.candidate.configHash,
+        }),
+      ).rejects.toMatchObject({ code: 'DIGEST_NOT_ELIGIBLE' });
+      await expect(
+        offSvc.refreshGenericDigestPreview({
+          userId: alice.id,
+          convId: convOn,
+          messageId: propOn.messageId,
+          expectedConfigHash: propOn.candidate.configHash,
+          includeAiSummary: true,
+          now,
+        }),
+      ).rejects.toMatchObject({ code: 'DIGEST_NOT_ELIGIBLE' });
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convOn])).rows[0].n).toBe(0);
+
+      // (b) Create disguised as update (action: 'update' with non-existent scheduleId) -> rejected, 0 schedules created
+      const convDisguised = await makeConversation(alice);
+      const propDisguised = await proposeV1(convDisguised, {
+        action: 'update',
+        scheduleId: randomUUID(),
+        baseVersion: 1,
+      });
+      await expect(
+        offSvc.confirmProposal({
+          userId: alice.id,
+          convId: convDisguised,
+          messageId: propDisguised.messageId,
+          now,
+          approvalMode: 'auto_digest',
+          expectedConfigHash: propDisguised.candidate.configHash,
+        }),
+      ).rejects.toMatchObject({ code: 'DIGEST_NOT_ELIGIBLE' });
+      expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convDisguised])).rows[0].n).toBe(0);
+
+      // (c) Upgrading an existing 'plan' schedule to V1 'digest' -> rejected, schedule stays 'plan'
+      const convPlan = await makeConversation(alice);
+      const planMsgId = (
+        await new MessageRepo(db.pool).createMessage(convPlan, 'assistant', 'Lịch plan', {
+          type: 'schedule_proposal',
+          proposal: {
+            kind: 'schedule',
+            action: 'create',
+            name: 'Plan schedule',
+            request: 'Gửi báo cáo hàng ngày',
+            recurrence: baseRecurrence,
+            summary: 'Lịch plan',
+          },
+          scheduleId: null,
+          baseVersion: null,
+          services: ['trello', 'slack'],
+          nextRuns: [],
+          previous: null,
+        } satisfies ScheduleProposalMetadata)
+      ).id;
+      const createdPlan = await offSvc.confirmProposal({
+        userId: alice.id,
+        convId: convPlan,
+        messageId: planMsgId,
+        now,
+      });
+      expect(createdPlan.schedule.kind).toBe('plan');
+
+      const propUpgrade = await proposeV1(convPlan, {
+        action: 'update',
+        scheduleId: createdPlan.schedule.id,
+        baseVersion: createdPlan.schedule.version,
+      });
+      await expect(
+        offSvc.confirmProposal({
+          userId: alice.id,
+          convId: convPlan,
+          messageId: propUpgrade.messageId,
+          now,
+          approvalMode: 'auto_digest',
+          expectedConfigHash: propUpgrade.candidate.configHash,
+        }),
+      ).rejects.toMatchObject({ code: 'DIGEST_NOT_ELIGIBLE' });
+      const planRowAfter = (
+        await db.pool.query('SELECT kind, version FROM schedules WHERE id=$1', [createdPlan.schedule.id])
+      ).rows[0];
+      expect(planRowAfter).toEqual({ kind: 'plan', version: 1 });
+
+      // (d) Missing pluginRegistry on an existing V1 schedule -> rejected cleanly with registry-unavailable reason
+      const convV1 = await makeConversation(alice);
+      const propV1 = await proposeV1(convV1);
+      const onSvc = makeService({ genericDigestCreateEnabled: true, clock: () => now });
+      const existingV1 = await onSvc.confirmProposal({
+        userId: alice.id,
+        convId: convV1,
+        messageId: propV1.messageId,
+        now,
+        approvalMode: 'auto_digest',
+        expectedConfigHash: propV1.candidate.configHash,
+      });
+      const editV1 = await proposeV1(convV1, {
+        action: 'update',
+        scheduleId: existingV1.schedule.id,
+        baseVersion: existingV1.schedule.version,
+      });
+      const noRegistrySvc = new ScheduleService({
+        pool: db.pool,
+        timeZone: APP_TIME_ZONE,
+        genericDigestCreateEnabled: false,
+        clock: () => now,
+      });
+      await expect(
+        noRegistrySvc.refreshGenericDigestPreview({
+          userId: alice.id,
+          convId: convV1,
+          messageId: editV1.messageId,
+          expectedConfigHash: editV1.candidate.configHash,
+          includeAiSummary: true,
+          now,
+        }),
+      ).rejects.toMatchObject({
+        code: 'DIGEST_NOT_ELIGIBLE',
+        message: GENERIC_DIGEST_REGISTRY_UNAVAILABLE,
+      });
+      await expect(
+        noRegistrySvc.confirmProposal({
+          userId: alice.id,
+          convId: convV1,
+          messageId: editV1.messageId,
+          now,
+          approvalMode: 'auto_digest',
+          expectedConfigHash: editV1.candidate.configHash,
+        }),
+      ).rejects.toMatchObject({
+        code: 'DIGEST_NOT_ELIGIBLE',
+        message: GENERIC_DIGEST_REGISTRY_UNAVAILABLE,
+      });
+      await expect(
+        noRegistrySvc.createReauthorizePreview({
+          userId: alice.id,
+          scheduleId: existingV1.schedule.id,
+          now,
+        }),
+      ).rejects.toMatchObject({
+        code: 'REAUTHORIZATION_NOT_READY',
+        message: GENERIC_DIGEST_REGISTRY_UNAVAILABLE,
+      });
+    }, 15_000);
+
+    it('F4 · P2-04: passes explicit purpose select vs verify, preserves pinned source params, and blocks target swaps on verify', async () => {
+      const seenPurposes: Array<{ role: 'source' | 'destination'; purpose?: GenericDigestBindingPurpose }> = [];
+      const srcPlugin: ServicePlugin = {
+        id: 'github',
+        kind: 'native',
+        displayName: 'GitHub',
+        description: 'GitHub source',
+        ui: { category: 'dev', iconKey: 'github', connectMode: 'oauth2' },
+        resolveRuntime: async () => ({
+          pluginId: 'github',
+          tools: [],
+          bindings: {
+            'native:github': {
+              pluginId: 'github',
+              bindingKey: 'native:github',
+              credentialId: 'cred-gh-f4',
+              identityVersion: 1,
+              scopeHash: 'scope-gh-f4',
+            },
+          },
+          toolBindings: {},
+          createAdapter: async () => {
+            throw new Error('not used');
+          },
+        }),
+        digestSource: {
+          supportedWorkspaceModes: ['personal'],
+          validateParams: (params) =>
+            typeof params.repo === 'string' && /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(params.repo)
+              ? null
+              : 'GitHub source requires explicit repo',
+          readItems: async () => ({ items: [] }),
+        },
+      };
+      const destPlugin: ServicePlugin = {
+        id: 'slack',
+        kind: 'native',
+        displayName: 'Slack',
+        description: 'Slack destination',
+        ui: { category: 'chat', iconKey: 'slack', connectMode: 'oauth2' },
+        resolveRuntime: async () => ({
+          pluginId: 'slack',
+          tools: [],
+          bindings: {
+            'native:slack': {
+              pluginId: 'slack',
+              bindingKey: 'native:slack',
+              credentialId: 'cred-sl-f4',
+              identityVersion: 1,
+              scopeHash: 'scope-sl-f4',
+            },
+          },
+          toolBindings: {},
+          createAdapter: async () => {
+            throw new Error('not used');
+          },
+        }),
+        digestDestination: {
+          supportedWorkspaceModes: ['personal'],
+          validateTarget: (target) =>
+            typeof target.channelId === 'string' && /^C[A-Z0-9]+$/.test(target.channelId)
+              ? null
+              : 'Slack destination requires a non-empty channelId string.',
+          deliver: async () => ({ externalId: 'ts-1' }),
+        },
+      };
+
+      const plugins = [srcPlugin, destPlugin];
+
+      // 1. Default createGenericDigestBindingResolver never auto-selects pilot repos/boards.
+      const defaultResolver = createGenericDigestBindingResolver({
+        destinationTargetResolvers: new Map([
+          [
+            'slack',
+            async (ctx) => {
+              seenPurposes.push({ role: 'destination', purpose: ctx.purpose });
+              return { ok: true, target: { channelId: ctx.purpose === 'verify' ? 'C_OTHER' : 'C01234567' } };
+            },
+          ],
+        ]),
+      });
+
+      const noAutoRepo = await resolveGenericDigestCandidate({
+        userId: 'user-1',
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['github'],
+        destinationPluginId: 'slack',
+        request: 'Gửi bản tin GitHub vào #general',
+        services: ['github', 'slack'],
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins,
+        bindingResolver: defaultResolver,
+        includeAiSummary: false,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(noAutoRepo).toEqual({
+        kind: 'digest',
+        canAutoDigest: false,
+        disabledReason: 'GitHub source requires explicit repo',
+      });
+
+      // 2. When verify returns a different target than pinned, createGenericDigestBindingResolver fails closed.
+      const approved = buildGenericDigestCandidate({
+        config: {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [
+            {
+              pluginId: 'github',
+              binding: {
+                pluginId: 'github',
+                bindingKey: 'native:github',
+                credentialId: 'cred-gh-f4',
+                identityVersion: 1,
+                scopeHash: 'scope-gh-f4',
+              },
+              params: { repo: 'acme/api' },
+            },
+          ],
+          destination: {
+            pluginId: 'slack',
+            binding: {
+              pluginId: 'slack',
+              bindingKey: 'native:slack',
+              credentialId: 'cred-sl-f4',
+              identityVersion: 1,
+              scopeHash: 'scope-sl-f4',
+            },
+            target: { channelId: 'C01234567' },
+          },
+          includeAiSummary: false,
+        },
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(approved.canAutoDigest).toBe(true);
+      if (!approved.canAutoDigest) return;
+
+      seenPurposes.length = 0;
+      const swappedVerify = await verifyGenericDigestLiveAuthority({
+        userId: 'user-1',
+        workspaceMode: 'personal',
+        workspaceId: null,
+        config: approved.config,
+        recurrence: { type: 'daily', time: '08:00' },
+        request: 'Gửi bản tin GitHub vào #general',
+        services: ['github', 'slack'],
+        plugins,
+        bindingResolver: defaultResolver,
+      });
+      expect(swappedVerify.ok).toBe(false);
+      expect(seenPurposes).toEqual([{ role: 'destination', purpose: 'verify' }]);
+
+      // 3. Verify explicit purpose propagation for select vs preserveParamsAndTarget=true (verify).
+      const spyCalls: Array<{ role: 'source' | 'destination'; purpose?: GenericDigestBindingPurpose }> = [];
+      const spyResolver: GenericDigestBindingResolver = {
+        async resolveSource(ctx) {
+          spyCalls.push({ role: 'source', purpose: ctx.purpose });
+          return {
+            ok: true,
+            binding: approved.config.sources[0]!.binding,
+            params: ctx.existingEntry?.params ?? { repo: 'acme/api' },
+          };
+        },
+        async resolveDestination(ctx) {
+          spyCalls.push({ role: 'destination', purpose: ctx.purpose });
+          return {
+            ok: true,
+            binding: approved.config.destination.binding,
+            target: ctx.existingDestination?.target ?? { channelId: 'C01234567' },
+          };
+        },
+      };
+
+      await resolveGenericDigestCandidate({
+        userId: 'user-1',
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['github'],
+        destinationPluginId: 'slack',
+        request: 'Gửi bản tin GitHub vào #general',
+        services: ['github', 'slack'],
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins,
+        bindingResolver: spyResolver,
+        includeAiSummary: false,
+        preserveParamsAndTarget: false,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(spyCalls).toEqual([
+        { role: 'source', purpose: 'select' },
+        { role: 'destination', purpose: 'select' },
+      ]);
+
+      spyCalls.length = 0;
+      await resolveGenericDigestCandidate({
+        userId: 'user-1',
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['github'],
+        destinationPluginId: 'slack',
+        request: 'Gửi bản tin GitHub vào #other',
+        services: ['github', 'slack'],
+        recurrence: { type: 'daily', time: '08:00' },
+        plugins,
+        bindingResolver: spyResolver,
+        existingConfig: approved.config,
+        includeAiSummary: false,
+        preserveParamsAndTarget: true,
+        timeZone: APP_TIME_ZONE,
+      });
+      expect(spyCalls).toEqual([
+        { role: 'source', purpose: 'verify' },
+        { role: 'destination', purpose: 'verify' },
+      ]);
+    });
+  });
+
+  describe('F7 · P2-01: Telegram target resolver rejects unmatched explicit group names', () => {
+    const tgPlugin: ServicePlugin = {
+      id: 'telegram',
+      kind: 'native',
+      displayName: 'Telegram',
+      description: 'Telegram destination',
+      ui: { category: 'chat', iconKey: 'telegram', connectMode: 'oauth2' },
+      resolveRuntime: async () => null,
+      digestDestination: {
+        supportedWorkspaceModes: ['personal'],
+        validateTarget: (target) =>
+          typeof target.chatId === 'string' && /^-?\d+$/.test(target.chatId)
+            ? null
+            : 'Invalid chatId',
+        deliver: async () => ({ externalId: 'tg-1' }),
+      },
+    };
+    const tgBinding: GenericConnectionBinding = {
+      pluginId: 'telegram',
+      bindingKey: 'native:telegram',
+      credentialId: '00000000-0000-4000-8000-000000000707',
+      identityVersion: 1,
+      scopeHash: 'scope-tg-f7',
+    };
+    const makeResolver = (
+      selectedChats: Array<{ chatId: string; title: string; type: 'private' | 'group' | 'supergroup' }> = [
+        { chatId: '700001', title: 'Private', type: 'private' },
+        { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' },
+      ],
+    ) =>
+      createTelegramDigestTargetResolver({
+        telegramConnection: async () => ({
+          status: 'connected',
+          selectedChats,
+          connection: {
+            credentialId: '00000000-0000-4000-8000-000000000707',
+            telegramUserId: '700001',
+            username: 'f7_unit',
+            chatIds: selectedChats.map((c) => c.chatId),
+          },
+        }),
+      });
+
+    it('rejects unmatched explicit group names on select and edit, partial matches, source-name collisions, and conflicting ID+name', async () => {
+      const resolver = makeResolver();
+      const baseCtx = {
+        userId: 'user-f7',
+        workspaceMode: 'personal' as const,
+        workspaceId: null,
+        plugin: tgPlugin,
+        binding: tgBinding,
+        purpose: 'select' as const,
+        services: ['trello', 'telegram'],
+      };
+
+      const rejectCases = [
+        { label: 'unmatched group name', request: 'Gửi bản tin Trello vào nhóm Beta Finance mỗi sáng' },
+        { label: 'partial substring match', request: 'Gửi bản tin Trello vào nhóm Alpha Ops EU mỗi sáng' },
+        { label: 'source project name collision', request: 'Tổng hợp dự án Alpha Ops gửi vào nhóm Beta Finance' },
+        { label: 'conflicting ID and name', request: 'Gửi bản tin Trello vào nhóm Beta Finance (-100888999000)' },
+        {
+          label: 'edit pinned Alpha Ops to unmatched Beta Finance',
+          request: 'Đổi sang nhóm Beta Finance',
+          existingDestination: { pluginId: 'telegram', binding: tgBinding, target: { chatId: '-100888999000' } },
+        },
+      ];
+
+      for (const tc of rejectCases) {
+        const res = await resolver({
+          ...baseCtx,
+          request: tc.request,
+          ...(tc.existingDestination ? { existingDestination: tc.existingDestination } : {}),
+        });
+        expect(res.ok, `${tc.label}: ${JSON.stringify(res)}`).toBe(false);
+      }
+
+      // Valid quoted, matching ID+name, generic single-group cue, and edit time-only preserve pinned target
+      const quoted = await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm “Alpha Ops” mỗi sáng' });
+      expect(quoted).toEqual({ ok: true, target: { chatId: '-100888999000' } });
+
+      const matchIdName = await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm Alpha Ops (-100888999000)' });
+      expect(matchIdName).toEqual({ ok: true, target: { chatId: '-100888999000' } });
+
+      const genericCue = await resolver({ ...baseCtx, request: 'Gửi bản tin Trello gửi vào nhóm Telegram' });
+      expect(genericCue).toEqual({ ok: true, target: { chatId: '-100888999000' } });
+
+      const editTimeOnly = await resolver({
+        ...baseCtx,
+        request: 'Đổi giờ gửi lúc 9h sáng',
+        existingDestination: { pluginId: 'telegram', binding: tgBinding, target: { chatId: '-100888999000' } },
+      });
+      expect(editTimeOnly).toEqual({ ok: true, target: { chatId: '-100888999000' } });
+
+      // purpose: 'verify' only checks exact pinned chatId regardless of request text
+      const verifyOk = await resolver({
+        ...baseCtx,
+        purpose: 'verify',
+        request: 'Gửi bản tin Trello vào nhóm Beta Finance mỗi sáng',
+        existingDestination: { pluginId: 'telegram', binding: tgBinding, target: { chatId: '-100888999000' } },
+      });
+      expect(verifyOk).toEqual({ ok: true, target: { chatId: '-100888999000' } });
+    });
+
+    it('parses Telegram group intents accurately across quotes, connectors, Vietnamese names, numeric IDs, and ambiguity cues', () => {
+      expect(parseTelegramGroupIntent('Đổi giờ gửi lúc 9h sáng')).toEqual({ kind: 'none' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello qua telegram của tôi mỗi sáng')).toEqual({ kind: 'none' });
+      expect(parseTelegramGroupIntent('Gửi lịch nhóm hôm nay qua Telegram')).toEqual({ kind: 'none' });
+
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello gửi vào nhóm Telegram')).toEqual({ kind: 'generic' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm mỗi sáng')).toEqual({ kind: 'generic' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm -100888999000 mỗi sáng')).toEqual({ kind: 'generic' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm có chatId -100888999000')).toEqual({ kind: 'generic' });
+
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Beta Finance mỗi sáng')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Đổi sang nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Tổng hợp dự án Alpha Ops gửi vào nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Alpha Ops EU mỗi sáng')).toEqual({ kind: 'named', title: 'Alpha Ops EU' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Alpha Ops (EU) mỗi sáng')).toEqual({ kind: 'named', title: 'Alpha Ops (EU)' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Ánh Sáng mỗi sáng')).toEqual({ kind: 'named', title: 'Ánh Sáng' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Đầu Tư mỗi sáng')).toEqual({ kind: 'named', title: 'Đầu Tư' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Ngân Hàng mỗi sáng')).toEqual({ kind: 'named', title: 'Ngân Hàng' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Tin Tức Mới mỗi sáng')).toEqual({ kind: 'named', title: 'Tin Tức Mới' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm có tên là Đội Sản Phẩm trên Telegram')).toEqual({ kind: 'named', title: 'Đội Sản Phẩm' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Telegram: "Alpha Ops" lúc 8h')).toEqual({ kind: 'named', title: 'Alpha Ops' });
+      expect(parseTelegramGroupIntent('Gửi bản tin vào nhóm “Alpha Ops” mỗi sáng')).toEqual({ kind: 'named', title: 'Alpha Ops' });
+      expect(parseTelegramGroupIntent("Gửi bản tin vào nhóm 'Alpha Ops' mỗi sáng")).toEqual({ kind: 'named', title: 'Alpha Ops' });
+      expect(parseTelegramGroupIntent('Gửi bản tin vào nhóm ‘Alpha Ops’ mỗi sáng')).toEqual({ kind: 'named', title: 'Alpha Ops' });
+      expect(parseTelegramGroupIntent('Gửi bản tin vào nhóm «Alpha Ops» mỗi sáng')).toEqual({ kind: 'named', title: 'Alpha Ops' });
+      expect(parseTelegramGroupIntent('Gửi bản tin vào nhóm `Alpha Ops` mỗi sáng')).toEqual({ kind: 'named', title: 'Alpha Ops' });
+      expect(parseTelegramGroupIntent('Gửi bản tin vào nhóm Alpha Ops (-100888999000)')).toEqual({ kind: 'named', title: 'Alpha Ops' });
+
+      expect(parseTelegramGroupIntent('Gửi vào nhóm “Alpha Ops')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm ""')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm ???')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm tên gì đó...')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Alpha và nhóm Beta')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Alpha và sang nhóm Beta')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi vào chat -100777888999 và nhóm Alpha Ops')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm [tên nhóm]')).toEqual({ kind: 'ambiguous' });
+
+      // Review round 2 regression cases: leading ID + conflicting name, missing cues, punctuation/schedule bypasses, cutoff/quote hardening
+      expect(parseTelegramGroupIntent('Gửi vào nhóm -100888999000 (Beta Finance)')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm -100888999000 tên Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm chatId -100888999000 (Beta Finance)')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm -100888999000 (Alpha Ops)')).toEqual({ kind: 'named', title: 'Alpha Ops' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm -100888999000 (mỗi sáng)')).toEqual({ kind: 'generic' });
+
+      expect(parseTelegramGroupIntent('Gửi lên nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi về nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Đổi nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Chuyển nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Đổi thành nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi vào Telegram nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi qua Telegram nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Đổi sang Telegram nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi qua Telegram, nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello (nhóm Beta Finance)')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello (2026)')).toEqual({ kind: 'none' });
+
+      expect(parseTelegramGroupIntent('Gửi vào nhóm; Beta Finance')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm, Beta Finance')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm. Beta Finance')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm mỗi sáng tên Beta Finance')).toEqual({ kind: 'ambiguous' });
+
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Alpha Ops Báo Cáo')).toEqual({ kind: 'named', title: 'Alpha Ops Báo Cáo' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Alpha Ops (Daily)')).toEqual({ kind: 'named', title: 'Alpha Ops (Daily)' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Alpha Ops 24h')).toEqual({ kind: 'named', title: 'Alpha Ops 24h' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Alpha Ops, EU')).toEqual({ kind: 'named', title: 'Alpha Ops, EU' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Alpha Ops. Finance')).toEqual({ kind: 'named', title: 'Alpha Ops. Finance' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Alpha Ops Thứ 2')).toEqual({ kind: 'named', title: 'Alpha Ops Thứ 2' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Báo Cáo Hàng Tuần')).toEqual({ kind: 'named', title: 'Báo Cáo Hàng Tuần' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Alpha Lực Lượng')).toEqual({ kind: 'named', title: 'Alpha Lực Lượng' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Telegram Ops')).toEqual({ kind: 'named', title: 'Telegram Ops' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm La Liga')).toEqual({ kind: 'named', title: 'La Liga' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Tên Lửa')).toEqual({ kind: 'named', title: 'Tên Lửa' });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm "Alpha Ops" EU')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi bản tin vào nhóm "Alpha Ops" (700001)')).toEqual({ kind: 'ambiguous' });
+      expect(parseTelegramGroupIntent('Gửi bản tin vào nhóm Alpha Ops (700001)')).toEqual({ kind: 'named', title: 'Alpha Ops (700001)' });
+      expect(parseTelegramGroupIntent('Gửi bản tin vào nhóm Alpha Ops (20260)')).toEqual({ kind: 'named', title: 'Alpha Ops (20260)' });
+      expect(parseTelegramGroupIntent('Đổi sang tên nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Chuyển sang tên nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Cập nhật nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Sửa nhóm Beta Finance')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello(nhóm Beta Finance)')).toEqual({ kind: 'named', title: 'Beta Finance' });
+      expect(parseTelegramGroupIntent("Gửi vào nhóm 'O'Reilly Ops' mỗi sáng")).toEqual({ kind: 'named', title: "O'Reilly Ops" });
+      expect(parseTelegramGroupIntent('Gửi vào nhóm Anh Sang mỗi sáng')).toEqual({ kind: 'named', title: 'Anh Sang' });
+    });
+
+    it('rejects ambiguous, duplicate-title, private/group title collision, and Vietnamese diacritic-sensitive edge cases cleanly', async () => {
+      const resolver = makeResolver([
+        { chatId: '700001', title: 'Private', type: 'private' },
+        { chatId: '-100888999000', title: 'Ánh Sáng', type: 'supergroup' },
+        { chatId: '-100888999001', title: 'Đầu Tư', type: 'supergroup' },
+      ]);
+      const baseCtx = {
+        userId: 'user-f7',
+        workspaceMode: 'personal' as const,
+        workspaceId: null,
+        plugin: tgPlugin,
+        binding: tgBinding,
+        purpose: 'select' as const,
+        services: ['trello', 'telegram'],
+      };
+
+      expect(await resolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm Ánh Sáng mỗi sáng' })).toEqual({
+        ok: true,
+        target: { chatId: '-100888999000' },
+      });
+      expect(await resolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm Anh Sang mỗi sáng' })).toEqual({
+        ok: true,
+        target: { chatId: '-100888999000' },
+      });
+      expect(await resolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm Đầu Tư mỗi sáng' })).toEqual({
+        ok: true,
+        target: { chatId: '-100888999001' },
+      });
+      expect((await resolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm “Ánh Sáng' })).ok).toBe(false);
+      expect((await resolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm ???' })).ok).toBe(false);
+      expect((await resolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm 700001' })).ok).toBe(false);
+
+      const alphaResolver = makeResolver();
+      expect((await alphaResolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm Alpha Ops (700001)' })).ok).toBe(false);
+      expect((await alphaResolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm "Alpha Ops" (700001)' })).ok).toBe(false);
+      expect((await alphaResolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm Alpha Ops (20260)' })).ok).toBe(false);
+
+      // Ambiguity when both Ánh Sáng and Anh Sang exist under folded comparison -> requires exact chatId
+      const diacriticDupResolver = makeResolver([
+        { chatId: '700001', title: 'Private', type: 'private' },
+        { chatId: '-100888999000', title: 'Ánh Sáng', type: 'supergroup' },
+        { chatId: '-100888999002', title: 'Anh Sang', type: 'supergroup' },
+      ]);
+      expect((await diacriticDupResolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm Ánh Sáng mỗi sáng' })).ok).toBe(false);
+      expect(await diacriticDupResolver({ ...baseCtx, request: 'Gửi bản tin vào chat -100888999000' })).toEqual({
+        ok: true,
+        target: { chatId: '-100888999000' },
+      });
+
+      // Explicit group ID + unique group title in selectedGroups succeeds even if private chat shares that title,
+      // while name-only without ID still rejects due to verifiedChats collision.
+      const privateCollisionResolver = makeResolver([
+        { chatId: '700001', title: 'Alpha Ops', type: 'private' },
+        { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' },
+      ]);
+      expect((await privateCollisionResolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm Alpha Ops' })).ok).toBe(false);
+      expect(
+        await privateCollisionResolver({ ...baseCtx, request: 'Gửi bản tin vào nhóm Alpha Ops (-100888999000)' }),
+      ).toEqual({
+        ok: true,
+        target: { chatId: '-100888999000' },
+      });
+    });
+  });
+
+  describe('F9 · P2: preserve full Telegram group names when parsing schedule suffixes', () => {
+    const tgPlugin: ServicePlugin = {
+      id: 'telegram',
+      kind: 'native',
+      displayName: 'Telegram',
+      description: 'Telegram destination',
+      ui: { category: 'chat', iconKey: 'telegram', connectMode: 'oauth2' },
+      resolveRuntime: async () => null,
+      digestDestination: {
+        supportedWorkspaceModes: ['personal'],
+        validateTarget: (target) =>
+          typeof target.chatId === 'string' && /^-?\d+$/.test(target.chatId)
+            ? null
+            : 'Invalid chatId',
+        deliver: async () => ({ externalId: 'tg-f9' }),
+      },
+    };
+    const tgBinding: GenericConnectionBinding = {
+      pluginId: 'telegram',
+      bindingKey: 'native:telegram',
+      credentialId: '00000000-0000-4000-8000-000000000909',
+      identityVersion: 1,
+      scopeHash: 'scope-tg-f9',
+    };
+    const makeResolver = (
+      selectedChats: Array<{ chatId: string; title: string; type: 'private' | 'group' | 'supergroup' }>,
+    ) =>
+      createTelegramDigestTargetResolver({
+        telegramConnection: async () => ({
+          status: 'connected',
+          selectedChats,
+          connection: {
+            credentialId: '00000000-0000-4000-8000-000000000909',
+            telegramUserId: '700001',
+            username: 'f9_unit',
+            chatIds: selectedChats.map((c) => c.chatId),
+          },
+        }),
+      });
+
+    it('matches full titles with offset-safe normalization, validates full trailing suffixes, and flags ambiguous splits', () => {
+      const bothTitles = ['Alpha Ops', 'Alpha Ops daily report'];
+      expect(resolveNamedGroupIntent('Alpha Ops daily report mỗi sáng', bothTitles)).toEqual({
+        kind: 'named',
+        title: 'Alpha Ops daily report',
+      });
+      expect(resolveNamedGroupIntent('Alpha Ops daily report mỗi sáng', [...bothTitles].reverse())).toEqual({
+        kind: 'named',
+        title: 'Alpha Ops daily report',
+      });
+      expect(resolveNamedGroupIntent('“Alpha Ops daily report” lúc 8h', bothTitles)).toEqual({
+        kind: 'named',
+        title: 'Alpha Ops daily report',
+      });
+      expect(resolveNamedGroupIntent('Alpha Ops mỗi sáng', bothTitles)).toEqual({
+        kind: 'named',
+        title: 'Alpha Ops',
+      });
+      expect(resolveNamedGroupIntent('Alpha Ops daily report mỗi sáng', ['Alpha Ops'])).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(resolveNamedGroupIntent('Alpha Ops daily report (-100888999000)', bothTitles)).toEqual({
+        kind: 'named',
+        title: 'Alpha Ops daily report',
+      });
+      expect(resolveNamedGroupIntent('Alpha Ops mỗi sáng và Beta Finance mỗi tối', bothTitles)).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(resolveNamedGroupIntent('Alpha Ops mỗi sáng, trừ nhóm Alpha Ops', bothTitles)).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(resolveNamedGroupIntent('Alpha Ops daily', ['Alpha Ops', 'Alpha Ops daily'])).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(resolveNamedGroupIntent('Alpha Ops daily mỗi sáng', ['Alpha Ops', 'Alpha Ops daily'])).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(resolveNamedGroupIntent('Alpha Ops mỗi sáng', ['Alpha Ops', 'Alpha Ops mỗi sáng'])).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(resolveNamedGroupIntent('A\u0301nh   Sa\u0301ng   daily   report   mỗi sáng', ['Ánh Sáng', 'Ánh Sáng daily report'])).toEqual({
+        kind: 'named',
+        title: 'Ánh Sáng daily report',
+      });
+      expect(resolveNamedGroupIntent('Ánh Sáng mỗi sáng', ['Ánh Sáng', 'Anh Sang'])).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(resolveNamedGroupIntent('🚀 Alpha   Ops\u0301   mỗi sáng', ['🚀 Alpha Ops'])).toEqual({
+        kind: 'named',
+        title: '🚀 Alpha Ops',
+      });
+      expect(resolveNamedGroupIntent('Beta Finance mỗi sáng', ['Alpha Ops'])).toEqual({
+        kind: 'named',
+        title: 'Beta Finance',
+      });
+
+      // Public parseTelegramGroupIntent must not silently truncate unconsumed suffixes or exclusions
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Alpha Ops daily report mỗi sáng')).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm “Alpha Ops daily report” lúc 8h')).toEqual({
+        kind: 'named',
+        title: 'Alpha Ops daily report',
+      });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng')).toEqual({
+        kind: 'named',
+        title: 'Alpha Ops',
+      });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng và Beta Finance mỗi tối')).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(parseTelegramGroupIntent('đến nhóm Alpha Ops mỗi sáng, trừ nhóm Alpha Ops')).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Alpha Ops (-100888999000) mỗi sáng và Beta Finance mỗi tối')).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm -100888999000 mỗi sáng, trừ Alpha Ops')).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm -100888999000 (Alpha Ops) mỗi sáng, trừ Alpha Ops')).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello (nhóm Alpha Ops),,')).toEqual({
+        kind: 'ambiguous',
+      });
+      expect(parseTelegramGroupIntent('Gửi bản tin Trello vào nhóm Alpha Ops,,')).toEqual({
+        kind: 'ambiguous',
+      });
+    });
+
+    it('enforces full F9 matrix in resolver across both orders, create/edit, chatId trailing clauses, and verify', async () => {
+      const baseCtx = {
+        userId: 'user-f9',
+        workspaceMode: 'personal' as const,
+        workspaceId: null,
+        plugin: tgPlugin,
+        binding: tgBinding,
+        purpose: 'select' as const,
+        services: ['trello', 'telegram'],
+      };
+      const existingShort = { pluginId: 'telegram', binding: tgBinding, target: { chatId: '-100888999000' } };
+
+      const shortFirst = [
+        { chatId: '700001', title: 'Private', type: 'private' as const },
+        { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' as const },
+        { chatId: '-100997711222', title: 'Alpha Ops daily report', type: 'supergroup' as const },
+      ];
+      const longFirst = [shortFirst[0]!, shortFirst[2]!, shortFirst[1]!];
+
+      for (const chats of [shortFirst, longFirst]) {
+        const resolver = makeResolver(chats);
+        expect(await resolver({ ...baseCtx, request: 'vào nhóm Alpha Ops daily report mỗi sáng' })).toEqual({
+          ok: true,
+          target: { chatId: '-100997711222' },
+        });
+        expect(await resolver({ ...baseCtx, request: 'vào nhóm Alpha Ops daily report mỗi sáng', existingDestination: existingShort })).toEqual({
+          ok: true,
+          target: { chatId: '-100997711222' },
+        });
+        expect(await resolver({ ...baseCtx, request: 'vào nhóm “Alpha Ops daily report” lúc 8h' })).toEqual({
+          ok: true,
+          target: { chatId: '-100997711222' },
+        });
+        expect(await resolver({ ...baseCtx, request: 'vào nhóm Alpha Ops mỗi sáng' })).toEqual({
+          ok: true,
+          target: { chatId: '-100888999000' },
+        });
+        expect(await resolver({ ...baseCtx, request: 'vào nhóm Alpha Ops daily report (-100997711222)' })).toEqual({
+          ok: true,
+          target: { chatId: '-100997711222' },
+        });
+        expect((await resolver({ ...baseCtx, request: 'vào nhóm Alpha Ops daily report (-100888999000)' })).ok).toBe(false);
+        expect((await resolver({ ...baseCtx, request: 'vào nhóm Alpha Ops mỗi sáng và Beta Finance mỗi tối' })).ok).toBe(false);
+        expect((await resolver({ ...baseCtx, request: 'đến nhóm Alpha Ops mỗi sáng, trừ nhóm Alpha Ops' })).ok).toBe(false);
+        expect((await resolver({ ...baseCtx, request: 'vào chat -100888999000 mỗi sáng và Beta Finance mỗi tối' })).ok).toBe(false);
+        expect((await resolver({ ...baseCtx, request: 'vào chat -100888999000 mỗi sáng, trừ Alpha Ops' })).ok).toBe(false);
+        expect((await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào chat -100888999000abc mỗi sáng và Beta Finance mỗi tối' })).ok).toBe(false);
+        expect((await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào chat id 700001abc mỗi sáng và Beta Finance mỗi tối' })).ok).toBe(false);
+        expect((await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào chatId-100888999000' })).ok).toBe(false);
+        expect(await resolver({ ...baseCtx, request: 'vào chat -100888999000 mỗi sáng' })).toEqual({
+          ok: true,
+          target: { chatId: '-100888999000' },
+        });
+        expect(await resolver({ ...baseCtx, request: 'Đổi giờ gửi lúc 9h sáng', existingDestination: existingShort })).toEqual({
+          ok: true,
+          target: { chatId: '-100888999000' },
+        });
+        expect(
+          await resolver({
+            ...baseCtx,
+            purpose: 'verify',
+            request: 'vào nhóm Alpha Ops daily report mỗi sáng',
+            existingDestination: existingShort,
+          }),
+        ).toEqual({ ok: true, target: { chatId: '-100888999000' } });
+      }
+
+      const onlyShort = makeResolver([
+        { chatId: '700001', title: 'Private', type: 'private' },
+        { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' },
+      ]);
+      expect((await onlyShort({ ...baseCtx, request: 'vào nhóm Alpha Ops daily report mỗi sáng' })).ok).toBe(false);
+      expect((await onlyShort({ ...baseCtx, request: 'vào nhóm Alpha Ops daily report mỗi sáng', existingDestination: existingShort })).ok).toBe(false);
+      expect((await onlyShort({ ...baseCtx, request: 'vào nhóm Alpha Ops daily report (-100888999000)' })).ok).toBe(false);
+
+      const prefixAmbig = makeResolver([
+        { chatId: '700001', title: 'Private', type: 'private' },
+        { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' },
+        { chatId: '-100997722333', title: 'Alpha Ops daily', type: 'supergroup' },
+      ]);
+      expect((await prefixAmbig({ ...baseCtx, request: 'vào nhóm Alpha Ops daily' })).ok).toBe(false);
+      expect((await prefixAmbig({ ...baseCtx, request: 'vào nhóm Alpha Ops daily mỗi sáng' })).ok).toBe(false);
+      expect(await prefixAmbig({ ...baseCtx, request: 'vào nhóm “Alpha Ops daily”' })).toEqual({
+        ok: true,
+        target: { chatId: '-100997722333' },
+      });
+
+      const nfdResolver = makeResolver([
+        { chatId: '700001', title: 'Private', type: 'private' },
+        { chatId: '-100888999000', title: 'Ánh Sáng', type: 'supergroup' },
+        { chatId: '-100997733444', title: 'Ánh Sáng daily report', type: 'supergroup' },
+      ]);
+      expect(await nfdResolver({ ...baseCtx, request: 'vào nhóm A\u0301nh   Sa\u0301ng   daily   report   mỗi sáng' })).toEqual({
+        ok: true,
+        target: { chatId: '-100997733444' },
+      });
+    });
+
+    it('F10 · P2: rejects glued, malformed, and conflicting Telegram chatIds before any fallback while keeping valid controls', async () => {
+      const baseCtx = {
+        userId: 'user-f10',
+        workspaceMode: 'personal' as const,
+        workspaceId: null,
+        plugin: tgPlugin,
+        binding: tgBinding,
+        purpose: 'select' as const,
+        services: ['trello', 'telegram'],
+      };
+      const existingA = { pluginId: 'telegram', binding: tgBinding, target: { chatId: '-100888999000' } };
+      const existingB = { pluginId: 'telegram', binding: tgBinding, target: { chatId: '-100997711222' } };
+
+      const shortFirst = [
+        { chatId: '700001', title: 'Private', type: 'private' as const },
+        { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' as const },
+        { chatId: '-100997711222', title: 'Alpha Ops daily report', type: 'supergroup' as const },
+      ];
+      const longFirst = [shortFirst[0]!, shortFirst[2]!, shortFirst[1]!];
+
+      // Valid controls pass before and after the fix
+      for (const [label, chats] of [
+        ['A-B', shortFirst],
+        ['B-A', longFirst],
+      ] as const) {
+        const resolver = makeResolver(chats);
+
+        expect(await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm Alpha Ops (-100888999000)' }), `${label} A suffix id`).toEqual({
+          ok: true,
+          target: { chatId: '-100888999000' },
+        });
+        expect(await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm -100888999000 (Alpha Ops)' }), `${label} A leading id`).toEqual({
+          ok: true,
+          target: { chatId: '-100888999000' },
+        });
+        expect(await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm Alpha Ops daily report mỗi sáng' }), `${label} B name`).toEqual({
+          ok: true,
+          target: { chatId: '-100997711222' },
+        });
+        expect(await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm Alpha Ops daily report (-100997711222)' }), `${label} B suffix id`).toEqual({
+          ok: true,
+          target: { chatId: '-100997711222' },
+        });
+        expect(await resolver({ ...baseCtx, request: 'Tổng hợp thẻ OPS-12345 vào nhóm Alpha Ops mỗi sáng' }), `${label} ticket code outside cue`).toEqual({
+          ok: true,
+          target: { chatId: '-100888999000' },
+        });
+        expect(await resolver({ ...baseCtx, request: 'Đổi giờ gửi lúc 9h sáng', existingDestination: existingB }), `${label} edit time keeps B`).toEqual({
+          ok: true,
+          target: { chatId: '-100997711222' },
+        });
+        expect(
+          await resolver({
+            ...baseCtx,
+            purpose: 'verify',
+            request: 'Gửi bản tin Trello vào nhóm Alpha Ops-100997711222 mỗi sáng',
+            existingDestination: existingA,
+          }),
+          `${label} verify ignores request text`,
+        ).toEqual({ ok: true, target: { chatId: '-100888999000' } });
+      }
+
+      // Malformed / glued / conflicting requests must fail with ok === false
+      const blockedRequests = [
+        'Gửi bản tin Trello vào nhóm Alpha Ops-100997711222',
+        'Gửi bản tin Trello vào nhóm Alpha Ops-100997711222 mỗi sáng',
+        'Gửi bản tin Trello vào nhóm Alpha Ops-100888999000 mỗi sáng',
+        'Gửi bản tin Trello vào nhóm Alpha Ops daily report-100888999000',
+        'Gửi bản tin Trello vào nhóm Alpha Ops daily report-100888999000 mỗi sáng',
+        'Gửi bản tin Trello vào nhóm Alpha Ops -100997711222',
+        'Gửi bản tin Trello vào nhóm Alpha Ops (-100997711222)',
+        'Gửi bản tin Trello vào -100997711222abc mỗi sáng',
+        'Gửi bản tin Trello vào chatId-100888999000',
+        'Gửi bản tin Trello vào chat -100888999000abc',
+        'Gửi bản tin Trello vào nhóm Alpha Ops (-100997711222abc)',
+        'Gửi bản tin Trello vào nhóm -100888999000abc (Alpha Ops)',
+        'Gửi bản tin Trello vào nhóm Alpha Ops--100888999000',
+        'Gửi bản tin Trello vào nhóm Alpha Ops-100888999000-extra',
+        'Gửi bản tin Trello vào -100997711222é mỗi sáng',
+      ];
+
+      for (const [label, chats] of [
+        ['A-B', shortFirst],
+        ['B-A', longFirst],
+      ] as const) {
+        const resolver = makeResolver(chats);
+        for (const reqText of blockedRequests) {
+          const createRes = await resolver({ ...baseCtx, request: reqText });
+          expect(createRes, `${label} create: ${reqText}`).toMatchObject({ ok: false });
+          const editRes = await resolver({ ...baseCtx, request: reqText, existingDestination: existingA });
+          expect(editRes, `${label} edit pinned A: ${reqText}`).toMatchObject({ ok: false });
+        }
+      }
+
+      // Single-group fallback check: malformed IDs must NOT fall back to the sole allowed group A or existing A
+      const onlyA = makeResolver([{ chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' }]);
+      for (const reqText of [
+        'Gửi bản tin Trello vào -100997711222abc mỗi sáng',
+        'Gửi bản tin Trello vào chatId-100888999000',
+        'Gửi bản tin Trello vào chat -100888999000abc',
+        'Gửi bản tin Trello vào nhóm Alpha Ops-100997711222 mỗi sáng',
+        'Gửi bản tin Trello vào nhóm Alpha Ops-100997711222',
+        'Gửi bản tin Trello vào nhóm Alpha Ops-100888999000 mỗi sáng',
+      ]) {
+        const createRes = await onlyA({ ...baseCtx, request: reqText });
+        expect(createRes, `onlyA create: ${reqText}`).toMatchObject({ ok: false });
+        const editRes = await onlyA({ ...baseCtx, request: reqText, existingDestination: existingA });
+        expect(editRes, `onlyA edit pinned A: ${reqText}`).toMatchObject({ ok: false });
+      }
+      expect(await onlyA({ ...baseCtx, request: 'Tổng hợp thẻ OPS-12345 vào nhóm Alpha Ops mỗi sáng' })).toEqual({
+        ok: true,
+        target: { chatId: '-100888999000' },
+      });
+      expect(await onlyA({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng' })).toEqual({
+        ok: true,
+        target: { chatId: '-100888999000' },
+      });
+      expect(await onlyA({ ...baseCtx, request: 'Gửi bản tin Trello vào chatId: -100888999000' })).toEqual({
+        ok: true,
+        target: { chatId: '-100888999000' },
+      });
+      expect(await onlyA({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm "Alpha Ops" (-100888999000)' })).toEqual({
+        ok: true,
+        target: { chatId: '-100888999000' },
+      });
+
+      // Valid labeled positive private ID still works; malformed positive labeled ID fails
+      const privateAndA = makeResolver([
+        { chatId: '700001', title: 'Private', type: 'private' },
+        { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' },
+      ]);
+      expect(await privateAndA({ ...baseCtx, request: 'Gửi bản tin Trello vào chatId: 700001' })).toEqual({
+        ok: true,
+        target: { chatId: '700001' },
+      });
+      expect(await privateAndA({ ...baseCtx, request: 'Gửi bản tin Trello vào chatId 700001abc' })).toMatchObject({
+        ok: false,
+      });
+      expect(await onlyA({ ...baseCtx, request: 'Gửi bản tin Trello vào --100888999000' })).toMatchObject({
+        ok: false,
+      });
+
+      // Fix Round 1 (I1): multi-hyphen labeled IDs must fail closed before fallback
+      for (const reqText of [
+        'Gửi bản tin Trello vào chatId: --100888999000',
+        'Gửi bản tin Trello vào chatId--100888999000',
+        'Gửi bản tin Trello vào chat --100888999000',
+        'Gửi bản tin Trello vào chatId: --700001',
+      ]) {
+        expect(await onlyA({ ...baseCtx, request: reqText }), `onlyA create: ${reqText}`).toMatchObject({
+          ok: false,
+        });
+        expect(
+          await onlyA({ ...baseCtx, request: reqText, existingDestination: existingA }),
+          `onlyA edit pinned A: ${reqText}`,
+        ).toMatchObject({ ok: false });
+      }
+
+      // Fix Round 1 (I2): trailing non-NFC-composable combining mark after digit must fail closed
+      for (const reqText of [
+        'Gửi bản tin Trello vào -100997711222\u0301',
+        'Gửi bản tin Trello vào -100997711222\u0301 mỗi sáng',
+      ]) {
+        expect(await onlyA({ ...baseCtx, request: reqText }), `onlyA create combining: ${reqText}`).toMatchObject({
+          ok: false,
+        });
+        expect(
+          await onlyA({ ...baseCtx, request: reqText, existingDestination: existingA }),
+          `onlyA edit combining: ${reqText}`,
+        ).toMatchObject({ ok: false });
+      }
+
+      // Trailing source clause containing OPS-12345 stays outside the F10 invalid-chatId scan
+      // and is rejected by F9's strict trailing-suffix ambiguity rule instead (I3: Unicode `thẻ`).
+      for (const reqText of [
+        'Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng, tổng hợp thẻ OPS-12345',
+        'Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng, thẻ OPS-12345',
+        'Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng, với thẻ OPS-12345',
+      ]) {
+        const trailingSourceClause = await onlyA({ ...baseCtx, request: reqText });
+        expect(trailingSourceClause.ok, reqText).toBe(false);
+        if (!trailingSourceClause.ok) {
+          expect(trailingSourceClause.reason, reqText).not.toContain('chatId Telegram không hợp lệ');
+          expect(trailingSourceClause.reason, reqText).toContain('chưa rõ ràng');
+        }
+      }
+      expect(
+        resolveNamedGroupIntent('Alpha Ops-100997711222 mỗi sáng', ['Alpha Ops', 'Alpha Ops daily report']),
+      ).not.toEqual({ kind: 'named', title: 'Alpha Ops' });
+    });
+
+    describe('F12 and F13 destination parsing', () => {
+      const alpha = { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' as const };
+      const beta = { chatId: '-100997711222', title: 'Alpha Ops daily report', type: 'supergroup' as const };
+      const coded = { chatId: '-100222333444', title: 'OPS-12345', type: 'supergroup' as const };
+      const ctx = {
+        userId: 'user-f12-f13', workspaceMode: 'personal' as const, workspaceId: null,
+        plugin: tgPlugin, binding: tgBinding, purpose: 'select' as const, services: ['trello', 'telegram'],
+      };
+      const existingDestination = { pluginId: 'telegram', binding: tgBinding, target: { chatId: alpha.chatId } };
+
+      it.each([
+        'chatId: -100 997 711 222 mỗi sáng', 'chatId: -1234', 'chatId: abc', 'chat ID:',
+        'chatId: -100997711222abc', 'chatId-100888999000', 'chatId: --700001',
+        'chatId12345', 'chat ID12345', 'chatId１２３４５',
+        'chat -', 'chat -abc', 'chat +700001', 'chat １２３４５',
+        'chatId: abc, chatId: -100888999000', 'chatId: -100888999000, chatId: abc',
+        'chatId: -100888999000 222 mỗi sáng', '-1234 mỗi sáng', 'chat -1234 mỗi sáng',
+      ])('F12 rejects %s before fallback', async (tail) => {
+        for (const chats of [[alpha], [alpha, beta]]) {
+          const resolve = makeResolver(chats);
+          for (const existing of [undefined, existingDestination]) {
+            expect(await resolve({
+              ...ctx, request: 'Gửi bản tin Trello vào ' + tail, existingDestination: existing,
+            })).toMatchObject({ ok: false });
+          }
+        }
+      });
+
+      it.each([
+        'nhóm “OPS-12345” mỗi sáng',
+        'nhóm "OPS-12345" (-100222333444) mỗi sáng',
+        'nhóm -100222333444 (“OPS-12345”) mỗi sáng',
+        'nhóm “OPS-12345” chatId: -100222333444',
+      ])('F13 selects verified quoted title %s', async (tail) => {
+        for (const chats of [[alpha, coded], [coded, alpha]]) {
+          const resolve = makeResolver(chats);
+          for (const existing of [undefined, existingDestination]) {
+            expect(await resolve({
+              ...ctx, request: 'Gửi bản tin Trello vào ' + tail, existingDestination: existing,
+            })).toEqual({ ok: true, target: { chatId: coded.chatId } });
+          }
+        }
+      });
+
+      it('F13 rejects invalid IDs outside quotes and unverified or ambiguous names', async () => {
+        const resolve = makeResolver([alpha, coded]);
+        for (const tail of [
+          'nhóm “OPS-12345” (-100888999000)', 'nhóm “OPS-12345” chatId: abc',
+          'nhóm “OPS-12345', 'nhóm “OPS-12345” mỗi sáng và Beta Finance mỗi tối',
+          'nhóm Alpha Ops-100997711222',
+        ]) {
+          expect(await resolve({ ...ctx, request: 'vào ' + tail, existingDestination })).toMatchObject({ ok: false });
+        }
+        for (const chats of [[alpha], [alpha, coded, { ...coded, chatId: '-100333444555' }]]) {
+          expect(await makeResolver(chats)({ ...ctx, request: 'vào nhóm “OPS-12345”' })).toMatchObject({ ok: false });
+        }
+      });
+
+      it('F13 treats an ID-like quoted name as a name and checks the external ID', async () => {
+        const numbered = { ...coded, title: 'chatId: -100888999000' };
+        const resolve = makeResolver([alpha, numbered]);
+        expect(await resolve({ ...ctx, request: 'vào nhóm “chatId: -100888999000”' })).toEqual({
+          ok: true, target: { chatId: numbered.chatId },
+        });
+        expect(await resolve({ ...ctx, request: 'vào nhóm “chatId: -100888999000” (-100888999000)' }))
+          .toMatchObject({ ok: false });
+      });
+    });
+
+    describe('F11 · P2: require explicit Telegram group names for ambiguous placeholders', () => {
+      const placeholderCases: ReadonlyArray<{
+        groupTitle: string;
+        chatId: string;
+        unquotedInput: string;
+        quotedInput: string;
+      }> = [
+        { groupTitle: 'Bất kỳ', chatId: '-100111111111', unquotedInput: 'bất kỳ', quotedInput: '“Bất kỳ”' },
+        { groupTitle: 'Bất kỳ', chatId: '-100111111111', unquotedInput: 'BAT   KY', quotedInput: '“Bất kỳ”' },
+        { groupTitle: 'Nào đó', chatId: '-100111111112', unquotedInput: 'Nào đó', quotedInput: '“Nào đó”' },
+        { groupTitle: 'Nào đó', chatId: '-100111111112', unquotedInput: 'nao   do', quotedInput: '“Nào đó”' },
+        { groupTitle: 'TBD', chatId: '-100111111113', unquotedInput: 'TBD', quotedInput: '“TBD”' },
+        { groupTitle: 'Any', chatId: '-100111111114', unquotedInput: 'Any', quotedInput: '“Any”' },
+        { groupTitle: 'Unknown', chatId: '-100111111115', unquotedInput: 'Unknown', quotedInput: '“Unknown”' },
+      ];
+
+      const makeF11Resolver = (
+        selectedChats: Array<{ chatId: string; title: string; type: 'private' | 'group' | 'supergroup' }>,
+        unavailableChatIds: string[] = [],
+      ) =>
+        createTelegramDigestTargetResolver({
+          telegramConnection: async () => ({
+            status: 'connected',
+            selectedChats,
+            ...(unavailableChatIds.length > 0 ? { unavailableChatIds } : {}),
+            connection: {
+              credentialId: '00000000-0000-4000-8000-000000000909',
+              telegramUserId: '700001',
+              username: 'f11_unit',
+              chatIds: selectedChats.map((c) => c.chatId),
+            },
+          }),
+        });
+
+      const baseCtx = {
+        userId: 'user-f11',
+        workspaceMode: 'personal' as const,
+        workspaceId: null,
+        plugin: tgPlugin,
+        binding: tgBinding,
+        purpose: 'select' as const,
+        services: ['trello', 'telegram'],
+      };
+      const existingA = { pluginId: 'telegram', binding: tgBinding, target: { chatId: '-100888999000' } };
+
+      it.each(placeholderCases)(
+        'treats unquoted "$unquotedInput" matching real group "$groupTitle" as ambiguous while allowing quoted "$quotedInput"',
+        async ({ groupTitle, chatId, unquotedInput, quotedInput }) => {
+          // Single-group intent and resolver checks
+          expect(resolveNamedGroupIntent(`${unquotedInput} mỗi sáng`, [groupTitle])).toEqual({
+            kind: 'ambiguous',
+          });
+          expect(resolveNamedGroupIntent(`${quotedInput} mỗi sáng`, [groupTitle])).toEqual({
+            kind: 'named',
+            title: groupTitle,
+          });
+
+          const onlyPlaceholder = makeF11Resolver([
+            { chatId, title: groupTitle, type: 'supergroup' },
+          ]);
+          expect(
+            await onlyPlaceholder({
+              ...baseCtx,
+              request: `Gửi bản tin Trello vào nhóm ${unquotedInput} mỗi sáng`,
+            }),
+          ).toMatchObject({ ok: false });
+          expect(
+            await onlyPlaceholder({
+              ...baseCtx,
+              request: `Gửi bản tin Trello vào nhóm ${unquotedInput}`,
+            }),
+          ).toMatchObject({ ok: false });
+          expect(
+            await onlyPlaceholder({
+              ...baseCtx,
+              request: `Gửi bản tin Trello vào nhóm ${quotedInput} mỗi sáng`,
+            }),
+          ).toEqual({ ok: true, target: { chatId } });
+          expect(
+            await onlyPlaceholder({
+              ...baseCtx,
+              request: `Gửi bản tin Trello vào nhóm ${chatId}`,
+            }),
+          ).toEqual({ ok: true, target: { chatId } });
+
+          // Multi-group alongside A and B (both list orders)
+          const chats = [
+            { chatId: '700001', title: 'Private', type: 'private' as const },
+            { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' as const },
+            { chatId: '-100997711222', title: 'Alpha Ops daily report', type: 'supergroup' as const },
+            { chatId, title: groupTitle, type: 'supergroup' as const },
+          ];
+          const reversedChats = [chats[0]!, chats[3]!, chats[2]!, chats[1]!];
+
+          for (const ordered of [chats, reversedChats]) {
+            const resolver = makeF11Resolver(ordered);
+            expect(
+              resolveNamedGroupIntent(
+                `${unquotedInput} mỗi sáng`,
+                ordered.filter((c) => c.chatId.startsWith('-')).map((c) => c.title),
+              ),
+            ).toEqual({ kind: 'ambiguous' });
+            expect(
+              await resolver({
+                ...baseCtx,
+                request: `Gửi bản tin Trello vào nhóm ${unquotedInput} mỗi sáng`,
+              }),
+            ).toMatchObject({ ok: false });
+            expect(
+              await resolver({
+                ...baseCtx,
+                request: `Gửi bản tin Trello vào nhóm ${unquotedInput} mỗi sáng`,
+                existingDestination: existingA,
+              }),
+            ).toMatchObject({ ok: false });
+            expect(
+              await resolver({
+                ...baseCtx,
+                request: `Gửi bản tin Trello vào nhóm ${unquotedInput} (${chatId})`,
+              }),
+            ).toMatchObject({ ok: false });
+            expect(
+              await resolver({
+                ...baseCtx,
+                request: `Gửi bản tin Trello vào nhóm ${quotedInput} mỗi sáng`,
+              }),
+            ).toEqual({ ok: true, target: { chatId } });
+          }
+        },
+      );
+
+      it('enforces full F11 matrix: Any Team, quoted ID/duplicate/remainder checks, edit A -> quoted placeholder, and verify', async () => {
+        const chats = [
+          { chatId: '700001', title: 'Private', type: 'private' as const },
+          { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' as const },
+          { chatId: '-100997711222', title: 'Alpha Ops daily report', type: 'supergroup' as const },
+          { chatId: '-100111111111', title: 'Bất kỳ', type: 'supergroup' as const },
+          { chatId: '-100111111114', title: 'Any', type: 'supergroup' as const },
+          { chatId: '-100111111116', title: 'Any Team', type: 'supergroup' as const },
+        ];
+        const resolver = makeF11Resolver(chats);
+
+        // Full-title matching keeps "Any Team" valid while unquoted "Any" is ambiguous
+        expect(resolveNamedGroupIntent('Any Team mỗi sáng', ['Any', 'Any Team'])).toEqual({
+          kind: 'named',
+          title: 'Any Team',
+        });
+        expect(resolveNamedGroupIntent('Any mỗi sáng', ['Any', 'Any Team'])).toEqual({
+          kind: 'ambiguous',
+        });
+        expect(
+          await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm Any Team mỗi sáng' }),
+        ).toEqual({ ok: true, target: { chatId: '-100111111116' } });
+        expect(
+          await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm Any mỗi sáng' }),
+        ).toMatchObject({ ok: false });
+
+        // Quoted group checks: matching ID succeeds, mismatched ID / second destination / unclosed quote fail
+        expect(
+          await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm “Bất kỳ” (-100111111111)' }),
+        ).toEqual({ ok: true, target: { chatId: '-100111111111' } });
+        expect(
+          await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm “Bất kỳ” (-100888999000)' }),
+        ).toMatchObject({ ok: false });
+        expect(
+          await resolver({
+            ...baseCtx,
+            request: 'Gửi bản tin Trello vào nhóm “Bất kỳ” mỗi sáng và Beta Finance mỗi tối',
+          }),
+        ).toMatchObject({ ok: false });
+        expect(
+          await resolver({
+            ...baseCtx,
+            request: 'Gửi bản tin Trello vào nhóm “Bất kỳ mỗi sáng',
+          }),
+        ).toMatchObject({ ok: false });
+
+        // Duplicate normalized placeholder titles must fail even when quoted or accompanied by chatId
+        const dupResolver = makeF11Resolver([
+          { chatId: '700001', title: 'Private', type: 'private' },
+          { chatId: '-100111111111', title: 'Bất kỳ', type: 'supergroup' },
+          { chatId: '-100222222222', title: 'Bat Ky', type: 'supergroup' },
+        ]);
+        expect(
+          await dupResolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm “Bất kỳ” mỗi sáng' }),
+        ).toMatchObject({ ok: false });
+        expect(
+          await dupResolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm “Bất kỳ” (-100111111111)' }),
+        ).toMatchObject({ ok: false });
+
+        // Revoked / unavailable placeholder group fails even when quoted
+        const revokedPlaceholder = makeF11Resolver(chats, ['-100111111111']);
+        expect(
+          await revokedPlaceholder({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm “Bất kỳ” mỗi sáng' }),
+        ).toMatchObject({ ok: false });
+
+        // Edit pinned A -> quoted “Bất kỳ” selects new target; edit time only keeps A
+        expect(
+          await resolver({
+            ...baseCtx,
+            request: 'Gửi bản tin Trello vào nhóm “Bất kỳ” mỗi sáng',
+            existingDestination: existingA,
+          }),
+        ).toEqual({ ok: true, target: { chatId: '-100111111111' } });
+        expect(
+          await resolver({
+            ...baseCtx,
+            request: 'Đổi giờ gửi lúc 9h sáng',
+            existingDestination: existingA,
+          }),
+        ).toEqual({ ok: true, target: { chatId: '-100888999000' } });
+
+        // Verify pinned A with ambiguous text keeps A when authorized and blocks when A loses access
+        expect(
+          await resolver({
+            ...baseCtx,
+            purpose: 'verify',
+            request: 'Gửi bản tin Trello vào nhóm bất kỳ mỗi sáng',
+            existingDestination: existingA,
+          }),
+        ).toEqual({ ok: true, target: { chatId: '-100888999000' } });
+
+        const revokedA = makeF11Resolver(chats, ['-100888999000']);
+        expect(
+          await revokedA({
+            ...baseCtx,
+            purpose: 'verify',
+            request: 'Gửi bản tin Trello vào nhóm bất kỳ mỗi sáng',
+            existingDestination: existingA,
+          }),
+        ).toMatchObject({ ok: false });
+      });
+    });
   });
 });

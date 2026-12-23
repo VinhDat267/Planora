@@ -108,6 +108,7 @@ export class TelegramAdapter extends BaseAdapter {
     signal?: AbortSignal;
     chatId?: string;
     beforeDispatch?: () => Promise<void>;
+    disableWriteRetry?: boolean;
   }): Promise<any> {
     if (!record(args)) throw fail('VALIDATION');
     const signal = context?.signal;
@@ -239,7 +240,12 @@ export class TelegramAdapter extends BaseAdapter {
       const limiter = chat.type === 'group' || chat.type === 'supergroup' ? this.groupRate : this.chatRate;
       const result = await this.request('sendMessage', {
         chat_id: id, text: args.text, link_preview_options: { is_disabled: true }, allow_paid_broadcast: false,
-      }, true, signal, { limiter, key: this.token + ':' + id, beforeDispatch: context?.beforeDispatch });
+      }, true, signal, {
+        limiter,
+        key: this.token + ':' + id,
+        beforeDispatch: context?.beforeDispatch,
+        disableWriteRetry: context?.disableWriteRetry,
+      });
       if (!record(result) || !integer(result.message_id, 1) || !integer(result.date) ||
           !record(result.chat) || !Number.isSafeInteger(result.chat.id) || String(result.chat.id) !== id) throw fail('UNKNOWN');
       return { messageId: result.message_id, chatId: id, date: result.date };
@@ -310,7 +316,7 @@ export class TelegramAdapter extends BaseAdapter {
   }
 
   private async request(method: 'getMe' | 'getChat' | 'sendMessage', body: object, write: boolean, signal?: AbortSignal,
-    pacing?: { limiter: GlobalRateLimiter; key: string; beforeDispatch?: () => Promise<void> }): Promise<any> {
+    pacing?: { limiter: GlobalRateLimiter; key: string; beforeDispatch?: () => Promise<void>; disableWriteRetry?: boolean }): Promise<any> {
     if (typeof this.token !== 'string' || !/^\d{1,20}:[A-Za-z0-9_-]{10,200}$/.test(this.token)) throw fail('AUTH_ERROR', 401, { requestSent: false });
     let networkRetries = 0; let serverRetries = 0; let rateRetries = 0;
     for (;;) {
@@ -356,6 +362,9 @@ export class TelegramAdapter extends BaseAdapter {
       const code = response.status >= 400 ? response.status
         : record(envelope) && envelope.ok === false && integer(envelope.error_code, 400) ? envelope.error_code : undefined;
       if (code === 429) {
+        if (write && pacing?.disableWriteRetry) {
+          throw fail('RATE_LIMIT', 429, { requestSent: false });
+        }
         const delay = this.retryDelay(envelope, response.headers?.get('Retry-After') ?? null);
         if (rateRetries++ >= 1 || delay === null || delay > 30_000) throw fail('RATE_LIMIT', 429, write ? { requestSent: false } : undefined);
         try { await waitWithSignal(delay, signal); } catch { throw fail('NETWORK', undefined, write ? { requestSent: false } : undefined); }

@@ -10,6 +10,7 @@ import {
   listPersonalOptInMetadata,
   listServiceRegistryMetadata,
   type AdapterExecutor,
+  type DigestDestinationCapability,
   type GenericConnectionBinding,
   type PlanConnections,
   type PlanStep,
@@ -90,6 +91,7 @@ export interface LegacyServiceBridgeDeps {
     userId: string,
   ) => Promise<{ connected?: boolean; credentialId?: string; identityVersion?: number } | null>;
   createMySlackAdapter?: (execCtx: PluginExecutionContext) => Promise<AdapterExecutor> | AdapterExecutor;
+  digestDestinations?: ReadonlyMap<string, DigestDestinationCapability>;
 }
 
 const MYSLACK_PLUGIN_ID = 'myslack';
@@ -353,6 +355,7 @@ async function resolveOptInServiceEntry(
 }
 
 function createMySlackBridgePlugin(deps: LegacyServiceBridgeDeps): ServicePlugin {
+  const digestDestination = deps.digestDestinations?.get(MYSLACK_PLUGIN_ID);
   return {
     id: MYSLACK_PLUGIN_ID,
     kind: 'legacy_bridge',
@@ -371,6 +374,7 @@ function createMySlackBridgePlugin(deps: LegacyServiceBridgeDeps): ServicePlugin
       supportsPersonal: true,
       supportsOrganization: true,
     },
+    ...(digestDestination ? { digestDestination } : {}),
     resolveRuntime: async (ctx) => {
       if (!ctx.userId) return null;
       const readsEnabled = isOptInFlagEnabled(deps.myslackEnabled, MYSLACK_PLUGIN_ID, ctx);
@@ -423,49 +427,57 @@ function createMySlackBridgePlugin(deps: LegacyServiceBridgeDeps): ServicePlugin
 export function createLegacyServiceBridgePlugins(
   deps: LegacyServiceBridgeDeps = {},
 ): ServicePlugin[] {
-  const registryPlugins: ServicePlugin[] = listServiceRegistryMetadata().map((meta) => ({
-    id: meta.id,
-    kind: 'legacy_bridge',
-    displayName: meta.definition.name,
-    description: meta.definition.description,
-    ui: meta.ui,
-    routing: {
-      keywords: meta.definition.intentKeywords,
-      ...(meta.definition.fallbackIntentKeywords
-        ? { fallbackKeywords: meta.definition.fallbackIntentKeywords }
-        : {}),
-      ...(meta.definition.intentPatterns ? { intentPatterns: meta.definition.intentPatterns } : {}),
-    },
-    auth: authSpecForMetadata(meta),
-    resolveRuntime: async (ctx) =>
-      buildResolvedPluginRuntime(
-        meta.id,
-        await resolveRegistryServiceEntry(meta, deps, ctx),
-        { adapterFactory: deps.adapterFactory },
-      ),
-  }));
+  const registryPlugins: ServicePlugin[] = listServiceRegistryMetadata().map((meta) => {
+    const digestDestination = deps.digestDestinations?.get(meta.id);
+    return {
+      id: meta.id,
+      kind: 'legacy_bridge',
+      displayName: meta.definition.name,
+      description: meta.definition.description,
+      ui: meta.ui,
+      routing: {
+        keywords: meta.definition.intentKeywords,
+        ...(meta.definition.fallbackIntentKeywords
+          ? { fallbackKeywords: meta.definition.fallbackIntentKeywords }
+          : {}),
+        ...(meta.definition.intentPatterns ? { intentPatterns: meta.definition.intentPatterns } : {}),
+      },
+      auth: authSpecForMetadata(meta),
+      ...(digestDestination ? { digestDestination } : {}),
+      resolveRuntime: async (ctx) =>
+        buildResolvedPluginRuntime(
+          meta.id,
+          await resolveRegistryServiceEntry(meta, deps, ctx),
+          { adapterFactory: deps.adapterFactory },
+        ),
+    };
+  });
 
-  const optInPlugins: ServicePlugin[] = listPersonalOptInMetadata().map((meta) => ({
-    id: meta.id,
-    kind: 'legacy_bridge',
-    displayName: meta.definition.name,
-    description: meta.definition.description,
-    ui: meta.ui,
-    routing: {
-      keywords: meta.definition.intentKeywords,
-      ...(meta.definition.fallbackIntentKeywords
-        ? { fallbackKeywords: meta.definition.fallbackIntentKeywords }
-        : {}),
-      ...(meta.definition.intentPatterns ? { intentPatterns: meta.definition.intentPatterns } : {}),
-    },
-    auth: authSpecForMetadata(meta),
-    resolveRuntime: async (ctx) =>
-      buildResolvedPluginRuntime(
-        meta.id,
-        await resolveOptInServiceEntry(meta, deps, ctx),
-        { adapterFactory: deps.adapterFactory },
-      ),
-  }));
+  const optInPlugins: ServicePlugin[] = listPersonalOptInMetadata().map((meta) => {
+    const digestDestination = deps.digestDestinations?.get(meta.id);
+    return {
+      id: meta.id,
+      kind: 'legacy_bridge',
+      displayName: meta.definition.name,
+      description: meta.definition.description,
+      ui: meta.ui,
+      routing: {
+        keywords: meta.definition.intentKeywords,
+        ...(meta.definition.fallbackIntentKeywords
+          ? { fallbackKeywords: meta.definition.fallbackIntentKeywords }
+          : {}),
+        ...(meta.definition.intentPatterns ? { intentPatterns: meta.definition.intentPatterns } : {}),
+      },
+      auth: authSpecForMetadata(meta),
+      ...(digestDestination ? { digestDestination } : {}),
+      resolveRuntime: async (ctx) =>
+        buildResolvedPluginRuntime(
+          meta.id,
+          await resolveOptInServiceEntry(meta, deps, ctx),
+          { adapterFactory: deps.adapterFactory },
+        ),
+    };
+  });
 
   return [...registryPlugins, ...optInPlugins, createMySlackBridgePlugin(deps)];
 }

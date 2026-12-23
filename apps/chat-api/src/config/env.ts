@@ -149,6 +149,8 @@ export interface EnvConfig {
   JIRA_OAUTH?: JiraOAuthConfig;
   /** The SCHEDULES_ENABLED flag (default on). Schedules also need PostgreSQL. */
   SCHEDULES_ENABLED: boolean;
+  /** The GENERIC_DIGEST_CREATE_ENABLED flag (default off). Only blocks creating new V1 digest schedules; existing V1 schedules remain manageable and runnable. */
+  GENERIC_DIGEST_CREATE_ENABLED: boolean;
   /** The EXTERNAL_CONNECTORS_ENABLED flag (default off). External connectors also need PostgreSQL. */
   EXTERNAL_CONNECTORS_ENABLED: boolean;
   /** Default `off`; External OAuth2+PKCE is active only when BOTH `EXTERNAL_CONNECTORS_ENABLED` AND `EXTERNAL_OAUTH_ENABLED` are `true`. */
@@ -292,6 +294,10 @@ export function validateEnv(env: Record<string, string | undefined> = process.en
   if (isLive && MYSHEETS_OAUTH && MYSHEETS_PICKER) assertGooglePickerProject(MYSHEETS_OAUTH.clientId, MYSHEETS_PICKER.appId);
   if (env.SCHEDULES_ENABLED && !['on', 'off'].includes(env.SCHEDULES_ENABLED)) throw new Error('SCHEDULES_ENABLED must be on or off');
   const SCHEDULES_ENABLED = env.SCHEDULES_ENABLED !== 'off';
+  if (env.GENERIC_DIGEST_CREATE_ENABLED && !['on', 'off'].includes(env.GENERIC_DIGEST_CREATE_ENABLED)) {
+    throw new Error('GENERIC_DIGEST_CREATE_ENABLED must be on or off');
+  }
+  const GENERIC_DIGEST_CREATE_ENABLED = env.GENERIC_DIGEST_CREATE_ENABLED === 'on';
   if (env.EXTERNAL_CONNECTORS_ENABLED && !['on', 'off'].includes(env.EXTERNAL_CONNECTORS_ENABLED)) {
     throw new Error('EXTERNAL_CONNECTORS_ENABLED must be on or off');
   }
@@ -389,6 +395,7 @@ export function validateEnv(env: Record<string, string | undefined> = process.en
     JIRA_LLM_EGRESS_ENABLED,
     JIRA_OAUTH,
     SCHEDULES_ENABLED,
+    GENERIC_DIGEST_CREATE_ENABLED,
     EXTERNAL_CONNECTORS_ENABLED,
     EXTERNAL_OAUTH_ENABLED,
     EMAIL_ENABLED,

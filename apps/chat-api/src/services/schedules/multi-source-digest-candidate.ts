@@ -14,9 +14,13 @@ import type {
 } from '@wap/tool-schemas';
 import type { PluginRegistry } from '../plugins/registry.js';
 import {
+  canCreateOrMaintainV1,
+  GENERIC_DIGEST_DISABLED_ON_SERVER,
+  GENERIC_DIGEST_REGISTRY_UNAVAILABLE,
   resolveGenericDigestCandidate,
   type GenericDigestBindingResolver,
 } from './generic-digest-candidate.js';
+import { isLegacyDigestKind } from './legacy-digest-bridge.js';
 import type { GitHubConnectionLookupResult } from '../github/connection-reference.js';
 import type { JiraConnectionLookupResult } from './jira-digest-candidate.js';
 import { isUuid } from '../../db/repositories/uuid.js';
@@ -646,10 +650,16 @@ function hasDigestDestinationCapability(plugin: ServicePlugin | undefined): bool
 
 /**
  * Selects between the generic V1 plugin-capability digest path and the legacy
- * digest candidate chain. V1 is selected only when `genericDigestCreateEnabled`
- * is explicitly true and every requested source/destination is migrated; mixed
- * migrated/unmigrated requests fail closed with a Vietnamese `disabledReason`
- * while still allowing manual mode. Unmigrated requests preserve legacy behavior.
+ * digest candidate chain using role-based source/destination resolution:
+ * - External connectors are blocked BEFORE any legacy fallback (flag on or off).
+ * - Persisted legacy `*_digest` schedules keep their legacy path by `current.kind`.
+ * - Persisted V1 (`digest`) schedules stay V1 (or fail closed), never falling back.
+ * - New schedules resolve destination role FIRST so a destination plugin declaring
+ *   both `digestSource` and `digestDestination` is never counted as a migrated source.
+ *   When no source is migrated (e.g. Gmail -> Slack, Notion -> Telegram), legacy
+ *   evaluation is preserved regardless of `genericDigestCreateEnabled`.
+ * - When any source is migrated, mixed sources, ambiguous/missing destination, or
+ *   disabled creation flag fail closed (0 `legacyFallback` calls) while allowing manual.
  */
 export async function selectScheduleDigestCandidate(
   input: SelectScheduleDigestCandidateInput,
@@ -670,29 +680,17 @@ export async function selectScheduleDigestCandidate(
   } = input;
 
   if (
-    genericDigestCreateEnabled !== true ||
-    !pluginRegistry ||
     (proposal.action !== 'create' && proposal.action !== 'update') ||
     !recurrence ||
-    !proposal.request ||
-    (current && current.kind && current.kind !== 'plan' && current.kind !== 'digest')
+    !proposal.request
   ) {
     return input.legacyFallback();
   }
 
-  if (uniqueServices.length < 2) {
-    return input.legacyFallback();
-  }
-
-  const plugins = pluginRegistry.list();
-  const entries = uniqueServices.map((id) => ({ id, plugin: pluginRegistry.get(id) }));
-  const hasAnyMigrated = entries.some(
-    ({ plugin }) => hasDigestSourceCapability(plugin) || hasDigestDestinationCapability(plugin),
-  );
-  if (!hasAnyMigrated && current?.kind !== 'digest') {
-    return input.legacyFallback();
-  }
-
+  // Row 7: Block external connectors in auto requests BEFORE any legacy fallback.
+  const entries = pluginRegistry
+    ? uniqueServices.map((id) => ({ id, plugin: pluginRegistry.get(id) }))
+    : [];
   const externalEntries = entries.filter(({ plugin }) => plugin?.kind === 'external');
   if (externalEntries.length > 0) {
     const names = externalEntries.map(({ id }) => id).join(', ');
@@ -706,6 +704,35 @@ export async function selectScheduleDigestCandidate(
     };
   }
 
+  // Row 1: Persisted valid legacy *_digest (or other non-plan, non-digest kind) stays legacy by kind.
+  const existingKind = current?.kind ?? null;
+  if (
+    isLegacyDigestKind(existingKind) ||
+    (existingKind !== null && existingKind !== 'plan' && existingKind !== 'digest')
+  ) {
+    return input.legacyFallback();
+  }
+
+  // Row 5 (missing registry): Persisted V1 fails closed; never falls back to legacy.
+  if (!pluginRegistry) {
+    if (existingKind === 'digest') {
+      return {
+        services,
+        digestCandidate: {
+          kind: 'digest',
+          canAutoDigest: false,
+          disabledReason: GENERIC_DIGEST_REGISTRY_UNAVAILABLE,
+        },
+      };
+    }
+    return input.legacyFallback();
+  }
+
+  if (uniqueServices.length < 2 && existingKind !== 'digest') {
+    return input.legacyFallback();
+  }
+
+  // Resolve destination role FIRST before checking source migration status.
   const destOnly = entries.filter(
     ({ plugin }) => hasDigestDestinationCapability(plugin) && !hasDigestSourceCapability(plugin),
   );
@@ -714,6 +741,7 @@ export async function selectScheduleDigestCandidate(
       ? destOnly
       : entries.filter(({ plugin }) => hasDigestDestinationCapability(plugin));
 
+  // Row 6 (ambiguous destination): >1 destination-capable plugin blocks auto (0 fallback).
   if (destCapable.length > 1) {
     return {
       services,
@@ -725,7 +753,12 @@ export async function selectScheduleDigestCandidate(
       },
     };
   }
+
   if (destCapable.length === 0) {
+    const hasMigratedSource = entries.some(({ plugin }) => hasDigestSourceCapability(plugin));
+    if (!hasMigratedSource && existingKind !== 'digest') {
+      return input.legacyFallback();
+    }
     const missingDestNames = entries
       .filter(({ plugin }) => !hasDigestSourceCapability(plugin))
       .map(({ id }) => id);
@@ -741,8 +774,18 @@ export async function selectScheduleDigestCandidate(
     };
   }
 
+  // Exclude the resolved destination so a dual-capability destination plugin
+  // (declaring both digestSource and digestDestination) is never counted as a source.
   const destinationId = destCapable[0]!.id;
   const sourceEntries = entries.filter(({ id }) => id !== destinationId);
+  const migratedSources = sourceEntries.filter(({ plugin }) => hasDigestSourceCapability(plugin));
+
+  // Row 2: Only destination has new capability; no source is migrated -> preserve legacy (1 fallback).
+  if (migratedSources.length === 0 && existingKind !== 'digest') {
+    return input.legacyFallback();
+  }
+
+  // Row 6 (mixed sources) / Row 5 (persisted V1 source lost capability): block auto (0 fallback).
   const ineligibleSources = sourceEntries.filter(({ plugin }) => !hasDigestSourceCapability(plugin));
   if (ineligibleSources.length > 0) {
     const names = ineligibleSources.map(({ id }) => id).join(', ');
@@ -755,6 +798,20 @@ export async function selectScheduleDigestCandidate(
       },
     };
   }
+
+  // Row 4: Source migrated to V1, creating new schedule while flag is OFF -> block auto (0 fallback).
+  if (!canCreateOrMaintainV1(genericDigestCreateEnabled === true, existingKind)) {
+    return {
+      services,
+      digestCandidate: {
+        kind: 'digest',
+        canAutoDigest: false,
+        disabledReason: `${GENERIC_DIGEST_DISABLED_ON_SERVER} Bạn vẫn có thể chọn chế độ duyệt thủ công từng lượt.`,
+      },
+    };
+  }
+
+  const plugins = pluginRegistry.list();
 
   const existingConfig =
     current?.kind === 'digest' &&

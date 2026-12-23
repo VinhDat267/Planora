@@ -56,7 +56,12 @@ export function scheduleLabel(s: ScheduleView): string {
     : s.status === 'paused' ? `Đã tạm dừng${s.pauseReason ? `: ${s.pauseReason}` : ''}` : s.status === 'cancelled' ? 'Đã hủy' : 'Đã chạy xong';
 }
 export function runLabel(run: ScheduleRunView): string {
-  if (run.state === 'needs_attention' && run.error) return run.error;
+  if (run.state === 'needs_attention' && run.error) {
+    if (run.error.trim() === 'DIGEST_DELIVERY_UNKNOWN') {
+      return 'DIGEST_DELIVERY_UNKNOWN: Đã bắt đầu gửi bản tin nhưng chưa nhận được xác nhận hoàn tất. Hệ thống tạm dừng tự động gửi lại để tránh trùng lặp.';
+    }
+    return run.error;
+  }
   if (run.state === 'approved') return ({ executing: 'Đang chạy', approved: 'Đang chạy', completed: 'Đã xong', partial: 'Xong một phần', failed: 'Có lỗi', stopped: 'Đã dừng', reconciliation_required: 'Cần đối soát' } as Record<string, string>)[run.planStatus ?? ''] ?? 'Đang chạy';
   if (run.state === 'missed') return run.missedCount > 1 ? `Đã lỡ ${run.missedCount} lượt` : 'Đã lỡ';
   if (run.state === 'digest_sent') {
