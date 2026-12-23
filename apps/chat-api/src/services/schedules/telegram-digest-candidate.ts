@@ -650,7 +650,10 @@ function isValidPostQuoteRemainder(afterQuote: string, prevChar = ''): boolean {
   return isPureTrailingScheduleOrPlatformSuffix(afterQuote, effPrev);
 }
 
-function extractQuotedGroupIntent(rest: string): TelegramGroupIntent | null {
+function extractQuotedGroupIntent(
+  rest: string,
+  onQuotedTitle?: (end: number) => void,
+): TelegramGroupIntent | null {
   const openQuote = rest[0];
   if (!openQuote) return null;
   const closeQuote = TELEGRAM_GROUP_QUOTE_PAIRS.get(openQuote);
@@ -667,6 +670,7 @@ function extractQuotedGroupIntent(rest: string): TelegramGroupIntent | null {
   if (!isValidPostQuoteRemainder(rest.slice(closeIdx + 1), closeQuote)) {
     return { kind: 'ambiguous' };
   }
+  onQuotedTitle?.(closeIdx + 1);
   return { kind: 'named', title: inner };
 }
 
@@ -822,6 +826,7 @@ function resolveTailBody(
   rest: string,
   hadConnector: boolean,
   allowedTitles?: readonly string[],
+  onQuotedTitle?: (end: number) => void,
 ): TelegramGroupIntent {
   if (!rest) {
     return hadConnector ? { kind: 'ambiguous' } : { kind: 'generic' };
@@ -833,7 +838,7 @@ function resolveTailBody(
     return { kind: 'ambiguous' };
   }
 
-  const quoted = extractQuotedGroupIntent(rest);
+  const quoted = extractQuotedGroupIntent(rest, onQuotedTitle);
   if (quoted) return quoted;
 
   if (/^(?:\?{2,}|\.{2,}|[*_]{2,}|<[^>]*>|\[[^\]]*\]|\([^)]*\)|["'“”‘’«»`])/.test(rest)) {
@@ -865,13 +870,18 @@ export function resolveNamedGroupIntent(
   return resolveTailBody(rest, hadConnector, allowedTitles);
 }
 
+type QuotedTitleSpan = { start: number; end: number };
+
 function parseGroupTail(
   rawTail: string,
   cueIncludedSeparator: boolean,
   allowLeadingId: boolean,
   allowedTitles?: readonly string[],
+  onQuotedTitle?: (span: QuotedTitleSpan) => void,
+  offset = 0,
 ): TelegramGroupIntent {
   const { rest, hadConnector } = skipLeadingCueModifiers(rawTail, cueIncludedSeparator);
+  const restOffset = offset + rawTail.length - rest.length;
 
   if (allowLeadingId && rest) {
     const idMatch =
@@ -881,6 +891,7 @@ function parseGroupTail(
     if (idMatch) {
       const afterId = rest.slice(idMatch[0].length);
       const trimmedAfter = afterId.trim();
+      const afterOffset = restOffset + idMatch[0].length + afterId.length - afterId.trimStart().length;
       if (!trimmedAfter || /^[.,;!?]$/.test(trimmedAfter)) {
         return { kind: 'generic' };
       }
@@ -889,7 +900,7 @@ function parseGroupTail(
         if (afterPunct && isPureTrailingScheduleOrPlatformSuffix(afterPunct, ' ')) {
           return { kind: 'generic' };
         }
-        return parseGroupTail(afterPunct, true, false, allowedTitles);
+        return parseGroupTail(trimmedAfter.slice(1), true, false, allowedTitles, onQuotedTitle, afterOffset + 1);
       }
       if (isPureTrailingScheduleOrPlatformSuffix(trimmedAfter, ' ')) {
         return { kind: 'generic' };
@@ -904,13 +915,15 @@ function parseGroupTail(
         }
         if (!inside || !/[\p{L}\p{N}]/u.test(inside)) return { kind: 'ambiguous' };
         if (isPureTrailingScheduleOrPlatformSuffix(inside, '(')) return { kind: 'generic' };
-        return parseGroupTail(inside, false, false, allowedTitles);
+        return parseGroupTail(trimmedAfter.slice(1, 1 + closeParen), false, false, allowedTitles, onQuotedTitle, afterOffset + 1);
       }
-      return parseGroupTail(trimmedAfter, false, false, allowedTitles);
+      return parseGroupTail(trimmedAfter, false, false, allowedTitles, onQuotedTitle, afterOffset);
     }
   }
 
-  return resolveTailBody(rest, hadConnector, allowedTitles);
+  return resolveTailBody(rest, hadConnector, allowedTitles, (end) =>
+    onQuotedTitle?.({ start: restOffset, end: restOffset + end }),
+  );
 }
 
 function findGroupCueList(folded: string): Array<{ start: number; end: number; nounPos: number; inParens: boolean }> {
@@ -929,6 +942,7 @@ function findGroupCueList(folded: string): Array<{ start: number; end: number; n
 function parseTelegramGroupIntentInternal(
   request: string,
   allowedTitles?: readonly string[],
+  onQuotedTitle?: (span: QuotedTitleSpan) => void,
 ): TelegramGroupIntent {
   const normalized = normalizeTelegramRequest(request);
   if (!normalized) return { kind: 'none' };
@@ -946,7 +960,8 @@ function parseTelegramGroupIntentInternal(
   const cue = cues[0]!;
   const cueText = folded.slice(cue.start, cue.end);
   const cueIncludedSeparator = /[:=]\s*$/.test(cueText);
-  const rawTail = normalized.slice(origStart[cue.end] ?? normalized.length);
+  const tailOffset = origStart[cue.end] ?? normalized.length;
+  const rawTail = normalized.slice(tailOffset);
 
   if (cue.inParens) {
     const closeIdx = findParenthesizedGroupEnd(rawTail);
@@ -955,10 +970,10 @@ function parseTelegramGroupIntentInternal(
     if (!isValidPostQuoteRemainder(afterParenRaw, ')')) {
       return { kind: 'ambiguous' };
     }
-    return parseGroupTail(rawTail.slice(0, closeIdx), cueIncludedSeparator, true, allowedTitles);
+    return parseGroupTail(rawTail.slice(0, closeIdx), cueIncludedSeparator, true, allowedTitles, onQuotedTitle, tailOffset);
   }
 
-  return parseGroupTail(rawTail, cueIncludedSeparator, true, allowedTitles);
+  return parseGroupTail(rawTail, cueIncludedSeparator, true, allowedTitles, onQuotedTitle, tailOffset);
 }
 
 /**
@@ -978,12 +993,13 @@ interface ScannedTelegramChatIdMatch {
 }
 
 const TELEGRAM_DEST_PREP_ID_RE = new RegExp(
-  `(?:^|[\\s,.;:!?()[\\]"'“”‘’«»\\\`\\-–—])(?:${TELEGRAM_GROUP_DEST_PREP_PATTERN})\\s+(?:telegram(?:\\s*[:=\\-–—]?\\s*|\\s+))?(?:\\(\\s*)?-*(-\\d{5,})`,
+  `(?:^|[\\s,.;:!?()[\\]"'“”‘’«»\\\`\\-–—])(?:${TELEGRAM_GROUP_DEST_PREP_PATTERN})\\s+(?:telegram(?:\\s*[:=\\-–—]?\\s*|\\s+))?(?:\\(\\s*)?-*(-\\d+)`,
   'gi',
 );
 
 const TELEGRAM_LABELED_CHAT_ID_RE =
-  /(?<![\p{L}\p{M}\p{N}_])(?:(?:có|co)\s+)?chat\s*(?:id)?(?:\s*[:=#]?\s*)(-+\d{5,}|\d{5,})/giu;
+  /(?<![\p{L}\p{M}\p{N}_])(?:(?:có|co)\s+)?chat(?:\s*id(?![\p{L}\p{M}_])|(?=\s*[:=#+-]|\s*\p{N}))/giu;
+const TELEGRAM_LABELED_ID_VALUE_RE = /^(?:\s*[:=#]\s*|\s+)(-?\d{5,})/u;
 
 const TELEGRAM_NON_DEST_CLAUSE_BOUNDARY_RE =
   /(?:^|[,;\n])\s*(?:tổng\s+hợp|tóm\s+tắt|bao\s+gồm|gồm|lọc|đọc|lấy|gửi\s+kèm|kèm\s+theo|với\s+(?:nội\s+dung|thẻ|issue|ticket)|nội\s+dung|thẻ|issue|ticket)(?![\p{L}\p{M}\p{N}_])/iu;
@@ -1002,7 +1018,7 @@ function expandParenWrapper(normalized: string, start: number, end: number): { w
   return { wrapStart: start, wrapEnd: end };
 }
 
-function scanTelegramChatIds(request: string): {
+function scanTelegramChatIds(request: string, quotedTitle?: QuotedTitleSpan): {
   ids: string[];
   invalidDestinationId: boolean;
   matches: ScannedTelegramChatIdMatch[];
@@ -1012,6 +1028,8 @@ function scanTelegramChatIds(request: string): {
   const matches: ScannedTelegramChatIdMatch[] = [];
   const seenRanges = new Set<string>();
   let invalidDestinationId = false;
+  const inQuotedTitle = (start: number, end: number) =>
+    quotedTitle !== undefined && start >= quotedTitle.start && end <= quotedTitle.end;
 
   const recordValid = (rawId: string, idStart: number, idEnd: number, matchStart: number, matchEnd: number) => {
     const key = `${idStart}:${idEnd}`;
@@ -1023,20 +1041,24 @@ function scanTelegramChatIds(request: string): {
     matches.push({ id, start: idStart, end: idEnd, wrapStart, wrapEnd });
   };
 
-  // 1. Labeled chat / chatId references anywhere in the request (positive or negative).
-  const labeledRe = new RegExp(TELEGRAM_LABELED_CHAT_ID_RE.source, TELEGRAM_LABELED_CHAT_ID_RE.flags);
-  for (const m of normalized.matchAll(labeledRe)) {
-    const rawId = m[1];
-    if (!rawId || m.index === undefined) continue;
-    const matchStart = m.index;
-    const matchEnd = m.index + m[0].length;
-    const idStart = matchEnd - rawId.length;
-    const idEnd = matchEnd;
+  // A label is explicit destination intent even when its value is missing or malformed.
+  for (const m of normalized.matchAll(TELEGRAM_LABELED_CHAT_ID_RE)) {
+    const matchStart = m.index!;
+    const labelEnd = matchStart + m[0].length;
+    if (inQuotedTitle(matchStart, labelEnd)) continue;
+    const value = TELEGRAM_LABELED_ID_VALUE_RE.exec(normalized.slice(labelEnd));
+    if (!value) {
+      invalidDestinationId = true;
+      continue;
+    }
+    const rawId = value[1]!;
+    const idEnd = labelEnd + value[0].length;
+    const idStart = idEnd - rawId.length;
     if (!hasValidTelegramIdBoundaries(normalized, idStart, idEnd) || !TELEGRAM_CHAT_ID_PATTERN.test(rawId)) {
       invalidDestinationId = true;
       continue;
     }
-    recordValid(rawId, idStart, idEnd, matchStart, matchEnd);
+    recordValid(rawId, idStart, idEnd, matchStart, idEnd);
   }
 
   // 2. Standalone negative IDs with valid boundaries anywhere in the request.
@@ -1045,7 +1067,7 @@ function scanTelegramChatIds(request: string): {
     if (!rawId || m.index === undefined) continue;
     const idStart = m.index;
     const idEnd = m.index + rawId.length;
-    if (!hasValidTelegramIdBoundaries(normalized, idStart, idEnd)) {
+    if (inQuotedTitle(idStart, idEnd) || !hasValidTelegramIdBoundaries(normalized, idStart, idEnd)) {
       continue;
     }
     if (!TELEGRAM_CHAT_ID_PATTERN.test(rawId)) {
@@ -1064,7 +1086,12 @@ function scanTelegramChatIds(request: string): {
     const foldedIdStart = m.index + m[0].length - rawId.length;
     const idStart = origStart[foldedIdStart]!;
     const idEnd = idStart + rawId.length;
-    if (!hasValidTelegramIdBoundaries(normalized, idStart, idEnd) || !TELEGRAM_CHAT_ID_PATTERN.test(rawId)) {
+    if (inQuotedTitle(idStart, idEnd)) continue;
+    if (
+      rawId.length < 6 ||
+      !hasValidTelegramIdBoundaries(normalized, idStart, idEnd) ||
+      !TELEGRAM_CHAT_ID_PATTERN.test(rawId)
+    ) {
       invalidDestinationId = true;
     }
   }
@@ -1087,6 +1114,7 @@ function scanTelegramChatIds(request: string): {
       if (!rawId || m.index === undefined) continue;
       const idStart = tailStart + m.index;
       const idEnd = idStart + rawId.length;
+      if (inQuotedTitle(idStart, idEnd)) continue;
       if (!hasValidTelegramIdBoundaries(normalized, idStart, idEnd) || !TELEGRAM_CHAT_ID_PATTERN.test(rawId)) {
         invalidDestinationId = true;
       }
@@ -1257,7 +1285,13 @@ export function createTelegramDigestTargetResolver(
 
     const requestText = ctx.request ?? '';
     const normalizedRequest = normalizeTelegramRequest(requestText);
-    const scannedChatIds = scanTelegramChatIds(normalizedRequest);
+    const selectedGroups = verifiedChats.filter((c) => c.chatId.startsWith('-'));
+    const allowedGroupTitles = selectedGroups.map((c) => c.title).filter((t) => t.length > 0);
+    let quotedTitle: QuotedTitleSpan | undefined;
+    const groupIntent = parseTelegramGroupIntentInternal(normalizedRequest, allowedGroupTitles, (span) => {
+      quotedTitle = span;
+    });
+    const scannedChatIds = scanTelegramChatIds(normalizedRequest, quotedTitle);
     if (scannedChatIds.invalidDestinationId) {
       return {
         ok: false,
@@ -1268,9 +1302,6 @@ export function createTelegramDigestTargetResolver(
     const explicitIds = scannedChatIds.ids;
     const foldedRequest = foldVietnamese(requestText);
     const privateChat = verifiedChats.find((c) => c.chatId === telegramUserId);
-    const selectedGroups = verifiedChats.filter((c) => c.chatId.startsWith('-'));
-    const allowedGroupTitles = selectedGroups.map((c) => c.title).filter((t) => t.length > 0);
-    const groupIntent = parseTelegramGroupIntentInternal(requestText, allowedGroupTitles);
 
     const mentionsPersonal =
       foldedRequest.includes('telegram cua toi') ||

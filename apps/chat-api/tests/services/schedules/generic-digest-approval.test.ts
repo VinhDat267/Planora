@@ -6136,6 +6136,75 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
       ).not.toEqual({ kind: 'named', title: 'Alpha Ops' });
     });
 
+    describe('F12 and F13 destination parsing', () => {
+      const alpha = { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' as const };
+      const beta = { chatId: '-100997711222', title: 'Alpha Ops daily report', type: 'supergroup' as const };
+      const coded = { chatId: '-100222333444', title: 'OPS-12345', type: 'supergroup' as const };
+      const ctx = {
+        userId: 'user-f12-f13', workspaceMode: 'personal' as const, workspaceId: null,
+        plugin: tgPlugin, binding: tgBinding, purpose: 'select' as const, services: ['trello', 'telegram'],
+      };
+      const existingDestination = { pluginId: 'telegram', binding: tgBinding, target: { chatId: alpha.chatId } };
+
+      it.each([
+        'chatId: -100 997 711 222 mỗi sáng', 'chatId: -1234', 'chatId: abc', 'chat ID:',
+        'chatId: -100997711222abc', 'chatId-100888999000', 'chatId: --700001',
+        'chatId12345', 'chat ID12345', 'chatId１２３４５',
+        'chat -', 'chat -abc', 'chat +700001', 'chat １２３４５',
+        'chatId: abc, chatId: -100888999000', 'chatId: -100888999000, chatId: abc',
+        'chatId: -100888999000 222 mỗi sáng', '-1234 mỗi sáng', 'chat -1234 mỗi sáng',
+      ])('F12 rejects %s before fallback', async (tail) => {
+        for (const chats of [[alpha], [alpha, beta]]) {
+          const resolve = makeResolver(chats);
+          for (const existing of [undefined, existingDestination]) {
+            expect(await resolve({
+              ...ctx, request: 'Gửi bản tin Trello vào ' + tail, existingDestination: existing,
+            })).toMatchObject({ ok: false });
+          }
+        }
+      });
+
+      it.each([
+        'nhóm “OPS-12345” mỗi sáng',
+        'nhóm "OPS-12345" (-100222333444) mỗi sáng',
+        'nhóm -100222333444 (“OPS-12345”) mỗi sáng',
+        'nhóm “OPS-12345” chatId: -100222333444',
+      ])('F13 selects verified quoted title %s', async (tail) => {
+        for (const chats of [[alpha, coded], [coded, alpha]]) {
+          const resolve = makeResolver(chats);
+          for (const existing of [undefined, existingDestination]) {
+            expect(await resolve({
+              ...ctx, request: 'Gửi bản tin Trello vào ' + tail, existingDestination: existing,
+            })).toEqual({ ok: true, target: { chatId: coded.chatId } });
+          }
+        }
+      });
+
+      it('F13 rejects invalid IDs outside quotes and unverified or ambiguous names', async () => {
+        const resolve = makeResolver([alpha, coded]);
+        for (const tail of [
+          'nhóm “OPS-12345” (-100888999000)', 'nhóm “OPS-12345” chatId: abc',
+          'nhóm “OPS-12345', 'nhóm “OPS-12345” mỗi sáng và Beta Finance mỗi tối',
+          'nhóm Alpha Ops-100997711222',
+        ]) {
+          expect(await resolve({ ...ctx, request: 'vào ' + tail, existingDestination })).toMatchObject({ ok: false });
+        }
+        for (const chats of [[alpha], [alpha, coded, { ...coded, chatId: '-100333444555' }]]) {
+          expect(await makeResolver(chats)({ ...ctx, request: 'vào nhóm “OPS-12345”' })).toMatchObject({ ok: false });
+        }
+      });
+
+      it('F13 treats an ID-like quoted name as a name and checks the external ID', async () => {
+        const numbered = { ...coded, title: 'chatId: -100888999000' };
+        const resolve = makeResolver([alpha, numbered]);
+        expect(await resolve({ ...ctx, request: 'vào nhóm “chatId: -100888999000”' })).toEqual({
+          ok: true, target: { chatId: numbered.chatId },
+        });
+        expect(await resolve({ ...ctx, request: 'vào nhóm “chatId: -100888999000” (-100888999000)' }))
+          .toMatchObject({ ok: false });
+      });
+    });
+
     describe('F11 · P2: require explicit Telegram group names for ambiguous placeholders', () => {
       const placeholderCases: ReadonlyArray<{
         groupTitle: string;
