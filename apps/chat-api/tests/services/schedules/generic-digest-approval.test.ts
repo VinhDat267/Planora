@@ -6086,16 +6086,50 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
       expect(await onlyA({ ...baseCtx, request: 'Gửi bản tin Trello vào --100888999000' })).toMatchObject({
         ok: false,
       });
+
+      // Fix Round 1 (I1): multi-hyphen labeled IDs must fail closed before fallback
+      for (const reqText of [
+        'Gửi bản tin Trello vào chatId: --100888999000',
+        'Gửi bản tin Trello vào chatId--100888999000',
+        'Gửi bản tin Trello vào chat --100888999000',
+        'Gửi bản tin Trello vào chatId: --700001',
+      ]) {
+        expect(await onlyA({ ...baseCtx, request: reqText }), `onlyA create: ${reqText}`).toMatchObject({
+          ok: false,
+        });
+        expect(
+          await onlyA({ ...baseCtx, request: reqText, existingDestination: existingA }),
+          `onlyA edit pinned A: ${reqText}`,
+        ).toMatchObject({ ok: false });
+      }
+
+      // Fix Round 1 (I2): trailing non-NFC-composable combining mark after digit must fail closed
+      for (const reqText of [
+        'Gửi bản tin Trello vào -100997711222\u0301',
+        'Gửi bản tin Trello vào -100997711222\u0301 mỗi sáng',
+      ]) {
+        expect(await onlyA({ ...baseCtx, request: reqText }), `onlyA create combining: ${reqText}`).toMatchObject({
+          ok: false,
+        });
+        expect(
+          await onlyA({ ...baseCtx, request: reqText, existingDestination: existingA }),
+          `onlyA edit combining: ${reqText}`,
+        ).toMatchObject({ ok: false });
+      }
+
       // Trailing source clause containing OPS-12345 stays outside the F10 invalid-chatId scan
-      // and is rejected by F9's strict trailing-suffix ambiguity rule instead.
-      const trailingSourceClause = await onlyA({
-        ...baseCtx,
-        request: 'Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng, tổng hợp thẻ OPS-12345',
-      });
-      expect(trailingSourceClause.ok).toBe(false);
-      if (!trailingSourceClause.ok) {
-        expect(trailingSourceClause.reason).not.toContain('chatId Telegram không hợp lệ');
-        expect(trailingSourceClause.reason).toContain('chưa rõ ràng');
+      // and is rejected by F9's strict trailing-suffix ambiguity rule instead (I3: Unicode `thẻ`).
+      for (const reqText of [
+        'Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng, tổng hợp thẻ OPS-12345',
+        'Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng, thẻ OPS-12345',
+        'Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng, với thẻ OPS-12345',
+      ]) {
+        const trailingSourceClause = await onlyA({ ...baseCtx, request: reqText });
+        expect(trailingSourceClause.ok, reqText).toBe(false);
+        if (!trailingSourceClause.ok) {
+          expect(trailingSourceClause.reason, reqText).not.toContain('chatId Telegram không hợp lệ');
+          expect(trailingSourceClause.reason, reqText).toContain('chưa rõ ràng');
+        }
       }
       expect(
         resolveNamedGroupIntent('Alpha Ops-100997711222 mỗi sáng', ['Alpha Ops', 'Alpha Ops daily report']),

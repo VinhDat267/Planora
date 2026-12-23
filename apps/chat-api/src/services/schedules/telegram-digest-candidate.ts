@@ -975,10 +975,10 @@ const TELEGRAM_DEST_PREP_ID_RE = new RegExp(
 );
 
 const TELEGRAM_LABELED_CHAT_ID_RE =
-  /(?<![\p{L}\p{M}\p{N}_])(?:(?:có|co)\s+)?chat\s*(?:id)?(?:\s*[:=#]?\s*)(-?\d{5,})/giu;
+  /(?<![\p{L}\p{M}\p{N}_])(?:(?:có|co)\s+)?chat\s*(?:id)?(?:\s*[:=#]?\s*)(-+\d{5,}|\d{5,})/giu;
 
 const TELEGRAM_NON_DEST_CLAUSE_BOUNDARY_RE =
-  /(?:^|[,;\n])\s*(?:tổng\s+hợp|tóm\s+tắt|bao\s+gồm|gồm|lọc|đọc|lấy|gửi\s+kèm|kèm\s+theo|với\s+(?:nội\s+dung|thẻ|issue|ticket)|nội\s+dung|thẻ|issue|ticket)\b/iu;
+  /(?:^|[,;\n])\s*(?:tổng\s+hợp|tóm\s+tắt|bao\s+gồm|gồm|lọc|đọc|lấy|gửi\s+kèm|kèm\s+theo|với\s+(?:nội\s+dung|thẻ|issue|ticket)|nội\s+dung|thẻ|issue|ticket)(?![\p{L}\p{M}\p{N}_])/iu;
 
 function expandParenWrapper(normalized: string, start: number, end: number): { wrapStart: number; wrapEnd: number } {
   const before = normalized.slice(0, start);
@@ -1054,9 +1054,8 @@ function scanTelegramChatIds(request: string): {
     const rawId = m[1];
     if (!rawId || m.index === undefined) continue;
     const foldedIdStart = m.index + m[0].length - rawId.length;
-    const foldedIdEnd = m.index + m[0].length;
     const idStart = origStart[foldedIdStart]!;
-    const idEnd = origStart[foldedIdEnd] ?? normalized.length;
+    const idEnd = idStart + rawId.length;
     if (!hasValidTelegramIdBoundaries(normalized, idStart, idEnd) || !TELEGRAM_CHAT_ID_PATTERN.test(rawId)) {
       invalidDestinationId = true;
     }

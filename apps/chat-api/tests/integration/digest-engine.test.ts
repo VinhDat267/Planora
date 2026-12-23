@@ -9814,6 +9814,16 @@ describe('F7 · P2-01: reject unmatched explicit Telegram digest group names', (
       await assertBlockedEditPreservesA(singleConvId, 'single-chat-trailing', 'Gửi bản tin Trello vào chat -100888999000abc');
       await assertBlockedCreateConfirm(singleConvId, 'single-glued-A', 'Gửi bản tin Trello vào nhóm Alpha Ops-100997711222 mỗi sáng');
       await assertBlockedEditPreservesA(singleConvId, 'single-glued-A', 'Gửi bản tin Trello vào nhóm Alpha Ops-100997711222 mỗi sáng');
+      await assertBlockedCreateConfirm(singleConvId, 'single-labeled-double-minus', 'Gửi bản tin Trello vào chatId: --100888999000');
+      await assertBlockedEditPreservesA(singleConvId, 'single-labeled-double-minus', 'Gửi bản tin Trello vào chatId: --100888999000');
+      await assertBlockedCreateConfirm(singleConvId, 'single-labeled-glued-double-minus', 'Gửi bản tin Trello vào chatId--100888999000');
+      await assertBlockedEditPreservesA(singleConvId, 'single-labeled-glued-double-minus', 'Gửi bản tin Trello vào chatId--100888999000');
+      await assertBlockedCreateConfirm(singleConvId, 'single-chat-double-minus', 'Gửi bản tin Trello vào chat --100888999000');
+      await assertBlockedEditPreservesA(singleConvId, 'single-chat-double-minus', 'Gửi bản tin Trello vào chat --100888999000');
+      await assertBlockedCreateConfirm(singleConvId, 'single-labeled-positive-double-minus', 'Gửi bản tin Trello vào chatId: --700001');
+      await assertBlockedEditPreservesA(singleConvId, 'single-labeled-positive-double-minus', 'Gửi bản tin Trello vào chatId: --700001');
+      await assertBlockedCreateConfirm(singleConvId, 'single-combining-mark', 'Gửi bản tin Trello vào -100997711222\u0301 mỗi sáng');
+      await assertBlockedEditPreservesA(singleConvId, 'single-combining-mark', 'Gửi bản tin Trello vào -100997711222\u0301 mỗi sáng');
 
       // 0 new schedules created in test conversations and 0 Telegram POSTs sent
       const newCount = (
