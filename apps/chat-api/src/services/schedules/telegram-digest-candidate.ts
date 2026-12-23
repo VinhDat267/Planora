@@ -377,6 +377,10 @@ function normalizeTelegramGroupTitle(title: string): string {
   return foldVietnamese(title).replace(/\s+/g, ' ').trim();
 }
 
+function isUnquotedGroupPlaceholder(title: string): boolean {
+  return TELEGRAM_GROUP_PLACEHOLDER_RE.test(normalizeTelegramGroupTitle(title));
+}
+
 function hasAdditionalGroupCue(folded: string): boolean {
   if (
     /\b(?:va|hoac|hay|tru|ngoai\s+tru|bo\s+qua|khong\s+gui(?:\s+(?:vao|den|toi|sang|qua|tren|cho|tai|len|ve))?|except|excluding)\s+(?:nhom|group|kenh|channel)\b/i.test(
@@ -766,7 +770,7 @@ function parseUnquotedGroupTail(rest: string, hadConnector: boolean): TelegramGr
     return { kind: 'ambiguous' };
   }
 
-  if (/["“”«»`]/.test(beforeCut) || TELEGRAM_GROUP_PLACEHOLDER_RE.test(normalizeTelegramGroupTitle(cleaned))) {
+  if (/["“”«»`]/.test(beforeCut) || isUnquotedGroupPlaceholder(cleaned)) {
     return { kind: 'ambiguous' };
   }
 
@@ -801,7 +805,11 @@ function resolveUnquotedNamedGroupIntent(
   }
 
   if (matches.length === 1) {
-    return { kind: 'named', title: matches[0]! };
+    const matchedTitle = matches[0]!;
+    if (isUnquotedGroupPlaceholder(matchedTitle)) {
+      return { kind: 'ambiguous' };
+    }
+    return { kind: 'named', title: matchedTitle };
   }
   if (matches.length > 1) {
     return { kind: 'ambiguous' };

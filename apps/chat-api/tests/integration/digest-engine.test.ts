@@ -9839,4 +9839,352 @@ describe('F7 · P2-01: reject unmatched explicit Telegram digest group names', (
       await env.close();
     }
   }, 25_000);
+
+  it('F11 · P2: requires explicit Telegram group names for ambiguous placeholders across preview, confirm, edit, and verify', async () => {
+    const baseChats = [
+      { chatId: '700001', title: 'Private', type: 'private' as const },
+      { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' as const },
+      { chatId: '-100997711222', title: 'Alpha Ops daily report', type: 'supergroup' as const },
+      { chatId: '-100111111111', title: 'Bất kỳ', type: 'supergroup' as const },
+      { chatId: '-100111111112', title: 'Nào đó', type: 'supergroup' as const },
+      { chatId: '-100111111113', title: 'TBD', type: 'supergroup' as const },
+      { chatId: '-100111111114', title: 'Any', type: 'supergroup' as const },
+      { chatId: '-100111111115', title: 'Unknown', type: 'supergroup' as const },
+      { chatId: '-100111111116', title: 'Any Team', type: 'supergroup' as const },
+    ];
+    const env = await setupF7Env(baseChats);
+    const fixedNow = new Date('2026-12-22T00:59:00.000Z');
+    const tickNow = new Date('2026-12-22T01:01:00.000Z');
+    const recurrence: ScheduleRecurrence = { type: 'daily', time: '08:00' };
+    const runtime = createScheduleRuntime({
+      enabled: true,
+      pool: db.pool,
+      timeZone: APP_TIME_ZONE,
+      genericDigestCreateEnabled: true,
+      now: () => tickNow,
+      getPluginRegistry: () => env.reg,
+      getGenericDigestBindingResolver: () => env.wired.bindingResolver,
+    })!;
+
+    try {
+      const tgPlugin = env.reg.get('telegram')!;
+      const baseReq = {
+        userId: env.owner.id,
+        workspaceMode: 'personal' as const,
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'telegram',
+        services: ['trello', 'telegram'],
+        recurrence,
+        plugins: env.reg.list(),
+        bindingResolver: env.wired.bindingResolver,
+        includeAiSummary: false,
+        now: fixedNow,
+        timeZone: APP_TIME_ZONE,
+      };
+      const createConv = async () =>
+        (
+          await db.pool.query(
+            'INSERT INTO conversations(user_id, workspace_mode) VALUES($1, $2) RETURNING id',
+            [env.owner.id, 'personal'],
+          )
+        ).rows[0].id as string;
+
+      // Seed pinned schedule A (-100888999000)
+      const previewA = await resolveGenericDigestCandidate({
+        ...baseReq,
+        request: 'Gửi bản tin Trello vào nhóm Alpha Ops (-100888999000)',
+      });
+      expect(previewA.canAutoDigest, JSON.stringify(previewA)).toBe(true);
+      if (!previewA.canAutoDigest) return;
+
+      const seedConvId = await createConv();
+      const seedMsg = await new MessageRepo(db.pool).createMessage(seedConvId, 'assistant', 'Seed A F11', {
+        type: 'schedule_proposal',
+        proposal: {
+          kind: 'schedule',
+          action: 'create',
+          name: 'Pinned Alpha Ops F11',
+          request: 'Gửi bản tin Trello vào nhóm Alpha Ops (-100888999000)',
+          recurrence,
+          summary: 'Seed A F11',
+        },
+        services: ['trello', 'telegram'],
+        nextRuns: [],
+        timeZone: APP_TIME_ZONE,
+        scheduleId: null,
+        baseVersion: null,
+        previous: null,
+        digestCandidate: previewA,
+        expiresAt: new Date(fixedNow.getTime() + 15 * 60_000).toISOString(),
+      } satisfies ScheduleProposalMetadata);
+      const createdA = await runtime.service.confirmProposal({
+        userId: env.owner.id,
+        convId: seedConvId,
+        messageId: seedMsg.id,
+        now: fixedNow,
+        approvalMode: 'auto_digest',
+        expectedConfigHash: previewA.configHash,
+      });
+      const pinnedBefore = (
+        await db.pool.query<ScheduleRow>('SELECT * FROM schedules WHERE id = $1', [createdA.schedule.id])
+      ).rows[0]!;
+
+      const blockedConvId = await createConv();
+      const assertBlockedCreateAndEdit = async (label: string, requestText: string) => {
+        const createResolver = await env.wired.bindingResolver!.resolveDestination({
+          userId: env.owner.id,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          plugin: tgPlugin,
+          purpose: 'select',
+          services: ['trello', 'telegram'],
+          request: requestText,
+        });
+        expect(createResolver, `${label} create resolver`).toMatchObject({ ok: false });
+
+        const createPreview = await resolveGenericDigestCandidate({
+          ...baseReq,
+          request: requestText,
+        });
+        expect(createPreview, `${label} create preview`).toMatchObject({ canAutoDigest: false });
+
+        const createMsg = await new MessageRepo(db.pool).createMessage(blockedConvId, 'assistant', `Blocked ${label}`, {
+          type: 'schedule_proposal',
+          proposal: {
+            kind: 'schedule',
+            action: 'create',
+            name: `Blocked ${label}`,
+            request: requestText,
+            recurrence,
+            summary: 'Blocked F11 create',
+          },
+          services: ['trello', 'telegram'],
+          nextRuns: [],
+          timeZone: APP_TIME_ZONE,
+          scheduleId: null,
+          baseVersion: null,
+          previous: null,
+          digestCandidate: createPreview,
+          expiresAt: new Date(fixedNow.getTime() + 15 * 60_000).toISOString(),
+        } satisfies ScheduleProposalMetadata);
+        await expect(
+          runtime.service.confirmProposal({
+            userId: env.owner.id,
+            convId: blockedConvId,
+            messageId: createMsg.id,
+            now: fixedNow,
+            approvalMode: 'auto_digest',
+            expectedConfigHash: '0'.repeat(64),
+          }),
+          `${label} create confirm`,
+        ).rejects.toMatchObject({ code: 'AUTO_DIGEST_NOT_ALLOWED' });
+
+        const editPreview = await resolveGenericDigestCandidate({
+          ...baseReq,
+          request: requestText,
+          existingConfig: pinnedBefore.digest_config as GenericDigestConfigV1,
+        });
+        expect(editPreview, `${label} edit preview`).toMatchObject({ canAutoDigest: false });
+
+        const editMsg = await new MessageRepo(db.pool).createMessage(blockedConvId, 'assistant', `Blocked edit ${label}`, {
+          type: 'schedule_proposal',
+          proposal: {
+            kind: 'schedule',
+            action: 'update',
+            name: 'Pinned Alpha Ops F11',
+            request: requestText,
+            recurrence,
+            summary: 'Blocked F11 edit',
+          },
+          services: ['trello', 'telegram'],
+          nextRuns: [],
+          timeZone: APP_TIME_ZONE,
+          scheduleId: pinnedBefore.id,
+          baseVersion: pinnedBefore.version,
+          previous: null,
+          digestCandidate: editPreview,
+          expiresAt: new Date(fixedNow.getTime() + 15 * 60_000).toISOString(),
+        } satisfies ScheduleProposalMetadata);
+        await expect(
+          runtime.service.confirmProposal({
+            userId: env.owner.id,
+            convId: blockedConvId,
+            messageId: editMsg.id,
+            now: fixedNow,
+            approvalMode: 'auto_digest',
+            expectedConfigHash: pinnedBefore.digest_config_hash!,
+          }),
+          `${label} edit confirm`,
+        ).rejects.toMatchObject({ code: 'AUTO_DIGEST_NOT_ALLOWED' });
+
+        const pinnedAfter = (
+          await db.pool.query<ScheduleRow>('SELECT * FROM schedules WHERE id = $1', [pinnedBefore.id])
+        ).rows[0]!;
+        expect((pinnedAfter.digest_config as GenericDigestConfigV1).destination.target).toEqual({
+          chatId: '-100888999000',
+        });
+        expect(pinnedAfter.digest_config_hash).toBe(pinnedBefore.digest_config_hash);
+        expect(pinnedAfter.version).toBe(pinnedBefore.version);
+      };
+
+      // Unquoted placeholder group names must be rejected on create and edit
+      const blockedRequests: Array<[string, string]> = [
+        ['bat-ky-schedule', 'Gửi bản tin Trello vào nhóm bất kỳ mỗi sáng'],
+        ['bat-ky-spaces', 'Gửi bản tin Trello vào nhóm BAT   KY mỗi sáng'],
+        ['nao-do', 'Gửi bản tin Trello vào nhóm Nào đó mỗi sáng'],
+        ['tbd', 'Gửi bản tin Trello vào nhóm TBD'],
+        ['any', 'Gửi bản tin Trello vào nhóm Any mỗi sáng'],
+        ['unknown', 'Gửi bản tin Trello vào nhóm Unknown mỗi sáng'],
+        ['quoted-mismatch-id', 'Gửi bản tin Trello vào nhóm “Bất kỳ” (-100888999000)'],
+        ['quoted-second-dest', 'Gửi bản tin Trello vào nhóm “Bất kỳ” mỗi sáng và Beta Finance mỗi tối'],
+        ['quoted-unclosed', 'Gửi bản tin Trello vào nhóm “Bất kỳ mỗi sáng'],
+      ];
+      for (const [label, reqText] of blockedRequests) {
+        await assertBlockedCreateAndEdit(label, reqText);
+      }
+
+      // Single-group account named "Bất kỳ": unquoted still blocked, quoted and explicit ID allowed
+      env.setChats([{ chatId: '-100111111111', title: 'Bất kỳ', type: 'supergroup' as const }]);
+      await assertBlockedCreateAndEdit('single-bat-ky', 'Gửi bản tin Trello vào nhóm bất kỳ mỗi sáng');
+      const singleQuoted = await resolveGenericDigestCandidate({
+        ...baseReq,
+        request: 'Gửi bản tin Trello vào nhóm “Bất kỳ” mỗi sáng',
+      });
+      expect(singleQuoted.canAutoDigest, JSON.stringify(singleQuoted)).toBe(true);
+      if (singleQuoted.canAutoDigest) {
+        expect(singleQuoted.config.destination.target).toEqual({ chatId: '-100111111111' });
+      }
+
+      // Duplicate normalized placeholder titles ("Bất kỳ" and "Bat Ky") blocked even when quoted
+      env.setChats([
+        { chatId: '700001', title: 'Private', type: 'private' as const },
+        { chatId: '-100111111111', title: 'Bất kỳ', type: 'supergroup' as const },
+        { chatId: '-100222222222', title: 'Bat Ky', type: 'supergroup' as const },
+      ]);
+      await assertBlockedCreateAndEdit('dup-quoted', 'Gửi bản tin Trello vào nhóm “Bất kỳ” mỗi sáng');
+
+      // Full multi-group controls: quoted placeholder, explicit ID, and full title "Any Team"
+      env.setChats([...baseChats]);
+      const quotedPreview = await resolveGenericDigestCandidate({
+        ...baseReq,
+        request: 'Gửi bản tin Trello vào nhóm “Bất kỳ” mỗi sáng',
+      });
+      expect(quotedPreview.canAutoDigest, JSON.stringify(quotedPreview)).toBe(true);
+      if (quotedPreview.canAutoDigest) {
+        expect(quotedPreview.config.destination.target).toEqual({ chatId: '-100111111111' });
+      }
+
+      const idPreview = await resolveGenericDigestCandidate({
+        ...baseReq,
+        request: 'Gửi bản tin Trello vào nhóm -100111111111',
+      });
+      expect(idPreview.canAutoDigest, JSON.stringify(idPreview)).toBe(true);
+      if (idPreview.canAutoDigest) {
+        expect(idPreview.config.destination.target).toEqual({ chatId: '-100111111111' });
+      }
+
+      const anyTeamPreview = await resolveGenericDigestCandidate({
+        ...baseReq,
+        request: 'Gửi bản tin Trello vào nhóm Any Team mỗi sáng',
+      });
+      expect(anyTeamPreview.canAutoDigest, JSON.stringify(anyTeamPreview)).toBe(true);
+      if (anyTeamPreview.canAutoDigest) {
+        expect(anyTeamPreview.config.destination.target).toEqual({ chatId: '-100111111116' });
+      }
+
+      // Edit from pinned A -> “Bất kỳ” produces new target & new hash and requires reapproval
+      const editToQuoted = await resolveGenericDigestCandidate({
+        ...baseReq,
+        request: 'Gửi bản tin Trello vào nhóm “Bất kỳ” mỗi sáng',
+        existingConfig: pinnedBefore.digest_config as GenericDigestConfigV1,
+      });
+      expect(editToQuoted.canAutoDigest, JSON.stringify(editToQuoted)).toBe(true);
+      if (!editToQuoted.canAutoDigest) return;
+      expect(editToQuoted.config.destination.target).toEqual({ chatId: '-100111111111' });
+      expect(editToQuoted.configHash).not.toBe(pinnedBefore.digest_config_hash);
+
+      const editConvId = await createConv();
+      const editMsg = await new MessageRepo(db.pool).createMessage(editConvId, 'assistant', 'Edit A -> Quoted', {
+        type: 'schedule_proposal',
+        proposal: {
+          kind: 'schedule',
+          action: 'update',
+          name: 'Pinned Alpha Ops F11',
+          request: 'Gửi bản tin Trello vào nhóm “Bất kỳ” mỗi sáng',
+          recurrence,
+          summary: 'Edit target to quoted placeholder',
+        },
+        services: ['trello', 'telegram'],
+        nextRuns: [],
+        timeZone: APP_TIME_ZONE,
+        scheduleId: pinnedBefore.id,
+        baseVersion: pinnedBefore.version,
+        previous: null,
+        digestCandidate: editToQuoted,
+        expiresAt: new Date(fixedNow.getTime() + 15 * 60_000).toISOString(),
+      } satisfies ScheduleProposalMetadata);
+      await expect(
+        runtime.service.confirmProposal({
+          userId: env.owner.id,
+          convId: editConvId,
+          messageId: editMsg.id,
+          now: fixedNow,
+          approvalMode: 'auto_digest',
+          expectedConfigHash: pinnedBefore.digest_config_hash!,
+        }),
+      ).rejects.toMatchObject({ code: 'DIGEST_PREVIEW_CHANGED' });
+
+      // Verify pinned A with ambiguous text: keeps A when authorized, blocks when A loses access
+      const verifyAuthorized = await env.wired.bindingResolver!.resolveDestination({
+        userId: env.owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        plugin: tgPlugin,
+        purpose: 'verify',
+        services: ['trello', 'telegram'],
+        request: 'Gửi bản tin Trello vào nhóm bất kỳ mỗi sáng',
+        existingDestination: (pinnedBefore.digest_config as GenericDigestConfigV1).destination,
+      });
+      expect(verifyAuthorized).toEqual({
+        ok: true,
+        binding: (pinnedBefore.digest_config as GenericDigestConfigV1).destination.binding,
+        target: { chatId: '-100888999000' },
+      });
+
+      env.setChats(baseChats.filter((c) => c.chatId !== '-100888999000'));
+      const verifyRevoked = await env.wired.bindingResolver!.resolveDestination({
+        userId: env.owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        plugin: tgPlugin,
+        purpose: 'verify',
+        services: ['trello', 'telegram'],
+        request: 'Gửi bản tin Trello vào nhóm bất kỳ mỗi sáng',
+        existingDestination: (pinnedBefore.digest_config as GenericDigestConfigV1).destination,
+      });
+      expect(verifyRevoked).toMatchObject({ ok: false });
+
+      // Pinned A stayed unchanged, 0 schedules created in blocked/edit conversations, 0 Telegram POSTs
+      const pinnedFinal = (
+        await db.pool.query<ScheduleRow>('SELECT * FROM schedules WHERE id = $1', [pinnedBefore.id])
+      ).rows[0]!;
+      expect((pinnedFinal.digest_config as GenericDigestConfigV1).destination.target).toEqual({
+        chatId: '-100888999000',
+      });
+      expect(pinnedFinal.digest_config_hash).toBe(pinnedBefore.digest_config_hash);
+      expect(pinnedFinal.version).toBe(pinnedBefore.version);
+      const newCount = (
+        await db.pool.query<{ n: number }>(
+          'SELECT count(*)::int AS n FROM schedules WHERE conv_id = ANY($1::uuid[])',
+          [[blockedConvId, editConvId]],
+        )
+      ).rows[0]!.n;
+      expect(newCount).toBe(0);
+      expect(env.tgPosts).toHaveLength(0);
+    } finally {
+      await runtime.runner.stop();
+      await env.close();
+    }
+  }, 25_000);
 });

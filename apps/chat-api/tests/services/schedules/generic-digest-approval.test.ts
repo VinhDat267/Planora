@@ -6135,5 +6135,239 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
         resolveNamedGroupIntent('Alpha Ops-100997711222 mỗi sáng', ['Alpha Ops', 'Alpha Ops daily report']),
       ).not.toEqual({ kind: 'named', title: 'Alpha Ops' });
     });
+
+    describe('F11 · P2: require explicit Telegram group names for ambiguous placeholders', () => {
+      const placeholderCases: ReadonlyArray<{
+        groupTitle: string;
+        chatId: string;
+        unquotedInput: string;
+        quotedInput: string;
+      }> = [
+        { groupTitle: 'Bất kỳ', chatId: '-100111111111', unquotedInput: 'bất kỳ', quotedInput: '“Bất kỳ”' },
+        { groupTitle: 'Bất kỳ', chatId: '-100111111111', unquotedInput: 'BAT   KY', quotedInput: '“Bất kỳ”' },
+        { groupTitle: 'Nào đó', chatId: '-100111111112', unquotedInput: 'Nào đó', quotedInput: '“Nào đó”' },
+        { groupTitle: 'Nào đó', chatId: '-100111111112', unquotedInput: 'nao   do', quotedInput: '“Nào đó”' },
+        { groupTitle: 'TBD', chatId: '-100111111113', unquotedInput: 'TBD', quotedInput: '“TBD”' },
+        { groupTitle: 'Any', chatId: '-100111111114', unquotedInput: 'Any', quotedInput: '“Any”' },
+        { groupTitle: 'Unknown', chatId: '-100111111115', unquotedInput: 'Unknown', quotedInput: '“Unknown”' },
+      ];
+
+      const makeF11Resolver = (
+        selectedChats: Array<{ chatId: string; title: string; type: 'private' | 'group' | 'supergroup' }>,
+        unavailableChatIds: string[] = [],
+      ) =>
+        createTelegramDigestTargetResolver({
+          telegramConnection: async () => ({
+            status: 'connected',
+            selectedChats,
+            ...(unavailableChatIds.length > 0 ? { unavailableChatIds } : {}),
+            connection: {
+              credentialId: '00000000-0000-4000-8000-000000000909',
+              telegramUserId: '700001',
+              username: 'f11_unit',
+              chatIds: selectedChats.map((c) => c.chatId),
+            },
+          }),
+        });
+
+      const baseCtx = {
+        userId: 'user-f11',
+        workspaceMode: 'personal' as const,
+        workspaceId: null,
+        plugin: tgPlugin,
+        binding: tgBinding,
+        purpose: 'select' as const,
+        services: ['trello', 'telegram'],
+      };
+      const existingA = { pluginId: 'telegram', binding: tgBinding, target: { chatId: '-100888999000' } };
+
+      it.each(placeholderCases)(
+        'treats unquoted "$unquotedInput" matching real group "$groupTitle" as ambiguous while allowing quoted "$quotedInput"',
+        async ({ groupTitle, chatId, unquotedInput, quotedInput }) => {
+          // Single-group intent and resolver checks
+          expect(resolveNamedGroupIntent(`${unquotedInput} mỗi sáng`, [groupTitle])).toEqual({
+            kind: 'ambiguous',
+          });
+          expect(resolveNamedGroupIntent(`${quotedInput} mỗi sáng`, [groupTitle])).toEqual({
+            kind: 'named',
+            title: groupTitle,
+          });
+
+          const onlyPlaceholder = makeF11Resolver([
+            { chatId, title: groupTitle, type: 'supergroup' },
+          ]);
+          expect(
+            await onlyPlaceholder({
+              ...baseCtx,
+              request: `Gửi bản tin Trello vào nhóm ${unquotedInput} mỗi sáng`,
+            }),
+          ).toMatchObject({ ok: false });
+          expect(
+            await onlyPlaceholder({
+              ...baseCtx,
+              request: `Gửi bản tin Trello vào nhóm ${unquotedInput}`,
+            }),
+          ).toMatchObject({ ok: false });
+          expect(
+            await onlyPlaceholder({
+              ...baseCtx,
+              request: `Gửi bản tin Trello vào nhóm ${quotedInput} mỗi sáng`,
+            }),
+          ).toEqual({ ok: true, target: { chatId } });
+          expect(
+            await onlyPlaceholder({
+              ...baseCtx,
+              request: `Gửi bản tin Trello vào nhóm ${chatId}`,
+            }),
+          ).toEqual({ ok: true, target: { chatId } });
+
+          // Multi-group alongside A and B (both list orders)
+          const chats = [
+            { chatId: '700001', title: 'Private', type: 'private' as const },
+            { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' as const },
+            { chatId: '-100997711222', title: 'Alpha Ops daily report', type: 'supergroup' as const },
+            { chatId, title: groupTitle, type: 'supergroup' as const },
+          ];
+          const reversedChats = [chats[0]!, chats[3]!, chats[2]!, chats[1]!];
+
+          for (const ordered of [chats, reversedChats]) {
+            const resolver = makeF11Resolver(ordered);
+            expect(
+              resolveNamedGroupIntent(
+                `${unquotedInput} mỗi sáng`,
+                ordered.filter((c) => c.chatId.startsWith('-')).map((c) => c.title),
+              ),
+            ).toEqual({ kind: 'ambiguous' });
+            expect(
+              await resolver({
+                ...baseCtx,
+                request: `Gửi bản tin Trello vào nhóm ${unquotedInput} mỗi sáng`,
+              }),
+            ).toMatchObject({ ok: false });
+            expect(
+              await resolver({
+                ...baseCtx,
+                request: `Gửi bản tin Trello vào nhóm ${unquotedInput} mỗi sáng`,
+                existingDestination: existingA,
+              }),
+            ).toMatchObject({ ok: false });
+            expect(
+              await resolver({
+                ...baseCtx,
+                request: `Gửi bản tin Trello vào nhóm ${unquotedInput} (${chatId})`,
+              }),
+            ).toMatchObject({ ok: false });
+            expect(
+              await resolver({
+                ...baseCtx,
+                request: `Gửi bản tin Trello vào nhóm ${quotedInput} mỗi sáng`,
+              }),
+            ).toEqual({ ok: true, target: { chatId } });
+          }
+        },
+      );
+
+      it('enforces full F11 matrix: Any Team, quoted ID/duplicate/remainder checks, edit A -> quoted placeholder, and verify', async () => {
+        const chats = [
+          { chatId: '700001', title: 'Private', type: 'private' as const },
+          { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' as const },
+          { chatId: '-100997711222', title: 'Alpha Ops daily report', type: 'supergroup' as const },
+          { chatId: '-100111111111', title: 'Bất kỳ', type: 'supergroup' as const },
+          { chatId: '-100111111114', title: 'Any', type: 'supergroup' as const },
+          { chatId: '-100111111116', title: 'Any Team', type: 'supergroup' as const },
+        ];
+        const resolver = makeF11Resolver(chats);
+
+        // Full-title matching keeps "Any Team" valid while unquoted "Any" is ambiguous
+        expect(resolveNamedGroupIntent('Any Team mỗi sáng', ['Any', 'Any Team'])).toEqual({
+          kind: 'named',
+          title: 'Any Team',
+        });
+        expect(resolveNamedGroupIntent('Any mỗi sáng', ['Any', 'Any Team'])).toEqual({
+          kind: 'ambiguous',
+        });
+        expect(
+          await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm Any Team mỗi sáng' }),
+        ).toEqual({ ok: true, target: { chatId: '-100111111116' } });
+        expect(
+          await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm Any mỗi sáng' }),
+        ).toMatchObject({ ok: false });
+
+        // Quoted group checks: matching ID succeeds, mismatched ID / second destination / unclosed quote fail
+        expect(
+          await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm “Bất kỳ” (-100111111111)' }),
+        ).toEqual({ ok: true, target: { chatId: '-100111111111' } });
+        expect(
+          await resolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm “Bất kỳ” (-100888999000)' }),
+        ).toMatchObject({ ok: false });
+        expect(
+          await resolver({
+            ...baseCtx,
+            request: 'Gửi bản tin Trello vào nhóm “Bất kỳ” mỗi sáng và Beta Finance mỗi tối',
+          }),
+        ).toMatchObject({ ok: false });
+        expect(
+          await resolver({
+            ...baseCtx,
+            request: 'Gửi bản tin Trello vào nhóm “Bất kỳ mỗi sáng',
+          }),
+        ).toMatchObject({ ok: false });
+
+        // Duplicate normalized placeholder titles must fail even when quoted or accompanied by chatId
+        const dupResolver = makeF11Resolver([
+          { chatId: '700001', title: 'Private', type: 'private' },
+          { chatId: '-100111111111', title: 'Bất kỳ', type: 'supergroup' },
+          { chatId: '-100222222222', title: 'Bat Ky', type: 'supergroup' },
+        ]);
+        expect(
+          await dupResolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm “Bất kỳ” mỗi sáng' }),
+        ).toMatchObject({ ok: false });
+        expect(
+          await dupResolver({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm “Bất kỳ” (-100111111111)' }),
+        ).toMatchObject({ ok: false });
+
+        // Revoked / unavailable placeholder group fails even when quoted
+        const revokedPlaceholder = makeF11Resolver(chats, ['-100111111111']);
+        expect(
+          await revokedPlaceholder({ ...baseCtx, request: 'Gửi bản tin Trello vào nhóm “Bất kỳ” mỗi sáng' }),
+        ).toMatchObject({ ok: false });
+
+        // Edit pinned A -> quoted “Bất kỳ” selects new target; edit time only keeps A
+        expect(
+          await resolver({
+            ...baseCtx,
+            request: 'Gửi bản tin Trello vào nhóm “Bất kỳ” mỗi sáng',
+            existingDestination: existingA,
+          }),
+        ).toEqual({ ok: true, target: { chatId: '-100111111111' } });
+        expect(
+          await resolver({
+            ...baseCtx,
+            request: 'Đổi giờ gửi lúc 9h sáng',
+            existingDestination: existingA,
+          }),
+        ).toEqual({ ok: true, target: { chatId: '-100888999000' } });
+
+        // Verify pinned A with ambiguous text keeps A when authorized and blocks when A loses access
+        expect(
+          await resolver({
+            ...baseCtx,
+            purpose: 'verify',
+            request: 'Gửi bản tin Trello vào nhóm bất kỳ mỗi sáng',
+            existingDestination: existingA,
+          }),
+        ).toEqual({ ok: true, target: { chatId: '-100888999000' } });
+
+        const revokedA = makeF11Resolver(chats, ['-100888999000']);
+        expect(
+          await revokedA({
+            ...baseCtx,
+            purpose: 'verify',
+            request: 'Gửi bản tin Trello vào nhóm bất kỳ mỗi sáng',
+            existingDestination: existingA,
+          }),
+        ).toMatchObject({ ok: false });
+      });
+    });
   });
 });
