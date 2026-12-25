@@ -94,6 +94,15 @@ describe.skipIf(!process.env.DATABASE_URL)(
       const afterDisconnect = await repo.getNativeGrantEpoch('github', userId);
       expect(afterDisconnect).toBe(afterSave + 1);
 
+      // Deleting a shared org credential by workspace UUID must not violate native_grant_epochs FK
+      const randomWorkspaceUuid = randomUUID();
+      await expect(repo.deleteCredentials('slack', randomWorkspaceUuid)).resolves.toBeUndefined();
+      const wsEpochRows = await db.query(
+        'SELECT version FROM native_grant_epochs WHERE service = $1 AND user_id = $2',
+        ['slack', randomWorkspaceUuid],
+      );
+      expect(wsEpochRows.rowCount).toBe(0);
+
       // Cascade deletes epoch row when user is deleted
       await db.query('DELETE FROM users WHERE id = $1', [userId]);
       const left = await db.query(

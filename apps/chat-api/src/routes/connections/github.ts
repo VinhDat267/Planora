@@ -329,7 +329,11 @@ export function createGitHubConnectionRoutes(options: GitHubConnectionsOptions):
   router.delete('/', async (req, res) => {
     const user = (req as any).user as AuthUser;
     try {
-      await options.credentialRepo!.deleteCredentials('github', user.id);
+      if (typeof options.credentialRepo!.deletePersonalCredentials === 'function') {
+        await options.credentialRepo!.deletePersonalCredentials('github', user.id);
+      } else {
+        await options.credentialRepo!.deleteCredentials('github', user.id);
+      }
       options.onConnectionChanged?.(user.id);
       res.json({ success: true });
     } catch {

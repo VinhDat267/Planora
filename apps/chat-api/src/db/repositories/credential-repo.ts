@@ -496,12 +496,20 @@ export class CredentialRepo {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      let isPersonalUser = false;
       if (workspaceIdOrUserId && UUID_REGEX.test(workspaceIdOrUserId)) {
-        await client.query(
-          "SELECT pg_advisory_xact_lock(hashtext('service_cred_upsert:' || $1::text), hashtext($2::text))",
-          [service, workspaceIdOrUserId],
+        const userCheck = await client.query<{ id: string }>(
+          'SELECT id FROM users WHERE id = $1',
+          [workspaceIdOrUserId],
         );
-        await ensureAndLockNativeGrantEpoch(client, service, workspaceIdOrUserId);
+        isPersonalUser = (userCheck.rowCount ?? 0) > 0;
+        if (isPersonalUser) {
+          await client.query(
+            "SELECT pg_advisory_xact_lock(hashtext('service_cred_upsert:' || $1::text), hashtext($2::text))",
+            [service, workspaceIdOrUserId],
+          );
+          await ensureAndLockNativeGrantEpoch(client, service, workspaceIdOrUserId);
+        }
       }
       const existing = workspaceIdOrUserId
         ? await client.query<{ id: string; user_id: string | null }>(
@@ -526,7 +534,7 @@ export class CredentialRepo {
         await client.query('DELETE FROM service_credentials WHERE id = ANY($1::uuid[])', [ids]);
       }
       // Always bump epoch for personal disconnects (including first-ever disconnect with no row yet).
-      if (workspaceIdOrUserId && UUID_REGEX.test(workspaceIdOrUserId)) {
+      if (isPersonalUser && workspaceIdOrUserId) {
         const hasOrgSharedMatch = existing.rows.some((r) => r.user_id === null);
         if (!hasOrgSharedMatch) {
           await bumpNativeGrantEpochAndClearStates(client, service, workspaceIdOrUserId);
