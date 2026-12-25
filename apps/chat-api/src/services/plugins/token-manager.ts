@@ -70,6 +70,8 @@ export interface NativeOAuthRefreshConfig {
   clientId: string;
   clientSecret?: string | null;
   tokenEndpointAuthMethod: TokenEndpointAuthMethod;
+  /** Trusted internal config only (default 'form'). */
+  tokenRequestEncoding?: 'form' | 'json';
   rotatingRefreshTokens?: boolean;
 }
 
@@ -104,6 +106,7 @@ export interface AcquiredRefreshLease {
   clientId: string;
   clientSecret?: string | null;
   tokenEndpointAuthMethod: TokenEndpointAuthMethod;
+  tokenRequestEncoding?: 'form' | 'json';
   rotatingRefreshTokens: boolean;
   refreshToken: string;
   existingPayload: Record<string, unknown>;
@@ -497,6 +500,7 @@ function parseExternalOAuthConfig(authConfig: Record<string, unknown>): {
   tokenUrl: string;
   clientId: string;
   tokenEndpointAuthMethod: TokenEndpointAuthMethod;
+  tokenRequestEncoding?: 'form' | 'json';
   rotatingRefreshTokens: boolean;
 } {
   const tokenUrl = readTokenString(authConfig, ['tokenUrl']);
@@ -1027,6 +1031,9 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
           clientId: cfg.clientId,
           ...(cfg.clientSecret !== undefined ? { clientSecret: cfg.clientSecret } : {}),
           tokenEndpointAuthMethod: cfg.tokenEndpointAuthMethod,
+          ...(cfg.tokenRequestEncoding !== undefined
+            ? { tokenRequestEncoding: cfg.tokenRequestEncoding }
+            : {}),
           rotatingRefreshTokens: cfg.rotatingRefreshTokens !== false,
           refreshToken,
           existingPayload: res.snapshot.decryptedConfig,
@@ -1710,6 +1717,9 @@ export class LeaseTokenManager {
           clientId: lease.clientId,
           clientSecret: lease.clientSecret,
           tokenEndpointAuthMethod: lease.tokenEndpointAuthMethod,
+          ...(lease.tokenRequestEncoding !== undefined
+            ? { tokenRequestEncoding: lease.tokenRequestEncoding }
+            : {}),
           refreshToken: lease.refreshToken,
           httpClient: this.httpClient,
           addressPolicy: this.addressPolicy,
@@ -1725,6 +1735,23 @@ export class LeaseTokenManager {
           'OAuth token refresh rejected; reconnection required.',
           err.oauthError,
         );
+      }
+
+      if (err instanceof PluginOAuthError && err.status === 429) {
+        await store
+          .releaseOrInvalidateOnFailure(scope, lease, {
+            rotatingRefreshTokens: false,
+            reason: 'refresh_rate_limited',
+          })
+          .catch(() => {});
+        throw new StepError({
+          category: 'RATE_LIMIT',
+          code: 'OAUTH_RATE_LIMITED',
+          statusCode: 429,
+          retryable: true,
+          message: 'OAuth token refresh was rate-limited.',
+          details: { requestSent: false },
+        });
       }
 
       if (isPreDispatchError(err)) {

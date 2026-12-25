@@ -398,6 +398,8 @@ export interface OAuthTokenRequestParams {
   clientId: string;
   clientSecret?: string | null;
   tokenEndpointAuthMethod: TokenEndpointAuthMethod;
+  /** Trusted internal config only (default 'form'); never read from HTTP requests or retried across encodings. */
+  tokenRequestEncoding?: 'form' | 'json';
   code?: string;
   redirectUri?: string;
   codeVerifier?: string;
@@ -696,8 +698,10 @@ export async function executeOAuthTokenRequest(
     });
   }
 
+  const encoding = params.tokenRequestEncoding === 'json' ? 'json' : 'form';
   const headers: Record<string, string> = {
-    'Content-Type': 'application/x-www-form-urlencoded',
+    'Content-Type':
+      encoding === 'json' ? 'application/json' : 'application/x-www-form-urlencoded',
     Accept: 'application/json',
     'Cache-Control': 'no-store',
   };
@@ -733,6 +737,11 @@ export async function executeOAuthTokenRequest(
     form.set('client_id', clientId);
   }
 
+  const body =
+    encoding === 'json'
+      ? JSON.stringify(Object.fromEntries(form.entries()))
+      : form.toString();
+
   let response;
   try {
     response = await params.httpClient.request(
@@ -740,7 +749,7 @@ export async function executeOAuthTokenRequest(
       {
         method: 'POST',
         headers,
-        body: form.toString(),
+        body,
         signal: params.signal,
         timeoutMs: params.timeoutMs ?? DEFAULT_TOKEN_TIMEOUT_MS,
       },
@@ -773,7 +782,13 @@ export async function executeOAuthTokenRequest(
   const rawBody = Buffer.from(response.body).toString('utf8');
   const parsedBody = parseJsonRecordSafe(rawBody);
 
-  if (parsedBody && (response.status === 200 || response.status === 400 || response.status === 401)) {
+  if (
+    parsedBody &&
+    (response.status === 200 ||
+      response.status === 400 ||
+      response.status === 401 ||
+      response.status === 403)
+  ) {
     const rawErr = readOwnPresentField(parsedBody, 'error');
     if (
       rawErr.present &&
@@ -783,12 +798,21 @@ export async function executeOAuthTokenRequest(
       const oauthErr = rawErr.value;
       const isTerminal = TERMINAL_OAUTH_REFRESH_ERRORS.has(oauthErr.toLowerCase());
       throw new PluginOAuthError(
-        response.status === 401 ? 401 : 400,
+        response.status === 401 || response.status === 403 ? response.status : 400,
         isTerminal ? 'OAUTH_GRANT_REJECTED' : 'OAUTH_TOKEN_EXCHANGE_FAILED',
         `OAuth token endpoint rejected request (${oauthErr}).`,
         { oauthError: oauthErr, requestSent: true },
       );
     }
+  }
+
+  if (response.status === 429) {
+    throw new PluginOAuthError(
+      429,
+      'OAUTH_RATE_LIMITED',
+      'OAuth token endpoint rate-limited the request.',
+      { requestSent: true },
+    );
   }
 
   if (response.status < 200 || response.status >= 300) {
@@ -877,6 +901,8 @@ export interface ExchangeAuthorizationCodeInput {
   clientId: string;
   clientSecret?: string | null;
   tokenEndpointAuthMethod: TokenEndpointAuthMethod;
+  /** Trusted internal config only (default 'form'). */
+  tokenRequestEncoding?: 'form' | 'json';
   signal: AbortSignal;
   timeoutMs?: number;
 }
@@ -1368,6 +1394,9 @@ export class PluginOAuthEngine {
         clientId: input.clientId,
         clientSecret: input.clientSecret,
         tokenEndpointAuthMethod: input.tokenEndpointAuthMethod,
+        ...(input.tokenRequestEncoding !== undefined
+          ? { tokenRequestEncoding: input.tokenRequestEncoding }
+          : {}),
         code: input.code,
         redirectUri: input.verifiedState.redirect_uri,
         codeVerifier: input.verifiedState.code_verifier,

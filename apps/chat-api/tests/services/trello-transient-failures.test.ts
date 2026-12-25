@@ -3,6 +3,7 @@ import { encryptCredentials, StepError } from '@wap/tool-adapters';
 import { createTrelloConnectionLookup } from '../../src/services/trello/connection-reference.js';
 import { TrelloOAuthClient, TrelloOAuthError } from '../../src/services/trello/oauth-client.js';
 import { AdapterFactory } from '../../src/services/adapter-factory.js';
+import { createTrelloServiceAdapterDelegate } from '../../src/services/plugins/native/trello.js';
 import { TRELLO_TRANSPORT } from '../../src/services/transports/trello.js';
 
 const encryptionKey = '0123456789abcdef0123456789abcdef';
@@ -57,18 +58,24 @@ describe('Trello connection lookup: transient vs. lost grant', () => {
 });
 
 describe('AdapterFactory Trello: boards failures and signals', () => {
-  const build = (boards: (...args: any[]) => Promise<any[]>, getAccessToken = vi.fn().mockResolvedValue('at')) =>
-    ({
+  const build = (boards: (...args: any[]) => Promise<any[]>, getAccessToken = vi.fn().mockResolvedValue('at')) => {
+    const trelloDelegate = createTrelloServiceAdapterDelegate({
+      credentialRepo: { getPersonalCredentials: vi.fn().mockResolvedValue(record) } as any,
+      encryptionKey,
+      trelloTokens: { forConnection: () => ({ getAccessToken }), clear: vi.fn() } as any,
+      trelloOAuthClient: { boards } as any,
+      trelloTeamRepo: teamRepo as any,
+      createTrelloAdapter: () => ({ execute: vi.fn() }) as any,
+    });
+    return {
       getAccessToken,
       factory: new AdapterFactory({
         credentialRepo: { getPersonalCredentials: vi.fn().mockResolvedValue(record) } as any,
         encryptionKey,
-        trelloTokens: { forConnection: () => ({ getAccessToken }), clear: vi.fn() } as any,
-        trelloOAuthClient: { boards } as any,
-        trelloTeamRepo: teamRepo as any,
-        createTrelloAdapter: () => ({ execute: vi.fn() }) as any,
+        serviceAdapters: new Map([['trello', trelloDelegate]]),
       }),
-    });
+    };
+  };
   const context = (signal?: AbortSignal) => ({
     userId,
     phase: 'execution' as const,
@@ -111,9 +118,14 @@ describe('AdapterFactory Trello: boards failures and signals', () => {
   });
 
   it('classifies a credential storage failure before dispatch as transient', async () => {
+    const trelloDelegate = createTrelloServiceAdapterDelegate({
+      credentialRepo: { getPersonalCredentials: async () => { throw new Error('Database unavailable'); } } as any,
+      encryptionKey,
+    });
     const factory = new AdapterFactory({
       credentialRepo: { getPersonalCredentials: async () => { throw new Error('Database unavailable'); } } as any,
       encryptionKey,
+      serviceAdapters: new Map([['trello', trelloDelegate]]),
     });
     await expect(factory.getAdapterForService('trello', context())).rejects.toMatchObject({
       category: 'NETWORK',

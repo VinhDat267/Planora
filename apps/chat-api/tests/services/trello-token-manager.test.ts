@@ -1,7 +1,8 @@
 import { createServer } from 'node:http';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { decryptCredentials, encryptCredentials, StepError } from '@wap/tool-adapters';
+import { SafeHttpClient, decryptCredentials, encryptCredentials, StepError } from '@wap/tool-adapters';
 import { CredentialRepo } from '../../src/db/repositories/credential-repo.js';
+import { LeaseTokenManager } from '../../src/services/plugins/token-manager.js';
 import { TrelloTokenManager } from '../../src/services/trello/token-manager.js';
 import { TrelloOAuthClient, TrelloOAuthError } from '../../src/services/trello/oauth-client.js';
 import { createMigratedSchema } from '../helpers/gmail-test-db.js';
@@ -470,7 +471,7 @@ describe('TrelloTokenManager', () => {
     it('two processes refreshing the same credential use the single-use refresh token once and both get a token', async () => {
       const user = await db.person('Hai tiến trình');
       const initial = 'shared-initial-refresh';
-      // Two managers with their own repo/pool view stand in for two chat-api instances.
+      // Two managers with their own LeaseTokenManager stand in for two chat-api instances.
       const repoA = new CredentialRepo(db.pool, encryptionKey);
       const repoB = new CredentialRepo(db.pool, encryptionKey);
       const saved = await repoA.saveCredentials(
@@ -479,10 +480,44 @@ describe('TrelloTokenManager', () => {
         user.id
       );
       const tokenServer = await singleUseTokenServer();
+      const loopbackPolicy = {
+        mode: 'sandbox' as const,
+        allowedPorts: new Set<number>(),
+        allowSandboxLoopback: true,
+      };
+      const httpClient = new SafeHttpClient({ policy: loopbackPolicy });
       try {
+        const tokenUrl = (tokenServer.client as any).config.tokenUrl as string;
+        const makeLease = (credentialRepo: CredentialRepo) =>
+          new LeaseTokenManager({
+            credentialRepo,
+            httpClient,
+            addressPolicy: loopbackPolicy,
+            nativeOAuthConfig: async ({ service }) =>
+              service === 'trello'
+                ? {
+                    tokenUrl,
+                    clientId: 'cid',
+                    clientSecret: 'csec',
+                    tokenEndpointAuthMethod: 'client_secret_post',
+                    tokenRequestEncoding: 'json',
+                    rotatingRefreshTokens: true,
+                  }
+                : null,
+          });
         const release = tokenServer.holdNext();
-        const managerA = new TrelloTokenManager({ client: tokenServer.client, credentials: repoA, refreshTimeoutMs: 5000 });
-        const managerB = new TrelloTokenManager({ client: tokenServer.client, credentials: repoB, refreshTimeoutMs: 5000 });
+        const managerA = new TrelloTokenManager({
+          client: tokenServer.client,
+          credentials: repoA,
+          leaseTokenManager: makeLease(repoA),
+          refreshTimeoutMs: 5000,
+        });
+        const managerB = new TrelloTokenManager({
+          client: tokenServer.client,
+          credentials: repoB,
+          leaseTokenManager: makeLease(repoB),
+          refreshTimeoutMs: 5000,
+        });
         const a = managerA.forConnection(user.id, saved.id, initial).getAccessToken();
         await new Promise((r) => setTimeout(r, 50));
         const b = managerB.forConnection(user.id, saved.id, initial).getAccessToken();
@@ -496,6 +531,7 @@ describe('TrelloTokenManager', () => {
         expect(row?.status).toBe('active');
         expect(decryptCredentials(row!.config, encryptionKey).refreshToken).toBe('refresh-1');
       } finally {
+        await httpClient.close().catch(() => {});
         await tokenServer.close();
       }
     });
@@ -560,17 +596,52 @@ describe('TrelloTokenManager', () => {
         user.id
       );
       const tokenServer = await singleUseTokenServer();
+      const loopbackPolicy = {
+        mode: 'sandbox' as const,
+        allowedPorts: new Set<number>(),
+        allowSandboxLoopback: true,
+      };
+      const httpClient = new SafeHttpClient({ policy: loopbackPolicy });
       try {
-        const managerA = new TrelloTokenManager({ client: tokenServer.client, credentials: repo, refreshTimeoutMs: 5000 });
+        const tokenUrl = (tokenServer.client as any).config.tokenUrl as string;
+        const makeLease = () =>
+          new LeaseTokenManager({
+            credentialRepo: repo,
+            httpClient,
+            addressPolicy: loopbackPolicy,
+            nativeOAuthConfig: async ({ service }) =>
+              service === 'trello'
+                ? {
+                    tokenUrl,
+                    clientId: 'cid',
+                    clientSecret: 'csec',
+                    tokenEndpointAuthMethod: 'client_secret_post',
+                    tokenRequestEncoding: 'json',
+                    rotatingRefreshTokens: true,
+                  }
+                : null,
+          });
+        const managerA = new TrelloTokenManager({
+          client: tokenServer.client,
+          credentials: repo,
+          leaseTokenManager: makeLease(),
+          refreshTimeoutMs: 5000,
+        });
         expect(await managerA.forConnection(user.id, saved.id, initial).getAccessToken()).toBe('access-1');
         // Process B still holds the stale initial token in memory and is forced to refresh.
-        const managerB = new TrelloTokenManager({ client: tokenServer.client, credentials: repo, refreshTimeoutMs: 5000 });
+        const managerB = new TrelloTokenManager({
+          client: tokenServer.client,
+          credentials: repo,
+          leaseTokenManager: makeLease(),
+          refreshTimeoutMs: 5000,
+        });
         const providerB = managerB.forConnection(user.id, saved.id, initial);
         expect(await providerB.getAccessToken({ forceRefresh: true })).toBe('access-2');
         expect(tokenServer.received).toEqual([initial, 'refresh-1']);
         const row = await repo.getPersonalConnectionStatus('trello', user.id);
         expect(row?.status).toBe('active');
       } finally {
+        await httpClient.close().catch(() => {});
         await tokenServer.close();
       }
     });
@@ -585,10 +656,44 @@ describe('TrelloTokenManager', () => {
         user.id
       );
       const tokenServer = await singleUseTokenServer();
+      const loopbackPolicy = {
+        mode: 'sandbox' as const,
+        allowedPorts: new Set<number>(),
+        allowSandboxLoopback: true,
+      };
+      const httpClient = new SafeHttpClient({ policy: loopbackPolicy });
       try {
+        const tokenUrl = (tokenServer.client as any).config.tokenUrl as string;
+        const makeLease = () =>
+          new LeaseTokenManager({
+            credentialRepo: repo,
+            httpClient,
+            addressPolicy: loopbackPolicy,
+            nativeOAuthConfig: async ({ service }) =>
+              service === 'trello'
+                ? {
+                    tokenUrl,
+                    clientId: 'cid',
+                    clientSecret: 'csec',
+                    tokenEndpointAuthMethod: 'client_secret_post',
+                    tokenRequestEncoding: 'json',
+                    rotatingRefreshTokens: true,
+                  }
+                : null,
+          });
         const release = tokenServer.holdNext();
-        const managerA = new TrelloTokenManager({ client: tokenServer.client, credentials: repo, refreshTimeoutMs: 5000 });
-        const managerB = new TrelloTokenManager({ client: tokenServer.client, credentials: repo, refreshTimeoutMs: 5000 });
+        const managerA = new TrelloTokenManager({
+          client: tokenServer.client,
+          credentials: repo,
+          leaseTokenManager: makeLease(),
+          refreshTimeoutMs: 5000,
+        });
+        const managerB = new TrelloTokenManager({
+          client: tokenServer.client,
+          credentials: repo,
+          leaseTokenManager: makeLease(),
+          refreshTimeoutMs: 5000,
+        });
         const a = managerA.forConnection(user.id, saved.id, initial).getAccessToken();
         await new Promise((r) => setTimeout(r, 50));
         const b = managerB.forConnection(user.id, saved.id, initial).getAccessToken();
@@ -600,10 +705,11 @@ describe('TrelloTokenManager', () => {
         expect((ra as PromiseRejectedResult).reason).toMatchObject({ category: 'AUTH_ERROR' });
         expect(rb.status).toBe('rejected');
         expect((rb as PromiseRejectedResult).reason).toMatchObject({ category: 'AUTH_ERROR' });
-        // B never sent the refresh token: it saw the disconnect under the lock.
+        // B never sent the refresh token: it saw the disconnect under the lease.
         expect(tokenServer.received).toEqual([initial]);
         expect(await repo.getPersonalConnectionStatus('trello', user.id)).toBeNull();
       } finally {
+        await httpClient.close().catch(() => {});
         await tokenServer.close();
       }
     });
@@ -616,5 +722,324 @@ describe('TrelloTokenManager', () => {
     manager.clear(userId);
     const kept = [...((manager as any).refreshTokens as Map<string, string>).keys()];
     expect(kept).toEqual(['other-user:cred-2']);
+  });
+
+  describe('LeaseTokenManager DB-backed Trello refresh (PG16)', () => {
+    const encryptionKey = '0123456789abcdef0123456789abcdef';
+    const loopbackPolicy = {
+      mode: 'sandbox' as const,
+      allowedPorts: new Set<number>(),
+      allowSandboxLoopback: true,
+    };
+    let db: Awaited<ReturnType<typeof createMigratedSchema>>;
+    let httpClient: SafeHttpClient;
+
+    beforeAll(async () => {
+      db = await createMigratedSchema('trello_lease_tm');
+      httpClient = new SafeHttpClient({ policy: loopbackPolicy });
+    });
+
+    afterAll(async () => {
+      await httpClient?.close().catch(() => {});
+      await db?.close();
+    });
+
+    async function startTokenServer(
+      handler: (body: Record<string, any>, count: number) => Promise<{ status: number; payload: Record<string, unknown> }>,
+    ) {
+      const received: Array<{ contentType: string; body: Record<string, any> }> = [];
+      let count = 0;
+      const server = createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        const raw = Buffer.concat(chunks).toString('utf8');
+        const body = raw ? JSON.parse(raw) : {};
+        received.push({ contentType: String(req.headers['content-type'] ?? ''), body });
+        const step = ++count;
+        const result = await handler(body, step);
+        res.writeHead(result.status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result.payload));
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+      const port = (server.address() as any).port;
+      return {
+        tokenUrl: `http://127.0.0.1:${port}/oauth/token`,
+        received,
+        close: () =>
+          new Promise<void>((resolve) => {
+            server.closeAllConnections?.();
+            server.close(() => resolve());
+          }),
+      };
+    }
+
+    function makeLeaseStack(tokenUrl: string, onReconnectRequired?: (u: string) => void) {
+      const repo = new CredentialRepo(db.pool, encryptionKey);
+      const leaseTokenManager = new LeaseTokenManager({
+        credentialRepo: repo,
+        httpClient,
+        addressPolicy: loopbackPolicy,
+        nativeOAuthConfig: async ({ service }) =>
+          service === 'trello'
+            ? {
+                tokenUrl,
+                clientId: 'cid',
+                clientSecret: 'csec',
+                tokenEndpointAuthMethod: 'client_secret_post',
+                tokenRequestEncoding: 'json',
+                rotatingRefreshTokens: true,
+              }
+            : null,
+      });
+      const client = new TrelloOAuthClient({
+        clientId: 'cid',
+        clientSecret: 'csec',
+        redirectUri: 'http://127.0.0.1/callback',
+        authorizationUrl: 'http://127.0.0.1/auth',
+        tokenUrl,
+        apiBaseUrl: 'http://127.0.0.1/api',
+      });
+      const manager = new TrelloTokenManager({
+        client,
+        credentials: repo,
+        leaseTokenManager,
+        refreshTimeoutMs: 5000,
+        onReconnectRequired,
+      });
+      return { repo, leaseTokenManager, manager };
+    }
+
+    it('preserves memberId, username, and connectedAt when two lease managers share one refresh-only grant', async () => {
+      const user = await db.person('Lease Concurrent');
+      const connectedAt = '2026-10-01T00:00:00.000Z';
+      let release!: () => void;
+      const hold = new Promise<void>((resolve) => (release = resolve));
+      const srv = await startTokenServer(async (body, step) => {
+        if (step === 1) await hold;
+        return {
+          status: 200,
+          payload: {
+            access_token: `lease-access-${step}`,
+            refresh_token: `lease-refresh-${step}`,
+            expires_in: 3600,
+            token_type: 'Bearer',
+          },
+        };
+      });
+      try {
+        const a = makeLeaseStack(srv.tokenUrl);
+        const b = makeLeaseStack(srv.tokenUrl);
+        const saved = await a.repo.saveCredentials(
+          'trello',
+          encryptCredentials(
+            { refreshToken: 'rt-init', memberId: 'mem-1', username: 'u-lease', connectedAt },
+            encryptionKey,
+          ),
+          user.id,
+        );
+        const pA = a.manager.forConnection(user.id, saved.id, 'rt-init').getAccessToken();
+        await new Promise((r) => setTimeout(r, 40));
+        const pB = b.manager.forConnection(user.id, saved.id, 'rt-init').getAccessToken();
+        await new Promise((r) => setTimeout(r, 40));
+        release();
+        expect(await Promise.all([pA, pB])).toEqual(['lease-access-1', 'lease-access-1']);
+        expect(srv.received).toHaveLength(1);
+        expect(srv.received[0]!.contentType).toContain('application/json');
+        const row = await a.repo.getPersonalConnectionStatus('trello', user.id);
+        expect(row?.status).toBe('active');
+        const dec = decryptCredentials(row!.config, encryptionKey);
+        expect(dec).toMatchObject({
+          accessToken: 'lease-access-1',
+          refreshToken: 'lease-refresh-1',
+          memberId: 'mem-1',
+          username: 'u-lease',
+          connectedAt,
+        });
+        expect(dec.tokenExpiresAt).toBeTruthy();
+        expect(typeof dec.accessTokenExpiresAt).toBe('number');
+      } finally {
+        await srv.close();
+      }
+    });
+
+    it.each([
+      {
+        label: 'invalid_grant (400)',
+        status: 400,
+        payload: { error: 'invalid_grant' },
+      },
+      {
+        label: 'Atlassian 403 unauthorized_client refresh_token is invalid',
+        status: 403,
+        payload: { error: 'unauthorized_client', error_description: 'refresh_token is invalid' },
+      },
+    ] as const)('marks reconnect_required on $label and calls onReconnectRequired', async ({ status, payload }) => {
+      const user = await db.person(`Lease Invalid ${status}`);
+      const onReconnect = vi.fn();
+      const srv = await startTokenServer(async () => ({ status, payload }));
+      try {
+        const stack = makeLeaseStack(srv.tokenUrl, onReconnect);
+        const saved = await stack.repo.saveCredentials(
+          'trello',
+          encryptCredentials({ refreshToken: `rt-bad-${status}`, memberId: 'm1', username: 'u1' }, encryptionKey),
+          user.id,
+        );
+        await expect(
+          stack.manager.forConnection(user.id, saved.id, `rt-bad-${status}`).getAccessToken(),
+        ).rejects.toMatchObject({ category: 'AUTH_ERROR' });
+        expect(onReconnect).toHaveBeenCalledWith(user.id);
+        expect((await stack.repo.getPersonalConnectionStatus('trello', user.id))?.status).toBe(
+          'reconnect_required',
+        );
+      } finally {
+        await srv.close();
+      }
+    });
+
+    it('does not revoke or mark reconnect_required on transient 429', async () => {
+      const user = await db.person('Lease 429');
+      const onReconnect = vi.fn();
+      const srv = await startTokenServer(async () => ({
+        status: 429,
+        payload: { error: 'rate_limited' },
+      }));
+      try {
+        const stack = makeLeaseStack(srv.tokenUrl, onReconnect);
+        const saved = await stack.repo.saveCredentials(
+          'trello',
+          encryptCredentials({ refreshToken: 'rt-429', memberId: 'm1', username: 'u1' }, encryptionKey),
+          user.id,
+        );
+        await expect(
+          stack.manager.forConnection(user.id, saved.id, 'rt-429').getAccessToken(),
+        ).rejects.toMatchObject({ category: 'RATE_LIMIT', statusCode: 429 });
+        expect(onReconnect).not.toHaveBeenCalled();
+        expect((await stack.repo.getPersonalConnectionStatus('trello', user.id))?.status).toBe('active');
+      } finally {
+        await srv.close();
+      }
+    });
+
+    it('invalidates rotating refresh token on post-dispatch 503 so single-use token is never replayed', async () => {
+      const user = await db.person('Lease 503');
+      const onReconnect = vi.fn();
+      const srv = await startTokenServer(async () => ({
+        status: 503,
+        payload: { error: 'temporarily_unavailable' },
+      }));
+      try {
+        const stack = makeLeaseStack(srv.tokenUrl, onReconnect);
+        const saved = await stack.repo.saveCredentials(
+          'trello',
+          encryptCredentials({ refreshToken: 'rt-503', memberId: 'm1', username: 'u1' }, encryptionKey),
+          user.id,
+        );
+        await expect(
+          stack.manager.forConnection(user.id, saved.id, 'rt-503').getAccessToken(),
+        ).rejects.toMatchObject({ category: 'AUTH_ERROR' });
+        expect(onReconnect).toHaveBeenCalledWith(user.id);
+        expect((await stack.repo.getPersonalConnectionStatus('trello', user.id))?.status).toBe(
+          'reconnect_required',
+        );
+      } finally {
+        await srv.close();
+      }
+    });
+
+    it('invalidates rotating refresh token when leader HTTP timeout expires after dispatch', async () => {
+      const user = await db.person('Lease Leader Timeout');
+      const onReconnect = vi.fn();
+      let release!: () => void;
+      const hold = new Promise<void>((resolve) => (release = resolve));
+      const srv = await startTokenServer(async () => {
+        await hold;
+        return {
+          status: 200,
+          payload: { access_token: 'late', refresh_token: 'late-rt', expires_in: 3600 },
+        };
+      });
+      try {
+        const repo = new CredentialRepo(db.pool, encryptionKey);
+        const leaseTokenManager = new LeaseTokenManager({
+          credentialRepo: repo,
+          httpClient,
+          addressPolicy: loopbackPolicy,
+          refreshHttpTimeoutMs: 120,
+          nativeOAuthConfig: async ({ service }) =>
+            service === 'trello'
+              ? {
+                  tokenUrl: srv.tokenUrl,
+                  clientId: 'cid',
+                  clientSecret: 'csec',
+                  tokenEndpointAuthMethod: 'client_secret_post',
+                  tokenRequestEncoding: 'json',
+                  rotatingRefreshTokens: true,
+                }
+              : null,
+        });
+        const client = new TrelloOAuthClient({
+          clientId: 'cid',
+          clientSecret: 'csec',
+          redirectUri: 'http://127.0.0.1/callback',
+          authorizationUrl: 'http://127.0.0.1/auth',
+          tokenUrl: srv.tokenUrl,
+          apiBaseUrl: 'http://127.0.0.1/api',
+        });
+        const manager = new TrelloTokenManager({
+          client,
+          credentials: repo,
+          leaseTokenManager,
+          refreshTimeoutMs: 5000,
+          onReconnectRequired: onReconnect,
+        });
+        const saved = await repo.saveCredentials(
+          'trello',
+          encryptCredentials({ refreshToken: 'rt-leader-slow', memberId: 'm1', username: 'u1' }, encryptionKey),
+          user.id,
+        );
+        await expect(
+          manager.forConnection(user.id, saved.id, 'rt-leader-slow').getAccessToken(),
+        ).rejects.toMatchObject({ category: 'AUTH_ERROR' });
+        expect(onReconnect).toHaveBeenCalledWith(user.id);
+        expect((await repo.getPersonalConnectionStatus('trello', user.id))?.status).toBe(
+          'reconnect_required',
+        );
+      } finally {
+        release();
+        await srv.close();
+      }
+    });
+
+    it('keeps grant active when a caller aborts early without killing the leader refresh', async () => {
+      const user = await db.person('Lease Timeout');
+      const onReconnect = vi.fn();
+      let release!: () => void;
+      const hold = new Promise<void>((resolve) => (release = resolve));
+      const srv = await startTokenServer(async () => {
+        await hold;
+        return {
+          status: 200,
+          payload: { access_token: 'late', refresh_token: 'late-rt', expires_in: 3600 },
+        };
+      });
+      try {
+        const stack = makeLeaseStack(srv.tokenUrl, onReconnect);
+        const saved = await stack.repo.saveCredentials(
+          'trello',
+          encryptCredentials({ refreshToken: 'rt-slow', memberId: 'm1', username: 'u1' }, encryptionKey),
+          user.id,
+        );
+        await expect(
+          stack.manager
+            .forConnection(user.id, saved.id, 'rt-slow')
+            .getAccessToken({ signal: AbortSignal.timeout(150) }),
+        ).rejects.toMatchObject({ category: 'NETWORK' });
+        expect(onReconnect).not.toHaveBeenCalled();
+        expect((await stack.repo.getPersonalConnectionStatus('trello', user.id))?.status).toBe('active');
+      } finally {
+        release();
+        await srv.close();
+      }
+    });
   });
 });

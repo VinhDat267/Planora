@@ -120,6 +120,7 @@ import {
   type TrelloPluginDeps,
 } from './services/plugins/native/trello.js';
 import { createGitHubOAuthHandler } from './services/plugins/native/github-oauth.js';
+import { createTrelloOAuthHandler } from './services/plugins/native/trello-oauth.js';
 import type { NativePluginOAuthHandler } from './routes/connections/plugin-oauth.js';
 import { createGitHubSourceParamsResolver } from './services/schedules/github-digest-source.js';
 import { createVerifyNativeDigestScopeInTx } from './services/schedules/native-digest-scope.js';
@@ -559,9 +560,49 @@ async function bootstrap() {
   const trelloAvailable = Boolean(env.TRELLO_OAUTH && pool);
   const trelloOAuthClient = trelloAvailable ? new TrelloOAuthClient(env.TRELLO_OAUTH!) : undefined;
   const trelloTeamRepo = pool ? new TrelloTeamRepo(pool) : undefined;
+
+  const githubAvailable = Boolean(env.GITHUB_OAUTH && pool);
+  const githubOAuthClient = githubAvailable ? new GitHubOAuthClient(env.GITHUB_OAUTH!) : undefined;
+  const githubTeamRepo = pool ? new GitHubTeamRepo(pool) : undefined;
+  // Separate native OAuth HTTP policy so external connectors never gain loopback access.
+  const nativeOAuthAddressPolicy =
+    env.RUNTIME_MODE === 'live'
+      ? parseAddressPolicyFromEnv({ ...process.env, RUNTIME_MODE: 'live' })
+      : { mode: 'sandbox' as const, allowedPorts: new Set<number>(), allowSandboxLoopback: true };
+  const nativeOAuthHttpClient = new SafeHttpClient({ policy: nativeOAuthAddressPolicy });
+  const nativeLeaseTokenManager = pool
+    ? new LeaseTokenManager({
+        credentialRepo: credRepo,
+        httpClient: nativeOAuthHttpClient,
+        addressPolicy: nativeOAuthAddressPolicy,
+        nativeOAuthConfig: async ({ service }) => {
+          if (service === 'github' && env.GITHUB_OAUTH) {
+            return {
+              tokenUrl: env.GITHUB_OAUTH.tokenUrl,
+              clientId: env.GITHUB_OAUTH.clientId,
+              clientSecret: env.GITHUB_OAUTH.clientSecret,
+              tokenEndpointAuthMethod: 'client_secret_post',
+              rotatingRefreshTokens: true,
+            };
+          }
+          if (service === 'trello' && env.TRELLO_OAUTH) {
+            return {
+              tokenUrl: env.TRELLO_OAUTH.tokenUrl,
+              clientId: env.TRELLO_OAUTH.clientId,
+              clientSecret: env.TRELLO_OAUTH.clientSecret,
+              tokenEndpointAuthMethod: 'client_secret_post',
+              tokenRequestEncoding: 'json',
+              rotatingRefreshTokens: true,
+            };
+          }
+          return null;
+        },
+      })
+    : undefined;
   const trelloTokens = trelloAvailable ? new TrelloTokenManager({
     client: trelloOAuthClient!,
     credentials: credRepo,
+    leaseTokenManager: nativeLeaseTokenManager,
     onReconnectRequired: (userId) => realAdapterFactory.clearPersonal(userId, 'trello'),
   }) : undefined;
   const trelloLookup = trelloAvailable && trelloTeamRepo && trelloTokens && trelloOAuthClient
@@ -598,35 +639,6 @@ async function bootstrap() {
       })
     : undefined;
   const trelloConnection = trelloLookup ?? sandboxTrelloConnection;
-
-  const githubAvailable = Boolean(env.GITHUB_OAUTH && pool);
-  const githubOAuthClient = githubAvailable ? new GitHubOAuthClient(env.GITHUB_OAUTH!) : undefined;
-  const githubTeamRepo = pool ? new GitHubTeamRepo(pool) : undefined;
-  // Separate native OAuth HTTP policy so external connectors never gain loopback access.
-  const nativeOAuthAddressPolicy =
-    env.RUNTIME_MODE === 'live'
-      ? parseAddressPolicyFromEnv({ ...process.env, RUNTIME_MODE: 'live' })
-      : { mode: 'sandbox' as const, allowedPorts: new Set<number>(), allowSandboxLoopback: true };
-  const nativeOAuthHttpClient = new SafeHttpClient({ policy: nativeOAuthAddressPolicy });
-  const nativeLeaseTokenManager = pool
-    ? new LeaseTokenManager({
-        credentialRepo: credRepo,
-        httpClient: nativeOAuthHttpClient,
-        addressPolicy: nativeOAuthAddressPolicy,
-        nativeOAuthConfig: async ({ service }) => {
-          if (service === 'github' && env.GITHUB_OAUTH) {
-            return {
-              tokenUrl: env.GITHUB_OAUTH.tokenUrl,
-              clientId: env.GITHUB_OAUTH.clientId,
-              clientSecret: env.GITHUB_OAUTH.clientSecret,
-              tokenEndpointAuthMethod: 'client_secret_post',
-              rotatingRefreshTokens: true,
-            };
-          }
-          return null;
-        },
-      })
-    : undefined;
   const githubTokens = githubAvailable ? new GitHubTokenManager({
     client: githubOAuthClient!,
     credentials: credRepo,
@@ -949,6 +961,28 @@ async function bootstrap() {
         onConnectionChanged: (userId: string) => {
           realAdapterFactory.clearPersonal(userId, 'github');
           githubTokens?.clear(userId);
+        },
+      }),
+    );
+  }
+  if (trelloAvailable && env.TRELLO_OAUTH && pool && pluginOAuthStateRepo) {
+    nativeOAuthHandlers.set(
+      TRELLO_SERVICE.id,
+      createTrelloOAuthHandler({
+        oauth: env.TRELLO_OAUTH,
+        credentialRepo: credRepo,
+        workspaceRepo: workspaceRepo ?? undefined,
+        stateRepo: pluginOAuthStateRepo,
+        encryptionKey: env.ENCRYPTION_KEY,
+        trelloTokens,
+        httpClient: nativeOAuthHttpClient,
+        addressPolicy: nativeOAuthAddressPolicy,
+        conversationOwner: convRepo
+          ? async (id: string) => (await convRepo.getConversation(id))?.user_id ?? null
+          : undefined,
+        onConnectionChanged: (userId: string) => {
+          realAdapterFactory.clearPersonal(userId, 'trello');
+          trelloTokens?.clear(userId);
         },
       }),
     );

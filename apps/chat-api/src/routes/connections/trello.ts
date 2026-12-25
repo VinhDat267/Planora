@@ -222,6 +222,12 @@ export function createTrelloConnectionRoutes(options: TrelloConnectionsOptions):
         return;
       }
 
+      const credRepo = options.credentialRepo!;
+      const preEpoch =
+        typeof credRepo.getNativeGrantEpoch === 'function'
+          ? await credRepo.getNativeGrantEpoch('trello', user.id)
+          : null;
+
       let tokens;
       try {
         tokens = await client!.exchangeCode(code, consumed.code_verifier, AbortSignal.timeout(trelloTimeoutMs));
@@ -254,7 +260,41 @@ export function createTrelloConnectionRoutes(options: TrelloConnectionsOptions):
         options.encryptionKey!
       );
 
-      await options.credentialRepo!.saveCredentials('trello', config, user.id);
+      if (
+        preEpoch !== null &&
+        typeof credRepo.saveNativeOAuthGrantAtomic === 'function' &&
+        user.sid
+      ) {
+        const wsMode = req.workspace?.mode === 'organization' ? 'organization' : 'personal';
+        const wsId = wsMode === 'organization' ? (req.workspace?.workspaceId ?? null) : null;
+        const saved = await credRepo.saveNativeOAuthGrantAtomic({
+          service: 'trello',
+          userId: user.id,
+          sessionId: user.sid,
+          workspaceMode: wsMode,
+          workspaceId: wsId,
+          config,
+          expectedEpoch: preEpoch,
+          now: new Date(now),
+        });
+        if (!saved.ok) {
+          if (saved.code === 'OAUTH_GRANT_SUPERSEDED') {
+            res.status(409).json({
+              error: 'Phiên kết nối Trello đã bị huỷ hoặc thay thế. Vui lòng kết nối lại.',
+              code: 'OAUTH_GRANT_SUPERSEDED',
+            });
+            return;
+          }
+          if (saved.code === 'INVALID_SESSION') {
+            res.status(401).json({ error: 'Phiên đăng nhập không còn hợp lệ.', code: 'INVALID_SESSION' });
+            return;
+          }
+          res.status(403).json({ error: 'Không có quyền trong không gian làm việc này.', code: 'WORKSPACE_ACCESS_DENIED' });
+          return;
+        }
+      } else {
+        await credRepo.saveCredentials('trello', config, user.id);
+      }
 
       options.onConnectionChanged?.(user.id);
       res.json({

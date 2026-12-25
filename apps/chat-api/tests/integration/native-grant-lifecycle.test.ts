@@ -19,6 +19,7 @@ import { generateAccessToken } from '../../src/auth/jwt.js';
 import { createApp } from '../../src/app.js';
 import { CredentialRepo } from '../../src/db/repositories/credential-repo.js';
 import { GitHubTeamRepo } from '../../src/db/repositories/github-team-repo.js';
+import { TrelloTeamRepo } from '../../src/db/repositories/trello-team-repo.js';
 import { GoogleAuthRepo } from '../../src/db/repositories/google-auth-repo.js';
 import { PluginOAuthStateRepo } from '../../src/db/repositories/plugin-oauth-state-repo.js';
 import { SessionRepo } from '../../src/db/repositories/session-repo.js';
@@ -36,6 +37,14 @@ import {
   createGitHubOAuthHandler,
   type GitHubOAuthDeps,
 } from '../../src/services/plugins/native/github-oauth.js';
+import { TrelloTokenManager } from '../../src/services/trello/token-manager.js';
+import { TrelloOAuthClient } from '../../src/services/trello/oauth-client.js';
+import { createTrelloConnectionLookup } from '../../src/services/trello/connection-reference.js';
+import { createTrelloServiceAdapterDelegate } from '../../src/services/plugins/native/trello.js';
+import {
+  createTrelloOAuthHandler,
+  type TrelloOAuthDeps,
+} from '../../src/services/plugins/native/trello-oauth.js';
 
 const ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const JWT_SECRET = 'native-grant-lifecycle-jwt-secret-min-32-chars';
@@ -604,6 +613,720 @@ describe.skipIf(!process.env.DATABASE_URL)(
       const activeLeases = Number(activeLeasesRes.rows[0]?.count ?? '0');
 
       expect([refreshCalls, staleCommits, activeLeases]).toEqual([1, 0, 0]);
+    }, 15_000);
+  },
+);
+
+describe.skipIf(!process.env.DATABASE_URL)(
+  'Phase 5.4b E2: native Trello OAuth & grant lifecycle (PG16)',
+  () => {
+    let ctx: IsolatedTestContext;
+    let poolA: pg.Pool;
+    let poolB: pg.Pool;
+    let providerServer: ReturnType<typeof createServer>;
+    let providerOrigin: string;
+    let httpClient: SafeHttpClient;
+
+    let tokenExchanges: Array<{ body: string; contentType: string; path: string }>;
+    let refreshCalls: number;
+    let apiAuthHeaders: string[];
+    let nextTokenStatus: () => number;
+    let nextTokenPayload: () => Record<string, unknown>;
+    let nextMemberPayload: () => { id: string; username: string };
+    let onTokenRequest: ((req: IncomingMessage, body: string) => Promise<void> | void) | undefined;
+
+    beforeAll(async () => {
+      ctx = await createIsolatedTestSchema({ maxConnections: 8 });
+      await ctx.runAllMigrations();
+      poolA = ctx.createWorkerPool({ max: 4, applicationName: 'e2-trello-worker-a' });
+      poolB = ctx.createWorkerPool({ max: 4, applicationName: 'e2-trello-worker-b' });
+      httpClient = new SafeHttpClient({ policy: NATIVE_LOOPBACK_POLICY });
+
+      tokenExchanges = [];
+      refreshCalls = 0;
+      apiAuthHeaders = [];
+      nextTokenStatus = () => 200;
+      nextTokenPayload = () => ({
+        access_token: 'tr_new_access_token',
+        refresh_token: 'tr_new_refresh_token',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      });
+      nextMemberPayload = () => ({ id: 'mem-trello-1', username: 'trello-pilot' });
+
+      providerServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(Buffer.from(chunk));
+        const body = Buffer.concat(chunks).toString('utf8');
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+
+        if ((url.pathname === '/oauth/token' || url.pathname === '/form/token') && req.method === 'POST') {
+          tokenExchanges.push({
+            body,
+            contentType: String(req.headers['content-type'] ?? ''),
+            path: url.pathname,
+          });
+          const isRefresh = body.includes('refresh_token');
+          if (isRefresh) refreshCalls += 1;
+          if (onTokenRequest) await onTokenRequest(req, body);
+          res.writeHead(nextTokenStatus(), { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(nextTokenPayload()));
+          return;
+        }
+        if (url.pathname === '/members/me' && req.method === 'GET') {
+          apiAuthHeaders.push(String(req.headers.authorization ?? ''));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(nextMemberPayload()));
+          return;
+        }
+        if (url.pathname === '/members/me/boards' && req.method === 'GET') {
+          apiAuthHeaders.push(String(req.headers.authorization ?? ''));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify([
+              { id: 'board-1', name: 'Sprint Board', idOrganization: 'org-1', closed: false, member: true },
+            ]),
+          );
+          return;
+        }
+        if (url.pathname === '/boards/board-1/cards' && req.method === 'GET') {
+          apiAuthHeaders.push(String(req.headers.authorization ?? ''));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify([{ id: 'card-1', name: 'Task 1', idList: 'list-1', closed: false }]));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise<void>((resolve) => providerServer.listen(0, '127.0.0.1', resolve));
+      providerOrigin = `http://127.0.0.1:${(providerServer.address() as AddressInfo).port}`;
+    });
+
+    afterEach(() => {
+      tokenExchanges = [];
+      refreshCalls = 0;
+      apiAuthHeaders = [];
+      onTokenRequest = undefined;
+      nextTokenStatus = () => 200;
+      nextTokenPayload = () => ({
+        access_token: 'tr_new_access_token',
+        refresh_token: 'tr_new_refresh_token',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      });
+      nextMemberPayload = () => ({ id: 'mem-trello-1', username: 'trello-pilot' });
+    });
+
+    afterAll(async () => {
+      await httpClient?.close().catch(() => {});
+      providerServer?.closeAllConnections?.();
+      await new Promise<void>((resolve) => providerServer?.close(() => resolve()) ?? resolve());
+      await ctx?.cleanup();
+    });
+
+    function buildTrelloStack(pool: pg.Pool, overrideConfig?: Partial<TrelloOAuthDeps['oauth']>) {
+      const oauth = {
+        clientId: 'tr-native-client',
+        clientSecret: 'tr-native-secret',
+        redirectUri: `${APP_BASE_URL}/connections/trello/callback`,
+        authorizationUrl: `${providerOrigin}/authorize`,
+        tokenUrl: `${providerOrigin}/oauth/token`,
+        apiBaseUrl: providerOrigin,
+        ...overrideConfig,
+      };
+      const credRepo = new CredentialRepo(pool, ENCRYPTION_KEY);
+      const stateRepo = new PluginOAuthStateRepo(pool);
+      const legacyStates = new GoogleAuthRepo(pool);
+      const sessionRepo = new SessionRepo(pool);
+      const workspaceRepo = new WorkspaceRepo(pool);
+      const teamRepo = new TrelloTeamRepo(pool);
+      const oauthEngine = new PluginOAuthEngine({
+        stateRepo,
+        httpClient,
+        appBaseUrl: APP_BASE_URL,
+        addressPolicy: NATIVE_LOOPBACK_POLICY,
+      });
+      const leaseTokenManager = new LeaseTokenManager({
+        credentialRepo: credRepo,
+        httpClient,
+        addressPolicy: NATIVE_LOOPBACK_POLICY,
+        nativeOAuthConfig: async ({ service }) => {
+          if (service === 'trello') {
+            return {
+              tokenUrl: oauth.tokenUrl,
+              clientId: oauth.clientId,
+              clientSecret: oauth.clientSecret,
+              tokenEndpointAuthMethod: 'client_secret_post',
+              tokenRequestEncoding: 'json',
+              rotatingRefreshTokens: true,
+            };
+          }
+          if (service === 'github') {
+            return {
+              tokenUrl: `${providerOrigin}/form/token`,
+              clientId: 'gh-form-client',
+              clientSecret: 'gh-form-secret',
+              tokenEndpointAuthMethod: 'client_secret_post',
+              rotatingRefreshTokens: true,
+            };
+          }
+          return null;
+        },
+      });
+      const trelloOAuthClient = new TrelloOAuthClient(oauth);
+      const trelloTokens = new TrelloTokenManager({
+        client: trelloOAuthClient,
+        credentials: credRepo,
+        leaseTokenManager,
+      });
+      const trelloOAuthHandler = createTrelloOAuthHandler({
+        oauth,
+        credentialRepo: credRepo,
+        sessionRepo,
+        workspaceRepo,
+        stateRepo,
+        encryptionKey: ENCRYPTION_KEY,
+        trelloTokens,
+        httpClient,
+        addressPolicy: NATIVE_LOOPBACK_POLICY,
+      });
+      const pluginRegistry = createPluginRegistry({
+        nativePluginDeps: {
+          trello: {
+            credentialRepo: credRepo,
+            encryptionKey: ENCRYPTION_KEY,
+            trelloTeamRepo: teamRepo,
+            trelloTokens,
+            oauth,
+            trelloApiBaseUrl: providerOrigin,
+          },
+        },
+      });
+      const app = createApp({
+        jwtSecret: JWT_SECRET,
+        appBaseUrl: APP_BASE_URL,
+        sessionRepo,
+        states: legacyStates,
+        credentialRepo: credRepo,
+        workspaceRepo,
+        encryptionKey: ENCRYPTION_KEY,
+        pluginRegistry,
+        trello: {
+          oauth,
+          teamRepo,
+          tokens: trelloTokens,
+        },
+        externalConnectors: {
+          enabled: false,
+          oauthEnabled: false,
+          oauthEngine,
+          nativeOAuthHandlers: new Map([['trello', trelloOAuthHandler]]),
+          addressPolicy: NATIVE_LOOPBACK_POLICY,
+        },
+      });
+      const issuerKey = computeDedicatedIssuerKey({
+        expectedIssuer: new URL(oauth.authorizationUrl).origin,
+        authorizationOrigin: new URL(oauth.authorizationUrl).origin,
+        tokenOrigin: new URL(oauth.tokenUrl).origin,
+        clientId: oauth.clientId,
+      });
+      return {
+        app,
+        credRepo,
+        stateRepo,
+        legacyStates,
+        sessionRepo,
+        workspaceRepo,
+        teamRepo,
+        oauthEngine,
+        leaseTokenManager,
+        trelloOAuthClient,
+        trelloTokens,
+        oauth,
+        issuerKey,
+      };
+    }
+
+    it('native Trello callback once and only for original session using JSON encoding with external flags off', async () => {
+      const stack = buildTrelloStack(poolA);
+      const userA = await createSyntheticUser(ctx.pool, 'Trello A', 'tra');
+      const userB = await createSyntheticUser(ctx.pool, 'Trello B', 'trb');
+      const sessA1 = await createSession(ctx.pool, userA);
+      const sessA2 = await createSession(ctx.pool, userA);
+      const sessB = await createSession(ctx.pool, userB);
+      const ws1 = await createWorkspace(ctx.pool, userA, 'Trello Org 1');
+
+      const start1 = await request(stack.app)
+        .post('/api/connections/native/trello/oauth/start')
+        .set('Authorization', `Bearer ${sessA1.token}`)
+        .set('X-Workspace-Id', ws1)
+        .send({ returnTo: '/settings#trello' });
+      expect(start1.status).toBe(200);
+      expect(start1.body.issuerVerificationMode).toBe('dedicated_redirect_uri');
+      expect(start1.body.redirectUri).toBe(
+        `${APP_BASE_URL}/connections/native/trello/${stack.issuerKey}/callback`,
+      );
+      expect(start1.body.hosts).toEqual({
+        authorizeHost: new URL(stack.oauth.authorizationUrl).host.toLowerCase(),
+        tokenHost: new URL(stack.oauth.tokenUrl).host.toLowerCase(),
+        apiHost: new URL(stack.oauth.apiBaseUrl).host.toLowerCase(),
+      });
+      const authUrl1 = new URL(start1.body.authorizationUrl);
+      expect(authUrl1.searchParams.get('code_challenge_method')).toBe('S256');
+      expect(authUrl1.searchParams.get('prompt')).toBe('consent');
+      expect(start1.body.authorizationUrl).not.toContain(stack.oauth.clientSecret);
+      const state1 = authUrl1.searchParams.get('state')!;
+      const cookie1 = firstSetCookie(start1);
+
+      const start2 = await request(stack.app)
+        .post('/api/connections/native/trello/oauth/start')
+        .set('Authorization', `Bearer ${sessA2.token}`)
+        .send({});
+      expect(start2.status).toBe(200);
+      const cookie2 = firstSetCookie(start2);
+
+      const callbackPath = `/api/connections/native/trello/${stack.issuerKey}/callback`;
+      const beforeExchanges = tokenExchanges.length;
+
+      // Wrong cookie / user / session / issuerKey / iss
+      expect(
+        (
+          await request(stack.app)
+            .post(callbackPath)
+            .set('Authorization', `Bearer ${sessA1.token}`)
+            .set('Cookie', cookie2)
+            .send({ code: 'c1', state: state1 })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await request(stack.app)
+            .post(callbackPath)
+            .set('Authorization', `Bearer ${sessB.token}`)
+            .set('Cookie', cookie1)
+            .send({ code: 'c1', state: state1 })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await request(stack.app)
+            .post(callbackPath)
+            .set('Authorization', `Bearer ${sessA2.token}`)
+            .set('Cookie', cookie1)
+            .send({ code: 'c1', state: state1 })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await request(stack.app)
+            .post('/api/connections/native/trello/0000000000000000/callback')
+            .set('Authorization', `Bearer ${sessA1.token}`)
+            .set('Cookie', cookie1)
+            .send({ code: 'c1', state: state1 })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await request(stack.app)
+            .post(callbackPath)
+            .set('Authorization', `Bearer ${sessA1.token}`)
+            .set('Cookie', cookie1)
+            .send({ code: 'c1', state: state1, iss: 'https://evil.example.test' })
+        ).status,
+      ).toBe(400);
+      expect(tokenExchanges.length).toBe(beforeExchanges);
+
+      // Start fresh state (previous wrong issuer/iss probes intentionally burned state1)
+      const startOk = await request(stack.app)
+        .post('/api/connections/native/trello/oauth/start')
+        .set('Authorization', `Bearer ${sessA1.token}`)
+        .set('X-Workspace-Id', ws1)
+        .send({ returnTo: '/settings#trello' });
+      expect(startOk.status).toBe(200);
+      const stateOk = new URL(startOk.body.authorizationUrl).searchParams.get('state')!;
+      const cookieOk = firstSetCookie(startOk);
+
+      // Valid exchange uses application/json
+      const validRes = await request(stack.app)
+        .post(callbackPath)
+        .set('Authorization', `Bearer ${sessA1.token}`)
+        .set('Cookie', cookieOk)
+        .send({ code: 'tr-code-ok', state: stateOk });
+      expect(validRes.status).toBe(200);
+      expect(validRes.body.username).toBe('trello-pilot');
+      expect(validRes.body.returnTo).toBe('/settings#trello');
+      expect(tokenExchanges).toHaveLength(1);
+      expect(tokenExchanges[0]!.contentType).toContain('application/json');
+      expect(JSON.parse(tokenExchanges[0]!.body)).toMatchObject({
+        grant_type: 'authorization_code',
+        client_id: stack.oauth.clientId,
+        code: 'tr-code-ok',
+      });
+
+      const saved = await stack.credRepo.getPersonalCredentials('trello', userA);
+      expect(saved).toBeTruthy();
+      const dec = decryptCredentials(saved!.config, ENCRYPTION_KEY);
+      expect(dec).toMatchObject({
+        accessToken: 'tr_new_access_token',
+        refreshToken: 'tr_new_refresh_token',
+        memberId: 'mem-trello-1',
+        username: 'trello-pilot',
+      });
+      expect(dec.tokenExpiresAt).toBeTruthy();
+      expect(typeof dec.accessTokenExpiresAt).toBe('number');
+
+      // Replay rejected with 0 extra exchanges
+      expect(
+        (
+          await request(stack.app)
+            .post(callbackPath)
+            .set('Authorization', `Bearer ${sessA1.token}`)
+            .set('Cookie', cookieOk)
+            .send({ code: 'tr-code-ok', state: stateOk })
+        ).status,
+      ).toBe(400);
+      expect(tokenExchanges).toHaveLength(1);
+
+      // Legacy state rejected by native callback
+      const legacyStart = await request(stack.app)
+        .post('/api/connections/trello/start')
+        .set('Authorization', `Bearer ${sessA2.token}`)
+        .send({});
+      expect(legacyStart.status).toBe(200);
+      const legacyState = new URL(legacyStart.body.url).searchParams.get('state')!;
+      const legacyCookie = firstSetCookie(legacyStart);
+      expect(
+        (
+          await request(stack.app)
+            .post(callbackPath)
+            .set('Authorization', `Bearer ${sessA2.token}`)
+            .set('Cookie', legacyCookie)
+            .send({ code: 'tr-leg', state: legacyState })
+        ).status,
+      ).toBe(400);
+
+      // Config change between start and callback rejected before exchange
+      const changedStack = buildTrelloStack(poolB, { clientId: 'tr-other-client' });
+      const changedStart = await request(changedStack.app)
+        .post('/api/connections/native/trello/oauth/start')
+        .set('Authorization', `Bearer ${sessA1.token}`)
+        .send({});
+      const changedState = new URL(changedStart.body.authorizationUrl).searchParams.get('state')!;
+      const changedCookie = firstSetCookie(changedStart);
+      const cfgMismatchRes = await request(stack.app)
+        .post(callbackPath)
+        .set('Authorization', `Bearer ${sessA1.token}`)
+        .set('Cookie', changedCookie)
+        .send({ code: 'tr-cfg', state: changedState });
+      expect([400, 409]).toContain(cfgMismatchRes.status);
+      expect(tokenExchanges).toHaveLength(1);
+    });
+
+    it('refresh-only legacy Trello grant shares one JSON lease across scope picker, adapter, and runner without advisory locks', async () => {
+      const stackA = buildTrelloStack(poolA);
+      const stackB = buildTrelloStack(poolB);
+      const userId = await createSyntheticUser(ctx.pool, 'Legacy Trello', 'trlegacy');
+      const connectedAt = '2026-11-01T00:00:00.000Z';
+      const saved = await stackA.credRepo.saveCredentials(
+        'trello',
+        encryptCredentials(
+          {
+            refreshToken: 'legacy_rt_only',
+            memberId: 'mem-legacy-1',
+            username: 'trello-legacy',
+            connectedAt,
+          },
+          ENCRYPTION_KEY,
+        ),
+        userId,
+      );
+      await stackA.teamRepo.replace({
+        scopeId: `personal:${userId}`,
+        chosenBy: userId,
+        workspaceId: 'org-1',
+        workspaceName: 'Trello Org',
+        boards: [{ boardId: 'board-1', boardName: 'Sprint Board' }],
+      });
+
+      let oldLockCalls = 0;
+      const origQuery = poolA.query.bind(poolA) as (...args: unknown[]) => unknown;
+      const rawQuery = (poolA as any).query;
+      (poolA as any).query = function patchedQuery(...args: unknown[]) {
+        const first = args[0] as string | { text?: string } | undefined;
+        const sql = typeof first === 'string' ? first : first?.text ?? '';
+        if (/pg_advisory_lock/i.test(sql)) oldLockCalls += 1;
+        return origQuery(...args);
+      };
+
+      const inRefresh = createDeferred();
+      const allowFinish = createDeferred();
+      let freePoolQueries = 0;
+      onTokenRequest = async () => {
+        inRefresh.resolve();
+        await withTimeout(allowFinish.promise, 5000, 'allowFinish');
+      };
+
+      const lookup = createTrelloConnectionLookup({
+        credentialRepo: stackA.credRepo,
+        teamRepo: stackA.teamRepo,
+        encryptionKey: ENCRYPTION_KEY,
+        tokens: stackA.trelloTokens,
+        client: stackA.trelloOAuthClient,
+      });
+      const trelloDelegate = createTrelloServiceAdapterDelegate({
+        credentialRepo: stackB.credRepo,
+        encryptionKey: ENCRYPTION_KEY,
+        trelloTeamRepo: stackB.teamRepo,
+        trelloTokens: stackB.trelloTokens,
+        trelloOAuthClient: stackB.trelloOAuthClient,
+        trelloApiBaseUrl: providerOrigin,
+      });
+
+      try {
+        const scopePickerPromise = lookup(userId, `personal:${userId}`);
+        const adapterPromise = trelloDelegate
+          .getAdapter({
+            userId,
+            workspaceMode: 'personal',
+            phase: 'planning',
+            signal: AbortSignal.timeout(5000),
+          })
+          .then((adapter: any) =>
+            adapter.execute(
+              'trello.search_cards',
+              { boardId: 'board-1', query: '' },
+              { signal: AbortSignal.timeout(5000) },
+            ),
+          );
+        const runnerPromise = stackB.trelloTokens
+          .forConnection(userId, saved.id, 'legacy_rt_only')
+          .getAccessToken({ signal: AbortSignal.timeout(5000) });
+
+        await withTimeout(inRefresh.promise, 5000, 'inRefresh');
+
+        // Confirm zero advisory locks held AND a separate pool connection executes immediately.
+        const advisoryRes = await ctx.pool.query<{ count: string }>(
+          `SELECT count(*)::text AS count
+           FROM pg_locks
+           WHERE locktype = 'advisory'
+             AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+        );
+        oldLockCalls += Number(advisoryRes.rows[0]?.count ?? '0');
+
+        const ping = await ctx.pool.query<{ ok: number }>('SELECT 1 AS ok');
+        if (ping.rows[0]?.ok === 1) freePoolQueries += 1;
+
+        allowFinish.resolve();
+
+        const [scopeRes, adapterRes, runnerToken] = await Promise.all([
+          scopePickerPromise,
+          adapterPromise,
+          runnerPromise,
+        ]);
+
+        expect(scopeRes.status).toBe('connected');
+        expect(adapterRes).toBeTruthy();
+        expect(runnerToken).toBe('tr_new_access_token');
+        expect(apiAuthHeaders.every((h) => h === 'Bearer tr_new_access_token')).toBe(true);
+        expect([refreshCalls, oldLockCalls, freePoolQueries]).toEqual([1, 0, 1]);
+
+        const afterRow = await stackA.credRepo.getPersonalCredentials('trello', userId);
+        const afterDec = decryptCredentials(afterRow!.config, ENCRYPTION_KEY);
+        expect(afterDec).toMatchObject({
+          accessToken: 'tr_new_access_token',
+          refreshToken: 'tr_new_refresh_token',
+          memberId: 'mem-legacy-1',
+          username: 'trello-legacy',
+          connectedAt,
+        });
+        expect(afterDec.tokenExpiresAt).toBeTruthy();
+        expect(typeof afterDec.accessTokenExpiresAt).toBe('number');
+      } finally {
+        (poolA as any).query = rawQuery;
+      }
+    }, 15_000);
+
+    it('sends JSON for Trello and form-urlencoded for non-JSON native services with no cross-encoding retry', async () => {
+      const stack = buildTrelloStack(poolA);
+      const userId = await createSyntheticUser(ctx.pool, 'Encoding Check', 'trenc');
+      await stack.credRepo.saveCredentials(
+        'trello',
+        encryptCredentials(
+          {
+            refreshToken: 'rt-json',
+            memberId: 'm1',
+            username: 'u1',
+            connectedAt: '2026-11-01T00:00:00.000Z',
+          },
+          ENCRYPTION_KEY,
+        ),
+        userId,
+      );
+      await stack.credRepo.saveCredentials(
+        'github',
+        encryptCredentials(
+          {
+            accessToken: 'ghu_old',
+            refreshToken: 'rt-form',
+            accessTokenExpiresAt: Date.now() - 1000,
+            githubUserId: '1',
+            login: 'u1',
+            connectedAt: '2026-11-01T00:00:00.000Z',
+          },
+          ENCRYPTION_KEY,
+        ),
+        userId,
+      );
+
+      // Force server rejection on Trello refresh and verify NO cross-encoding retry happens.
+      nextTokenStatus = () => 400;
+      nextTokenPayload = () => ({ error: 'unsupported_media_type' });
+      await expect(
+        stack.leaseTokenManager.access({
+          scope: { kind: 'native', service: 'trello', userId, workspaceId: null },
+          signal: AbortSignal.timeout(5000),
+          forceRefresh: true,
+        }),
+      ).rejects.toThrow();
+
+      expect(tokenExchanges).toHaveLength(1);
+      expect(tokenExchanges[0]!.path).toBe('/oauth/token');
+      expect(tokenExchanges[0]!.contentType).toContain('application/json');
+
+      // GitHub stays application/x-www-form-urlencoded.
+      nextTokenStatus = () => 200;
+      nextTokenPayload = () => ({
+        access_token: 'ghu_fresh',
+        refresh_token: 'ghr_fresh',
+        expires_in: 3600,
+      });
+      await stack.leaseTokenManager.access({
+        scope: { kind: 'native', service: 'github', userId, workspaceId: null },
+        signal: AbortSignal.timeout(5000),
+        forceRefresh: true,
+      });
+      expect(tokenExchanges).toHaveLength(2);
+      expect(tokenExchanges[1]!.path).toBe('/form/token');
+      expect(tokenExchanges[1]!.contentType).toContain('application/x-www-form-urlencoded');
+    });
+
+    it('late Trello grant cannot undo disconnect across first connect, consumed state, and in-flight refresh', async () => {
+      const stackA = buildTrelloStack(poolA);
+      const stackB = buildTrelloStack(poolB);
+      const userId = await createSyntheticUser(ctx.pool, 'Trello Race', 'trrace');
+      const sess = await createSession(ctx.pool, userId);
+      const callbackPath = `/api/connections/native/trello/${stackA.issuerKey}/callback`;
+      let staleCommits = 0;
+
+      // Case 1: Disconnect before consume on first-ever connect
+      const s1 = await request(stackA.app)
+        .post('/api/connections/native/trello/oauth/start')
+        .set('Authorization', `Bearer ${sess.token}`)
+        .send({});
+      const st1 = new URL(s1.body.authorizationUrl).searchParams.get('state')!;
+      const ck1 = firstSetCookie(s1);
+      expect(
+        (await request(stackB.app).delete('/api/connections/trello').set('Authorization', `Bearer ${sess.token}`)).status,
+      ).toBe(200);
+      expect(
+        [400, 409].includes(
+          (
+            await request(stackA.app)
+              .post(callbackPath)
+              .set('Authorization', `Bearer ${sess.token}`)
+              .set('Cookie', ck1)
+              .send({ code: 'tr-1', state: st1 })
+          ).status,
+        ),
+      ).toBe(true);
+      if (await stackA.credRepo.getPersonalCredentials('trello', userId)) staleCommits += 1;
+      expect(tokenExchanges).toHaveLength(0);
+
+      // Case 2: Disconnect while token exchange is in flight
+      const s2 = await request(stackA.app)
+        .post('/api/connections/native/trello/oauth/start')
+        .set('Authorization', `Bearer ${sess.token}`)
+        .send({});
+      const st2 = new URL(s2.body.authorizationUrl).searchParams.get('state')!;
+      const ck2 = firstSetCookie(s2);
+      const inExchange = createDeferred();
+      const allowFinish = createDeferred();
+      onTokenRequest = async () => {
+        inExchange.resolve();
+        await withTimeout(allowFinish.promise, 5000, 'allowFinish');
+      };
+      const cb2Promise = new Promise<request.Response>((resolve, reject) => {
+        request(stackA.app)
+          .post(callbackPath)
+          .set('Authorization', `Bearer ${sess.token}`)
+          .set('Cookie', ck2)
+          .send({ code: 'tr-2', state: st2 })
+          .end((err, res) => (err ? reject(err) : resolve(res)));
+      });
+      await withTimeout(inExchange.promise, 5000, 'inExchange');
+      expect(
+        (await request(stackB.app).delete('/api/connections/trello').set('Authorization', `Bearer ${sess.token}`)).status,
+      ).toBe(200);
+      allowFinish.resolve();
+      const cb2 = await cb2Promise;
+      expect(cb2.status).toBe(409);
+      expect(cb2.body.code).toBe('OAUTH_GRANT_SUPERSEDED');
+      if (await stackA.credRepo.getPersonalCredentials('trello', userId)) staleCommits += 1;
+
+      // Case 3: In-flight refresh cannot overwrite reconnect B or undo disconnect
+      onTokenRequest = undefined;
+      const savedA = await stackA.credRepo.saveCredentials(
+        'trello',
+        encryptCredentials(
+          {
+            refreshToken: 'tr_rt_a',
+            memberId: 'mA',
+            username: 'acct-a',
+            connectedAt: '2026-11-01T00:00:00.000Z',
+          },
+          ENCRYPTION_KEY,
+        ),
+        userId,
+      );
+      refreshCalls = 0;
+      const inRefresh = createDeferred();
+      const allowRefresh = createDeferred();
+      onTokenRequest = async () => {
+        inRefresh.resolve();
+        await withTimeout(allowRefresh.promise, 5000, 'allowRefresh');
+      };
+      const refreshPromise = stackA.trelloTokens
+        .forConnection(userId, savedA.id, 'tr_rt_a')
+        .getAccessToken({ signal: AbortSignal.timeout(5000) })
+        .then(
+          () => 'ok',
+          () => 'err',
+        );
+      await withTimeout(inRefresh.promise, 5000, 'inRefresh');
+      await stackB.credRepo.saveCredentials(
+        'trello',
+        encryptCredentials(
+          {
+            refreshToken: 'tr_rt_b',
+            memberId: 'mB',
+            username: 'acct-b',
+            connectedAt: '2026-11-02T00:00:00.000Z',
+          },
+          ENCRYPTION_KEY,
+        ),
+        userId,
+      );
+      expect(
+        (await request(stackB.app).delete('/api/connections/trello').set('Authorization', `Bearer ${sess.token}`)).status,
+      ).toBe(200);
+      allowRefresh.resolve();
+      expect(await refreshPromise).toBe('err');
+      if (await stackA.credRepo.getPersonalCredentials('trello', userId)) staleCommits += 1;
+
+      const activeLeasesRes = await ctx.pool.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM credential_refresh_leases WHERE refresh_state = 'refreshing'`,
+      );
+      expect([refreshCalls, staleCommits, Number(activeLeasesRes.rows[0]?.count ?? '0')]).toEqual([1, 0, 0]);
     }, 15_000);
   },
 );

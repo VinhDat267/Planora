@@ -50,6 +50,10 @@ export function TrelloConnection({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [confirm, setConfirm] = useState(false);
+  const [pendingNativeRedirect, setPendingNativeRedirect] = useState<{
+    authorizationUrl: string;
+    hosts: { authorizeHost: string; tokenHost: string; apiHost: string };
+  } | null>(null);
 
   // Admin scope selection state
   const [workspaces, setWorkspaces] = useState<Array<{ id: string; name: string }>>([]);
@@ -304,6 +308,24 @@ export function TrelloConnection({
     setBusy(true);
     setError('');
     try {
+      if (typeof apiClient.startNativeOAuth === 'function') {
+        try {
+          const native = await apiClient.startNativeOAuth('trello', { returnTo: '/settings#trello' });
+          if (mounted.current && owns()) {
+            if (native.hosts) {
+              setPendingNativeRedirect({
+                authorizationUrl: native.authorizationUrl,
+                hosts: native.hosts,
+              });
+              return;
+            }
+            redirectToTrello(native.authorizationUrl);
+          }
+          return;
+        } catch (err: any) {
+          if (err?.status !== 404) throw err;
+        }
+      }
       const result = await apiClient.startTrelloConnection();
       if (mounted.current && owns()) redirectToTrello(result.url);
     } catch {
@@ -746,6 +768,42 @@ export function TrelloConnection({
         </section>
       ) : (
         rowContent
+      )}
+      {pendingNativeRedirect && (
+        <div
+          role="region"
+          aria-label="Xác nhận máy chủ Trello"
+          className="mt-3 p-3 rounded-lg border border-[#E8E0D6] dark:border-[#4a4038] bg-[#F8F4EE] dark:bg-[#2A2420]/50 text-xs v3-space-y-2"
+        >
+          <p className="font-semibold text-[#1a0e08] dark:text-[#F3EEE8]">
+            Xác nhận chuyển hướng tới máy chủ OAuth đáng tin cậy:
+          </p>
+          <ul className="list-disc pl-4 v3-space-y-0.5 text-[#51463E] dark:text-[#D7CEC4]">
+            <li>Authorize: <code>{pendingNativeRedirect.hosts.authorizeHost}</code></li>
+            <li>Token: <code>{pendingNativeRedirect.hosts.tokenHost}</code></li>
+            <li>API: <code>{pendingNativeRedirect.hosts.apiHost}</code></li>
+          </ul>
+          <div className="flex items-center gap-2 pt-1">
+            <button
+              type="button"
+              className={button}
+              onClick={() => {
+                const target = pendingNativeRedirect.authorizationUrl;
+                setPendingNativeRedirect(null);
+                redirectToTrello(target);
+              }}
+            >
+              Tiếp tục tới Trello
+            </button>
+            <button
+              type="button"
+              className={secondary}
+              onClick={() => setPendingNativeRedirect(null)}
+            >
+              Huỷ
+            </button>
+          </div>
+        </div>
       )}
       {confirm &&
         createPortal(
