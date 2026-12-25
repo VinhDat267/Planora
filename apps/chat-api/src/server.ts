@@ -117,6 +117,9 @@ import {
 } from './services/plugins/native/github.js';
 import { createGitHubOAuthHandler } from './services/plugins/native/github-oauth.js';
 import type { NativePluginOAuthHandler } from './routes/connections/plugin-oauth.js';
+import { createGitHubSourceParamsResolver } from './services/schedules/github-digest-source.js';
+import { createVerifyNativeDigestScopeInTx } from './services/schedules/native-digest-scope.js';
+import type { GenericDigestSourceParamsResolver } from './services/schedules/generic-digest-binding-resolver.js';
 import {
   createDefaultExternalReadPolicy,
   createPluginAwareGatherSearch,
@@ -405,6 +408,7 @@ async function bootstrap() {
     genericDigestCreateEnabled: env.GENERIC_DIGEST_CREATE_ENABLED,
     getPluginRegistry: () => pluginRegistry,
     getGenericDigestBindingResolver: () => genericDigestBindingResolver,
+    verifyGenericDigestLocalInTx: createVerifyNativeDigestScopeInTx(),
     summarizeGenericDigestWithAi: async ({ renderedText, focus, signal }) => {
       const textProvider = selectDigestTextProvider(provider, 'other');
       if (typeof textProvider?.generateText !== 'function') return '';
@@ -978,6 +982,14 @@ async function bootstrap() {
     getAdapterForService: (serviceName: string, context?: AdapterContext) =>
       (gatherAdapterFactory ?? realAdapterFactory).getAdapterForService(serviceName, context),
   };
+  const sourceParamsResolvers = new Map<string, GenericDigestSourceParamsResolver>([
+    [
+      GITHUB_SERVICE.id,
+      createGitHubSourceParamsResolver({
+        githubConnection: (userId, scopeId) => githubConnection?.(userId, scopeId) ?? Promise.resolve(null),
+      }),
+    ],
+  ]);
   const { digestDestinations, bindingResolver } = wireServerGenericDigestRuntime({
     pool,
     credentialRepo: credRepo,
@@ -987,6 +999,8 @@ async function bootstrap() {
     telegramBotClient,
     telegramBotToken: env.TELEGRAM_BOT?.botToken,
     telegramBaseUrl: env.TELEGRAM_BOT?.apiBaseUrl,
+    sourceParamsResolvers,
+    requiredSourceResolverPluginIds: new Set([GITHUB_SERVICE.id]),
     ...(env.RUNTIME_MODE === 'live'
       ? { slackBaseUrl: 'https://slack.com/api', slackFetchFn: globalThis.fetch }
       : {}),
@@ -1002,6 +1016,8 @@ async function bootstrap() {
     githubConnection,
     githubApiBaseUrl: env.GITHUB_OAUTH?.apiBaseUrl,
     oauth: githubAvailable ? env.GITHUB_OAUTH : undefined,
+    getDigestAdapter: (serviceName, context) =>
+      lazyDigestAdapterFactory.getAdapterForService(serviceName, context),
     ...(env.RUNTIME_MODE === 'sandbox' && !githubLookup
       ? {
           sandboxAdapterBuilder: (context?: AdapterContext) =>

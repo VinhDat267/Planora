@@ -5,6 +5,7 @@ import {
   GITHUB_SERVICE,
   GITHUB_TOOLS,
   type AdapterExecutor,
+  type DigestSourceCapability,
   type GenericConnectionBinding,
   type PluginExecutionContext,
   type PluginRouteDeps,
@@ -27,6 +28,7 @@ import type { AdapterContext, ServiceAdapterDelegate } from '../../adapter-facto
 import type { GitHubConnectionLookupResult } from '../../github/connection-reference.js';
 import { GitHubOAuthError } from '../../github/oauth-client.js';
 import type { GitHubTokenManager } from '../../github/token-manager.js';
+import { createGitHubDigestSource } from '../../schedules/github-digest-source.js';
 
 const SERVICE_ID = GITHUB_SERVICE.id;
 const BINDING_KEY = `native:${SERVICE_ID}`;
@@ -127,6 +129,9 @@ export interface GitHubPluginDeps {
   oauth?: GitHubOAuthConfig;
   routeOptions?: Partial<GitHubConnectionsOptions>;
   createRoutes?: (options: GitHubConnectionsOptions) => PluginRouteHandler;
+  digestSource?: DigestSourceCapability;
+  enableDigestSource?: boolean;
+  getDigestAdapter?: (serviceName: string, context?: any) => Promise<any> | any;
 }
 
 export async function buildGitHubRuntimeAdapter(
@@ -435,11 +440,22 @@ async function resolveGitHubIdentity(
 }
 
 export function createGitHubPlugin(deps: GitHubPluginDeps = {}): ServicePlugin {
+  const digestSource =
+    deps.enableDigestSource === false
+      ? undefined
+      : (deps.digestSource ??
+        createGitHubDigestSource({
+          githubConnection: deps.githubConnection,
+          getAdapter:
+            deps.getDigestAdapter ??
+            (async (_serviceName, context) => buildGitHubRuntimeAdapter(deps, context)),
+        }));
   return {
     id: SERVICE_ID,
     kind: 'native',
     displayName: GITHUB_SERVICE.name,
     description: GITHUB_SERVICE.description,
+    ...(digestSource ? { digestSource } : {}),
     ui: {
       category: 'developer_tools',
       iconKey: SERVICE_ID,
@@ -484,6 +500,16 @@ export function createGitHubPlugin(deps: GitHubPluginDeps = {}): ServicePlugin {
         ? computeGitHubIdentityHash(identity.githubUserId)
         : undefined;
 
+      const sortedRepoEntries = [...identity.repos]
+        .map((r) => ({
+          repoId: r.repoId !== undefined && r.repoId !== null ? String(r.repoId).trim() : '',
+          fullName: r.fullName.trim(),
+        }))
+        .sort(
+          (a, b) =>
+            a.fullName.toLowerCase().localeCompare(b.fullName.toLowerCase()) ||
+            a.repoId.localeCompare(b.repoId),
+        );
       const binding: GenericConnectionBinding = {
         pluginId: SERVICE_ID,
         bindingKey: BINDING_KEY,
@@ -498,6 +524,7 @@ export function createGitHubPlugin(deps: GitHubPluginDeps = {}): ServicePlugin {
           workspaceMode: ctx.workspaceMode,
           workspaceId: ctx.workspaceMode === 'organization' ? (ctx.workspaceId ?? null) : null,
           repos: sortedCanonicalRepos,
+          repoEntries: sortedRepoEntries,
         },
       };
 

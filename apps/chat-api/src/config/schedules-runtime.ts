@@ -11,8 +11,10 @@ import { ScheduleRunner, reconcileScheduleRuns, type ExecuteDigestRun, type Exec
 import { createGenericDigestRunner, type GenericDigestRunnerDeps } from '../services/schedules/generic-digest-runner.js';
 import {
   createGenericDigestBindingResolver,
+  type GenericDigestSourceParamsResolver,
   type GenericDigestTargetResolver,
 } from '../services/schedules/generic-digest-binding-resolver.js';
+import type { VerifyGenericDigestLocalInTxFn } from '../services/schedules/generic-digest-authority.js';
 import type { GenericDigestBindingResolver } from '../services/schedules/generic-digest-candidate.js';
 import { createSlackDigestTargetResolver } from '../services/schedules/slack-digest-candidate.js';
 import { createSlackDigestDestinationCapability } from '../services/schedules/slack-digest-runner.js';
@@ -45,6 +47,8 @@ export interface ServerGenericDigestRuntimeWiringInput {
   slackBaseUrl?: string;
   slackFetchFn?: typeof fetch;
   slackMaxPages?: number;
+  sourceParamsResolvers?: ReadonlyMap<string, GenericDigestSourceParamsResolver>;
+  requiredSourceResolverPluginIds?: ReadonlySet<string>;
 }
 
 /**
@@ -112,7 +116,13 @@ export function wireServerGenericDigestRuntime(
   }
 
   const bindingResolver = input.pool
-    ? createGenericDigestBindingResolver({ destinationTargetResolvers })
+    ? createGenericDigestBindingResolver({
+        destinationTargetResolvers,
+        ...(input.sourceParamsResolvers ? { sourceParamsResolvers: input.sourceParamsResolvers } : {}),
+        ...(input.requiredSourceResolverPluginIds
+          ? { requiredSourceResolverPluginIds: input.requiredSourceResolverPluginIds }
+          : {}),
+      })
     : undefined;
 
   return { digestDestinations, bindingResolver };
@@ -159,6 +169,7 @@ export interface ScheduleRuntimeOptions {
   getPluginRegistry?: () => Pick<PluginRegistry, 'get' | 'list'> | undefined;
   genericDigestBindingResolver?: GenericDigestBindingResolver;
   getGenericDigestBindingResolver?: () => GenericDigestBindingResolver | undefined;
+  verifyGenericDigestLocalInTx?: VerifyGenericDigestLocalInTxFn;
   runGenericDigest?: RunGenericDigest;
   getGenericDigestRunner?: () => RunGenericDigest | undefined;
   summarizeGenericDigestWithAi?: GenericDigestRunnerDeps['summarizeWithAi'];
@@ -190,6 +201,7 @@ export function createScheduleRuntime(options: ScheduleRuntimeOptions) {
       pool,
       pluginRegistry: registry,
       ...(bindingResolver ? { bindingResolver } : {}),
+      ...(options.verifyGenericDigestLocalInTx ? { verifyLocalInTx: options.verifyGenericDigestLocalInTx } : {}),
       ...(options.summarizeGenericDigestWithAi ? { summarizeWithAi: options.summarizeGenericDigestWithAi } : {}),
       ...(options.isGenericDigestAiSummaryAllowed ? { isAiSummaryAllowed: options.isGenericDigestAiSummaryAllowed } : {}),
       ...(options.now ? { now: options.now } : {}),
@@ -212,6 +224,19 @@ export function createScheduleRuntime(options: ScheduleRuntimeOptions) {
     genericDigestCreateEnabled: options.genericDigestCreateEnabled ?? false,
     getPluginRegistry,
     getGenericDigestBindingResolver,
+    ...(options.verifyGenericDigestLocalInTx
+      ? {
+          verifyGenericDigestLocalInTx: async (client, ctx) => {
+            const res = await options.verifyGenericDigestLocalInTx!(client, ctx);
+            if (res.ok) return res;
+            return {
+              ok: false,
+              code: 'REAUTHORIZATION_REQUIRED' as const,
+              reason: res.reason,
+            };
+          },
+        }
+      : {}),
     ...(options.now ? { clock: options.now } : {}),
     fetchOrgSheetsMetadata: options.fetchOrgSheetsMetadata,
     getAdapter: options.getAdapter,

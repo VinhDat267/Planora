@@ -1319,7 +1319,7 @@ describe('ServicePlugin contracts & PluginRegistry', () => {
       const registry = registerServices(new PluginRegistry());
       const gh = registry.get('github');
       expect(gh?.kind).toBe('native');
-      expect(gh?.digestSource).toBeUndefined();
+      expect(gh?.digestSource).toBeDefined();
 
       expect(() =>
         createPluginRegistry({

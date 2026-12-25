@@ -45,6 +45,9 @@ function resolveGitHubPluginDeps(options: CreatePluginRegistryOptions): GitHubPl
     ...(explicit?.oauth !== undefined ? { oauth: explicit.oauth } : {}),
     ...(explicit?.routeOptions !== undefined ? { routeOptions: explicit.routeOptions } : {}),
     ...(explicit?.createRoutes !== undefined ? { createRoutes: explicit.createRoutes } : {}),
+    ...(explicit?.digestSource !== undefined ? { digestSource: explicit.digestSource } : {}),
+    ...(explicit?.enableDigestSource !== undefined ? { enableDigestSource: explicit.enableDigestSource } : {}),
+    ...(explicit?.getDigestAdapter !== undefined ? { getDigestAdapter: explicit.getDigestAdapter } : {}),
   };
 }
 

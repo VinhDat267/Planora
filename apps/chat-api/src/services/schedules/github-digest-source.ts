@@ -1,0 +1,483 @@
+import {
+  GITHUB_SERVICE,
+  isPlainObject,
+  type DigestSourceCapability,
+  type DigestSourceReadContext,
+  type DigestSourceReadResult,
+} from '@wap/tool-schemas';
+import { isValidGitHubRepoFullName } from '../../db/repositories/github-team-repo.js';
+import type { GenericDigestSourceParamsResolver } from './generic-digest-binding-resolver.js';
+
+const GITHUB_ID = GITHUB_SERVICE.id;
+
+const WRITE_INTENT_PATTERNS = [
+  /\b(?:create|close|reopen|update|edit|assign|unassign|merge)\s+(?:(?:a|an|the|new|draft|old|open|stale|existing|all)\s+){0,4}(?:issues?|prs?|pull[\s-]+requests?)\b/i,
+  /\bopen\s+(?:(?:a|an|the)(?:\s+(?:new|draft))?|new|draft)\s+(?:issues?|prs?|pull[\s-]+requests?)\b/i,
+  /\bopen\s+(?:issue|pr|pull[\s-]+request)\s+#[1-9]\d*\b/i,
+  /\bdraft\s+(?:a|the)\s+(?:pr|pull[\s-]+request)\b/i,
+  /\b(?:request|ask\s+for)\s+(?:(?:a|an|the|code|pull[\s-]+request|pr)\s+){0,4}review(?:s|ers?)?\b/i,
+  /\bassign\s+@?[a-z0-9][a-z0-9-]*\s+to\s+(?:the\s+)?issues?\b/i,
+  /\bask\s+@?[a-z0-9][a-z0-9-]*\s+to\s+review\s+(?:the\s+)?(?:prs?|pull[\s-]+requests?)\b/i,
+  /\b(?:add|remove|apply|set|change)\s+(?:(?:a|an|the|new|bug|existing)\s+){0,4}labels?\b/i,
+  /\b(?:add|leave|post|write|submit|send)\s+(?:(?:a|an|the|new)\s+){0,4}comments?\b/i,
+  /(?:^|[,;:.!?]|\b(?:and|then|also|please|và|rồi))\s*comment\s+on\b/i,
+  /(?:^|[^\p{L}\p{N}_])(?:tạo|mở|đóng|mở\s+lại|sửa|cập\s+nhật|gán|giao|hợp\s+nhất|merge)\s+(?:(?:một|các|những|mấy|tất\s+cả|lại)\s+){0,4}(?:issues?|prs?|pull[\s-]+requests?|thẻ)(?![\p{L}\p{N}_])/iu,
+  /(?:^|[^\p{L}\p{N}_])(?:(?:gắn|thêm|gỡ|đổi)\s+(?:một\s+)?nhãn|(?:gán|thêm)\s+(?:một\s+)?reviewers?|(?:yêu\s+cầu|nhờ|xin)\s+(?:một\s+)?(?:review|đánh\s+giá)|(?:thêm|đăng|gửi|viết|để\s+lại)\s+(?:một\s+)?(?:bình\s+luận|comments?)|bình\s+luận\s+(?:vào|trên|cho))(?![\p{L}\p{N}_])/iu,
+  /\bcreate\s+(?:a\s+)?card\b/i,
+];
+
+const EXPLICIT_REPO_TOKEN_RE = /\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\b/g;
+
+export interface GitHubDigestDeps {
+  githubConnection?: (userId: string, scopeId?: string) => Promise<any>;
+  getAdapter?: (serviceName: string, context?: any) => Promise<any> | any;
+}
+
+export interface NormalizedGitHubDigestParams {
+  repos: string[];
+  staleDays: number;
+}
+
+export function normalizeGitHubDigestParams(
+  params: Record<string, unknown>,
+): Record<string, unknown> {
+  const rawRepos = Array.isArray(params.repos) ? params.repos : [];
+  const seen = new Set<string>();
+  const repos: string[] = [];
+  for (const r of rawRepos) {
+    if (typeof r !== 'string') continue;
+    const trimmed = r.trim();
+    const key = trimmed.toLowerCase();
+    if (!trimmed || seen.has(key)) continue;
+    seen.add(key);
+    repos.push(trimmed);
+  }
+  repos.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+
+  const staleDays = params.staleDays === undefined ? 2 : params.staleDays;
+  return { repos, staleDays };
+}
+
+export function validateGitHubDigestParams(params: Record<string, unknown>): string | null {
+  if (!isPlainObject(params)) {
+    return 'Tham số nguồn GitHub không hợp lệ.';
+  }
+  const { repos, staleDays } = params;
+  if (!Array.isArray(repos) || repos.length < 1 || repos.length > 5) {
+    return 'Cần chọn từ 1 đến 5 repository GitHub hợp lệ.';
+  }
+  const seen = new Set<string>();
+  for (const r of repos) {
+    if (typeof r !== 'string' || !isValidGitHubRepoFullName(r.trim())) {
+      return `Repository GitHub '${String(r)}' không hợp lệ.`;
+    }
+    const lower = r.trim().toLowerCase();
+    if (seen.has(lower)) {
+      return `Repository GitHub '${r}' bị trùng lặp.`;
+    }
+    seen.add(lower);
+  }
+  if (
+    typeof staleDays !== 'number' ||
+    !Number.isInteger(staleDays) ||
+    staleDays < 1 ||
+    staleDays > 14
+  ) {
+    return 'Giá trị staleDays phải là số nguyên từ 1 đến 14.';
+  }
+  return null;
+}
+
+function resolveScopeId(
+  workspaceMode: 'personal' | 'organization',
+  userId: string,
+  workspaceId: string | null,
+): string | null {
+  if (workspaceMode === 'organization') {
+    return workspaceId && workspaceId.trim() ? workspaceId.trim() : null;
+  }
+  return userId && userId.trim() ? `personal:${userId.trim()}` : null;
+}
+
+function extractExplicitFullNames(request: string): string[] {
+  const out = new Set<string>();
+  for (const match of request.matchAll(EXPLICIT_REPO_TOKEN_RE)) {
+    const token = match[1];
+    if (token && isValidGitHubRepoFullName(token) && !/^\d+\/\d+$/.test(token)) {
+      out.add(token);
+    }
+  }
+  return [...out];
+}
+
+function parseStaleDaysFromRequest(request: string, fallback = 2): number | { error: string } {
+  const staleMatch = request.match(/(?:quá|trên|hơn)\s*(-?\d+)\s*ngày/i);
+  if (!staleMatch?.[1]) return fallback;
+  const parsed = Number.parseInt(staleMatch[1], 10);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 14) {
+    return { error: 'Số ngày PR chờ review phải nằm trong khoảng từ 1 đến 14 ngày.' };
+  }
+  return parsed;
+}
+
+function isTimeOnlyScheduleUpdate(request: string): boolean {
+  const lower = request.toLowerCase();
+  return (
+    /(?:đổi|sửa|chỉnh|cập nhật)\s*(?:lại\s*)?(?:giờ|thời gian|lịch chạy|tần suất)/.test(lower) &&
+    !extractExplicitFullNames(request).length &&
+    !/(?:quá|trên|hơn)\s*-?\d+\s*ngày/.test(lower) &&
+    !/\brepo\b|\brepository\b/.test(lower)
+  );
+}
+
+function toUtcIsoSeconds(date: Date): string {
+  return date.toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+export interface GitHubDigestRepoSnapshot {
+  newIssues: Array<{ repo: string; number: number; title: string }>;
+  stalePrs: Array<{ repo: string; number: number; title: string }>;
+  unassignedIssues: Array<{ repo: string; number: number; title: string }>;
+  newHitCap: boolean;
+  staleHitCap: boolean;
+  unassignedHitCap: boolean;
+}
+
+export async function readGitHubDigestSections(input: {
+  adapter: { execute: (tool: string, args: any, options?: any) => Promise<any> };
+  repos: readonly string[];
+  staleDays: number;
+  sinceDate: Date;
+  dueAt: Date;
+  signal: AbortSignal;
+}): Promise<GitHubDigestRepoSnapshot> {
+  const sinceIso = toUtcIsoSeconds(input.sinceDate);
+  const staleDays = Math.min(14, Math.max(1, input.staleDays || 2));
+  const staleIso = toUtcIsoSeconds(new Date(input.dueAt.getTime() - staleDays * 24 * 3600_000));
+
+  const newIssues: Array<{ repo: string; number: number; title: string }> = [];
+  const stalePrs: Array<{ repo: string; number: number; title: string }> = [];
+  const unassignedIssues: Array<{ repo: string; number: number; title: string }> = [];
+  let newHitCap = false;
+  let staleHitCap = false;
+  let unassignedHitCap = false;
+
+  for (const repo of input.repos) {
+    input.signal.throwIfAborted();
+    const [newRes, prRes, unassignedRes] = await Promise.all([
+      input.adapter.execute(
+        `${GITHUB_ID}.search_issues`,
+        { repo, query: `is:issue created:>=${sinceIso}`, limit: 20 },
+        { signal: input.signal, repo },
+      ),
+      input.adapter.execute(
+        `${GITHUB_ID}.search_issues`,
+        { repo, query: `is:pr is:open draft:false review:none created:<=${staleIso}`, limit: 20 },
+        { signal: input.signal, repo },
+      ),
+      input.adapter.execute(
+        `${GITHUB_ID}.search_issues`,
+        { repo, query: 'is:issue is:open no:assignee', limit: 20 },
+        { signal: input.signal, repo },
+      ),
+    ]);
+
+    if (Array.isArray(newRes)) {
+      if (newRes.length >= 20) newHitCap = true;
+      for (const item of newRes.slice(0, 20)) {
+        newIssues.push({ repo, number: Number(item.number), title: String(item.title ?? '') });
+      }
+    }
+    if (Array.isArray(prRes)) {
+      if (prRes.length >= 20) staleHitCap = true;
+      for (const item of prRes.slice(0, 20)) {
+        stalePrs.push({ repo, number: Number(item.number), title: String(item.title ?? '') });
+      }
+    }
+    if (Array.isArray(unassignedRes)) {
+      if (unassignedRes.length >= 20) unassignedHitCap = true;
+      for (const item of unassignedRes.slice(0, 20)) {
+        unassignedIssues.push({ repo, number: Number(item.number), title: String(item.title ?? '') });
+      }
+    }
+  }
+
+  return { newIssues, stalePrs, unassignedIssues, newHitCap, staleHitCap, unassignedHitCap };
+}
+
+function normalizeMemberRepos(gh: any): Array<{ repoId: string; fullName: string; name: string }> {
+  const raw: any[] =
+    Array.isArray(gh?.memberRepos) && gh.memberRepos.length > 0
+      ? gh.memberRepos
+      : Array.isArray(gh?.connection?.repos)
+        ? gh.connection.repos.map((fullName: string) => ({
+            repoId: '',
+            fullName,
+            name: fullName.split('/')[1] ?? fullName,
+          }))
+        : [];
+  return raw.map((item) => ({
+    repoId: item.repoId !== undefined && item.repoId !== null ? String(item.repoId).trim() : String(item.id ?? '').trim(),
+    fullName: String(item.fullName ?? '').trim(),
+    name: String(item.name ?? String(item.fullName ?? '').split('/')[1] ?? '').trim(),
+  }));
+}
+
+export function createGitHubSourceParamsResolver(
+  deps: GitHubDigestDeps,
+): GenericDigestSourceParamsResolver {
+  return async (ctx) => {
+    const scopeId = resolveScopeId(ctx.workspaceMode, ctx.userId, ctx.workspaceId);
+    if (!scopeId) {
+      return { ok: false, reason: 'Thiếu phạm vi workspace hợp lệ cho GitHub.' };
+    }
+
+    let gh: any;
+    try {
+      gh = await deps.githubConnection?.(ctx.userId, scopeId);
+    } catch {
+      return { ok: false, reason: 'Không kiểm tra được kết nối GitHub lúc này.' };
+    }
+
+    if (!gh || gh.status !== 'connected' || !gh.connection) {
+      return {
+        ok: false,
+        reason: 'Cần kết nối GitHub cá nhân và có quyền truy cập ít nhất 1 repository trong phạm vi.',
+      };
+    }
+
+    const memberRepos = normalizeMemberRepos(gh);
+    if (memberRepos.length === 0) {
+      return { ok: false, reason: 'Không có repository GitHub nào còn trong phạm vi truy cập.' };
+    }
+
+    const byFullName = new Map(memberRepos.map((r) => [r.fullName.toLowerCase(), r]));
+
+    if (ctx.purpose === 'verify') {
+      if (!ctx.existingEntry) {
+        return { ok: false, reason: 'Thiếu cấu hình nguồn GitHub đã duyệt.' };
+      }
+      const err = validateGitHubDigestParams(ctx.existingEntry.params);
+      if (err) return { ok: false, reason: err };
+
+      const pinnedRepos = ctx.existingEntry.params.repos as string[];
+      const pinnedEntries = Array.isArray(ctx.existingEntry.binding.metadata?.repoEntries)
+        ? (ctx.existingEntry.binding.metadata!.repoEntries as Array<{ repoId?: string; fullName?: string }>)
+        : [];
+      const pinnedIdByFullName = new Map<string, string>();
+      for (const pe of pinnedEntries) {
+        if (pe && typeof pe.fullName === 'string' && pe.repoId) {
+          pinnedIdByFullName.set(pe.fullName.trim().toLowerCase(), String(pe.repoId).trim());
+        }
+      }
+
+      for (const repo of pinnedRepos) {
+        const key = repo.trim().toLowerCase();
+        const live = byFullName.get(key);
+        if (!live) {
+          return {
+            ok: false,
+            reason: `Repository GitHub '${repo}' không còn trong phạm vi truy cập đã duyệt.`,
+          };
+        }
+        const pinnedId = pinnedIdByFullName.get(key);
+        if (pinnedId && live.repoId && live.repoId !== pinnedId) {
+          return {
+            ok: false,
+            reason: `Repository GitHub '${repo}' đã thay đổi định danh (${pinnedId} -> ${live.repoId}). Vui lòng duyệt lại.`,
+          };
+        }
+      }
+
+      return { ok: true, params: ctx.existingEntry.params };
+    }
+
+    // purpose === 'select'
+    const normalizedRequest = ctx.request.normalize('NFC');
+    if (WRITE_INTENT_PATTERNS.some((re) => re.test(normalizedRequest))) {
+      return {
+        ok: false,
+        reason: 'Chỉ bật tự động cho lịch đọc GitHub và gửi bản tin. Lịch có thao tác ghi cần duyệt từng lượt.',
+      };
+    }
+
+    if (ctx.existingEntry && isTimeOnlyScheduleUpdate(normalizedRequest)) {
+      const existingErr = validateGitHubDigestParams(ctx.existingEntry.params);
+      if (existingErr) return { ok: false, reason: existingErr };
+      return { ok: true, params: ctx.existingEntry.params };
+    }
+
+    const explicitFullNames = extractExplicitFullNames(normalizedRequest);
+    const matchedRepos = new Set<string>();
+    const outOfScopeExplicit: string[] = [];
+    for (const full of explicitFullNames) {
+      const found = byFullName.get(full.toLowerCase());
+      if (found) {
+        matchedRepos.add(found.fullName);
+      } else {
+        outOfScopeExplicit.push(full);
+      }
+    }
+    if (outOfScopeExplicit.length > 0) {
+      return {
+        ok: false,
+        reason: `Repository '${outOfScopeExplicit.join(', ')}' không nằm trong phạm vi GitHub được phép.`,
+      };
+    }
+
+    if (matchedRepos.size === 0) {
+      const nameCounts = new Map<string, number>();
+      for (const item of memberRepos) {
+        const n = item.name.toLowerCase();
+        nameCounts.set(n, (nameCounts.get(n) ?? 0) + 1);
+      }
+      for (const item of memberRepos) {
+        const nameLower = item.name.toLowerCase();
+        if ((nameCounts.get(nameLower) ?? 0) > 1) continue;
+        const escaped = nameLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (new RegExp(`(?:^|[^a-z0-9_./-])${escaped}(?:$|[^a-z0-9_./-])`, 'i').test(normalizedRequest)) {
+          matchedRepos.add(item.fullName);
+        }
+      }
+    }
+
+    // Only auto-select the sole repo when the user did not name a specific repository at all.
+    if (matchedRepos.size === 0 && explicitFullNames.length === 0 && memberRepos.length === 1) {
+      matchedRepos.add(memberRepos[0]!.fullName);
+    }
+
+    if (matchedRepos.size === 0 || matchedRepos.size > 5) {
+      return {
+        ok: false,
+        reason: 'Cần chỉ rõ từ 1 đến 5 repository GitHub thuộc phạm vi nhóm trong yêu cầu đặt lịch.',
+      };
+    }
+
+    const staleParsed = parseStaleDaysFromRequest(normalizedRequest, 2);
+    if (typeof staleParsed === 'object') {
+      return { ok: false, reason: staleParsed.error };
+    }
+
+    return {
+      ok: true,
+      params: normalizeGitHubDigestParams({
+        repos: [...matchedRepos],
+        staleDays: staleParsed,
+      }),
+    };
+  };
+}
+
+export function createGitHubDigestSource(deps: GitHubDigestDeps): DigestSourceCapability {
+  return {
+    supportedWorkspaceModes: ['personal', 'organization'],
+    normalizeParams: normalizeGitHubDigestParams,
+    validateParams: validateGitHubDigestParams,
+    async readItems(ctx: DigestSourceReadContext): Promise<DigestSourceReadResult> {
+      const err = validateGitHubDigestParams(ctx.entry.params);
+      if (err) {
+        throw new Error(err);
+      }
+      if (!ctx.userId) {
+        throw new Error('GitHub digest source requires userId.');
+      }
+      if (!deps.getAdapter) {
+        throw new Error('GitHub digest source adapter builder is not configured.');
+      }
+      const repos = ctx.entry.params.repos as string[];
+      const staleDays = ctx.entry.params.staleDays as number;
+      const login =
+        typeof ctx.entry.binding.metadata?.login === 'string'
+          ? ctx.entry.binding.metadata.login
+          : '';
+      const githubUserId =
+        typeof ctx.entry.binding.metadata?.githubUserId === 'string'
+          ? ctx.entry.binding.metadata.githubUserId
+          : '';
+
+      const adapter = await deps.getAdapter(GITHUB_ID, {
+        userId: ctx.userId,
+        workspaceMode: ctx.workspaceMode,
+        workspaceId: ctx.workspaceId,
+        phase: 'execution',
+        bindingKey: ctx.entry.binding.bindingKey,
+        binding: ctx.entry.binding,
+        connections: {
+          [GITHUB_ID]: {
+            credentialId: ctx.entry.binding.credentialId,
+            githubUserId,
+            login,
+            repos,
+          },
+        },
+        signal: ctx.signal,
+      });
+
+      const dueAt = new Date();
+      const sinceDate = new Date(dueAt.getTime() - 24 * 3600_000);
+      const snap = await readGitHubDigestSections({
+        adapter,
+        repos,
+        staleDays,
+        sinceDate,
+        dueAt,
+        signal: ctx.signal,
+      });
+
+      const items: Array<Record<string, unknown>> = [
+        ...snap.newIssues.map((i) => ({
+          id: `${i.repo}#${i.number}:new`,
+          repo: i.repo,
+          number: i.number,
+          title: i.title,
+          section: 'new_issue',
+          url: `https://github.com/${i.repo}/issues/${i.number}`,
+        })),
+        ...snap.stalePrs.map((i) => ({
+          id: `${i.repo}#${i.number}:stale_pr`,
+          repo: i.repo,
+          number: i.number,
+          title: i.title,
+          section: 'stale_pr',
+          url: `https://github.com/${i.repo}/pull/${i.number}`,
+        })),
+        ...snap.unassignedIssues.map((i) => ({
+          id: `${i.repo}#${i.number}:unassigned`,
+          repo: i.repo,
+          number: i.number,
+          title: i.title,
+          section: 'unassigned_issue',
+          url: `https://github.com/${i.repo}/issues/${i.number}`,
+        })),
+      ];
+
+      const truncated = snap.newHitCap || snap.staleHitCap || snap.unassignedHitCap;
+      const summaryParts = [
+        `Issue mới: ${snap.newIssues.length}${snap.newHitCap ? '+' : ''}`,
+        `PR chờ review quá ${staleDays} ngày: ${snap.stalePrs.length}${snap.staleHitCap ? '+' : ''}`,
+        `Issue mở chưa ai nhận: ${snap.unassignedIssues.length}${snap.unassignedHitCap ? '+' : ''}`,
+      ];
+
+      return {
+        items,
+        ...(truncated ? { truncated: true } : {}),
+        summaryText: summaryParts.join(' · '),
+        metadata: {
+          login,
+          repos,
+          staleDays,
+          counts: {
+            newIssues: snap.newIssues.length,
+            stalePrs: snap.stalePrs.length,
+            unassignedIssues: snap.unassignedIssues.length,
+          },
+          hitCaps: {
+            newIssues: snap.newHitCap,
+            stalePrs: snap.staleHitCap,
+            unassignedIssues: snap.unassignedHitCap,
+          },
+        },
+      };
+    },
+  };
+}

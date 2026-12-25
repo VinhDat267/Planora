@@ -424,12 +424,12 @@ describe('Phase 5.3a D1: GitHub native runtime plugin', () => {
     return { oauthConfig, oauthClient, tokens, lookup, saveGrant, registry, baseUrl: mockServer.baseUrl };
   }
 
-  it('github native parity: registers github as native without digestSource and matches baseline 13 tools and binding invariants', async () => {
+  it('github native parity: registers github as native with digestSource and matches baseline 13 tools and binding invariants', async () => {
     const env = await setupGitHubEnv();
     const ghPlugin = env.registry.get('github');
     expect(ghPlugin).toBeDefined();
     expect(ghPlugin?.kind).toBe('native');
-    expect(ghPlugin?.digestSource).toBeUndefined();
+    expect(ghPlugin?.digestSource).toBeDefined();
 
     const cred = await env.saveGrant(ownerId, { githubUserId: '42001', login: 'octo-before' });
     await teamRepo.replace({
