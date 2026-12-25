@@ -259,11 +259,37 @@ if (isMainModule) {
           TELEGRAM_API_BASE_URL: telegramFixture.origin,
         });
       }
-      const result = spawnSync(process.execPath, [cli, 'test', '--config', 'apps/chat-web/playwright.config.ts', ...passArgs], {
-        env, stdio: 'inherit',
-      });
-      if (result.error) throw result.error;
-      process.exitCode = result.status ?? 0;
+      const hasExplicitGrep = passArgs.some((arg) => arg === '--grep' || arg === '-g');
+      if (
+        activeTarget?.name === 'native_digest' &&
+        !hasExplicitGrep &&
+        !process.env.GENERIC_DIGEST_CREATE_ENABLED
+      ) {
+        const pass1 = spawnSync(
+          process.execPath,
+          [cli, 'test', '--config', 'apps/chat-web/playwright.config.ts', ...passArgs, '--grep', 'NATIVE-DIGEST:'],
+          { env: { ...env, GENERIC_DIGEST_CREATE_ENABLED: 'on' }, stdio: 'inherit' },
+        );
+        if (pass1.error) throw pass1.error;
+        if (pass1.status !== 0) {
+          process.exitCode = pass1.status ?? 1;
+        } else {
+          process.stdout.write('Running v3 browser rollback drill pass 2 (GENERIC_DIGEST_CREATE_ENABLED=off)\n');
+          const pass2 = spawnSync(
+            process.execPath,
+            [cli, 'test', '--config', 'apps/chat-web/playwright.config.ts', ...passArgs, '--grep', 'NATIVE-DIGEST-ROLLBACK-OFF:'],
+            { env: { ...env, GENERIC_DIGEST_CREATE_ENABLED: 'off' }, stdio: 'inherit' },
+          );
+          if (pass2.error) throw pass2.error;
+          process.exitCode = pass2.status ?? 0;
+        }
+      } else {
+        const result = spawnSync(process.execPath, [cli, 'test', '--config', 'apps/chat-web/playwright.config.ts', ...passArgs], {
+          env, stdio: 'inherit',
+        });
+        if (result.error) throw result.error;
+        process.exitCode = result.status ?? 0;
+      }
     } finally {
       for (const stopFn of stopPassFixtures.reverse()) {
         await stopFn?.();

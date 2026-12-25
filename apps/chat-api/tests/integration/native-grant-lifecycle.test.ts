@@ -1049,14 +1049,38 @@ describe.skipIf(!process.env.DATABASE_URL)(
       });
 
       let oldLockCalls = 0;
-      const origQuery = poolA.query.bind(poolA) as (...args: unknown[]) => unknown;
-      const rawQuery = (poolA as any).query;
-      (poolA as any).query = function patchedQuery(...args: unknown[]) {
-        const first = args[0] as string | { text?: string } | undefined;
-        const sql = typeof first === 'string' ? first : first?.text ?? '';
-        if (/pg_advisory_lock/i.test(sql)) oldLockCalls += 1;
-        return origQuery(...args);
+      const patchPoolQuery = (pool: pg.Pool) => {
+        const rawQuery = (pool as any).query;
+        const origQuery = pool.query.bind(pool) as (...args: unknown[]) => unknown;
+        const rawConnect = (pool as any).connect;
+        const origConnect = pool.connect.bind(pool) as (...args: unknown[]) => Promise<any>;
+        const checkSql = (first: unknown) => {
+          const sql = typeof first === 'string' ? first : (first as { text?: string } | undefined)?.text ?? '';
+          if (/pg_advisory_lock/i.test(sql)) oldLockCalls += 1;
+        };
+        (pool as any).query = function patchedQuery(...args: unknown[]) {
+          checkSql(args[0]);
+          return origQuery(...args);
+        };
+        (pool as any).connect = async function patchedConnect(...args: unknown[]) {
+          const client = await origConnect(...args);
+          if (client && typeof client.query === 'function' && !(client as any).__advisoryPatched) {
+            const clientOrigQuery = client.query.bind(client) as (...cArgs: unknown[]) => unknown;
+            (client as any).__advisoryPatched = true;
+            client.query = function patchedClientQuery(...cArgs: unknown[]) {
+              checkSql(cArgs[0]);
+              return clientOrigQuery(...cArgs);
+            };
+          }
+          return client;
+        };
+        return () => {
+          (pool as any).query = rawQuery;
+          (pool as any).connect = rawConnect;
+        };
       };
+      const restorePoolA = patchPoolQuery(poolA);
+      const restorePoolB = patchPoolQuery(poolB);
 
       const inRefresh = createDeferred();
       const allowFinish = createDeferred();
@@ -1104,12 +1128,14 @@ describe.skipIf(!process.env.DATABASE_URL)(
 
         await withTimeout(inRefresh.promise, 5000, 'inRefresh');
 
-        // Confirm zero advisory locks held AND a separate pool connection executes immediately.
+        // Confirm zero advisory locks held by our test pools AND a separate pool connection executes immediately.
         const advisoryRes = await ctx.pool.query<{ count: string }>(
           `SELECT count(*)::text AS count
-           FROM pg_locks
-           WHERE locktype = 'advisory'
-             AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+           FROM pg_locks l
+           JOIN pg_stat_activity a ON a.pid = l.pid
+           WHERE l.locktype = 'advisory'
+             AND a.application_name = ANY($1::text[])`,
+          [['e2-trello-worker-a', 'e2-trello-worker-b']],
         );
         oldLockCalls += Number(advisoryRes.rows[0]?.count ?? '0');
 
@@ -1142,7 +1168,8 @@ describe.skipIf(!process.env.DATABASE_URL)(
         expect(afterDec.tokenExpiresAt).toBeTruthy();
         expect(typeof afterDec.accessTokenExpiresAt).toBe('number');
       } finally {
-        (poolA as any).query = rawQuery;
+        restorePoolA();
+        restorePoolB();
       }
     }, 15_000);
 
