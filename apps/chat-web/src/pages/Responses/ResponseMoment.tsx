@@ -165,12 +165,14 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
     hosts: NativeOAuthHosts;
     owns: () => boolean;
     workspaceKey: string;
+    workspaceGen: number;
   } | null>(null);
-  const pending = useRef(false), mounted = useRef(true);
+  const pending = useRef(false), mounted = useRef(true), workspaceGenRef = useRef(0);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => {
     setPendingNativeRedirect(null);
     return subscribeWorkspace(() => {
+      workspaceGenRef.current += 1;
       if (mounted.current) setPendingNativeRedirect(null);
     });
   }, [conversationId]);
@@ -205,12 +207,13 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
     if (pending.current) return;
     const owns = trelloSessionOwner();
     const startWsKey = getActiveWorkspaceId();
+    const startWsGen = workspaceGenRef.current;
     pending.current = true; setStarting(true); setStartError('');
     try {
       if (typeof apiClient.startNativeOAuth === 'function') {
         try {
           const native = await apiClient.startNativeOAuth('trello', returnTo ? { returnTo } : {});
-          if (mounted.current && owns() && getActiveWorkspaceId() === startWsKey) {
+          if (mounted.current && owns() && workspaceGenRef.current === startWsGen && getActiveWorkspaceId() === startWsKey) {
             if (native.hosts) {
               setPendingNativeRedirect({
                 service: 'trello',
@@ -219,6 +222,7 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
                 hosts: native.hosts,
                 owns,
                 workspaceKey: startWsKey,
+                workspaceGen: startWsGen,
               });
               return;
             }
@@ -230,7 +234,7 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
         }
       }
       const { url } = await apiClient.startTrelloConnection(returnTo ? { returnTo } : {});
-      if (mounted.current && owns() && getActiveWorkspaceId() === startWsKey) redirectToTrello(url);
+      if (mounted.current && owns() && workspaceGenRef.current === startWsGen && getActiveWorkspaceId() === startWsKey) redirectToTrello(url);
     } catch { if (mounted.current && owns()) setStartError('Không thể bắt đầu kết nối Trello. Hãy kiểm tra mạng và thử lại.'); }
     finally { pending.current = false; if (mounted.current) setStarting(false); }
   };
@@ -238,12 +242,13 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
     if (pending.current) return;
     const owns = githubSessionOwner();
     const startWsKey = getActiveWorkspaceId();
+    const startWsGen = workspaceGenRef.current;
     pending.current = true; setStarting(true); setStartError('');
     try {
       if (typeof apiClient.startNativeOAuth === 'function') {
         try {
           const native = await apiClient.startNativeOAuth('github', returnTo ? { returnTo } : {});
-          if (mounted.current && owns() && getActiveWorkspaceId() === startWsKey) {
+          if (mounted.current && owns() && workspaceGenRef.current === startWsGen && getActiveWorkspaceId() === startWsKey) {
             if (native.hosts) {
               setPendingNativeRedirect({
                 service: 'github',
@@ -252,6 +257,7 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
                 hosts: native.hosts,
                 owns,
                 workspaceKey: startWsKey,
+                workspaceGen: startWsGen,
               });
               return;
             }
@@ -263,7 +269,7 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
         }
       }
       const { url } = await apiClient.startGitHubConnection(returnTo ? { returnTo } : {});
-      if (mounted.current && owns() && getActiveWorkspaceId() === startWsKey) redirectToGitHub(url);
+      if (mounted.current && owns() && workspaceGenRef.current === startWsGen && getActiveWorkspaceId() === startWsKey) redirectToGitHub(url);
     } catch { if (mounted.current && owns()) setStartError('Không thể bắt đầu kết nối GitHub. Hãy kiểm tra mạng và thử lại.'); }
     finally { pending.current = false; if (mounted.current) setStarting(false); }
   };
@@ -393,6 +399,7 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
             if (
               !mounted.current ||
               !pendingState.owns() ||
+              workspaceGenRef.current !== pendingState.workspaceGen ||
               getActiveWorkspaceId() !== pendingState.workspaceKey
             ) {
               return;

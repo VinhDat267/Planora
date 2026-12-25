@@ -259,7 +259,13 @@ if (isMainModule) {
           TELEGRAM_API_BASE_URL: telegramFixture.origin,
         });
       }
-      const hasExplicitGrep = passArgs.some((arg) => arg === '--grep' || arg === '-g');
+      const hasExplicitGrep = passArgs.some(
+        (arg) =>
+          arg === '--grep' ||
+          arg === '-g' ||
+          arg.startsWith('--grep=') ||
+          arg.startsWith('-g='),
+      );
       if (
         activeTarget?.name === 'native_digest' &&
         !hasExplicitGrep &&

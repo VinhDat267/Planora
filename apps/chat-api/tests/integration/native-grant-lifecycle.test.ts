@@ -675,7 +675,13 @@ describe.skipIf(!process.env.DATABASE_URL)(
         }
         if (url.pathname === '/members/me' && req.method === 'GET') {
           apiAuthHeaders.push(String(req.headers.authorization ?? ''));
-          res.writeHead(nextMemberStatus(), { 'Content-Type': 'application/json' });
+          const status = nextMemberStatus();
+          if (status >= 300 && status < 400) {
+            res.writeHead(status, { Location: `${providerOrigin}/members/redirected` });
+            res.end();
+            return;
+          }
+          res.writeHead(status, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(nextMemberPayload()));
           return;
         }
@@ -1409,6 +1415,36 @@ describe.skipIf(!process.env.DATABASE_URL)(
           .send({ code: 'err-401', state: st3 });
         expect(cb3.status).toBe(401);
         expect(cb3.body.code).toBe('OAUTH_PROVIDER_REJECTED');
+
+        nextMemberStatus = () => 302;
+        const s4 = await request(stack.app)
+          .post('/api/connections/native/trello/oauth/start')
+          .set('Authorization', `Bearer ${sess.token}`)
+          .send({});
+        const st4 = new URL(s4.body.authorizationUrl).searchParams.get('state')!;
+        const ck4 = firstSetCookie(s4);
+        const cb4 = await request(stack.app)
+          .post(callbackPath)
+          .set('Authorization', `Bearer ${sess.token}`)
+          .set('Cookie', ck4)
+          .send({ code: 'err-302', state: st4 });
+        expect(cb4.status).toBe(403);
+        expect(cb4.body.code).toBe('EGRESS_BLOCKED');
+
+        nextMemberStatus = () => 403;
+        const s5 = await request(stack.app)
+          .post('/api/connections/native/trello/oauth/start')
+          .set('Authorization', `Bearer ${sess.token}`)
+          .send({});
+        const st5 = new URL(s5.body.authorizationUrl).searchParams.get('state')!;
+        const ck5 = firstSetCookie(s5);
+        const cb5 = await request(stack.app)
+          .post(callbackPath)
+          .set('Authorization', `Bearer ${sess.token}`)
+          .set('Cookie', ck5)
+          .send({ code: 'err-403', state: st5 });
+        expect(cb5.status).toBe(403);
+        expect(cb5.body.code).toBe('OAUTH_PROVIDER_REJECTED');
       } finally {
         reqSpy.mockRestore();
       }

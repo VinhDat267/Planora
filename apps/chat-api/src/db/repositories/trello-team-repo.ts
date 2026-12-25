@@ -57,7 +57,7 @@ export class TrelloTeamRepo {
       await client.query('BEGIN');
       // 0. Serialize first-create writes when the parent scope row does not yet exist
       await client.query(
-        `SELECT pg_advisory_xact_lock(hashtext('trello_team_scope:' || $1))`,
+        `SELECT pg_advisory_xact_lock(hashtextextended('trello_team_scope:' || $1, 0))`,
         [scopeId]
       );
       // 1. Lock parent scope row first (preserves parent -> child lock order vs FOR SHARE readers)

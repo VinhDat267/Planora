@@ -118,7 +118,9 @@ export function mapProviderUserInfoError(
   const stepErr = err instanceof StepError ? err : capturedStepError;
   if (stepErr) {
     const status =
-      typeof stepErr.statusCode === 'number'
+      typeof stepErr.statusCode === 'number' &&
+      stepErr.statusCode >= 400 &&
+      stepErr.statusCode <= 599
         ? stepErr.statusCode
         : stepErr.category === 'RATE_LIMIT'
           ? 429
@@ -146,8 +148,9 @@ export function mapProviderUserInfoError(
       );
     }
     if (kind === 'invalid_grant' || kind === 'rejected') {
+      const mappedStatus = status === 403 ? 403 : 401;
       return new PluginOAuthError(
-        401,
+        mappedStatus,
         'OAUTH_PROVIDER_REJECTED',
         'OAuth provider rejected userinfo request.',
         { requestSent: true },

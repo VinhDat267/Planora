@@ -410,7 +410,7 @@ function normalizeMemberBoards(trello: any): Array<{ boardId: string; boardName:
     .filter((item) => item && typeof item.boardId === 'string' && item.boardId.trim())
     .map((item) => ({
       boardId: item.boardId.trim(),
-      boardName: String(item.boardName ?? item.boardId).trim() || item.boardId.trim(),
+      boardName: (String(item.boardName ?? item.boardId).trim() || item.boardId.trim()).normalize('NFC'),
     }));
 }
 
@@ -519,6 +519,7 @@ export function createTrelloSourceParamsResolver(
       }
     }
 
+    const explicitIdsByName = new Map<string, Set<string>>();
     for (const item of memberBoards) {
       const bIdLower = item.boardId.toLowerCase();
       if (!bIdLower) continue;
@@ -530,8 +531,26 @@ export function createTrelloSourceParamsResolver(
         matchedBoards.set(item.boardId, item.boardName);
         if (matchedIdsByName.has(item.boardId) && item.boardName) {
           const nameLower = item.boardName.toLowerCase();
-          matchedByNameCount.set(nameLower, Math.max(0, (matchedByNameCount.get(nameLower) ?? 1) - 1));
+          let set = explicitIdsByName.get(nameLower);
+          if (!set) {
+            set = new Set<string>();
+            explicitIdsByName.set(nameLower, set);
+          }
+          set.add(item.boardId);
         }
+      }
+    }
+
+    // When a duplicate-name group is disambiguated by explicit boardId(s), drop unreferenced siblings.
+    for (const [nameLower, explicitIds] of explicitIdsByName) {
+      const group = boardsByNameLower.get(nameLower) ?? [];
+      if (group.length > 1) {
+        for (const item of group) {
+          if (!explicitIds.has(item.boardId)) {
+            matchedBoards.delete(item.boardId);
+          }
+        }
+        matchedByNameCount.set(nameLower, explicitIds.size > 1 ? 1 : 0);
       }
     }
 
@@ -553,10 +572,27 @@ export function createTrelloSourceParamsResolver(
           (b.boardId && b.boardId.toLowerCase() === targetLower),
       );
       if (!exactFullMatch) {
-        const andParts = explicitBoardTarget
+        // Mask known board names and IDs longest-first before splitting on ','/'và'/'and'
+        // so multi-board requests like "Sales and Marketing và Sprint 2" do not false-split.
+        let remainingTarget = explicitBoardTarget;
+        const knownTerms = Array.from(
+          new Set(
+            memberBoards.flatMap((b) => [b.boardName, b.boardId]).filter((s): s is string => Boolean(s)),
+          ),
+        ).sort((a, b) => b.length - a.length);
+        for (const term of knownTerms) {
+          remainingTarget = remainingTarget.replace(buildBoundaryRegex(term), ' ');
+        }
+        const andParts = remainingTarget
           .split(/\s*(?:,|(?:\s+(?:và|and)\s+))\s*/i)
-          .map((s) => s.replace(/^(?:bảng|board)\s+/i, '').trim())
-          .filter(Boolean);
+          .map((s) =>
+            s
+              .replace(/^(?:bảng|board|và|and)\s+/i, '')
+              .replace(/\s+(?:và|and)$/i, '')
+              .replace(/^[()[\]\s]+|[()[\]\s]+$/g, '')
+              .trim(),
+          )
+          .filter((s) => Boolean(s) && !/^(?:và|and)$/i.test(s));
         for (const part of andParts) {
           const partLower = part.toLowerCase();
           const partMatched = memberBoards.some(

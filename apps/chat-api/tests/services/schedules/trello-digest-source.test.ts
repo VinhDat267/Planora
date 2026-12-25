@@ -659,6 +659,63 @@ describe.skipIf(!process.env.DATABASE_URL)(
         request: 'Gửi bản tin Trello bảng Sprint 2 và Secret Board mỗi sáng',
       });
       expect(unknownWithValidRes.ok).toBe(false);
+
+      const multiWithCompoundRes = await resolver({
+        ...baseCtx,
+        request: 'Gửi bản tin Trello bảng Sales and Marketing và Sprint 2 mỗi sáng',
+      });
+      expect(multiWithCompoundRes.ok).toBe(true);
+      if (multiWithCompoundRes.ok) {
+        expect((multiWithCompoundRes.params.boardIds as string[]).sort()).toEqual(['b2', 'b3']);
+      }
+    });
+
+    it('normalizes NFD Vietnamese board names and restricts duplicate-name disambiguation to explicit boardId', async () => {
+      const resolver = createTrelloSourceParamsResolver({
+        trelloConnection: async () => ({
+          status: 'connected',
+          connection: { credentialId: 'c1', boardIds: ['b-nfd', 'b-ops-1', 'b-ops-2'] },
+          memberBoards: [
+            { boardId: 'b-nfd', boardName: 'Kế hoạch'.normalize('NFD') },
+            { boardId: 'b-ops-1', boardName: 'Ops' },
+            { boardId: 'b-ops-2', boardName: 'Ops' },
+          ],
+        }),
+      });
+      const fakePlugin = createTrelloPlugin({ trelloConnection: async () => ({ status: 'disconnected' }) });
+      const baseCtx = {
+        purpose: 'select' as const,
+        userId: 'u1',
+        workspaceMode: 'personal' as const,
+        workspaceId: null,
+        plugin: fakePlugin,
+        services: ['trello', 'telegram'],
+        binding: { pluginId: 'trello', bindingKey: 'native:trello', credentialId: 'c1', identityVersion: 1 },
+      };
+
+      const nfcRes = await resolver({
+        ...baseCtx,
+        request: 'Gửi bản tin Trello bảng Kế hoạch mỗi sáng'.normalize('NFC'),
+      });
+      expect(nfcRes.ok).toBe(true);
+      if (nfcRes.ok) {
+        expect(nfcRes.params.boardIds).toEqual(['b-nfd']);
+      }
+
+      const disambigRes = await resolver({
+        ...baseCtx,
+        request: 'Gửi bản tin Trello bảng Ops (b-ops-1) mỗi sáng',
+      });
+      expect(disambigRes.ok).toBe(true);
+      if (disambigRes.ok) {
+        expect(disambigRes.params.boardIds).toEqual(['b-ops-1']);
+      }
+
+      const secretDisambigRes = await resolver({
+        ...baseCtx,
+        request: 'Gửi bản tin Trello bảng Ops (b-secret) mỗi sáng',
+      });
+      expect(secretDisambigRes.ok).toBe(false);
     });
   },
 );
