@@ -1520,7 +1520,64 @@ describe('Task 3F Unit Guards: JiraGuardedProvider.generateText & P1-06 Credenti
       sessionManager,
       addressPolicy: SANDBOX_LOOPBACK_POLICY,
     });
-    const registry = createPluginRegistry({ externalConnectorHost: host });
+    const slackCredEnc = encryptCredentials(
+      { botToken: 'xoxb-fix-round-1', allowedScope: { channels: ['C_DEV'] } },
+      ENCRYPTION_KEY,
+    );
+    const bridgeCredRepo: any = {
+      getCredentials: async (svc: string) =>
+        svc === 'slack' ? { id: 'cred-slack-fix-1', service: 'slack', config: slackCredEnc, status: 'active' } : null,
+      getPersonalCredentials: async (svc: string, uid: string) =>
+        svc === 'slack' && uid === ownerId
+          ? { id: 'cred-slack-fix-1', service: 'slack', config: slackCredEnc, status: 'active' }
+          : null,
+      getPersonalConnectionStatus: async () => null,
+    };
+    const registry = createPluginRegistry({
+      externalConnectorHost: host,
+      nativePluginDeps: {
+        trello: {
+          trelloConnection: async () => ({
+            status: 'connected',
+            memberBoards: [{ boardId: 'b_fix_1', boardName: 'Fix Board' }],
+            connection: {
+              credentialId: 'cred-trello-fix-1',
+              memberId: 'm_fix_1',
+              username: 'alice_trello',
+              boardIds: ['b_fix_1'],
+            },
+          }),
+          sandboxAdapterBuilder: () => ({
+            execute: async (_tool, args) => {
+              trelloDispatches.push({ title: args.title, desc: args.desc });
+              return { id: 'card_1', title: args.title };
+            },
+          }),
+        },
+      },
+      legacyBridgeDeps: {
+        credentialRepo: bridgeCredRepo,
+        encryptionKey: ENCRYPTION_KEY,
+        runtimeMode: 'live',
+        adapterFactory: {
+          getAdapterForService: async (svc: string) => ({
+            execute: async (tool: string, args: any) => {
+              if (svc === 'slack' && tool === 'slack.send_message') {
+                if (failSlackOnce) {
+                  failSlackOnce = false;
+                  throw Object.assign(new Error('Transient Slack rate limit pre-dispatch'), {
+                    details: { requestSent: false },
+                  });
+                }
+                slackDispatches.push({ channel: args.channel, text: args.text });
+                return { ok: true };
+              }
+              return { ok: true };
+            },
+          }),
+        },
+      },
+    });
     const crmConn = await repo.createConnector(actor, {
       slug: 'crmfix',
       displayName: 'CRM Fix',
