@@ -55,6 +55,11 @@ export class TrelloTeamRepo {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      // 0. Serialize first-create writes when the parent scope row does not yet exist
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('trello_team_scope:' || $1))`,
+        [scopeId]
+      );
       // 1. Lock parent scope row first (preserves parent -> child lock order vs FOR SHARE readers)
       await client.query('SELECT id FROM trello_team_scope WHERE id = $1 FOR UPDATE', [scopeId]);
       // 2. Delete child boards BEFORE mutating parent workspace_id (avoids fk_trello_team_boards_scope 23503)

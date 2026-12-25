@@ -8,6 +8,7 @@ import pg from 'pg';
 import { validateDatabaseUrl, createSyntheticUser } from '../helpers/jira-test-db.js';
 import { CredentialRepo } from '../../src/db/repositories/credential-repo.js';
 import { PluginOAuthStateRepo } from '../../src/db/repositories/plugin-oauth-state-repo.js';
+import { TrelloTeamRepo } from '../../src/db/repositories/trello-team-repo.js';
 import { encryptCredentials } from '@wap/tool-adapters';
 
 const MIGRATE_SCRIPT = fileURLToPath(new URL('../../../../db/v3/migrate.mjs', import.meta.url));
@@ -188,6 +189,77 @@ describe.skipIf(!process.env.DATABASE_URL)(
       expect(deadlocks).toHaveLength(0);
       const unexpectedFailures = results.filter((r) => r.status === 'rejected');
       expect(unexpectedFailures).toHaveLength(0);
+    });
+
+    it('serializes concurrent first-create TrelloTeamRepo.replace calls without FK 23503 or merged boards', async () => {
+      const userId = await createSyntheticUser(db, 'Trello First-Create', 'trfc');
+      const teamRepo = new TrelloTeamRepo(db);
+
+      // Case A: parallel first-create across two different Trello workspaces on fresh scopeIds
+      for (let i = 0; i < 10; i++) {
+        const scopeId = `personal:${randomUUID()}`;
+        const [r1, r2] = await Promise.all([
+          teamRepo.replace({
+            scopeId,
+            chosenBy: userId,
+            workspaceId: 'ws-alpha',
+            workspaceName: 'Alpha WS',
+            boards: [
+              { boardId: 'a1', boardName: 'Alpha 1' },
+              { boardId: 'a2', boardName: 'Alpha 2' },
+              { boardId: 'a3', boardName: 'Alpha 3' },
+            ],
+          }),
+          teamRepo.replace({
+            scopeId,
+            chosenBy: userId,
+            workspaceId: 'ws-beta',
+            workspaceName: 'Beta WS',
+            boards: [
+              { boardId: 'b1', boardName: 'Beta 1' },
+              { boardId: 'b2', boardName: 'Beta 2' },
+              { boardId: 'b3', boardName: 'Beta 3' },
+            ],
+          }),
+        ]);
+        expect(r1.workspaceId).toBe('ws-alpha');
+        expect(r2.workspaceId).toBe('ws-beta');
+        const final = await teamRepo.get(scopeId);
+        expect(final).not.toBeNull();
+        expect(final!.boards).toHaveLength(3);
+        const expectedPrefix = final!.workspaceId === 'ws-alpha' ? 'a' : 'b';
+        expect(final!.boards.map((b) => b.boardId).sort()).toEqual([
+          `${expectedPrefix}1`,
+          `${expectedPrefix}2`,
+          `${expectedPrefix}3`,
+        ]);
+      }
+
+      // Case B: parallel first-create on same workspace with 6 + 6 distinct boards never merges to 12
+      for (let i = 0; i < 10; i++) {
+        const scopeId = `personal:${randomUUID()}`;
+        const boardsA = Array.from({ length: 6 }, (_, k) => ({ boardId: `sa-${k}`, boardName: `SA ${k}` }));
+        const boardsB = Array.from({ length: 6 }, (_, k) => ({ boardId: `sb-${k}`, boardName: `SB ${k}` }));
+        await Promise.all([
+          teamRepo.replace({
+            scopeId,
+            chosenBy: userId,
+            workspaceId: 'ws-same',
+            workspaceName: 'Same WS',
+            boards: boardsA,
+          }),
+          teamRepo.replace({
+            scopeId,
+            chosenBy: userId,
+            workspaceId: 'ws-same',
+            workspaceName: 'Same WS',
+            boards: boardsB,
+          }),
+        ]);
+        const final = await teamRepo.get(scopeId);
+        expect(final).not.toBeNull();
+        expect(final!.boards).toHaveLength(6);
+      }
     });
   },
 );
