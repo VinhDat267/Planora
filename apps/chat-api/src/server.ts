@@ -115,6 +115,8 @@ import {
   createGitHubServiceAdapterDelegate,
   type GitHubPluginDeps,
 } from './services/plugins/native/github.js';
+import { createGitHubOAuthHandler } from './services/plugins/native/github-oauth.js';
+import type { NativePluginOAuthHandler } from './routes/connections/plugin-oauth.js';
 import {
   createDefaultExternalReadPolicy,
   createPluginAwareGatherSearch,
@@ -592,9 +594,35 @@ async function bootstrap() {
   const githubAvailable = Boolean(env.GITHUB_OAUTH && pool);
   const githubOAuthClient = githubAvailable ? new GitHubOAuthClient(env.GITHUB_OAUTH!) : undefined;
   const githubTeamRepo = pool ? new GitHubTeamRepo(pool) : undefined;
+  // Separate native OAuth HTTP policy so external connectors never gain loopback access.
+  const nativeOAuthAddressPolicy =
+    env.RUNTIME_MODE === 'live'
+      ? parseAddressPolicyFromEnv({ ...process.env, RUNTIME_MODE: 'live' })
+      : { mode: 'sandbox' as const, allowedPorts: new Set<number>(), allowSandboxLoopback: true };
+  const nativeOAuthHttpClient = new SafeHttpClient({ policy: nativeOAuthAddressPolicy });
+  const nativeLeaseTokenManager = pool
+    ? new LeaseTokenManager({
+        credentialRepo: credRepo,
+        httpClient: nativeOAuthHttpClient,
+        addressPolicy: nativeOAuthAddressPolicy,
+        nativeOAuthConfig: async ({ service }) => {
+          if (service === 'github' && env.GITHUB_OAUTH) {
+            return {
+              tokenUrl: env.GITHUB_OAUTH.tokenUrl,
+              clientId: env.GITHUB_OAUTH.clientId,
+              clientSecret: env.GITHUB_OAUTH.clientSecret,
+              tokenEndpointAuthMethod: 'client_secret_post',
+              rotatingRefreshTokens: true,
+            };
+          }
+          return null;
+        },
+      })
+    : undefined;
   const githubTokens = githubAvailable ? new GitHubTokenManager({
     client: githubOAuthClient!,
     credentials: credRepo,
+    leaseTokenManager: nativeLeaseTokenManager,
     onReconnectRequired: (userId) => realAdapterFactory.clearPersonal(userId, 'github'),
   }) : undefined;
   const githubLookup = githubAvailable && githubTeamRepo && githubTokens && githubOAuthClient
@@ -886,6 +914,37 @@ async function bootstrap() {
         addressPolicy: externalAddressPolicy,
       })
     : undefined;
+  const nativeOAuthEngine = pluginOAuthStateRepo
+    ? new PluginOAuthEngine({
+        stateRepo: pluginOAuthStateRepo,
+        httpClient: nativeOAuthHttpClient,
+        appBaseUrl: env.APP_BASE_URL,
+        addressPolicy: nativeOAuthAddressPolicy,
+      })
+    : undefined;
+  const nativeOAuthHandlers = new Map<string, NativePluginOAuthHandler>();
+  if (githubAvailable && env.GITHUB_OAUTH && pool && pluginOAuthStateRepo) {
+    nativeOAuthHandlers.set(
+      GITHUB_SERVICE.id,
+      createGitHubOAuthHandler({
+        oauth: env.GITHUB_OAUTH,
+        credentialRepo: credRepo,
+        workspaceRepo: workspaceRepo ?? undefined,
+        stateRepo: pluginOAuthStateRepo,
+        encryptionKey: env.ENCRYPTION_KEY,
+        githubTokens,
+        httpClient: nativeOAuthHttpClient,
+        addressPolicy: nativeOAuthAddressPolicy,
+        conversationOwner: convRepo
+          ? async (id: string) => (await convRepo.getConversation(id))?.user_id ?? null
+          : undefined,
+        onConnectionChanged: (userId: string) => {
+          realAdapterFactory.clearPersonal(userId, 'github');
+          githubTokens?.clear(userId);
+        },
+      }),
+    );
+  }
   const leaseTokenManager =
     pool && externalCredentialVault
       ? new LeaseTokenManager({
@@ -1736,6 +1795,8 @@ async function bootstrap() {
       repo: externalConnectorRepo,
       vault: externalCredentialVault,
       oauthEngine: pluginOAuthEngine,
+      nativeOAuthEngine,
+      nativeOAuthHandlers,
       tokenManager: leaseTokenManager,
       httpClient: externalHttpClient,
       sessionManager: mcpSessionManager,
@@ -1817,6 +1878,7 @@ async function bootstrap() {
       slackAssistant?.runner?.stop(),
       mcpSessionManager.closeAll(),
       externalHttpClient.close(),
+      nativeOAuthHttpClient.close(),
     ]);
     process.exit(0);
   };

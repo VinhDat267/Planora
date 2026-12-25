@@ -250,6 +250,12 @@ export function createGitHubConnectionRoutes(options: GitHubConnectionsOptions):
         return;
       }
 
+      const credRepo = options.credentialRepo!;
+      const preEpoch =
+        typeof credRepo.getNativeGrantEpoch === 'function'
+          ? await credRepo.getNativeGrantEpoch('github', user.id)
+          : null;
+
       let tokens;
       try {
         tokens = await client!.exchangeCode(code, consumed.code_verifier, AbortSignal.timeout(githubTimeoutMs));
@@ -278,7 +284,37 @@ export function createGitHubConnectionRoutes(options: GitHubConnectionsOptions):
         options.encryptionKey!
       );
 
-      await options.credentialRepo!.saveCredentials('github', config, user.id);
+      if (
+        preEpoch !== null &&
+        typeof credRepo.saveNativeOAuthGrantAtomic === 'function' &&
+        user.sid
+      ) {
+        const wsMode = req.workspace?.mode === 'organization' ? 'organization' : 'personal';
+        const wsId = wsMode === 'organization' ? (req.workspace?.workspaceId ?? null) : null;
+        const saved = await credRepo.saveNativeOAuthGrantAtomic({
+          service: 'github',
+          userId: user.id,
+          sessionId: user.sid,
+          workspaceMode: wsMode,
+          workspaceId: wsId,
+          config,
+          expectedEpoch: preEpoch,
+          now: new Date(now),
+        });
+        if (!saved.ok) {
+          if (saved.code === 'OAUTH_GRANT_SUPERSEDED') {
+            res.status(409).json({
+              error: 'Phiên kết nối GitHub đã bị huỷ hoặc thay thế. Vui lòng kết nối lại.',
+              code: 'OAUTH_GRANT_SUPERSEDED',
+            });
+            return;
+          }
+          fail(res, 'GITHUB_CONNECT_FAILED');
+          return;
+        }
+      } else {
+        await credRepo.saveCredentials('github', config, user.id);
+      }
 
       options.onConnectionChanged?.(user.id);
       res.json({

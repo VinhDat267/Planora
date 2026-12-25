@@ -56,6 +56,10 @@ function GitHubWorkspaceConnection({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [confirm, setConfirm] = useState(false);
+  const [pendingNativeRedirect, setPendingNativeRedirect] = useState<{
+    authorizationUrl: string;
+    hosts: { authorizeHost: string; tokenHost: string; apiHost: string };
+  } | null>(null);
 
   const [candidateRepos, setCandidateRepos] = useState<
     Array<{ repoId: string; fullName: string; name: string; private?: boolean }> | null
@@ -165,6 +169,24 @@ function GitHubWorkspaceConnection({
     setBusy(true);
     setError('');
     try {
+      if (typeof apiClient.startNativeOAuth === 'function') {
+        try {
+          const native = await apiClient.startNativeOAuth('github', { returnTo: '/settings#github' });
+          if (ownsWorkspace() && owns()) {
+            if (native.hosts) {
+              setPendingNativeRedirect({
+                authorizationUrl: native.authorizationUrl,
+                hosts: native.hosts,
+              });
+              return;
+            }
+            redirectToGitHub(native.authorizationUrl);
+          }
+          return;
+        } catch (err: any) {
+          if (err?.status !== 404) throw err;
+        }
+      }
       const result = await apiClient.startGitHubConnection();
       if (ownsWorkspace() && owns()) redirectToGitHub(result.url);
     } catch {
@@ -489,6 +511,42 @@ function GitHubWorkspaceConnection({
         </div>
       )}
 
+      {pendingNativeRedirect && (
+        <div
+          role="region"
+          aria-label="Xác nhận máy chủ GitHub"
+          className="mt-3 p-3 rounded-lg border border-[#E8E0D6] dark:border-[#4a4038] bg-[#F8F4EE] dark:bg-[#2A2420]/50 text-xs v3-space-y-2"
+        >
+          <p className="font-semibold text-[#1a0e08] dark:text-[#F3EEE8]">
+            Xác nhận chuyển hướng tới máy chủ OAuth đáng tin cậy:
+          </p>
+          <ul className="list-disc pl-4 v3-space-y-0.5 text-[#51463E] dark:text-[#D7CEC4]">
+            <li>Authorize: <code>{pendingNativeRedirect.hosts.authorizeHost}</code></li>
+            <li>Token: <code>{pendingNativeRedirect.hosts.tokenHost}</code></li>
+            <li>API: <code>{pendingNativeRedirect.hosts.apiHost}</code></li>
+          </ul>
+          <div className="flex items-center gap-2 pt-1">
+            <button
+              type="button"
+              className={button}
+              onClick={() => {
+                const target = pendingNativeRedirect.authorizationUrl;
+                setPendingNativeRedirect(null);
+                redirectToGitHub(target);
+              }}
+            >
+              Tiếp tục tới GitHub
+            </button>
+            <button
+              type="button"
+              className={secondary}
+              onClick={() => setPendingNativeRedirect(null)}
+            >
+              Huỷ
+            </button>
+          </div>
+        </div>
+      )}
       {busy && (
         <p role="status" className="text-xs text-[#6A5F56]">
           Đang xử lý…

@@ -891,7 +891,12 @@ function validateOptionalReturnTo(raw: string | null | undefined): string | null
     });
   }
   const trimmed = raw.trim();
-  if (trimmed === '/settings' || trimmed === '/settings#external-connectors') {
+  if (
+    trimmed === '/settings' ||
+    trimmed === '/settings#external-connectors' ||
+    trimmed === '/settings#github' ||
+    trimmed === '/settings#trello'
+  ) {
     return trimmed;
   }
   const convMatch = CONVERSATION_RETURN_TO_REGEX.exec(trimmed);

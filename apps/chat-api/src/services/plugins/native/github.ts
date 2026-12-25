@@ -451,12 +451,23 @@ export function createGitHubPlugin(deps: GitHubPluginDeps = {}): ServicePlugin {
       keywords: [...GITHUB_SERVICE.intentKeywords],
       scopeKey: GITHUB_SERVICE.scopeKey,
     },
-    auth: {
-      mode: 'oauth2',
-      scopes: [...GITHUB_SERVICE.scopes],
-      supportsPersonal: true,
-      supportsOrganization: true,
-    },
+    auth: deps.oauth
+      ? {
+          mode: 'oauth2_pkce',
+          issuerVerificationMode: 'dedicated_redirect_uri',
+          expectedIssuer: new URL(deps.oauth.authorizationUrl).origin,
+          authorizeUrl: deps.oauth.authorizationUrl,
+          tokenUrl: deps.oauth.tokenUrl,
+          scopes: [...GITHUB_SERVICE.scopes],
+          supportsPersonal: true,
+          supportsOrganization: true,
+        }
+      : {
+          mode: 'oauth2',
+          scopes: [...GITHUB_SERVICE.scopes],
+          supportsPersonal: true,
+          supportsOrganization: true,
+        },
     resolveRuntime: async (ctx: PluginRuntimeContext): Promise<ResolvedPluginRuntime | null> => {
       if (!ctx.userId) return null;
       const scopeId = resolveGitHubScopeId(ctx.workspaceMode, ctx.userId, ctx.workspaceId);

@@ -188,6 +188,7 @@ export interface ExternalConnectorsAppOptions {
   repo?: ExternalConnectorRepo;
   vault?: ExternalCredentialVault;
   oauthEngine?: PluginOAuthEngine;
+  nativeOAuthEngine?: PluginOAuthEngine;
   tokenManager?: LeaseTokenManager;
   nativeOAuthHandlers?: ReadonlyMap<string, NativePluginOAuthHandler>;
   httpClient?: SafeHttpClient;
@@ -627,6 +628,7 @@ export function createApp(options: AppOptions): Express {
       appBaseUrl: options.appBaseUrl,
       isExternalOAuthEnabled,
       oauthEngine: options.externalConnectors?.oauthEngine,
+      nativeOAuthEngine: options.externalConnectors?.nativeOAuthEngine,
       connectorRepo: options.externalConnectors?.repo,
       vault: options.externalConnectors?.vault,
       sessionManager: options.externalConnectors?.sessionManager,
