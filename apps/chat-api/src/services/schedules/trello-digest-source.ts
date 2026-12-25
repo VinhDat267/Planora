@@ -532,7 +532,9 @@ export function createTrelloSourceParamsResolver(
 function buildBoardListForRead(entry: DigestSourceReadContext['entry']): Array<{ id: string; name: string }> {
   const boardIds = entry.params.boardIds as string[];
   const nameById = new Map<string, string>();
-  const rawMetaBoards = entry.binding.metadata?.boards;
+  const rawMetaBoards = Array.isArray(entry.binding.metadata?.boardEntries)
+    ? entry.binding.metadata!.boardEntries
+    : entry.binding.metadata?.boards;
   if (Array.isArray(rawMetaBoards)) {
     for (const b of rawMetaBoards as Array<{ id?: unknown; boardId?: unknown; name?: unknown; boardName?: unknown }>) {
       const id = String(b?.id ?? b?.boardId ?? '').trim();

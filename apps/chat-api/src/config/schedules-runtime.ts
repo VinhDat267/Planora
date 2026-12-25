@@ -49,6 +49,8 @@ export interface ServerGenericDigestRuntimeWiringInput {
   slackMaxPages?: number;
   /** When true, V1 Slack destination delivery uses direct HTTP (`slackBaseUrl`) instead of `adapterFactory`. */
   slackUseDirectHttp?: boolean;
+  /** When true, V1 Telegram destination delivery uses direct HTTP (`telegramBaseUrl`) instead of `adapterFactory`. */
+  telegramUseDirectHttp?: boolean;
   sourceParamsResolvers?: ReadonlyMap<string, GenericDigestSourceParamsResolver>;
   requiredSourceResolverPluginIds?: ReadonlySet<string>;
 }
@@ -93,13 +95,14 @@ export function wireServerGenericDigestRuntime(
   }
 
   if (input.pool || input.credentialRepo) {
+    const telegramCapAdapterFactory = input.telegramUseDirectHttp ? undefined : input.adapterFactory;
     digestDestinations.set(
       'telegram',
       createTelegramDigestDestinationCapability({
         ...(input.pool ? { pool: input.pool } : {}),
         ...(input.credentialRepo ? { credentialRepo: input.credentialRepo } : {}),
         encryptionKey: input.encryptionKey,
-        ...(input.adapterFactory ? { adapterFactory: input.adapterFactory } : {}),
+        ...(telegramCapAdapterFactory ? { adapterFactory: telegramCapAdapterFactory } : {}),
         ...(input.telegramBotClient ? { botClient: input.telegramBotClient } : {}),
         ...(input.telegramBotToken ? { botToken: input.telegramBotToken } : {}),
         ...(input.telegramBaseUrl ? { baseUrl: input.telegramBaseUrl } : {}),

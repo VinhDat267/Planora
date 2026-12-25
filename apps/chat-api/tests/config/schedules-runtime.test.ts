@@ -651,4 +651,102 @@ describe('createScheduleRuntime', () => {
       await new Promise<void>((resolve) => tgServer.close(() => resolve()));
     }
   });
+
+  it('telegramUseDirectHttp routes V1 Telegram sends through telegramBaseUrl instead of adapterFactory', async () => {
+    const owner = await db.person('tg-direct-http');
+    const credentialRepo = new CredentialRepo(db.pool, TEST_ENC_KEY);
+    const tgCred = await credentialRepo.upsertPersonalCredentials({
+      service: 'telegram',
+      userId: owner.id,
+      config: encryptCredentials(
+        {
+          telegramUserId: '555111222',
+          username: 'tg_direct',
+          botToken: '123456:direct_test_token',
+          selectedChats: [{ chatId: '555111222', title: 'Direct DM', type: 'private' }],
+        },
+        TEST_ENC_KEY,
+      ),
+    });
+
+    const tgPosts: Array<Record<string, unknown>> = [];
+    const tgServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.from(c));
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url?.includes('/sendMessage')) {
+        tgPosts.push(body);
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: {
+              message_id: 4242,
+              date: Math.floor(Date.now() / 1000),
+              chat: { id: 555111222, title: 'Direct DM', type: 'private' },
+            },
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({ ok: true, result: { id: 555111222, title: 'Direct DM', type: 'private' } }));
+    });
+    await new Promise<void>((resolve) => tgServer.listen(0, '127.0.0.1', resolve));
+    const tgBaseUrl = `http://127.0.0.1:${(tgServer.address() as any).port}`;
+
+    let adapterFactoryCalls = 0;
+    try {
+      const { digestDestinations } = wireServerGenericDigestRuntime({
+        pool: db.pool,
+        credentialRepo,
+        encryptionKey: TEST_ENC_KEY,
+        telegramBaseUrl: tgBaseUrl,
+        telegramBotToken: '123456:direct_test_token',
+        telegramFetchFn: globalThis.fetch,
+        telegramUseDirectHttp: true,
+        adapterFactory: {
+          getAdapterForService: async () => {
+            adapterFactoryCalls += 1;
+            throw new Error('adapterFactory must not be called when telegramUseDirectHttp=true');
+          },
+        },
+      });
+      const tgCap = digestDestinations.get('telegram')!;
+      const delivered = await tgCap.deliver({
+        config: {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [],
+          destination: {
+            pluginId: 'telegram',
+            binding: {
+              pluginId: 'telegram',
+              bindingKey: 'native:telegram',
+              credentialId: tgCred.id,
+              identityVersion: 1,
+            },
+            target: { chatId: '555111222', title: 'Direct DM' },
+          },
+          includeAiSummary: false,
+          configHash: 'h',
+        },
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        scheduleId: '00000000-0000-4000-8000-000000000001',
+        runId: '00000000-0000-4000-8000-000000000002',
+        idempotencyKey: 'tg-direct-1',
+        renderedText: 'Direct loopback digest',
+        assertDispatchAuthority: async () => undefined,
+        signal: AbortSignal.timeout(5000),
+      } as any);
+      expect(delivered.externalId).toBe('telegram:555111222:4242');
+      expect(adapterFactoryCalls).toBe(0);
+      expect(tgPosts).toHaveLength(1);
+      expect(String(tgPosts[0]!.chat_id)).toBe('555111222');
+    } finally {
+      await new Promise<void>((resolve) => tgServer.close(() => resolve()));
+    }
+  });
 });

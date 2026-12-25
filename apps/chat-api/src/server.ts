@@ -1046,6 +1046,14 @@ async function bootstrap() {
     telegramBaseUrl: env.TELEGRAM_BOT?.apiBaseUrl,
     sourceParamsResolvers,
     requiredSourceResolverPluginIds: new Set([GITHUB_SERVICE.id, TRELLO_SERVICE.id]),
+    ...(env.RUNTIME_MODE === 'sandbox' &&
+    env.TELEGRAM_BOT?.apiBaseUrl &&
+    env.TELEGRAM_BOT.apiBaseUrl !== 'https://api.telegram.org'
+      ? {
+          telegramUseDirectHttp: true,
+          telegramFetchFn: globalThis.fetch,
+        }
+      : {}),
     ...(env.RUNTIME_MODE === 'live'
       ? { slackBaseUrl: 'https://slack.com/api', slackFetchFn: globalThis.fetch }
       : env.SLACK_SANDBOX_API_BASE_URL
