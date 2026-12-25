@@ -45,6 +45,7 @@ export interface TrelloConnectionsOptions {
   tokens?: Pick<TrelloTokenManager, 'forConnection'>;
   adminUserIds?: string[];
   workspaceRepo?: WorkspaceRepo;
+  cookiePath?: string;
 }
 
 function trelloScopeId(req: Request): string {

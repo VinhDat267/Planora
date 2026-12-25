@@ -1087,7 +1087,7 @@ export class ExecutionService {
               if (resolvedRuntime?.pluginKindByTool.get(step.tool) === 'native') {
                 const nativeBindingKey = resolvedRuntime.toolBindings[step.tool];
                 if (nativeBindingKey) {
-                  const nativeBinding = resolvedRuntime.bindings[nativeBindingKey];
+                  const pinnedNativeBinding = stepContext.connections?.bindings?.[nativeBindingKey];
                   const effectiveRawWorkspaceMode: WorkspaceMode | undefined =
                     resolvedRuntimeCtx && Object.hasOwn(resolvedRuntimeCtx, 'rawWorkspaceMode')
                       ? resolvedRuntimeCtx.rawWorkspaceMode
@@ -1111,7 +1111,7 @@ export class ExecutionService {
                     stepId: step.id,
                     repo: stepContext.repo,
                     stepLeaseMap: stepContext.stepLeaseMap,
-                    binding: nativeBinding,
+                    ...(pinnedNativeBinding ? { binding: pinnedNativeBinding } : {}),
                     connections: stepContext.connections,
                     signal: runOptions?.signal,
                   };

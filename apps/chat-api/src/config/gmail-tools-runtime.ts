@@ -302,9 +302,10 @@ export function createToolRuntimeFactory(
   mode: RuntimeMode,
   personal: (name: string, context?: AdapterContext) => Promise<any>,
   sandbox = createSandboxAdapter,
+  loopbackServices?: ReadonlySet<string>,
 ) {
   return createRuntimeAdapterFactory<AdapterContext>(mode, personal,
-    (name, context) => (name === 'gmail' || name === 'mycalendar' || name === 'mysheets' || name === 'myslack' || name === 'trello' || name === 'github' || name === 'telegram' || name === 'myjira' || (name === 'jira' && !sandboxKeepsSharedJira())) ? personal(name, context) : sandbox(name));
+    (name, context) => (loopbackServices?.has(name) || name === 'gmail' || name === 'mycalendar' || name === 'mysheets' || name === 'myslack' || name === 'trello' || name === 'github' || name === 'telegram' || name === 'myjira' || (name === 'jira' && !sandboxKeepsSharedJira())) ? personal(name, context) : sandbox(name));
 }
 
 /** A failed Gmail, MyCalendar, MySheets, Trello, GitHub, Telegram, MyJira or external-connector request must not become a canned shared-service write. */

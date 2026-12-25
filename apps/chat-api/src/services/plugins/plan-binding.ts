@@ -455,7 +455,7 @@ function validateLegacyNativeStepConnection(
   }
 
   const liveMeta = isPlainObject(liveBinding.metadata) ? liveBinding.metadata : undefined;
-  const identityKeys = new Set<string>(['accountId', 'userId', 'login']);
+  const identityKeys = new Set<string>(['accountId', 'userId', 'login', 'memberId', 'username']);
   if (liveMeta) {
     for (const key of Object.keys(liveMeta)) {
       if (key.endsWith('UserId')) {
@@ -477,6 +477,57 @@ function validateLegacyNativeStepConnection(
         valid: false,
         code: 'IDENTITY_VERSION_CHANGED',
         reason: `Account identity for '${prefix}' changed since plan preview`,
+      };
+    }
+  }
+
+  if (
+    typeof legacyConn.trelloWorkspaceId === 'string' &&
+    legacyConn.trelloWorkspaceId.trim().length > 0 &&
+    typeof liveMeta?.trelloWorkspaceId === 'string' &&
+    liveMeta.trelloWorkspaceId.trim().length > 0 &&
+    legacyConn.trelloWorkspaceId.trim() !== liveMeta.trelloWorkspaceId.trim()
+  ) {
+    return {
+      valid: false,
+      code: 'SCOPE_CHANGED',
+      reason: `Workspace scope for '${prefix}' changed since plan preview`,
+    };
+  }
+
+  if (Array.isArray(liveMeta?.boardIds)) {
+    const legacyBoards = Array.isArray(legacyConn.boardIds)
+      ? legacyConn.boardIds.filter(
+          (b): b is string => typeof b === 'string' && b.trim().length > 0,
+        )
+      : [];
+    const liveBoardSet = new Set<string>(
+      liveMeta.boardIds
+        .filter((b): b is string => typeof b === 'string' && b.trim().length > 0)
+        .map((b) => b.trim()),
+    );
+    const legacyBoardSet = new Set<string>(legacyBoards.map((b) => b.trim()));
+    if (legacyBoards.length === 0 || !legacyBoards.some((b) => liveBoardSet.has(b.trim()))) {
+      return {
+        valid: false,
+        code: 'SCOPE_CHANGED',
+        reason: `Allowed scope for '${prefix}' no longer includes any approved board`,
+      };
+    }
+    const targetBoardId =
+      typeof (step as any).boardId === 'string' && (step as any).boardId.trim()
+        ? (step as any).boardId.trim()
+        : isPlainObject(step.args) &&
+            typeof step.args.boardId === 'string' &&
+            step.args.boardId.trim() &&
+            !step.args.boardId.startsWith('$')
+          ? step.args.boardId.trim()
+          : undefined;
+    if (targetBoardId && (!legacyBoardSet.has(targetBoardId) || !liveBoardSet.has(targetBoardId))) {
+      return {
+        valid: false,
+        code: 'SCOPE_CHANGED',
+        reason: `Board '${targetBoardId}' is outside approved or active scope`,
       };
     }
   }

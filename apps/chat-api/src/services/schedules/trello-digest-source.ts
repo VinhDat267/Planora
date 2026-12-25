@@ -294,22 +294,36 @@ function extractExplicitBoardTarget(request: string): string | null {
   return candidate;
 }
 
-function parseDueSoonHours(request: string): number {
+function parseDueSoonHours(
+  request: string,
+): { ok: true; hours: number } | { ok: false; reason: string } {
   const prefixHorizon = request.match(
     /(?:trong(?:\s+vòng)?|sắp\s+đến\s+hạn(?:\s+trong)?|đến\s+hạn(?:\s+trong)?|hạn\s+trong|vòng)\s*(-?\d{1,3})\s*(?:giờ|tiếng|h)(?=$|[^\p{L}\p{N}_])/iu,
   );
   if (prefixHorizon?.[1]) {
     const parsed = Number.parseInt(prefixHorizon[1], 10);
-    if (Number.isInteger(parsed)) return Math.min(168, Math.max(1, parsed));
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 168) {
+      return {
+        ok: false,
+        reason: 'Khoảng thời gian sắp đến hạn (dueSoonHours) phải từ 1 đến 168 giờ.',
+      };
+    }
+    return { ok: true, hours: parsed };
   }
   const suffixHorizon = request.match(
-    /(?<!lúc\s)(?<!vào\s)\b(\d{1,3})\s*(?:giờ|tiếng|h)\s*(?:tới|tiếp\s+theo|nữa|sắp\s+tới)(?=$|[^\p{L}\p{N}_])/iu,
+    /(?<!lúc\s)(?<!vào\s)\b(-?\d{1,3})\s*(?:giờ|tiếng|h)\s*(?:tới|tiếp\s+theo|nữa|sắp\s+tới)(?=$|[^\p{L}\p{N}_])/iu,
   );
   if (suffixHorizon?.[1]) {
     const parsed = Number.parseInt(suffixHorizon[1], 10);
-    if (Number.isInteger(parsed)) return Math.min(168, Math.max(1, parsed));
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 168) {
+      return {
+        ok: false,
+        reason: 'Khoảng thời gian sắp đến hạn (dueSoonHours) phải từ 1 đến 168 giờ.',
+      };
+    }
+    return { ok: true, hours: parsed };
   }
-  return 24;
+  return { ok: true, hours: 24 };
 }
 
 function isTimeOnlyScheduleUpdate(request: string): boolean {
@@ -494,13 +508,40 @@ export function createTrelloSourceParamsResolver(
     }
 
     const explicitBoardTarget = extractExplicitBoardTarget(normalizedRequest);
-    if (matchedBoards.size === 0) {
-      if (explicitBoardTarget) {
+    if (explicitBoardTarget) {
+      const targetLower = explicitBoardTarget.toLowerCase();
+      const targetMatched = memberBoards.some((b) => {
+        const nameLower = b.boardName.toLowerCase();
+        const idLower = b.boardId.toLowerCase();
+        return (
+          (nameLower && (targetLower === nameLower || targetLower.includes(nameLower) || nameLower.includes(targetLower))) ||
+          (idLower && targetLower === idLower)
+        );
+      });
+      if (!targetMatched) {
         return {
           ok: false,
           reason: `Bảng Trello '${explicitBoardTarget}' không nằm trong phạm vi được phép.`,
         };
       }
+      // Also verify every board target listed after "bảng <target> và ..." isn't an unknown board.
+      const andParts = explicitBoardTarget.split(/\s+(?:và|and|,)\s+/i).map((s) => s.trim()).filter(Boolean);
+      for (const part of andParts) {
+        const partLower = part.toLowerCase();
+        const partMatched = memberBoards.some(
+          (b) =>
+            (b.boardName && b.boardName.toLowerCase() === partLower) ||
+            (b.boardId && b.boardId.toLowerCase() === partLower),
+        );
+        if (!partMatched) {
+          return {
+            ok: false,
+            reason: `Bảng Trello '${part}' không nằm trong phạm vi được phép.`,
+          };
+        }
+      }
+    }
+    if (matchedBoards.size === 0) {
       if (memberBoards.length > 5) {
         return {
           ok: false,
@@ -519,11 +560,16 @@ export function createTrelloSourceParamsResolver(
       };
     }
 
+    const dueSoonParsed = parseDueSoonHours(normalizedRequest);
+    if (!dueSoonParsed.ok) {
+      return { ok: false, reason: dueSoonParsed.reason };
+    }
+
     return {
       ok: true,
       params: normalizeTrelloDigestParams({
         boardIds: [...matchedBoards.keys()],
-        dueSoonHours: parseDueSoonHours(normalizedRequest),
+        dueSoonHours: dueSoonParsed.hours,
       }),
     };
   };

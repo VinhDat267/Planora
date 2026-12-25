@@ -8,6 +8,7 @@ import {
   createScheduleRuntime,
   wireServerGenericDigestRuntime,
 } from '../../src/config/schedules-runtime.js';
+import { AdapterFactory } from '../../src/services/adapter-factory.js';
 import { CredentialRepo } from '../../src/db/repositories/credential-repo.js';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
 import {
@@ -652,8 +653,8 @@ describe('createScheduleRuntime', () => {
     }
   });
 
-  it('telegramUseDirectHttp routes V1 Telegram sends through telegramBaseUrl instead of adapterFactory', async () => {
-    const owner = await db.person('tg-direct-http');
+  it('routes V1 Telegram and Slack loopback digest sends through AdapterFactory', async () => {
+    const owner = await db.person('tg-adapter-loopback');
     const credentialRepo = new CredentialRepo(db.pool, TEST_ENC_KEY);
     const tgCred = await credentialRepo.upsertPersonalCredentials({
       service: 'telegram',
@@ -691,10 +692,51 @@ describe('createScheduleRuntime', () => {
       }
       res.end(JSON.stringify({ ok: true, result: { id: 555111222, title: 'Direct DM', type: 'private' } }));
     });
+    const slackPosts: Array<Record<string, unknown>> = [];
+    const slackServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.from(c));
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url?.includes('/chat.postMessage')) {
+        slackPosts.push(body);
+        res.end(JSON.stringify({ ok: true, channel: 'C01LOOPBACK', ts: '1700000000.000200' }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true, channel: { id: 'C01LOOPBACK', name: 'loopback' } }));
+    });
     await new Promise<void>((resolve) => tgServer.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => slackServer.listen(0, '127.0.0.1', resolve));
     const tgBaseUrl = `http://127.0.0.1:${(tgServer.address() as any).port}`;
+    const slackBaseUrl = `http://127.0.0.1:${(slackServer.address() as any).port}`;
 
-    let adapterFactoryCalls = 0;
+    const slackCred = await credentialRepo.upsertPersonalCredentials({
+      service: 'slack',
+      userId: owner.id,
+      config: encryptCredentials(
+        { botToken: 'xoxb-loopback-test', allowedScope: { channels: ['C01LOOPBACK'] } },
+        TEST_ENC_KEY,
+      ),
+    });
+
+    const realAdapterFactory = new AdapterFactory({
+      credentialRepo,
+      encryptionKey: TEST_ENC_KEY,
+      serviceBaseUrls: new Map([['slack', slackBaseUrl]]),
+      telegramBot: {
+        botToken: '123456:direct_test_token',
+        botUsername: 'loopback_bot',
+        apiBaseUrl: tgBaseUrl,
+      },
+    });
+    const requestedServices: string[] = [];
+    const spyFactory = {
+      getAdapterForService: async (serviceName: string, context?: any) => {
+        requestedServices.push(serviceName);
+        return realAdapterFactory.getAdapterForService(serviceName, context);
+      },
+    };
+
     try {
       const { digestDestinations } = wireServerGenericDigestRuntime({
         pool: db.pool,
@@ -702,17 +744,12 @@ describe('createScheduleRuntime', () => {
         encryptionKey: TEST_ENC_KEY,
         telegramBaseUrl: tgBaseUrl,
         telegramBotToken: '123456:direct_test_token',
-        telegramFetchFn: globalThis.fetch,
-        telegramUseDirectHttp: true,
-        adapterFactory: {
-          getAdapterForService: async () => {
-            adapterFactoryCalls += 1;
-            throw new Error('adapterFactory must not be called when telegramUseDirectHttp=true');
-          },
-        },
+        slackBaseUrl,
+        adapterFactory: spyFactory,
       });
+
       const tgCap = digestDestinations.get('telegram')!;
-      const delivered = await tgCap.deliver({
+      const deliveredTg = await tgCap.deliver({
         config: {
           version: 1,
           workspaceMode: 'personal',
@@ -736,17 +773,52 @@ describe('createScheduleRuntime', () => {
         workspaceId: null,
         scheduleId: '00000000-0000-4000-8000-000000000001',
         runId: '00000000-0000-4000-8000-000000000002',
-        idempotencyKey: 'tg-direct-1',
-        renderedText: 'Direct loopback digest',
+        idempotencyKey: 'tg-loopback-1',
+        renderedText: 'Loopback Telegram digest',
         assertDispatchAuthority: async () => undefined,
         signal: AbortSignal.timeout(5000),
       } as any);
-      expect(delivered.externalId).toBe('telegram:555111222:4242');
-      expect(adapterFactoryCalls).toBe(0);
+      expect(deliveredTg.externalId).toBe('telegram:555111222:4242');
       expect(tgPosts).toHaveLength(1);
       expect(String(tgPosts[0]!.chat_id)).toBe('555111222');
+
+      const slackCap = digestDestinations.get('slack')!;
+      const deliveredSlack = await slackCap.deliver({
+        config: {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [],
+          destination: {
+            pluginId: 'slack',
+            binding: {
+              pluginId: 'slack',
+              bindingKey: 'native:slack',
+              credentialId: slackCred.id,
+              identityVersion: 1,
+            },
+            target: { channelId: 'C01LOOPBACK', channelName: 'loopback' },
+          },
+          includeAiSummary: false,
+          configHash: 'h',
+        },
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        scheduleId: '00000000-0000-4000-8000-000000000003',
+        runId: '00000000-0000-4000-8000-000000000004',
+        idempotencyKey: 'slack-loopback-1',
+        renderedText: 'Loopback Slack digest',
+        assertDispatchAuthority: async () => undefined,
+        signal: AbortSignal.timeout(5000),
+      } as any);
+      expect(deliveredSlack.externalId).toContain('1700000000.000200');
+      expect(slackPosts).toHaveLength(1);
+      expect(slackPosts[0]!.channel).toBe('C01LOOPBACK');
+      expect(requestedServices).toEqual(['telegram', 'slack']);
     } finally {
       await new Promise<void>((resolve) => tgServer.close(() => resolve()));
+      await new Promise<void>((resolve) => slackServer.close(() => resolve()));
     }
   });
 });

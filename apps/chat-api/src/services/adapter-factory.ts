@@ -135,6 +135,8 @@ export interface AdapterFactoryOptions {
     knownDatabases: Array<{ id: string; title: string; url?: string }>;
   }) => AdapterExecutor;
   serviceFetchFn?: typeof fetch;
+  /** Optional per-service API base URL override (e.g. sandbox loopback fixtures). */
+  serviceBaseUrls?: ReadonlyMap<string, string>;
   createPersonalJiraAdapter?: (input: PersonalJiraAdapterConfig) => AdapterExecutor;
   jiraTokens?: JiraAccessTokenProvider;
   jiraWorkspaceRepo?: any;
@@ -426,10 +428,18 @@ export class AdapterFactory {
     const adapterConfig = this.options.sheetsAppendLeaseStore
       ? { ...decrypted, appendLeaseStore: this.options.sheetsAppendLeaseStore }
       : decrypted;
+    const overrideBaseUrl = this.options.serviceBaseUrls?.get(serviceName);
+    const runtimeOpts =
+      this.options.serviceFetchFn || overrideBaseUrl
+        ? {
+            ...(this.options.serviceFetchFn ? { fetchFn: this.options.serviceFetchFn } : {}),
+            ...(overrideBaseUrl ? { baseUrl: overrideBaseUrl } : {}),
+          }
+        : undefined;
     const adapter = registration.transport.createAdapter(
       adapterConfig,
       normalizedScope,
-      this.options.serviceFetchFn ? { fetchFn: this.options.serviceFetchFn } : undefined,
+      runtimeOpts,
     );
 
     this.adapterCache.set(cacheKey, adapter);

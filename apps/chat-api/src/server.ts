@@ -1050,7 +1050,6 @@ async function bootstrap() {
     env.TELEGRAM_BOT?.apiBaseUrl &&
     env.TELEGRAM_BOT.apiBaseUrl !== 'https://api.telegram.org'
       ? {
-          telegramUseDirectHttp: true,
           telegramFetchFn: globalThis.fetch,
         }
       : {}),
@@ -1060,7 +1059,6 @@ async function bootstrap() {
         ? {
             slackBaseUrl: env.SLACK_SANDBOX_API_BASE_URL,
             slackFetchFn: globalThis.fetch,
-            slackUseDirectHttp: true,
           }
         : {}),
   });
@@ -1177,11 +1175,6 @@ async function bootstrap() {
       mysheetsEnabled: mysheetsAvailable,
       mysheetsOAuthClientId,
       enableMySheetsDriveWriteTools: env.ENABLE_MYSHEETS_DRIVE_WRITE_TOOLS,
-      trelloEnabled: trelloAvailable,
-      trelloTeamRepo,
-      trelloOAuthClient,
-      trelloTokens,
-      trelloConnection,
       telegramEnabled: telegramAvailable,
       telegramConnection,
       notionEnabled: notionAvailable,
@@ -1477,10 +1470,21 @@ async function bootstrap() {
     [TRELLO_SERVICE.id, createTrelloServiceAdapterDelegate(trelloPluginDeps)],
   ]);
 
+  const sandboxServiceBaseUrls = new Map<string, string>();
+  if (env.RUNTIME_MODE === 'sandbox' && env.SLACK_SANDBOX_API_BASE_URL) {
+    sandboxServiceBaseUrls.set('slack', env.SLACK_SANDBOX_API_BASE_URL);
+  }
+  const telegramUsesLoopbackBaseUrl = Boolean(
+    env.RUNTIME_MODE === 'sandbox' &&
+      env.TELEGRAM_BOT?.apiBaseUrl &&
+      env.TELEGRAM_BOT.apiBaseUrl !== 'https://api.telegram.org',
+  );
+
   realAdapterFactory = new AdapterFactory({
     credentialRepo: credRepo,
     encryptionKey: env.ENCRYPTION_KEY,
     serviceAdapters,
+    ...(sandboxServiceBaseUrls.size > 0 ? { serviceBaseUrls: sandboxServiceBaseUrls } : {}),
     gmailTokens,
     createGmailAdapter: gmailAvailable ? ({ tokens }) => runtimeGmailAdapter(env.RUNTIME_MODE, tokens, env.GMAIL_OAUTH!.apiBaseUrl) : undefined,
     mycalendarTokens,
@@ -1517,7 +1521,7 @@ async function bootstrap() {
         },
       };
     } : undefined,
-    createTelegramAdapter: env.RUNTIME_MODE === 'sandbox' ? ({ allowedChats }) => {
+    createTelegramAdapter: env.RUNTIME_MODE === 'sandbox' && !telegramUsesLoopbackBaseUrl ? ({ allowedChats }) => {
       const sandbox = createSandboxAdapter('telegram');
       return {
         execute: async (tool, args, ctx) => {
@@ -1531,6 +1535,7 @@ async function bootstrap() {
     } : undefined,
   });
 
+  const loopbackServices = sandboxServiceBaseUrls.size > 0 ? new Set(sandboxServiceBaseUrls.keys()) : undefined;
   const adapterFactory = createToolRuntimeFactory(env.RUNTIME_MODE,
     (serviceName, context) => {
       if (sandboxTrelloConnection && serviceName === 'trello') {
@@ -1545,7 +1550,8 @@ async function bootstrap() {
       if (sandboxGmailConnection && serviceName === 'gmail') return Promise.resolve(createSandboxAdapter('gmail'));
       return realAdapterFactory.getAdapterForService(serviceName, context);
     },
-    (serviceName) => createSandboxAdapter(serviceName));
+    (serviceName) => createSandboxAdapter(serviceName),
+    loopbackServices);
   gatherAdapterFactory = adapterFactory;
   if (pool) {
     digestRunnerImpl = createGithubDigestRunner({

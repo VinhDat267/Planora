@@ -552,5 +552,48 @@ describe.skipIf(!process.env.DATABASE_URL)(
       );
       expect(races.every((r) => r.status === 'fulfilled')).toBe(true);
     });
+
+    it('rejects out-of-range dueSoonHours instead of clamping and rejects explicit unknown board names', async () => {
+      const resolver = createTrelloSourceParamsResolver({
+        trelloConnection: async () => ({
+          status: 'connected',
+          connection: { credentialId: 'c1', boardIds: ['b1', 'b2'] },
+          memberBoards: [
+            { boardId: 'b1', boardName: 'Sprint Board' },
+            { boardId: 'b2', boardName: 'Ops Board' },
+          ],
+        }),
+      });
+
+      const fakePlugin = createTrelloPlugin({ trelloConnection: async () => ({ status: 'disconnected' }) });
+      const baseCtx = {
+        purpose: 'select' as const,
+        userId: 'u1',
+        workspaceMode: 'personal' as const,
+        workspaceId: null,
+        plugin: fakePlugin,
+        services: ['trello', 'telegram'],
+        binding: { pluginId: 'trello', bindingKey: 'native:trello', credentialId: 'c1', identityVersion: 1 },
+      };
+
+      const zeroRes = await resolver({
+        ...baseCtx,
+        request: 'Tóm tắt thẻ trên bảng Sprint Board đến hạn trong 0 giờ',
+      });
+      expect(zeroRes.ok).toBe(false);
+
+      const overRes = await resolver({
+        ...baseCtx,
+        request: 'Tóm tắt thẻ trên bảng Sprint Board đến hạn trong 200 giờ',
+      });
+      expect(overRes.ok).toBe(false);
+
+      // Explicitly naming an out-of-scope board alongside a valid board must fail closed
+      const unknownBoardRes = await resolver({
+        ...baseCtx,
+        request: 'Tóm tắt bảng Secret Board và Sprint Board gửi Telegram',
+      });
+      expect(unknownBoardRes.ok).toBe(false);
+    });
   },
 );

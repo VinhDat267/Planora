@@ -1615,4 +1615,120 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
     );
     expect(res.ok).toBe(true);
   });
+
+  it('rejects drifted Trello legacy connections (memberId, username, trelloWorkspaceId, boardIds, target boardId)', async () => {
+    const reg = new PluginRegistry();
+    let liveMeta: Record<string, unknown> = {
+      memberId: 'tm-live',
+      username: 'alice_live',
+      trelloWorkspaceId: 'tw-live',
+      boardIds: ['board-1'],
+    };
+    reg.register({
+      id: 'trello',
+      kind: 'native',
+      displayName: 'Trello',
+      description: 'Trello native',
+      ui: { category: 'pm', iconKey: 'trello', connectMode: 'oauth2' },
+      auth: { mode: 'oauth2', scopes: [] },
+      resolveRuntime: async () => ({
+        pluginId: 'trello',
+        bindings: {
+          'native:trello': {
+            pluginId: 'trello',
+            bindingKey: 'native:trello',
+            credentialId: 'cred-trello-1',
+            identityVersion: 1,
+            metadata: liveMeta,
+          },
+        },
+        toolBindings: { 'trello.create_card': 'native:trello' },
+        tools: [makeTool('trello.create_card', 'trello', 'write')],
+        createAdapter: async () => ({ execute: async () => ({}) }),
+      }),
+    });
+
+    const baseStep = {
+      id: 'step_1',
+      tool: 'trello.create_card',
+      description: 'Create card',
+      args: { boardId: 'board-1', name: 'Hi' },
+      dependsOn: [] as string[],
+    };
+    const makeLegacyPlan = (trelloConn: Record<string, unknown>, stepArgs?: Record<string, any>): PlanResponse => ({
+      kind: 'plan',
+      thinking: 'legacy',
+      summary: 'Create card',
+      warnings: [],
+      connections: { trello: trelloConn } as any,
+      steps: [stepArgs ? { ...baseStep, args: stepArgs } : baseStep],
+    });
+    const ctx = () => ({ userId: 'u1', workspaceMode: 'personal' as const, workspaceId: null, phase: 'execution' as const });
+
+    // 1. Matching passes
+    const matchRes = await resolveAndValidateExecutionPlugins(reg, makeLegacyPlan({
+      credentialId: 'cred-trello-1',
+      memberId: 'tm-live',
+      username: 'alice_live',
+      trelloWorkspaceId: 'tw-live',
+      boardIds: ['board-1'],
+    }), ctx, baseStep);
+    expect(matchRes.ok, JSON.stringify(matchRes)).toBe(true);
+
+    // 2. memberId mismatch -> IDENTITY_VERSION_CHANGED
+    const badMember = await resolveAndValidateExecutionPlugins(reg, makeLegacyPlan({
+      credentialId: 'cred-trello-1',
+      memberId: 'tm-other',
+      username: 'alice_live',
+      trelloWorkspaceId: 'tw-live',
+      boardIds: ['board-1'],
+    }), ctx, baseStep);
+    expect(badMember.ok).toBe(false);
+    if (!badMember.ok) expect(badMember.code).toBe('IDENTITY_VERSION_CHANGED');
+
+    // 3. username mismatch -> IDENTITY_VERSION_CHANGED
+    const badUsername = await resolveAndValidateExecutionPlugins(reg, makeLegacyPlan({
+      credentialId: 'cred-trello-1',
+      memberId: 'tm-live',
+      username: 'bob_other',
+      trelloWorkspaceId: 'tw-live',
+      boardIds: ['board-1'],
+    }), ctx, baseStep);
+    expect(badUsername.ok).toBe(false);
+    if (!badUsername.ok) expect(badUsername.code).toBe('IDENTITY_VERSION_CHANGED');
+
+    // 4. trelloWorkspaceId mismatch -> SCOPE_CHANGED
+    const badWs = await resolveAndValidateExecutionPlugins(reg, makeLegacyPlan({
+      credentialId: 'cred-trello-1',
+      memberId: 'tm-live',
+      username: 'alice_live',
+      trelloWorkspaceId: 'tw-other',
+      boardIds: ['board-1'],
+    }), ctx, baseStep);
+    expect(badWs.ok).toBe(false);
+    if (!badWs.ok) expect(badWs.code).toBe('SCOPE_CHANGED');
+
+    // 5. boardIds mismatch -> SCOPE_CHANGED
+    const badBoards = await resolveAndValidateExecutionPlugins(reg, makeLegacyPlan({
+      credentialId: 'cred-trello-1',
+      memberId: 'tm-live',
+      username: 'alice_live',
+      trelloWorkspaceId: 'tw-live',
+      boardIds: ['board-removed'],
+    }), ctx, baseStep);
+    expect(badBoards.ok).toBe(false);
+    if (!badBoards.ok) expect(badBoards.code).toBe('SCOPE_CHANGED');
+
+    // 6. target step.args.boardId outside scope -> SCOPE_CHANGED
+    const badTargetStep = { ...baseStep, args: { boardId: 'board-evil', name: 'Hi' } };
+    const badTarget = await resolveAndValidateExecutionPlugins(reg, makeLegacyPlan({
+      credentialId: 'cred-trello-1',
+      memberId: 'tm-live',
+      username: 'alice_live',
+      trelloWorkspaceId: 'tw-live',
+      boardIds: ['board-1', 'board-evil'],
+    }, badTargetStep.args), ctx, badTargetStep);
+    expect(badTarget.ok).toBe(false);
+    if (!badTarget.ok) expect(badTarget.code).toBe('SCOPE_CHANGED');
+  });
 });

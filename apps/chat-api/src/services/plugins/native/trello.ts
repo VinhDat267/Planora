@@ -325,14 +325,23 @@ async function resolveTrelloIdentity(
 
   if (deps.trelloConnection) {
     try {
-      const lookupScopeId = ctx.workspaceMode === 'legacy' ? 'default' : scopeId;
+      const teamScope = await loadTeamScope(deps.trelloTeamRepo, ctx.workspaceMode, ctx.userId, ctx.workspaceId);
+      const personalScope =
+        ctx.workspaceMode === 'legacy' && deps.trelloTeamRepo
+          ? await deps.trelloTeamRepo.get(`personal:${ctx.userId}`)
+          : null;
+      const lookupScopeId =
+        ctx.workspaceMode === 'legacy'
+          ? personalScope && Array.isArray(personalScope.boards) && personalScope.boards.length > 0
+            ? `personal:${ctx.userId}`
+            : 'default'
+          : scopeId;
       const trello = await deps.trelloConnection(ctx.userId, lookupScopeId);
       if (
         trello?.status === 'connected' &&
         Array.isArray(trello.connection?.boardIds) &&
         trello.connection.boardIds.length > 0
       ) {
-        const teamScope = await loadTeamScope(deps.trelloTeamRepo, ctx.workspaceMode, ctx.userId, ctx.workspaceId);
         const trelloWorkspaceId = String(teamScope?.workspaceId ?? '').trim();
         const trelloWorkspaceName =
           typeof teamScope?.workspaceName === 'string' && teamScope.workspaceName.trim()

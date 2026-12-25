@@ -47,10 +47,6 @@ export interface ServerGenericDigestRuntimeWiringInput {
   slackBaseUrl?: string;
   slackFetchFn?: typeof fetch;
   slackMaxPages?: number;
-  /** When true, V1 Slack destination delivery uses direct HTTP (`slackBaseUrl`) instead of `adapterFactory`. */
-  slackUseDirectHttp?: boolean;
-  /** When true, V1 Telegram destination delivery uses direct HTTP (`telegramBaseUrl`) instead of `adapterFactory`. */
-  telegramUseDirectHttp?: boolean;
   sourceParamsResolvers?: ReadonlyMap<string, GenericDigestSourceParamsResolver>;
   requiredSourceResolverPluginIds?: ReadonlySet<string>;
 }
@@ -70,13 +66,12 @@ export function wireServerGenericDigestRuntime(
   const destinationTargetResolvers = new Map<string, GenericDigestTargetResolver>();
 
   if (input.pool) {
-    const slackCapAdapterFactory = input.slackUseDirectHttp ? undefined : input.adapterFactory;
     digestDestinations.set(
       'slack',
       createSlackDigestDestinationCapability({
         pool: input.pool,
         encryptionKey: input.encryptionKey,
-        ...(slackCapAdapterFactory ? { adapterFactory: slackCapAdapterFactory } : {}),
+        ...(input.adapterFactory ? { adapterFactory: input.adapterFactory } : {}),
         ...(input.slackBaseUrl ? { baseUrl: input.slackBaseUrl } : {}),
         ...(input.slackFetchFn ? { fetchFn: input.slackFetchFn } : {}),
       }),
@@ -95,14 +90,13 @@ export function wireServerGenericDigestRuntime(
   }
 
   if (input.pool || input.credentialRepo) {
-    const telegramCapAdapterFactory = input.telegramUseDirectHttp ? undefined : input.adapterFactory;
     digestDestinations.set(
       'telegram',
       createTelegramDigestDestinationCapability({
         ...(input.pool ? { pool: input.pool } : {}),
         ...(input.credentialRepo ? { credentialRepo: input.credentialRepo } : {}),
         encryptionKey: input.encryptionKey,
-        ...(telegramCapAdapterFactory ? { adapterFactory: telegramCapAdapterFactory } : {}),
+        ...(input.adapterFactory ? { adapterFactory: input.adapterFactory } : {}),
         ...(input.telegramBotClient ? { botClient: input.telegramBotClient } : {}),
         ...(input.telegramBotToken ? { botToken: input.telegramBotToken } : {}),
         ...(input.telegramBaseUrl ? { baseUrl: input.telegramBaseUrl } : {}),
