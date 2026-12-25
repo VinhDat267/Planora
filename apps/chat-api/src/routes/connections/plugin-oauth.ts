@@ -15,6 +15,7 @@ import {
   type McpSessionManager,
 } from '@wap/tool-adapters';
 import { createAuthMiddleware } from '../../auth/jwt.js';
+import { NativeGrantSchemaError } from '../../db/repositories/credential-repo.js';
 import {
   ExternalConnectorRepoError,
   type ExternalConnectorRepo,
@@ -496,6 +497,7 @@ function sendPluginOAuthError(res: Response, err: unknown): void {
   }
 
   if (
+    err instanceof NativeGrantSchemaError ||
     err instanceof ExternalConnectorWorkspaceError ||
     err instanceof ExternalConnectorRepoError ||
     err instanceof ConnectorPolicyError ||

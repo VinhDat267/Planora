@@ -1449,5 +1449,83 @@ describe.skipIf(!process.env.DATABASE_URL)(
         reqSpy.mockRestore();
       }
     });
+
+    it('F4: missing 0045 cannot resurrect a disconnected grant (blocks start, pre-exchange callback, and post-exchange-pre-commit callback with 503)', async () => {
+      const stack = buildTrelloStack(poolA);
+      const userId = await createSyntheticUser(ctx.pool, 'Missing 0045 Trello', 'f4tr');
+      const sess = await createSession(ctx.pool, userId);
+      const callbackPath = `/api/connections/native/trello/${stack.issuerKey}/callback`;
+      const credRepo = new CredentialRepo(poolA, ENCRYPTION_KEY);
+
+      // 1. Issue two states while 0045 exists (for pre-exchange and post-exchange-pre-commit checks)
+      const sPre = await request(stack.app)
+        .post('/api/connections/native/trello/oauth/start')
+        .set('Authorization', `Bearer ${sess.token}`)
+        .send({});
+      expect(sPre.status).toBe(200);
+      const stPre = new URL(sPre.body.authorizationUrl).searchParams.get('state')!;
+      const ckPre = firstSetCookie(sPre);
+
+      const sMid = await request(stack.app)
+        .post('/api/connections/native/trello/oauth/start')
+        .set('Authorization', `Bearer ${sess.token}`)
+        .send({});
+      expect(sMid.status).toBe(200);
+      const stMid = new URL(sMid.body.authorizationUrl).searchParams.get('state')!;
+      const ckMid = firstSetCookie(sMid);
+
+      let renamed = false;
+      const hideEpochTable = async () => {
+        if (!renamed) {
+          await ctx.pool.query('ALTER TABLE native_grant_epochs RENAME TO native_grant_epochs_f4_hidden');
+          renamed = true;
+        }
+      };
+      const restoreEpochTable = async () => {
+        if (renamed) {
+          await ctx.pool.query('ALTER TABLE native_grant_epochs_f4_hidden RENAME TO native_grant_epochs');
+          renamed = false;
+        }
+      };
+
+      try {
+        // Case A: Table missing before start & before pre-exchange callback -> 503, 0 token exchanges, 0 saved grants
+        await hideEpochTable();
+        const startBlocked = await request(stack.app)
+          .post('/api/connections/native/trello/oauth/start')
+          .set('Authorization', `Bearer ${sess.token}`)
+          .send({});
+        expect(startBlocked.status).toBe(503);
+        expect(startBlocked.body.code).toBe('NATIVE_GRANT_SCHEMA_UNAVAILABLE');
+        expect(tokenExchanges).toHaveLength(0);
+
+        const cbPreBlocked = await request(stack.app)
+          .post(callbackPath)
+          .set('Authorization', `Bearer ${sess.token}`)
+          .set('Cookie', ckPre)
+          .send({ code: 'f4-pre-exchange', state: stPre });
+        expect(cbPreBlocked.status).toBe(503);
+        expect(cbPreBlocked.body.code).toBe('NATIVE_GRANT_SCHEMA_UNAVAILABLE');
+        expect(tokenExchanges).toHaveLength(0);
+        expect(await credRepo.getPersonalConnectionStatus('trello', userId)).toBeNull();
+
+        // Case B: Table disappears AFTER token exchange, BEFORE commit -> 503, grant NOT saved
+        await restoreEpochTable();
+        onTokenRequest = async () => {
+          await hideEpochTable();
+        };
+        const cbMidBlocked = await request(stack.app)
+          .post(callbackPath)
+          .set('Authorization', `Bearer ${sess.token}`)
+          .set('Cookie', ckMid)
+          .send({ code: 'f4-post-exchange', state: stMid });
+        expect(cbMidBlocked.status).toBe(503);
+        expect(cbMidBlocked.body.code).toBe('NATIVE_GRANT_SCHEMA_UNAVAILABLE');
+        expect(await credRepo.getPersonalConnectionStatus('trello', userId)).toBeNull();
+      } finally {
+        onTokenRequest = undefined;
+        await restoreEpochTable();
+      }
+    });
   },
 );

@@ -36,6 +36,24 @@ export interface NativeRefreshLeaseSnapshot {
   decryptedConfig: Record<string, unknown>;
 }
 
+const DURABLE_NATIVE_GRANT_EPOCH_SERVICES = new Set(['github', 'trello']);
+
+export class NativeGrantSchemaError extends Error {
+  readonly status = 503;
+  readonly code = 'NATIVE_GRANT_SCHEMA_UNAVAILABLE';
+
+  constructor(
+    message = 'Native grant epoch schema (0045_native_grant_epochs) is unavailable.',
+  ) {
+    super(message);
+    this.name = 'NativeGrantSchemaError';
+  }
+}
+
+function requiresDurableNativeGrantEpoch(service: string): boolean {
+  return DURABLE_NATIVE_GRANT_EPOCH_SERVICES.has(service);
+}
+
 async function ensureAndLockNativeGrantEpoch(
   client: pg.PoolClient,
   service: string,
@@ -62,6 +80,9 @@ async function ensureAndLockNativeGrantEpoch(
     if (err?.code === '42P01') {
       await client.query('ROLLBACK TO SAVEPOINT sp_native_epoch');
       await client.query('RELEASE SAVEPOINT sp_native_epoch');
+      if (requiresDurableNativeGrantEpoch(service)) {
+        throw new NativeGrantSchemaError();
+      }
       return null;
     }
     throw err;
@@ -148,6 +169,9 @@ async function bumpNativeGrantEpochAndClearStates(
     if (err?.code === '42P01') {
       await client.query('ROLLBACK TO SAVEPOINT sp_native_epoch_bump');
       await client.query('RELEASE SAVEPOINT sp_native_epoch_bump');
+      if (requiresDurableNativeGrantEpoch(service)) {
+        throw new NativeGrantSchemaError();
+      }
       return null;
     }
     throw err;
@@ -259,7 +283,12 @@ export class CredentialRepo {
       );
       return res.rows[0]?.version ?? 0;
     } catch (err: any) {
-      if (err?.code === '42P01') return 0;
+      if (err?.code === '42P01') {
+        if (requiresDurableNativeGrantEpoch(service)) {
+          throw new NativeGrantSchemaError();
+        }
+        return 0;
+      }
       throw err;
     }
   }
@@ -287,7 +316,11 @@ export class CredentialRepo {
         [input.service, userId],
       );
       const currentEpoch = await ensureAndLockNativeGrantEpoch(client, input.service, userId);
-      if (currentEpoch !== null && currentEpoch !== input.expectedEpoch) {
+      if (currentEpoch === null) {
+        if (requiresDurableNativeGrantEpoch(input.service)) {
+          throw new NativeGrantSchemaError();
+        }
+      } else if (currentEpoch !== input.expectedEpoch) {
         await client.query('ROLLBACK');
         return { ok: false, code: 'OAUTH_GRANT_SUPERSEDED' };
       }
@@ -337,9 +370,11 @@ export class CredentialRepo {
          RETURNING *`,
         [input.service, userId, input.config],
       );
-      const nextEpoch =
-        (await bumpNativeGrantEpochAndClearStates(client, input.service, userId)) ??
-        input.expectedEpoch + 1;
+      const bumpedEpoch = await bumpNativeGrantEpochAndClearStates(client, input.service, userId);
+      if (bumpedEpoch === null && requiresDurableNativeGrantEpoch(input.service)) {
+        throw new NativeGrantSchemaError();
+      }
+      const nextEpoch = bumpedEpoch ?? input.expectedEpoch + 1;
 
       await client.query('COMMIT');
       const row = inserted.rows[0]!;

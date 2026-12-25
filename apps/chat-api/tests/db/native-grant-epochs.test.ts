@@ -261,5 +261,95 @@ describe.skipIf(!process.env.DATABASE_URL)(
         expect(final!.boards).toHaveLength(6);
       }
     });
+
+    it('F4: missing 0045 rejects GitHub/Trello epoch & credential mutations with 503 NATIVE_GRANT_SCHEMA_UNAVAILABLE and preserves existing grants on rollback', async () => {
+      const userId = await createSyntheticUser(db, 'Missing Epoch User', 'noepoch');
+      const sessionId = (
+        await db.query<{ id: string }>(
+          `INSERT INTO auth_sessions (user_id, refresh_token_hash, expires_at)
+           VALUES ($1, $2, now() + interval '1 day')
+           RETURNING id`,
+          [userId, randomBytes(32).toString('hex')],
+        )
+      ).rows[0]!.id;
+      const repo = new CredentialRepo(db, ENCRYPTION_KEY);
+
+      // Seed an existing GitHub grant while 0045 exists, and leave Trello empty
+      const existingGh = await repo.saveCredentials(
+        'github',
+        encryptCredentials({ accessToken: 'gho_keep', login: 'keep', githubUserId: '777' }, ENCRYPTION_KEY),
+        userId,
+      );
+      expect(await repo.getPersonalConnectionStatus('trello', userId)).toBeNull();
+
+      await db.query('ALTER TABLE native_grant_epochs RENAME TO native_grant_epochs_f4_hidden');
+      try {
+        for (const service of ['github', 'trello'] as const) {
+          await expect(repo.getNativeGrantEpoch(service, userId)).rejects.toMatchObject({
+            status: 503,
+            code: 'NATIVE_GRANT_SCHEMA_UNAVAILABLE',
+          });
+          await expect(
+            repo.saveNativeOAuthGrantAtomic({
+              service,
+              userId,
+              sessionId,
+              workspaceMode: 'personal',
+              workspaceId: null,
+              config: encryptCredentials({ accessToken: 'tok', refreshToken: 'rt' }, ENCRYPTION_KEY),
+              expectedEpoch: 0,
+            }),
+          ).rejects.toMatchObject({
+            status: 503,
+            code: 'NATIVE_GRANT_SCHEMA_UNAVAILABLE',
+          });
+          await expect(
+            repo.saveCredentials(
+              service,
+              encryptCredentials({ accessToken: 'tok_new' }, ENCRYPTION_KEY),
+              userId,
+            ),
+          ).rejects.toMatchObject({
+            status: 503,
+            code: 'NATIVE_GRANT_SCHEMA_UNAVAILABLE',
+          });
+          await expect(
+            repo.upsertPersonalCredentials({
+              service,
+              userId,
+              config: encryptCredentials({ accessToken: 'tok_up' }, ENCRYPTION_KEY),
+            }),
+          ).rejects.toMatchObject({
+            status: 503,
+            code: 'NATIVE_GRANT_SCHEMA_UNAVAILABLE',
+          });
+          await expect(repo.deletePersonalCredentials(service, userId)).rejects.toMatchObject({
+            status: 503,
+            code: 'NATIVE_GRANT_SCHEMA_UNAVAILABLE',
+          });
+          await expect(repo.deleteCredentials(service, userId)).rejects.toMatchObject({
+            status: 503,
+            code: 'NATIVE_GRANT_SCHEMA_UNAVAILABLE',
+          });
+        }
+
+        // Rollback preserved the pre-existing GitHub grant and never created a Trello grant
+        const ghStillThere = await repo.getPersonalConnectionStatus('github', userId);
+        expect(ghStillThere?.id).toBe(existingGh.id);
+        expect(ghStillThere?.status).toBe('active');
+        expect(await repo.getPersonalConnectionStatus('trello', userId)).toBeNull();
+
+        // Non-pilot services remain compatible when 0045 is absent
+        const notionSaved = await repo.saveCredentials(
+          'notion',
+          encryptCredentials({ accessToken: 'ntn_ok' }, ENCRYPTION_KEY),
+          userId,
+        );
+        expect(notionSaved.id).toBeTruthy();
+        await repo.deletePersonalCredentials('notion', userId);
+      } finally {
+        await db.query('ALTER TABLE native_grant_epochs_f4_hidden RENAME TO native_grant_epochs');
+      }
+    });
   },
 );

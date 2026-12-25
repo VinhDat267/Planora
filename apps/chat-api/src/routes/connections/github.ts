@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { decryptCredentials, encryptCredentials } from '@wap/tool-adapters';
 import { createAuthMiddleware, isAdmin, type AuthUser } from '../../auth/jwt.js';
 import type { GitHubOAuthConfig } from '../../config/env.js';
-import type { CredentialRepo } from '../../db/repositories/credential-repo.js';
+import { NativeGrantSchemaError, type CredentialRepo } from '../../db/repositories/credential-repo.js';
 import type { GoogleAuthRepo } from '../../db/repositories/google-auth-repo.js';
 import type { SessionRepo } from '../../db/repositories/session-repo.js';
 import {
@@ -177,6 +177,9 @@ export function createGitHubConnectionRoutes(options: GitHubConnectionsOptions):
   router.post('/start', async (req, res) => {
     const user = (req as any).user as AuthUser;
     try {
+      if (typeof options.credentialRepo?.getNativeGrantEpoch === 'function') {
+        await options.credentialRepo.getNativeGrantEpoch('github', user.id);
+      }
       let returnTo: string | null = null;
       if (req.body?.returnTo !== undefined) {
         returnTo = await ownConversation(req.body.returnTo, user.id);
@@ -219,7 +222,11 @@ export function createGitHubConnectionRoutes(options: GitHubConnectionsOptions):
       });
       res.setHeader('Cache-Control', 'no-store');
       res.json({ url });
-    } catch {
+    } catch (err) {
+      if (err instanceof NativeGrantSchemaError) {
+        res.status(err.status).json({ code: err.code, error: err.code, message: err.message });
+        return;
+      }
       res.status(500).json({ error: 'Không bắt đầu được kết nối GitHub.' });
     }
   });
@@ -329,7 +336,11 @@ export function createGitHubConnectionRoutes(options: GitHubConnectionsOptions):
         login: ghUser.login,
         ...(consumed.return_to ? { returnTo: consumed.return_to } : {}),
       });
-    } catch {
+    } catch (err) {
+      if (err instanceof NativeGrantSchemaError) {
+        res.status(err.status).json({ code: err.code, error: err.code, message: err.message });
+        return;
+      }
       fail(res, 'GITHUB_CONNECT_FAILED');
     }
   });
@@ -344,7 +355,11 @@ export function createGitHubConnectionRoutes(options: GitHubConnectionsOptions):
       }
       options.onConnectionChanged?.(user.id);
       res.json({ success: true });
-    } catch {
+    } catch (err) {
+      if (err instanceof NativeGrantSchemaError) {
+        res.status(err.status).json({ code: err.code, error: err.code, message: err.message });
+        return;
+      }
       res.status(500).json({ error: 'Không ngắt được kết nối GitHub. Vui lòng thử lại.' });
     }
   });
