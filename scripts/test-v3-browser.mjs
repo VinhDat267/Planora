@@ -382,14 +382,38 @@ if (isMainModule) {
           });
         }
       }
-      const grepPattern = process.env.GREP ?? scenario.grep;
-      const result = spawnSync(process.execPath, [cli, 'test', '--config', 'apps/chat-web/playwright.config.ts', '--grep', grepPattern], {
-        env, stdio: 'inherit',
-      });
-      if (result.error) throw result.error;
-      if (result.status !== 0) {
-        process.exitCode = result.status ?? 1;
-        break;
+      if (scenario.name === 'native_digest') {
+        const pass1 = spawnSync(
+          process.execPath,
+          [cli, 'test', '--config', 'apps/chat-web/playwright.config.ts', '--grep', 'NATIVE-DIGEST:'],
+          { env: { ...env, GENERIC_DIGEST_CREATE_ENABLED: 'on' }, stdio: 'inherit' },
+        );
+        if (pass1.error) throw pass1.error;
+        if (pass1.status !== 0) {
+          process.exitCode = pass1.status ?? 1;
+          break;
+        }
+        process.stdout.write('Running v3 browser rollback drill pass 2 (GENERIC_DIGEST_CREATE_ENABLED=off)\n');
+        const pass2 = spawnSync(
+          process.execPath,
+          [cli, 'test', '--config', 'apps/chat-web/playwright.config.ts', '--grep', 'NATIVE-DIGEST-ROLLBACK-OFF:'],
+          { env: { ...env, GENERIC_DIGEST_CREATE_ENABLED: 'off' }, stdio: 'inherit' },
+        );
+        if (pass2.error) throw pass2.error;
+        if (pass2.status !== 0) {
+          process.exitCode = pass2.status ?? 1;
+          break;
+        }
+      } else {
+        const grepPattern = process.env.GREP ?? scenario.grep;
+        const result = spawnSync(process.execPath, [cli, 'test', '--config', 'apps/chat-web/playwright.config.ts', '--grep', grepPattern], {
+          env, stdio: 'inherit',
+        });
+        if (result.error) throw result.error;
+        if (result.status !== 0) {
+          process.exitCode = result.status ?? 1;
+          break;
+        }
       }
     } finally {
       for (const stopFn of stopExtraFixtures.reverse()) {

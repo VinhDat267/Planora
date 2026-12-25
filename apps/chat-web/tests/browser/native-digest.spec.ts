@@ -1,36 +1,27 @@
 import { test, expect, type Page } from '@playwright/test';
 import pg from 'pg';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { encryptCredentials } from '../../../../packages/tool-adapters/src/crypto.js';
 import { hashPassword } from '../../../chat-api/src/db/repositories/user-repo.js';
-import {
-  canonicalizeJsonValue,
-  normalizeDigestRecurrence,
-  validateGenericDigestInput,
-} from '@wap/tool-schemas';
-import { certifyFixtureSchedule, fixtureMessage } from './persisted-artifacts.fixture.js';
+import { computeDigestConfigHash } from '../../../chat-api/src/services/schedules/github-digest-candidate.js';
+import { certifyFixtureSchedule } from './persisted-artifacts.fixture.js';
 
 const enabled = process.env.SANDBOX_SCENARIO === 'schedule';
-const genericDigestCreateEnabled = process.env.GENERIC_DIGEST_CREATE_ENABLED === 'on';
 const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || '01234567890123456789012345678901';
+const DRILL_EMAIL = 'native-rollback-drill@example.test';
+const DRILL_PASSWORD = 'RollbackUser@12345678';
 
-function computeGenericDigestHash(config: Record<string, unknown>, recurrence: unknown): string {
-  const withoutHash = Object.fromEntries(
-    Object.entries(config).filter(([key]) => key !== 'configHash'),
-  );
-  const normalizedConfig = validateGenericDigestInput(withoutHash);
-  if (!normalizedConfig.ok) {
-    throw new Error(`Invalid generic digest config: ${normalizedConfig.error}`);
-  }
-  const normalizedRecurrence = normalizeDigestRecurrence(recurrence);
-  if (!normalizedRecurrence.ok) {
-    throw new Error(`Invalid generic digest recurrence: ${normalizedRecurrence.error}`);
-  }
-  const payload = canonicalizeJsonValue({
-    config: normalizedConfig.value,
-    recurrence: normalizedRecurrence.value,
-  });
-  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+async function cleanupUserData(db: pg.Pool, userId: string) {
+  await db.query('DELETE FROM schedule_runs WHERE schedule_id IN (SELECT id FROM schedules WHERE user_id = $1)', [userId]);
+  await db.query('DELETE FROM schedules WHERE user_id = $1', [userId]);
+  await db.query('DELETE FROM messages WHERE conv_id IN (SELECT id FROM conversations WHERE user_id = $1)', [userId]);
+  await db.query('DELETE FROM conversations WHERE user_id = $1', [userId]);
+  await db.query('DELETE FROM service_credentials WHERE user_id = $1', [userId]);
+  await db.query('DELETE FROM github_team_repos WHERE scope_id = $1', [`personal:${userId}`]);
+  await db.query('DELETE FROM github_team_scope WHERE id = $1', [`personal:${userId}`]);
+  await db.query('DELETE FROM trello_team_boards WHERE scope_id = $1', [`personal:${userId}`]);
+  await db.query('DELETE FROM trello_team_scope WHERE id = $1', [`personal:${userId}`]);
+  await db.query('DELETE FROM users WHERE id = $1', [userId]);
 }
 
 async function loginUser(page: Page, email: string, password: string, workspaceId?: string) {
@@ -55,15 +46,44 @@ async function getAccessToken(page: Page): Promise<string> {
   return token;
 }
 
-test('NATIVE-DIGEST: Org user connects GitHub + Trello via native OAuth, previews/delivers V1 multi-source digest to Slack, and blocks source swap', async ({ page }) => {
-  test.skip(!enabled, 'requires schedule sandbox scenario with SCHEDULES_ENABLED=on');
+async function connectNativeServiceViaUi(page: Page, service: 'github' | 'trello') {
+  const isGitHub = service === 'github';
+  await page.goto(`/settings#${service}`);
+  const row = page.locator(`#service-row-${service}`);
+  await expect(row).toBeVisible();
+  const connectBtn = page.locator(`#${service}-connect`);
+  await expect(connectBtn).toBeVisible();
+  await connectBtn.click();
+
+  const banner = page.getByRole('region', {
+    name: isGitHub ? 'Xác nhận máy chủ GitHub' : 'Xác nhận máy chủ Trello',
+  });
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText('Authorize:');
+  await expect(banner).toContainText('Token:');
+  await expect(banner).toContainText('API:');
+
+  const continueBtn = banner.getByRole('button', {
+    name: isGitHub ? 'Tiếp tục tới GitHub' : 'Tiếp tục tới Trello',
+  });
+  const callbackPromise = page.waitForResponse(
+    (res) =>
+      res.url().includes(`/api/connections/native/${service}/`) &&
+      res.url().endsWith('/callback') &&
+      res.request().method() === 'POST',
+  );
+  await continueBtn.click();
+  const cbRes = await callbackPromise;
+  expect(cbRes.status()).toBe(200);
+
+  await expect(page).toHaveURL(new RegExp(`/settings#${service}$`));
+}
+
+test('NATIVE-DIGEST: Org user completes native OAuth + scope UI, chat V1 preview -> confirm -> /inbox tick -> /history receipt, and blocks source swap', async ({ page }) => {
+  test.skip(!enabled || process.env.GENERIC_DIGEST_CREATE_ENABLED !== 'on', 'requires schedule sandbox with GENERIC_DIGEST_CREATE_ENABLED=on');
 
   const slackFixtureOrigin = process.env.SLACK_SANDBOX_API_BASE_URL!;
-  const githubFixtureOrigin = process.env.GITHUB_API_BASE_URL!;
-  const trelloFixtureOrigin = process.env.TRELLO_API_BASE_URL!;
   expect(slackFixtureOrigin).toBeTruthy();
-  expect(githubFixtureOrigin).toBeTruthy();
-  expect(trelloFixtureOrigin).toBeTruthy();
 
   const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
   const orgUserId = randomUUID();
@@ -86,12 +106,10 @@ test('NATIVE-DIGEST: Org user connects GitHub + Trello via native OAuth, preview
       "INSERT INTO workspace_members(workspace_id, user_id, role, status) VALUES($1, $2, 'admin', 'active')",
       [orgWorkspaceId, orgUserId],
     );
-
-    const slackCredId = randomUUID();
     await db.query(
       "INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status) VALUES($1, 'slack', NULL, $2, $3, 'active')",
       [
-        slackCredId,
+        randomUUID(),
         orgWorkspaceId,
         encryptCredentials(
           {
@@ -104,194 +122,54 @@ test('NATIVE-DIGEST: Org user connects GitHub + Trello via native OAuth, preview
     );
 
     await loginUser(page, orgUserEmail, orgUserPassword, orgWorkspaceId);
-    const token = await getAccessToken(page);
 
-    // 1. Complete native GitHub OAuth PKCE flow through the real chat-api backend & loopback fixture
-    const ghStart = await page.request.post('/api/connections/native/github/oauth/start', {
-      headers: { Authorization: `Bearer ${token}`, 'X-Workspace-Id': orgWorkspaceId },
-      data: { returnTo: '/settings#github' },
-    });
-    expect(ghStart.status()).toBe(200);
-    const ghStartBody = await ghStart.json();
-    expect(ghStartBody.issuerVerificationMode).toBe('dedicated_redirect_uri');
-    expect(ghStartBody.redirectUri).toMatch(/\/connections\/native\/github\/[0-9a-f]{16}\/callback$/);
+    // 1. Real UI native OAuth PKCE flow with trusted host confirmation & PluginCallbackView
+    await connectNativeServiceViaUi(page, 'github');
+    const ghScope = page.locator('#github-scope');
+    await expect(ghScope).toBeVisible();
+    await ghScope.getByRole('checkbox', { name: /acme\/ati/i }).check();
+    await page.locator('#github-save-scope').click();
+    await expect(page.locator('#github-edit-scope')).toBeVisible();
 
-    const ghAuthRes = await fetch(ghStartBody.authorizationUrl, { redirect: 'manual' });
-    expect(ghAuthRes.status).toBe(302);
-    const ghLoc = new URL(ghAuthRes.headers.get('location')!);
-    const ghIssuerKey = ghStartBody.redirectUri.match(/\/native\/github\/([0-9a-f]{16})\/callback$/)[1];
-    const ghCb = await page.request.post(`/api/connections/native/github/${ghIssuerKey}/callback`, {
-      headers: { Authorization: `Bearer ${token}` },
-      data: {
-        code: ghLoc.searchParams.get('code'),
-        state: ghLoc.searchParams.get('state'),
-      },
-    });
-    expect(ghCb.status()).toBe(200);
+    await connectNativeServiceViaUi(page, 'trello');
+    const trScope = page.locator('#trello-scope');
+    await expect(trScope).toBeVisible();
+    await trScope.getByRole('checkbox', { name: /Sprint Board/i }).check();
+    await page.locator('#trello-save-scope').click();
+    await expect(page.locator('#trello-edit-scope')).toBeVisible();
 
-    // 2. Complete native Trello OAuth PKCE flow (JSON token exchange)
-    const trStart = await page.request.post('/api/connections/native/trello/oauth/start', {
-      headers: { Authorization: `Bearer ${token}`, 'X-Workspace-Id': orgWorkspaceId },
-      data: { returnTo: '/settings#trello' },
-    });
-    expect(trStart.status()).toBe(200);
-    const trStartBody = await trStart.json();
-    expect(trStartBody.issuerVerificationMode).toBe('dedicated_redirect_uri');
-    expect(trStartBody.redirectUri).toMatch(/\/connections\/native\/trello\/[0-9a-f]{16}\/callback$/);
+    // 2. Real chat -> ScheduleMoment -> V1 preview (safe board name, NOT raw 'b1') -> Confirm
+    await page.goto('/');
+    const requestBox = page.getByRole('textbox', { name: 'Mô tả công việc bạn muốn thực hiện' });
+    await requestBox.fill('Mỗi sáng 8 giờ lấy PR quá 2 ngày trên repo GitHub acme/ati và thẻ Trello trên bảng Sprint Board đến hạn trong 24 giờ gửi Slack #general');
+    await requestBox.press('Enter');
 
-    const trAuthRes = await fetch(trStartBody.authorizationUrl, { redirect: 'manual' });
-    expect(trAuthRes.status).toBe(302);
-    const trLoc = new URL(trAuthRes.headers.get('location')!);
-    const trIssuerKey = trStartBody.redirectUri.match(/\/native\/trello\/([0-9a-f]{16})\/callback$/)[1];
-    const trCb = await page.request.post(`/api/connections/native/trello/${trIssuerKey}/callback`, {
-      headers: { Authorization: `Bearer ${token}` },
-      data: {
-        code: trLoc.searchParams.get('code'),
-        state: trLoc.searchParams.get('state'),
-      },
-    });
-    expect(trCb.status()).toBe(200);
+    await expect(page.locator('[data-moment="schedule"]')).toBeVisible();
+    const autoRadio = page.locator('#schedule-mode-auto-digest');
+    await expect(autoRadio).toBeEnabled();
+    await autoRadio.click();
 
-    // 3. Configure Org repo & board scopes via real endpoints
-    const ghScope = await page.request.put('/api/connections/github/scope', {
-      headers: { Authorization: `Bearer ${token}`, 'X-Workspace-Id': orgWorkspaceId },
-      data: { repos: ['acme/ati'] },
-    });
-    expect(ghScope.status()).toBe(200);
-    const trScope = await page.request.put('/api/connections/trello/scope', {
-      headers: { Authorization: `Bearer ${token}`, 'X-Workspace-Id': orgWorkspaceId },
-      data: {
-        workspaceId: 'ws-1',
-        boardIds: ['b1'],
-      },
-    });
-    expect(trScope.status()).toBe(200);
+    const v1Preview = page.getByTestId('generic-digest-v1-preview');
+    await expect(v1Preview).toBeVisible();
+    await expect(v1Preview).toContainText('acme/ati');
+    await expect(v1Preview).toContainText('Sprint Board');
+    await expect(v1Preview).not.toContainText('b1');
+    await expect(v1Preview).toContainText('C01GENERAL');
 
-    const ghCredId = (
+    await page.getByRole('button', { name: 'Xác nhận và bật tự gửi', exact: true }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Đang bật' })).toBeVisible();
+
+    const schedRow = (
       await db.query(
-        "SELECT id FROM service_credentials WHERE service = 'github' AND user_id = $1 AND workspace_id IS NULL",
+        'SELECT id, kind, digest_config FROM schedules WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
         [orgUserId],
       )
-    ).rows[0].id as string;
-    const trCredId = (
-      await db.query(
-        "SELECT id FROM service_credentials WHERE service = 'trello' AND user_id = $1 AND workspace_id IS NULL",
-        [orgUserId],
-      )
-    ).rows[0].id as string;
+    ).rows[0];
+    expect(schedRow.kind).toBe('digest');
+    expect(schedRow.digest_config.sources.map((s: any) => s.pluginId).sort()).toEqual(['github', 'trello']);
+    const scheduleId = schedRow.id as string;
 
-    const ghScopeHash = createHash('sha256')
-      .update(
-        JSON.stringify({
-          scopeId: orgWorkspaceId,
-          repos: [{ repoId: '101', fullName: 'acme/ati' }],
-        }),
-      )
-      .digest('hex');
-    const trScopeHash = createHash('sha256')
-      .update(
-        JSON.stringify({
-          scopeId: orgWorkspaceId,
-          trelloWorkspaceId: 'ws-1',
-          boardIds: ['b1'],
-        }),
-      )
-      .digest('hex');
-
-    const recurrence = { type: 'daily', time: '08:00' };
-    const digestConfig = {
-      version: 1,
-      workspaceMode: 'organization',
-      workspaceId: orgWorkspaceId,
-      sources: [
-        {
-          pluginId: 'github',
-          binding: {
-            pluginId: 'github',
-            bindingKey: 'native:github',
-            credentialId: ghCredId,
-            scopeHash: ghScopeHash,
-            authConfigHash: createHash('sha256').update(JSON.stringify({ githubUserId: '9002' })).digest('hex'),
-            identityVersion: 1,
-            metadata: {
-              githubUserId: '9002',
-              login: 'bob_octo',
-              scopeId: orgWorkspaceId,
-              workspaceMode: 'organization',
-              workspaceId: orgWorkspaceId,
-              repos: ['acme/ati'],
-              repoEntries: [{ repoId: '101', fullName: 'acme/ati' }],
-            },
-          },
-          params: { repos: ['acme/ati'], staleDays: 2 },
-        },
-        {
-          pluginId: 'trello',
-          binding: {
-            pluginId: 'trello',
-            bindingKey: 'native:trello',
-            credentialId: trCredId,
-            scopeHash: trScopeHash,
-            authConfigHash: createHash('sha256').update(JSON.stringify({ memberId: 'tr-member-1' })).digest('hex'),
-            identityVersion: 1,
-            metadata: {
-              memberId: 'tr-member-1',
-              username: 'trello_pilot',
-              scopeId: orgWorkspaceId,
-              workspaceMode: 'organization',
-              workspaceId: orgWorkspaceId,
-              trelloWorkspaceId: 'ws-1',
-              trelloWorkspaceName: 'Engineering Workspace',
-              boardIds: ['b1'],
-              boardEntries: [{ boardId: 'b1', boardName: 'Sprint Board' }],
-            },
-          },
-          params: { boardIds: ['b1'], dueSoonHours: 24 },
-        },
-      ],
-      destination: {
-        pluginId: 'slack',
-        binding: {
-          pluginId: 'slack',
-          bindingKey: 'native:slack',
-          credentialId: slackCredId,
-          authConfigHash: createHash('sha256')
-            .update(JSON.stringify({ botToken: 'xoxb-sandbox-slack-token' }))
-            .digest('hex'),
-          scopeHash: createHash('sha256')
-            .update(JSON.stringify({ channels: ['C01ATITEST', 'C01GENERAL'] }))
-            .digest('hex'),
-          identityVersion: 1,
-          metadata: { source: 'legacy_bridge' },
-        },
-        target: { channelId: 'C01GENERAL' },
-      },
-      includeAiSummary: false,
-    };
-    const configHash = computeGenericDigestHash(digestConfig, recurrence);
-    const fullConfig = { ...digestConfig, configHash };
-
-    // 4. Verify create-path flag behavior and run approved multi-source V1 digest
-    const convId = (
-      await db.query(
-        "INSERT INTO conversations(user_id, workspace_id, workspace_mode) VALUES($1, $2, 'organization') RETURNING id",
-        [orgUserId, orgWorkspaceId],
-      )
-    ).rows[0].id as string;
-    await fixtureMessage(db, convId, 'user', 'Mỗi sáng 8h tổng hợp GitHub acme/ati và Trello Sprint Board gửi Slack #general');
-
-    const scheduleId = (
-      await db.query(
-        `INSERT INTO schedules(user_id, conv_id, name, request, recurrence, services, status, next_run_at, workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at)
-         VALUES($1, $2, 'Native Multi Slack', 'Mỗi sáng 8h tổng hợp GitHub acme/ati và Trello Sprint Board gửi Slack #general', $3::jsonb, ARRAY['github','trello','slack'], 'active', now() + interval '1 day', 'organization', $4, 'digest', $5::jsonb, $6, now())
-         RETURNING id`,
-        [orgUserId, convId, JSON.stringify(recurrence), orgWorkspaceId, JSON.stringify(fullConfig), configHash],
-      )
-    ).rows[0].id as string;
-    await certifyFixtureSchedule(db, scheduleId);
-
-    expect(fullConfig.sources.map((s) => s.pluginId)).toEqual(['github', 'trello']);
-
+    // 3. Tick from /inbox -> Slack fixture receives 1 POST -> verify receipt in /history
     await page.goto('/inbox');
     await expect(page.getByText('Native Multi Slack')).toBeVisible();
     await page.getByRole('button', { name: 'Chạy lượt này ngay' }).first().click();
@@ -305,19 +183,28 @@ test('NATIVE-DIGEST: Org user connects GitHub + Trello via native OAuth, preview
       posts: Array<{ channel: string; ts: string; externalId: string }>;
     };
     expect(slackState.sendCalls).toBe(1);
-    expect(slackState.posts).toHaveLength(1);
-    const runRow = (
-      await db.query('SELECT delivery FROM schedule_runs WHERE schedule_id = $1 ORDER BY created_at DESC LIMIT 1', [scheduleId])
-    ).rows[0];
-    expect(runRow.delivery.externalId).toBe(slackState.posts[0]!.externalId);
+    const expectedExternalId = slackState.posts[0]!.externalId;
 
-    // 5. Simulate source swap (Trello credential replaced) -> next run MUST NOT send a second Slack message
-    const swappedCredId = randomUUID();
-    await db.query('DELETE FROM service_credentials WHERE id = $1', [trCredId]);
+    await page.goto('/history');
+    const historyRow = page.getByText('Native Multi Slack').first();
+    await expect(historyRow).toBeVisible();
+    await historyRow.click();
+    const receipt = page.getByTestId('delivery-receipt').first();
+    await expect(receipt).toBeVisible();
+    await expect(receipt).toContainText(expectedExternalId);
+
+    // 4. Simulate source/account swap (Trello credential replaced) -> next run MUST NOT send a second Slack message
+    const trCredRow = (
+      await db.query(
+        "SELECT id FROM service_credentials WHERE service = 'trello' AND user_id = $1 AND workspace_id IS NULL",
+        [orgUserId],
+      )
+    ).rows[0];
+    await db.query('DELETE FROM service_credentials WHERE id = $1', [trCredRow.id]);
     await db.query(
       "INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status) VALUES($1, 'trello', $2, NULL, $3, 'active')",
       [
-        swappedCredId,
+        randomUUID(),
         orgUserId,
         encryptCredentials(
           { refreshToken: 'tr_swapped', memberId: 'tr-other-2', username: 'other_trello' },
@@ -325,50 +212,63 @@ test('NATIVE-DIGEST: Org user connects GitHub + Trello via native OAuth, preview
         ),
       ],
     );
+
+    const token = await getAccessToken(page);
     await page.request.post(`/api/schedules/${scheduleId}/run-now`, {
       headers: { Authorization: `Bearer ${token}`, 'X-Workspace-Id': orgWorkspaceId },
     });
     await expect
       .poll(async () => (await db.query('SELECT status FROM schedule_runs WHERE schedule_id = $1 ORDER BY created_at DESC LIMIT 1', [scheduleId])).rows[0]?.status)
       .not.toBe('planning');
+    const latestRunStatus = (
+      await db.query('SELECT status FROM schedule_runs WHERE schedule_id = $1 ORDER BY created_at DESC LIMIT 1', [scheduleId])
+    ).rows[0]?.status;
+    expect(latestRunStatus).not.toBe('digest_sent');
     const slackAfterSwap = (await (await fetch(`${slackFixtureOrigin}/_fixture/state`)).json()) as {
       sendCalls: number;
     };
     expect(slackAfterSwap.sendCalls).toBe(1);
-    expect(genericDigestCreateEnabled === true || genericDigestCreateEnabled === false).toBe(true);
   } finally {
+    await db.query('DELETE FROM github_team_repos WHERE scope_id = $1', [orgWorkspaceId]);
+    await db.query('DELETE FROM github_team_scope WHERE id = $1', [orgWorkspaceId]);
+    await db.query('DELETE FROM trello_team_boards WHERE scope_id = $1', [orgWorkspaceId]);
+    await db.query('DELETE FROM trello_team_scope WHERE id = $1', [orgWorkspaceId]);
+    await cleanupUserData(db, orgUserId);
+    await db.query('DELETE FROM workspaces WHERE id = $1', [orgWorkspaceId]);
     await db.end();
   }
 });
 
-test('NATIVE-DIGEST: Personal user delivers GitHub + Trello V1 digest to Telegram and keeps approved V1 + legacy schedules runnable', async ({ page }) => {
-  test.skip(!enabled, 'requires schedule sandbox scenario with SCHEDULES_ENABLED=on');
+test('NATIVE-DIGEST: Personal user creates approved V1 Telegram digest via UI + seeds legacy schedule for same-DB rollback drill', async ({ page }) => {
+  test.skip(!enabled || process.env.GENERIC_DIGEST_CREATE_ENABLED !== 'on', 'requires schedule sandbox with GENERIC_DIGEST_CREATE_ENABLED=on');
 
   const tgFixtureOrigin = process.env.TELEGRAM_API_BASE_URL!;
+  const slackFixtureOrigin = process.env.SLACK_SANDBOX_API_BASE_URL!;
   expect(tgFixtureOrigin).toBeTruthy();
 
   const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
-  const personalUserId = randomUUID();
-  const personalEmail = `native-personal-${personalUserId}@example.test`;
-  const personalPassword = 'PersonalUser@12345678';
+  const drillUserId = randomUUID();
 
   try {
     await fetch(`${tgFixtureOrigin}/_fixture/reset`, { method: 'POST' });
+    if (slackFixtureOrigin) await fetch(`${slackFixtureOrigin}/_fixture/reset`, { method: 'POST' });
+
+    // Clean any leftover drill user from previous aborted runs
+    const existingDrill = (await db.query('SELECT id FROM users WHERE email = $1', [DRILL_EMAIL])).rows[0];
+    if (existingDrill?.id) await cleanupUserData(db, existingDrill.id);
 
     await db.query(
-      "INSERT INTO users(id, email, password, name, status, role, email_verified) VALUES($1, $2, $3, 'Native Personal User', 'active', 'member', true)",
-      [personalUserId, personalEmail, hashPassword(personalPassword)],
+      "INSERT INTO users(id, email, password, name, status, role, email_verified) VALUES($1, $2, $3, 'Native Drill User', 'active', 'member', true)",
+      [drillUserId, DRILL_EMAIL, hashPassword(DRILL_PASSWORD)],
     );
-
     const ghCredId = randomUUID();
     const trCredId = randomUUID();
     const tgCredId = randomUUID();
-
     await db.query(
       "INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status) VALUES($1, 'github', $2, NULL, $3, 'active')",
       [
         ghCredId,
-        personalUserId,
+        drillUserId,
         encryptCredentials(
           { accessToken: 'gho_admin_fixture_token', githubUserId: '9001', login: 'admin_octo', connectedAt: new Date().toISOString() },
           ENCRYPTION_KEY,
@@ -379,7 +279,7 @@ test('NATIVE-DIGEST: Personal user delivers GitHub + Trello V1 digest to Telegra
       "INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status) VALUES($1, 'trello', $2, NULL, $3, 'active')",
       [
         trCredId,
-        personalUserId,
+        drillUserId,
         encryptCredentials(
           { refreshToken: 'tr_admin_fixture_refresh', memberId: 'tr-admin-1', username: 'admin_trello', connectedAt: new Date().toISOString() },
           ENCRYPTION_KEY,
@@ -390,7 +290,7 @@ test('NATIVE-DIGEST: Personal user delivers GitHub + Trello V1 digest to Telegra
       "INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status) VALUES($1, 'telegram', $2, NULL, $3, 'active')",
       [
         tgCredId,
-        personalUserId,
+        drillUserId,
         encryptCredentials(
           {
             telegramUserId: '555111222',
@@ -402,154 +302,153 @@ test('NATIVE-DIGEST: Personal user delivers GitHub + Trello V1 digest to Telegra
         ),
       ],
     );
+    await db.query('INSERT INTO github_team_scope(id, chosen_by, updated_at) VALUES($1, $2, now())', [`personal:${drillUserId}`, drillUserId]);
+    await db.query("INSERT INTO github_team_repos(scope_id, repo_id, full_name, name) VALUES($1, '100', 'owner/repo', 'repo')", [`personal:${drillUserId}`]);
+    await db.query("INSERT INTO trello_team_scope(id, workspace_id, workspace_name, chosen_by, updated_at) VALUES($1, 'ws-1', 'Engineering Workspace', $2, now())", [`personal:${drillUserId}`, drillUserId]);
+    await db.query("INSERT INTO trello_team_boards(scope_id, workspace_id, board_id, board_name, position) VALUES($1, 'ws-1', 'b1', 'Sprint Board', 1)", [`personal:${drillUserId}`]);
 
-    await db.query(
-      "INSERT INTO github_team_scope(id, chosen_by, updated_at) VALUES($1, $2, now())",
-      [`personal:${personalUserId}`, personalUserId],
-    );
-    await db.query(
-      "INSERT INTO github_team_repos(scope_id, repo_id, full_name, name) VALUES($1, '100', 'owner/repo', 'repo')",
-      [`personal:${personalUserId}`],
-    );
-    await db.query(
-      "INSERT INTO trello_team_scope(id, workspace_id, workspace_name, chosen_by, updated_at) VALUES($1, 'ws-1', 'Engineering Workspace', $2, now())",
-      [`personal:${personalUserId}`, personalUserId],
-    );
-    await db.query(
-      "INSERT INTO trello_team_boards(scope_id, workspace_id, board_id, board_name, position) VALUES($1, 'ws-1', 'b1', 'Sprint Board', 1)",
-      [`personal:${personalUserId}`],
-    );
-
-    const personalScopeId = `personal:${personalUserId}`;
-    const ghScopeHash = createHash('sha256')
-      .update(
-        JSON.stringify({
-          scopeId: personalScopeId,
-          repos: [{ repoId: '100', fullName: 'owner/repo' }],
-        }),
-      )
-      .digest('hex');
-    const trScopeHash = createHash('sha256')
-      .update(
-        JSON.stringify({
-          scopeId: personalScopeId,
-          trelloWorkspaceId: 'ws-1',
-          boardIds: ['b1'],
-        }),
-      )
-      .digest('hex');
-
-    const recurrence = { type: 'daily', time: '08:00' };
-    const digestConfig = {
-      version: 1,
-      workspaceMode: 'personal',
-      workspaceId: null,
-      sources: [
-        {
-          pluginId: 'github',
-          binding: {
-            pluginId: 'github',
-            bindingKey: 'native:github',
-            credentialId: ghCredId,
-            scopeHash: ghScopeHash,
-            authConfigHash: createHash('sha256').update(JSON.stringify({ githubUserId: '9001' })).digest('hex'),
-            identityVersion: 1,
-            metadata: {
-              githubUserId: '9001',
-              login: 'admin_octo',
-              scopeId: personalScopeId,
-              workspaceMode: 'personal',
-              workspaceId: null,
-              repos: ['owner/repo'],
-              repoEntries: [{ repoId: '100', fullName: 'owner/repo' }],
-            },
-          },
-          params: { repos: ['owner/repo'], staleDays: 7 },
-        },
-        {
-          pluginId: 'trello',
-          binding: {
-            pluginId: 'trello',
-            bindingKey: 'native:trello',
-            credentialId: trCredId,
-            scopeHash: trScopeHash,
-            authConfigHash: createHash('sha256').update(JSON.stringify({ memberId: 'tr-admin-1' })).digest('hex'),
-            identityVersion: 1,
-            metadata: {
-              memberId: 'tr-admin-1',
-              username: 'admin_trello',
-              scopeId: personalScopeId,
-              workspaceMode: 'personal',
-              workspaceId: null,
-              trelloWorkspaceId: 'ws-1',
-              trelloWorkspaceName: 'Engineering Workspace',
-              boardIds: ['b1'],
-              boardEntries: [{ boardId: 'b1', boardName: 'Sprint Board' }],
-            },
-          },
-          params: { boardIds: ['b1'], dueSoonHours: 48 },
-        },
-      ],
-      destination: {
-        pluginId: 'telegram',
-        binding: {
-          pluginId: 'telegram',
-          bindingKey: 'native:telegram',
-          credentialId: tgCredId,
-          identityVersion: 1,
-          metadata: { source: 'legacy_bridge' },
-        },
-        target: { chatId: '555111222' },
-      },
-      includeAiSummary: false,
-    };
-    const configHash = computeGenericDigestHash(digestConfig, recurrence);
-    const fullConfig = { ...digestConfig, configHash };
-
-    const convId = (
-      await db.query(
-        "INSERT INTO conversations(user_id, workspace_mode) VALUES($1, 'personal') RETURNING id",
-        [personalUserId],
-      )
+    // Also seed an authentic legacy github_digest schedule on the SAME DB (to prove legacy coexistence across flag flip)
+    const legacyConvId = (
+      await db.query("INSERT INTO conversations(user_id, workspace_mode) VALUES($1, 'personal') RETURNING id", [drillUserId])
     ).rows[0].id as string;
-    const v1ScheduleId = (
+    const legacyRecurrence = { type: 'daily' as const, time: '08:00' };
+    const legacyConfig = {
+      credentialId: ghCredId,
+      githubUserId: '9001',
+      login: 'admin_octo',
+      repos: ['owner/repo'],
+      channelId: '',
+      channelName: '',
+      staleDays: 7,
+      telegramChatId: '555111222',
+      telegramChatTitle: 'Personal DM',
+      telegramCredentialId: tgCredId,
+      telegramUserId: '555111222',
+      telegramUsername: 'personal_tg',
+    };
+    const legacyHash = computeDigestConfigHash({ config: legacyConfig, recurrence: legacyRecurrence, userId: drillUserId });
+    const legacySchedId = (
       await db.query(
         `INSERT INTO schedules(user_id, conv_id, name, request, recurrence, services, status, next_run_at, workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at)
-         VALUES($1, $2, 'Native Multi Telegram', 'lấy PR quá 7 ngày và thẻ đến hạn trong 48 giờ gửi Telegram', $3::jsonb, ARRAY['github','trello','telegram'], 'active', now() + interval '1 day', 'personal', NULL, 'digest', $4::jsonb, $5, now())
+         VALUES($1, $2, 'Rollback Drill Legacy', 'Gửi bản tin GitHub repo owner/repo qua Telegram', $3::jsonb, ARRAY['github','telegram'], 'active', now() + interval '1 day', 'personal', NULL, 'github_digest', $4::jsonb, $5, now())
          RETURNING id`,
-        [personalUserId, convId, JSON.stringify(recurrence), JSON.stringify(fullConfig), configHash],
+        [drillUserId, legacyConvId, JSON.stringify(legacyRecurrence), JSON.stringify(legacyConfig), legacyHash],
       )
     ).rows[0].id as string;
-    await certifyFixtureSchedule(db, v1ScheduleId);
+    await certifyFixtureSchedule(db, legacySchedId);
 
-    await loginUser(page, personalEmail, personalPassword);
+    // Drive real UI chat -> V1 multi-source preview -> confirm ('Rollback Drill V1')
+    await loginUser(page, DRILL_EMAIL, DRILL_PASSWORD);
+    const requestBox = page.getByRole('textbox', { name: 'Mô tả công việc bạn muốn thực hiện' });
+    await requestBox.fill('Mỗi sáng 8 giờ lấy PR quá 7 ngày trên repo GitHub owner/repo và thẻ Trello trên bảng Sprint Board đến hạn trong 48 giờ gửi Telegram');
+    await requestBox.press('Enter');
+
+    await expect(page.locator('[data-moment="schedule"]')).toBeVisible();
+    await page.locator('#schedule-mode-auto-digest').click();
+    const v1Preview = page.getByTestId('generic-digest-v1-preview');
+    await expect(v1Preview).toBeVisible();
+    await expect(v1Preview).toContainText('owner/repo');
+    await expect(v1Preview).toContainText('Sprint Board');
+    await expect(v1Preview).not.toContainText('b1');
+    await page.getByRole('button', { name: 'Xác nhận và bật tự gửi', exact: true }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Đang bật' })).toBeVisible();
+
+    const v1Row = (
+      await db.query("SELECT id, kind FROM schedules WHERE user_id = $1 AND name = 'Rollback Drill V1' LIMIT 1", [drillUserId])
+    ).rows[0];
+    expect(v1Row?.kind).toBe('digest');
+
+    await page.goto('/inbox');
+    await expect(page.getByText('Rollback Drill V1')).toBeVisible();
     const token = await getAccessToken(page);
-
-    const runRes = await page.request.post(`/api/schedules/${v1ScheduleId}/run-now`, {
+    await page.request.post(`/api/schedules/${v1Row.id}/run-now`, {
       headers: { Authorization: `Bearer ${token}` },
     });
-    expect([200, 201]).toContain(runRes.status());
-
     await expect
-      .poll(async () => (await db.query('SELECT status FROM schedule_runs WHERE schedule_id = $1 ORDER BY created_at DESC LIMIT 1', [v1ScheduleId])).rows[0]?.status)
+      .poll(async () => (await db.query('SELECT status FROM schedule_runs WHERE schedule_id = $1 ORDER BY created_at DESC LIMIT 1', [v1Row.id])).rows[0]?.status)
       .toBe('digest_sent');
 
     const tgState = (await (await fetch(`${tgFixtureOrigin}/_fixture/state`)).json()) as {
       sendCalls: number;
-      sends: Array<{ messageId: number; externalId: string; chatId: string }>;
+      sends: Array<{ messageId: number; chatId: string }>;
     };
     expect(tgState.sendCalls).toBe(1);
-    expect(tgState.sends[0]!.chatId).toBe('555111222');
+    const expectedTgId = `telegram:555111222:${tgState.sends[0]!.messageId}`;
 
-    const runRow = (
-      await db.query('SELECT delivery FROM schedule_runs WHERE schedule_id = $1 ORDER BY created_at DESC LIMIT 1', [v1ScheduleId])
-    ).rows[0];
-    expect(runRow.delivery.externalId).toBe(`telegram:555111222:${tgState.sends[0]!.messageId}`);
-
-    await page.goto('/inbox');
-    await expect(page.getByText('Native Multi Telegram')).toBeVisible();
-    await expect(page.getByText('Tự gửi', { exact: true }).first()).toBeVisible();
+    await page.goto('/history');
+    const histItem = page.getByText('Rollback Drill V1').first();
+    await expect(histItem).toBeVisible();
+    await histItem.click();
+    await expect(page.getByTestId('delivery-receipt').first()).toContainText(expectedTgId);
+    // Intentionally leave drillUserId + both schedules persisted in DB for Pass 2 rollback drill!
   } finally {
+    await db.end();
+  }
+});
+
+test('NATIVE-DIGEST-ROLLBACK-OFF: with GENERIC_DIGEST_CREATE_ENABLED=off on same DB, new V1 creation is blocked while approved V1 and legacy schedules still run', async ({ page }) => {
+  test.skip(!enabled || process.env.GENERIC_DIGEST_CREATE_ENABLED === 'on', 'must run in rollback pass 2 with flag OFF');
+
+  const tgFixtureOrigin = process.env.TELEGRAM_API_BASE_URL!;
+  expect(tgFixtureOrigin).toBeTruthy();
+
+  const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+  let drillUserId: string | undefined;
+
+  try {
+    await fetch(`${tgFixtureOrigin}/_fixture/reset`, { method: 'POST' });
+
+    const userRow = (await db.query('SELECT id FROM users WHERE email = $1', [DRILL_EMAIL])).rows[0];
+    expect(userRow?.id).toBeTruthy();
+    drillUserId = userRow.id as string;
+
+    const v1Sched = (
+      await db.query("SELECT id FROM schedules WHERE user_id = $1 AND name = 'Rollback Drill V1' AND kind = 'digest' LIMIT 1", [drillUserId])
+    ).rows[0];
+    const legacySched = (
+      await db.query("SELECT id FROM schedules WHERE user_id = $1 AND name = 'Rollback Drill Legacy' AND kind = 'github_digest' LIMIT 1", [drillUserId])
+    ).rows[0];
+    expect(v1Sched?.id).toBeTruthy();
+    expect(legacySched?.id).toBeTruthy();
+
+    await loginUser(page, DRILL_EMAIL, DRILL_PASSWORD);
+    const token = await getAccessToken(page);
+
+    // 1. Attempting to create a new V1 schedule via chat while flag is OFF MUST NOT create a kind='digest' row
+    const beforeCount = Number(
+      (await db.query("SELECT count(*) AS c FROM schedules WHERE user_id = $1 AND kind = 'digest'", [drillUserId])).rows[0].c,
+    );
+    const requestBox = page.getByRole('textbox', { name: 'Mô tả công việc bạn muốn thực hiện' });
+    await requestBox.fill('Mỗi sáng 8 giờ lấy PR quá 7 ngày trên repo GitHub owner/repo và thẻ Trello trên bảng Sprint Board đến hạn trong 48 giờ gửi Telegram');
+    await requestBox.press('Enter');
+    await expect(page.locator('[data-moment="schedule"]')).toBeVisible();
+    const afterCount = Number(
+      (await db.query("SELECT count(*) AS c FROM schedules WHERE user_id = $1 AND kind = 'digest'", [drillUserId])).rows[0].c,
+    );
+    expect(afterCount).toBe(beforeCount);
+
+    // 2. Approved V1 schedule from Pass 1 still executes and delivers via Telegram
+    await page.request.post(`/api/schedules/${v1Sched.id}/run-now`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    await expect
+      .poll(async () => (await db.query('SELECT status FROM schedule_runs WHERE schedule_id = $1 ORDER BY created_at DESC LIMIT 1', [v1Sched.id])).rows[0]?.status)
+      .toBe('digest_sent');
+
+    // 3. Seeded legacy github_digest schedule from Pass 1 still executes cleanly
+    await page.request.post(`/api/schedules/${legacySched.id}/run-now`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    await expect
+      .poll(async () => (await db.query('SELECT status FROM schedule_runs WHERE schedule_id = $1 ORDER BY created_at DESC LIMIT 1', [legacySched.id])).rows[0]?.status)
+      .toBe('digest_sent');
+
+    const tgState = (await (await fetch(`${tgFixtureOrigin}/_fixture/state`)).json()) as { sendCalls: number };
+    expect(tgState.sendCalls).toBe(2);
+  } finally {
+    if (drillUserId) {
+      await cleanupUserData(db, drillUserId);
+    }
     await db.end();
   }
 });
