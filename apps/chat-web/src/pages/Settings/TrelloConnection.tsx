@@ -5,6 +5,7 @@ import { apiClient } from '../../services/api-client';
 import { trelloSessionOwner, redirectToTrello } from '../../services/trello-connection';
 import { getActiveWorkspaceId, getActiveWorkspaceSummary, subscribeWorkspace } from '../../services/workspace-storage';
 import { CockpitDialog } from '../../components/CockpitDialog';
+import { NativeOAuthHostConfirm } from '../../components/NativeOAuthHostConfirm';
 import { ServiceLogo } from '../../components/ServiceLogo';
 import {
   CARD_CONTAINER_CLASS,
@@ -54,6 +55,7 @@ export function TrelloConnection({
     authorizationUrl: string;
     hosts: { authorizeHost: string; tokenHost: string; apiHost: string };
     ownerKey: string;
+    owns: () => boolean;
   } | null>(null);
 
   // Admin scope selection state
@@ -306,6 +308,8 @@ export function TrelloConnection({
   const connect = async () => {
     if (pending.current) return;
     const owns = trelloSessionOwner();
+    const startOwnerKey = activeOwnerKeyRef.current;
+    const startGen = scopeGenerationRef.current;
     pending.current = true;
     setBusy(true);
     setError('');
@@ -313,12 +317,18 @@ export function TrelloConnection({
       if (typeof apiClient.startNativeOAuth === 'function') {
         try {
           const native = await apiClient.startNativeOAuth('trello', { returnTo: '/settings#trello' });
-          if (mounted.current && owns()) {
+          if (
+            mounted.current &&
+            owns() &&
+            scopeGenerationRef.current === startGen &&
+            activeOwnerKeyRef.current === startOwnerKey
+          ) {
             if (native.hosts) {
               setPendingNativeRedirect({
                 authorizationUrl: native.authorizationUrl,
                 hosts: native.hosts,
-                ownerKey: activeOwnerKeyRef.current,
+                ownerKey: startOwnerKey,
+                owns,
               });
               return;
             }
@@ -330,9 +340,16 @@ export function TrelloConnection({
         }
       }
       const result = await apiClient.startTrelloConnection();
-      if (mounted.current && owns()) redirectToTrello(result.url);
+      if (
+        mounted.current &&
+        owns() &&
+        scopeGenerationRef.current === startGen &&
+        activeOwnerKeyRef.current === startOwnerKey
+      ) {
+        redirectToTrello(result.url);
+      }
     } catch {
-      if (mounted.current && owns())
+      if (mounted.current && owns() && scopeGenerationRef.current === startGen)
         setError('Không thể cập nhật kết nối Trello. Hãy kiểm tra mạng và thử lại.');
     } finally {
       pending.current = false;
@@ -751,47 +768,26 @@ export function TrelloConnection({
       )}
 
       {pendingNativeRedirect && (
-        <div
-          role="region"
-          aria-label="Xác nhận máy chủ Trello"
-          className="mt-3 p-3 rounded-lg border border-[#E8E0D6] dark:border-[#4a4038] bg-[#F8F4EE] dark:bg-[#2A2420]/50 text-xs v3-space-y-2"
-        >
-          <p className="font-semibold text-[#1a0e08] dark:text-[#F3EEE8]">
-            Xác nhận chuyển hướng tới máy chủ OAuth đáng tin cậy:
-          </p>
-          <ul className="list-disc pl-4 v3-space-y-0.5 text-[#51463E] dark:text-[#D7CEC4]">
-            <li>Authorize: <code>{pendingNativeRedirect.hosts.authorizeHost}</code></li>
-            <li>Token: <code>{pendingNativeRedirect.hosts.tokenHost}</code></li>
-            <li>API: <code>{pendingNativeRedirect.hosts.apiHost}</code></li>
-          </ul>
-          <div className="flex items-center gap-2 pt-1">
-            <button
-              type="button"
-              className={button}
-              onClick={() => {
-                const pendingState = pendingNativeRedirect;
-                setPendingNativeRedirect(null);
-                if (
-                  !mounted.current ||
-                  activeOwnerKeyRef.current !== pendingState.ownerKey ||
-                  getActiveWorkspaceId() !== workspaceScopeId
-                ) {
-                  return;
-                }
-                redirectToTrello(pendingState.authorizationUrl);
-              }}
-            >
-              Tiếp tục tới Trello
-            </button>
-            <button
-              type="button"
-              className={secondary}
-              onClick={() => setPendingNativeRedirect(null)}
-            >
-              Huỷ
-            </button>
-          </div>
-        </div>
+        <NativeOAuthHostConfirm
+          serviceLabel="Trello"
+          hosts={pendingNativeRedirect.hosts}
+          confirmClassName={button}
+          cancelClassName={secondary}
+          onConfirm={() => {
+            const pendingState = pendingNativeRedirect;
+            setPendingNativeRedirect(null);
+            if (
+              !mounted.current ||
+              !pendingState.owns() ||
+              activeOwnerKeyRef.current !== pendingState.ownerKey ||
+              getActiveWorkspaceId() !== workspaceScopeId
+            ) {
+              return;
+            }
+            redirectToTrello(pendingState.authorizationUrl);
+          }}
+          onCancel={() => setPendingNativeRedirect(null)}
+        />
       )}
       {busy && (
         <p role="status" className="text-xs text-[#6A5F56]">

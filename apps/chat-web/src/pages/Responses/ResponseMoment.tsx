@@ -1,7 +1,9 @@
 // Structure and classes from PROTO-01 ResponsesPage; demo controls are omitted.
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { ServiceLogo } from '../../components/ServiceLogo';
+import { NativeOAuthHostConfirm, type NativeOAuthHosts } from '../../components/NativeOAuthHostConfirm';
 import { apiClient } from '../../services/api-client';
+import { getActiveWorkspaceId, subscribeWorkspace } from '../../services/workspace-storage';
 import { conversationReturnPath, gmailSessionOwner, redirectToGmail, mycalendarSessionOwner, redirectToMyCalendar, mysheetsSessionOwner, redirectToMySheets } from '../../services/gmail-connection';
 import { trelloSessionOwner, redirectToTrello } from '../../services/trello-connection';
 import { githubSessionOwner, redirectToGitHub } from '../../services/github-connection';
@@ -156,8 +158,22 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
   const path = shared.length === 1 ? `/settings#${encodeURIComponent(shared[0].id)}` : '/settings';
   const back = conversationId ? conversationReturnPath(`/c/${conversationId}`) : null;
   const [starting, setStarting] = useState(false), [startError, setStartError] = useState('');
+  const [pendingNativeRedirect, setPendingNativeRedirect] = useState<{
+    service: 'trello' | 'github';
+    serviceLabel: string;
+    authorizationUrl: string;
+    hosts: NativeOAuthHosts;
+    owns: () => boolean;
+    workspaceKey: string;
+  } | null>(null);
   const pending = useRef(false), mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  useEffect(() => {
+    setPendingNativeRedirect(null);
+    return subscribeWorkspace(() => {
+      if (mounted.current) setPendingNativeRedirect(null);
+    });
+  }, [conversationId]);
   const connectGmail = async (returnTo: string) => {
     if (pending.current) return;
     const owns = gmailSessionOwner(); pending.current = true; setStarting(true); setStartError('');
@@ -187,37 +203,67 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
   };
   const connectTrello = async (returnTo?: string | null) => {
     if (pending.current) return;
-    const owns = trelloSessionOwner(); pending.current = true; setStarting(true); setStartError('');
+    const owns = trelloSessionOwner();
+    const startWsKey = getActiveWorkspaceId();
+    pending.current = true; setStarting(true); setStartError('');
     try {
       if (typeof apiClient.startNativeOAuth === 'function') {
         try {
           const native = await apiClient.startNativeOAuth('trello', returnTo ? { returnTo } : {});
-          if (mounted.current && owns()) redirectToTrello(native.authorizationUrl);
+          if (mounted.current && owns() && getActiveWorkspaceId() === startWsKey) {
+            if (native.hosts) {
+              setPendingNativeRedirect({
+                service: 'trello',
+                serviceLabel: 'Trello',
+                authorizationUrl: native.authorizationUrl,
+                hosts: native.hosts,
+                owns,
+                workspaceKey: startWsKey,
+              });
+              return;
+            }
+            redirectToTrello(native.authorizationUrl);
+          }
           return;
         } catch (err: any) {
           if (err?.status !== 404) throw err;
         }
       }
       const { url } = await apiClient.startTrelloConnection(returnTo ? { returnTo } : {});
-      if (mounted.current && owns()) redirectToTrello(url);
+      if (mounted.current && owns() && getActiveWorkspaceId() === startWsKey) redirectToTrello(url);
     } catch { if (mounted.current && owns()) setStartError('Không thể bắt đầu kết nối Trello. Hãy kiểm tra mạng và thử lại.'); }
     finally { pending.current = false; if (mounted.current) setStarting(false); }
   };
   const connectGitHub = async (returnTo?: string | null) => {
     if (pending.current) return;
-    const owns = githubSessionOwner(); pending.current = true; setStarting(true); setStartError('');
+    const owns = githubSessionOwner();
+    const startWsKey = getActiveWorkspaceId();
+    pending.current = true; setStarting(true); setStartError('');
     try {
       if (typeof apiClient.startNativeOAuth === 'function') {
         try {
           const native = await apiClient.startNativeOAuth('github', returnTo ? { returnTo } : {});
-          if (mounted.current && owns()) redirectToGitHub(native.authorizationUrl);
+          if (mounted.current && owns() && getActiveWorkspaceId() === startWsKey) {
+            if (native.hosts) {
+              setPendingNativeRedirect({
+                service: 'github',
+                serviceLabel: 'GitHub',
+                authorizationUrl: native.authorizationUrl,
+                hosts: native.hosts,
+                owns,
+                workspaceKey: startWsKey,
+              });
+              return;
+            }
+            redirectToGitHub(native.authorizationUrl);
+          }
           return;
         } catch (err: any) {
           if (err?.status !== 404) throw err;
         }
       }
       const { url } = await apiClient.startGitHubConnection(returnTo ? { returnTo } : {});
-      if (mounted.current && owns()) redirectToGitHub(url);
+      if (mounted.current && owns() && getActiveWorkspaceId() === startWsKey) redirectToGitHub(url);
     } catch { if (mounted.current && owns()) setStartError('Không thể bắt đầu kết nối GitHub. Hãy kiểm tra mạng và thử lại.'); }
     finally { pending.current = false; if (mounted.current) setStarting(false); }
   };
@@ -335,6 +381,28 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
       </div>}
       {resend && <p role="status" className="text-sm text-[#1a0e08] break-words">{listOf(unavailable.map(row => row.name))} đã được kết nối. Bạn có thể gửi lại yêu cầu.</p>}
       {startError && <p role="alert" className="text-sm text-danger-text break-words">{startError}</p>}
+      {pendingNativeRedirect && (
+        <NativeOAuthHostConfirm
+          serviceLabel={pendingNativeRedirect.serviceLabel}
+          hosts={pendingNativeRedirect.hosts}
+          confirmClassName={primary}
+          cancelClassName={secondary}
+          onConfirm={() => {
+            const pendingState = pendingNativeRedirect;
+            setPendingNativeRedirect(null);
+            if (
+              !mounted.current ||
+              !pendingState.owns() ||
+              getActiveWorkspaceId() !== pendingState.workspaceKey
+            ) {
+              return;
+            }
+            if (pendingState.service === 'trello') redirectToTrello(pendingState.authorizationUrl);
+            else redirectToGitHub(pendingState.authorizationUrl);
+          }}
+          onCancel={() => setPendingNativeRedirect(null)}
+        />
+      )}
       <div className="pt-2 border-t border-[#F3F4F6] dark:border-[#2A231E] flex flex-wrap items-center gap-2.5 sm:gap-3" id="s1-action-area">
         {resend && <button type="button" onClick={() => onResend(request)} className={primary}>Gửi lại yêu cầu</button>}
         {ids.has('mysheets') && mysheetsStatus === 'connected' && (
