@@ -55,6 +55,11 @@ export class TrelloTeamRepo {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      // 1. Lock parent scope row first (preserves parent -> child lock order vs FOR SHARE readers)
+      await client.query('SELECT id FROM trello_team_scope WHERE id = $1 FOR UPDATE', [scopeId]);
+      // 2. Delete child boards BEFORE mutating parent workspace_id (avoids fk_trello_team_boards_scope 23503)
+      await client.query('DELETE FROM trello_team_boards WHERE scope_id = $1', [scopeId]);
+      // 3. Upsert parent scope row with new workspace_id
       await client.query(
         `INSERT INTO trello_team_scope (id, workspace_id, workspace_name, chosen_by, updated_at)
          VALUES ($1, $2, $3, $4, now())
@@ -65,8 +70,6 @@ export class TrelloTeamRepo {
            updated_at = now()`,
         [scopeId, input.workspaceId, input.workspaceName, input.chosenBy]
       );
-
-      await client.query('DELETE FROM trello_team_boards WHERE scope_id = $1', [scopeId]);
 
       for (let i = 0; i < input.boards.length; i++) {
         const b = input.boards[i]!;

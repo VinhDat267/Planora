@@ -69,8 +69,8 @@ export function createVerifyNativeDigestScopeInTx(): VerifyGenericDigestLocalInT
       };
     }
 
-    const sortedSources = [...ctx.config.sources].sort(
-      (a, b) => a.pluginId.localeCompare(b.pluginId) || scopeId.localeCompare(scopeId),
+    const sortedSources = [...ctx.config.sources].sort((a, b) =>
+      a.pluginId.localeCompare(b.pluginId),
     );
 
     for (const source of sortedSources) {
@@ -122,7 +122,14 @@ export function createVerifyNativeDigestScopeInTx(): VerifyGenericDigestLocalInT
             };
           }
           const pinnedRepoId = pinned.repoIdByFullName.get(fullNameLower);
-          if (pinnedRepoId && activeRepoId !== pinnedRepoId) {
+          if (!pinnedRepoId) {
+            return {
+              ok: false,
+              code: 'REAUTHORIZATION_REQUIRED',
+              reason: `Thiếu định danh repository GitHub đã ghim cho '${fullNameLower}'. Vui lòng duyệt lại lịch.`,
+            };
+          }
+          if (activeRepoId !== pinnedRepoId) {
             return {
               ok: false,
               code: 'REAUTHORIZATION_REQUIRED',
@@ -156,6 +163,13 @@ export function createVerifyNativeDigestScopeInTx(): VerifyGenericDigestLocalInT
           source.binding.metadata.trelloWorkspaceId.trim()
             ? source.binding.metadata.trelloWorkspaceId.trim()
             : undefined;
+        if (!pinnedTrelloWorkspaceId) {
+          return {
+            ok: false,
+            code: 'REAUTHORIZATION_REQUIRED',
+            reason: 'Thiếu định danh không gian làm việc Trello đã ghim. Vui lòng duyệt lại lịch.',
+          };
+        }
 
         // 1. Lock parent scope row FOR SHARE (matches TrelloTeamRepo.replace lock order)
         const parentRes = await client.query<{ id: string; workspace_id: string }>(
@@ -170,7 +184,7 @@ export function createVerifyNativeDigestScopeInTx(): VerifyGenericDigestLocalInT
           };
         }
         const activeWorkspaceId = String(parentRes.rows[0]!.workspace_id ?? '').trim();
-        if (pinnedTrelloWorkspaceId && activeWorkspaceId !== pinnedTrelloWorkspaceId) {
+        if (activeWorkspaceId !== pinnedTrelloWorkspaceId) {
           return {
             ok: false,
             code: 'REAUTHORIZATION_REQUIRED',
