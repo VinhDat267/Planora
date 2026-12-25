@@ -127,6 +127,9 @@ describe.skipIf(!process.env.DATABASE_URL)(
     let refreshCalls: number;
     let nextTokenPayload: () => Record<string, unknown>;
     let nextUserPayload: () => { id: number; login: string };
+    let requireUserAgent = false;
+    let lastUserAgent: string | undefined;
+    let nextUserStatus: () => number;
     let onTokenRequest: ((req: IncomingMessage, body: string) => Promise<void> | void) | undefined;
 
     beforeAll(async () => {
@@ -145,6 +148,9 @@ describe.skipIf(!process.env.DATABASE_URL)(
         token_type: 'bearer',
       });
       nextUserPayload = () => ({ id: 4242, login: 'octo-pilot' });
+      requireUserAgent = false;
+      lastUserAgent = undefined;
+      nextUserStatus = () => 200;
 
       providerServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
         const chunks: Buffer[] = [];
@@ -162,11 +168,29 @@ describe.skipIf(!process.env.DATABASE_URL)(
           return;
         }
         if (url.pathname === '/user' && req.method === 'GET') {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
+          lastUserAgent = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined;
+          if (requireUserAgent && (!lastUserAgent || !lastUserAgent.trim())) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ message: 'Request forbidden by administrative rules. Please make sure your request has a User-Agent header.' }));
+            return;
+          }
+          const st = nextUserStatus();
+          if (st >= 300 && st < 400) {
+            res.writeHead(st, { Location: `${providerOrigin}/user-redirect` });
+            res.end();
+            return;
+          }
+          res.writeHead(st, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(nextUserPayload()));
           return;
         }
         if (url.pathname === '/user/repos' && req.method === 'GET') {
+          lastUserAgent = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined;
+          if (requireUserAgent && (!lastUserAgent || !lastUserAgent.trim())) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ message: 'Missing User-Agent' }));
+            return;
+          }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify([{ id: 1001, name: 'api', full_name: 'org/api', private: false }]));
           return;
@@ -182,6 +206,9 @@ describe.skipIf(!process.env.DATABASE_URL)(
       tokenExchanges = [];
       refreshCalls = 0;
       onTokenRequest = undefined;
+      requireUserAgent = false;
+      lastUserAgent = undefined;
+      nextUserStatus = () => 200;
       nextTokenPayload = () => ({
         access_token: 'ghu_new_access_token',
         refresh_token: 'ghr_new_refresh_token',
@@ -612,6 +639,65 @@ describe.skipIf(!process.env.DATABASE_URL)(
 
       expect([refreshCalls, staleCommits, activeLeases]).toEqual([1, 0, 0]);
     }, 15_000);
+
+    it('F2: GitHub userinfo and repos requests send User-Agent: Planora and still map 403/302/429 accurately', async () => {
+      const stack = buildOAuthStack(poolA);
+      const userId = await createSyntheticUser(ctx.pool, 'GitHub UA User', 'ghua');
+      const sess = await createSession(ctx.pool, userId);
+      const callbackPath = `/api/connections/native/github/${stack.issuerKey}/callback`;
+      requireUserAgent = true;
+
+      const start = await request(stack.app)
+        .post('/api/connections/native/github/oauth/start')
+        .set('Authorization', `Bearer ${sess.token}`)
+        .send({});
+      expect(start.status).toBe(200);
+      const state = new URL(start.body.authorizationUrl).searchParams.get('state')!;
+      const cookie = firstSetCookie(start);
+
+      const validRes = await request(stack.app)
+        .post(callbackPath)
+        .set('Authorization', `Bearer ${sess.token}`)
+        .set('Cookie', cookie)
+        .send({ code: 'f2-ua-ok', state });
+      expect(validRes.status).toBe(200);
+      expect(lastUserAgent).toBe('Planora');
+
+      const rows = await ctx.pool.query(
+        "SELECT id FROM service_credentials WHERE service = 'github' AND user_id = $1 AND workspace_id IS NULL",
+        [userId],
+      );
+      expect(rows.rowCount).toBe(1);
+
+      // Direct repos() lookup also sends User-Agent: Planora
+      lastUserAgent = undefined;
+      const client = new GitHubOAuthClient(stack.oauth);
+      const repos = await client.repos('ghu_new_access_token');
+      expect(repos).toHaveLength(1);
+      expect(lastUserAgent).toBe('Planora');
+
+      // Real 403, 302, and 429 from /user remain properly mapped
+      for (const [providerCode, expectedHttp, expectedCode] of [
+        [403, 403, 'OAUTH_PROVIDER_REJECTED'],
+        [302, 403, 'EGRESS_BLOCKED'],
+        [429, 429, 'OAUTH_RATE_LIMITED'],
+      ] as const) {
+        nextUserStatus = () => providerCode;
+        const s = await request(stack.app)
+          .post('/api/connections/native/github/oauth/start')
+          .set('Authorization', `Bearer ${sess.token}`)
+          .send({});
+        const st = new URL(s.body.authorizationUrl).searchParams.get('state')!;
+        const ck = firstSetCookie(s);
+        const cb = await request(stack.app)
+          .post(callbackPath)
+          .set('Authorization', `Bearer ${sess.token}`)
+          .set('Cookie', ck)
+          .send({ code: `f2-err-${providerCode}`, state: st });
+        expect(cb.status, `provider ${providerCode}`).toBe(expectedHttp);
+        expect(cb.body.code, `provider ${providerCode}`).toBe(expectedCode);
+      }
+    });
   },
 );
 

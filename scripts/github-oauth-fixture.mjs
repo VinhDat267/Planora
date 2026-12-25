@@ -98,6 +98,11 @@ async function serveGitHubOAuthFixture({ redirectUri }) {
       return reply(401, { message: 'Bad credentials' });
     }
 
+    const userAgent = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'].trim() : '';
+    if (!userAgent) {
+      return reply(403, { message: 'Request forbidden: missing User-Agent header' });
+    }
+
     if (url.pathname === '/user' && req.method === 'GET') {
       if (token === 'gho_admin_fixture_token') {
         return reply(200, { id: 9001, login: 'admin_octo' });
