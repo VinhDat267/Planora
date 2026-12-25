@@ -663,9 +663,9 @@ test('TRELLO-E2E: extended Trello tools plan, guardrail warnings callout, Kanban
         await tgAutoRadio.click();
         const v1Preview = page.getByTestId('generic-digest-v1-preview');
         await expect(v1Preview).toBeVisible();
-        await expect(v1Preview).toContainText('Sprint Board');
+        await expect(v1Preview).toContainText('Bảng: Sprint Board');
         await expect(v1Preview).not.toContainText('Unselected Secret');
-        await expect(v1Preview).not.toContainText('b1');
+        await expect(v1Preview).not.toContainText(/\bb1\b/);
         await expect(v1Preview).toContainText('admin_trello');
         await expect(v1Preview).toContainText('-100999888');
         await page.screenshot({ path: testInfo.outputPath('trello-digest-v1-telegram-proposal.png'), fullPage: true });

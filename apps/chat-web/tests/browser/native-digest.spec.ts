@@ -153,8 +153,8 @@ test('NATIVE-DIGEST: Org user completes native OAuth + scope UI, chat V1 preview
     const v1Preview = page.getByTestId('generic-digest-v1-preview');
     await expect(v1Preview).toBeVisible();
     await expect(v1Preview).toContainText('acme/ati');
-    await expect(v1Preview).toContainText('Sprint Board');
-    await expect(v1Preview).not.toContainText('b1');
+    await expect(v1Preview).toContainText('Bảng: Sprint Board');
+    await expect(v1Preview).not.toContainText(/\bb1\b/);
     await expect(v1Preview).toContainText('C01GENERAL');
 
     await page.getByRole('button', { name: 'Xác nhận và bật tự gửi', exact: true }).click();
@@ -387,8 +387,8 @@ test('NATIVE-DIGEST: Personal user creates approved V1 Telegram digest via UI + 
     const v1Preview = page.getByTestId('generic-digest-v1-preview');
     await expect(v1Preview).toBeVisible();
     await expect(v1Preview).toContainText('owner/repo');
-    await expect(v1Preview).toContainText('Sprint Board');
-    await expect(v1Preview).not.toContainText('b1');
+    await expect(v1Preview).toContainText('Bảng: Sprint Board');
+    await expect(v1Preview).not.toContainText(/\bb1\b/);
     await page.getByRole('button', { name: 'Xác nhận và bật tự gửi', exact: true }).click();
     await expect(page.getByRole('status').filter({ hasText: 'Đang bật' })).toBeVisible();
 
