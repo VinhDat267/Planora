@@ -6136,7 +6136,7 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
       ).not.toEqual({ kind: 'named', title: 'Alpha Ops' });
     });
 
-    describe('F12 and F13 destination parsing', () => {
+    describe('Telegram destination parsing', () => {
       const alpha = { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' as const };
       const beta = { chatId: '-100997711222', title: 'Alpha Ops daily report', type: 'supergroup' as const };
       const coded = { chatId: '-100222333444', title: 'OPS-12345', type: 'supergroup' as const };
@@ -6145,6 +6145,102 @@ describe('generic digest approval binding and lifecycle (Task 5A.2)', () => {
         plugin: tgPlugin, binding: tgBinding, purpose: 'select' as const, services: ['trello', 'telegram'],
       };
       const existingDestination = { pluginId: 'telegram', binding: tgBinding, target: { chatId: alpha.chatId } };
+
+      const privateChat = { chatId: '700001', title: 'Private', type: 'private' as const };
+
+      it.each(['chatId', 'chat id', 'chat_id', 'CHAT_ID'])('F14 resolves %s consistently on create and edit', async (label) => {
+        const resolve = makeResolver([alpha, privateChat, coded]);
+        const onlyAlpha = makeResolver([alpha]);
+        for (const existing of [undefined, existingDestination]) {
+          const input = { ...ctx, existingDestination: existing };
+          for (const [tail, chatId] of [
+            [label + ': 700001', privateChat.chatId],
+            [label + ' -100222333444', coded.chatId],
+            ['nhóm ' + label + ': -100222333444 (“OPS-12345”)', coded.chatId],
+            ['nhóm “OPS-12345” (' + label + ': -100222333444)', coded.chatId],
+            ['nhóm Alpha Ops ' + label + ': -100888999000', alpha.chatId],
+          ] as const) {
+            expect(await resolve({ ...input, request: 'Gửi bản tin vào ' + tail + ' mỗi sáng' }), tail)
+              .toEqual({ ok: true, target: { chatId } });
+          }
+          for (const value of ['700001', 'abc', '-100 222 333 444', '', '-1234', '700001abc']) {
+            const request = 'Gửi bản tin vào ' + label + ': ' + value;
+            expect(await onlyAlpha({ ...input, request }), request).toMatchObject({ ok: false });
+          }
+          for (const tail of [
+            'nhóm “OPS-12345” (' + label + ': -100888999000)',
+            label + ': 700001 và chatId: -100888999000',
+            label + ': abc, chatId: -100888999000',
+          ]) {
+            expect(await resolve({ ...input, request: 'Gửi vào ' + tail }), tail).toMatchObject({ ok: false });
+          }
+        }
+      });
+
+      it.each(['lượt chat 24h qua', 'chat 7 ngày qua', 'chat 30 phút gần nhất'])(
+        'F15 keeps the source window in “%s” separate from the destination',
+        async (source) => {
+          const resolve = makeResolver([alpha, privateChat]);
+          const request = 'Tổng hợp ' + source + ' vào nhóm Alpha Ops mỗi sáng';
+          expect(await resolve({ ...ctx, request })).toEqual({ ok: true, target: { chatId: alpha.chatId } });
+          const edit = 'Tổng hợp ' + source + ' vào chat_id: 700001 mỗi sáng';
+          expect(await resolve({ ...ctx, request: edit, existingDestination }))
+            .toEqual({ ok: true, target: { chatId: privateChat.chatId } });
+        },
+      );
+
+      it.each([
+        'chat 1234', 'Telegram chat 1234', 'chat １２３４５', 'chat 7000 01',
+        'Gửi bản tin vào Telegram: chat 1234 mỗi sáng', 'Gửi bản tin vào (chat 1234) mỗi sáng',
+        'Đích nhận là chat 700 001',
+      ])(
+        'F15 refuses incomplete standalone requests like %s instead of using the pinned group',
+        async (request) => {
+          const onlyAlpha = makeResolver([alpha]);
+          expect(await onlyAlpha({ ...ctx, request, existingDestination })).toMatchObject({ ok: false });
+        },
+      );
+
+      it.each(['chat_id', 'chatId', 'chat id', 'chat'])('F15 does not use a source %s as a destination', async (label) => {
+        const resolve = makeResolver([alpha, privateChat]);
+        const request = 'Tổng hợp tin nhắn từ ' + label + ': 700001 mỗi sáng';
+        expect(await resolve({ ...ctx, request, existingDestination })).toMatchObject({ ok: false });
+      });
+
+      it('F15 keeps personal chat requests and rejects ambiguous or incomplete destinations', async () => {
+        const resolve = makeResolver([alpha, privateChat]);
+        const onlyAlpha = makeResolver([alpha]);
+        for (const request of [
+          'Gửi vào chat riêng mỗi sáng', 'Gửi vào chat cá nhân lúc 8h',
+          'Gửi vào chat riêng của tôi mỗi sáng', 'Gửi vào chat cá nhân Telegram mỗi sáng',
+          'Gửi vào chat riêng cho tôi', 'Tổng hợp chat 7 ngày qua vào chat cá  nhân mỗi sáng',
+        ]) {
+          expect(await resolve({ ...ctx, request, existingDestination })).toEqual({
+            ok: true, target: { chatId: privateChat.chatId },
+          });
+          expect(await onlyAlpha({ ...ctx, request, existingDestination }), request).toMatchObject({ ok: false });
+        }
+        for (const request of [
+          'Tổng hợp tin nhắn từ cuộc trò chuyện có chat_id: 700001 mỗi sáng',
+          'Tổng hợp tin nhắn từ chat Telegram có chat_id: 700001 mỗi sáng',
+          'Gửi vào Telegram: chat 24h qua', 'Gửi vào (chat 7 ngày qua)',
+          'Tổng hợp từ chat_id: -100888999000 mỗi sáng', 'Tổng hợp từ Telegram chatId: 700001 mỗi sáng',
+        ]) {
+          expect(await resolve({ ...ctx, request, existingDestination }), request).toMatchObject({ ok: false });
+        }
+      });
+
+      it('F15 validates bare chat in destination position and keeps quoted labels literal', async () => {
+        const onlyAlpha = makeResolver([alpha]);
+        for (const label of ['chat abc', 'chat 24h', 'chat 7 ngày', 'chat -1234', 'chat_id: abc']) {
+          expect(await onlyAlpha({ ...ctx, request: 'Gửi bản tin vào ' + label }), label).toMatchObject({ ok: false });
+        }
+        const resolve = makeResolver([alpha, privateChat, { ...coded, title: 'chat_id: 700001' }]);
+        expect(await resolve({ ...ctx, request: 'Gửi vào nhóm “chat_id: 700001”' }))
+          .toEqual({ ok: true, target: { chatId: coded.chatId } });
+        expect(await resolve({ ...ctx, request: 'Gửi vào chat 700001' }))
+          .toEqual({ ok: true, target: { chatId: privateChat.chatId } });
+      });
 
       it.each([
         'chatId: -100 997 711 222 mỗi sáng', 'chatId: -1234', 'chatId: abc', 'chat ID:',

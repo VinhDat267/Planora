@@ -331,11 +331,20 @@ interface TrailingSuffixToken {
   requireIdEndBoundary?: boolean;
 }
 
+// Share the same spelling and separators at either end of a group title.
+const TELEGRAM_CHAT_ID_LABEL = /chat(?:_?id|\s+id)/.source;
+const TELEGRAM_ID_VALUE = /(?:\s*[:=#]\s*|\s+)(-?\d{5,})/.source;
+const TELEGRAM_LABELED_ID = String.raw`(?:(?:có|co)\s+)?(?:${TELEGRAM_CHAT_ID_LABEL}|chat)${TELEGRAM_ID_VALUE}`;
+const TELEGRAM_LEADING_ID_RE = new RegExp(
+  String.raw`^(?:-\d{5,}|${TELEGRAM_LABELED_ID}|\(\s*-\d{5,}\s*\))(?=$|[\s,.;:!?()[\]])`,
+  'iu',
+);
+
 const TELEGRAM_TRAILING_SUFFIX_TOKENS: readonly TrailingSuffixToken[] = [
   { re: /^(?:trên|qua|bằng|ở|tren|qua|bang|o)\s+telegram(?![\p{L}\p{N}_])/iu },
-  { re: /^(?:(?:có|co)\s+)?chat\s*(?:id)?(?:\s*[:=#]\s*|\s+)-?\d{5,}(?![\p{L}\p{M}\p{N}_-])/iu },
+  { re: new RegExp(String.raw`^${TELEGRAM_LABELED_ID}(?![\p{L}\p{M}\p{N}_-])`, 'iu') },
   { re: /^\(\s*-\d{5,}\s*\)/ },
-  { re: /^\(\s*(?:(?:có|co)\s+)?chat\s*(?:id)?(?:\s*[:=#]\s*|\s+)-?\d{5,}\s*\)/iu },
+  { re: new RegExp(String.raw`^\(\s*${TELEGRAM_LABELED_ID}\s*\)`, 'iu') },
   { re: /^-\d{5,}/u, requireIdStartBoundary: true, requireIdEndBoundary: true },
   { re: /^(?:mỗi|hằng|moi)\s+(?:ngày|tuần|tháng|năm|giờ|sáng|chiều|tối|trưa|đêm|thứ\s+[2-7]|chủ\s+nhật|ngay|tuan|thang|nam|gio|sang|chieu|toi|trua|dem|thu\s+[2-7]|chu\s+nhat)(?![\p{L}\p{N}_])/iu },
   { re: /^(?:hàng|hang)\s+(?:ngày|tuần|tháng|năm|giờ|sáng|chiều|tối|trưa|đêm|thứ\s+[2-7]|chủ\s+nhật|ngay|tuan|thang|nam|gio|sang|chieu|toi|trua|dem|thu\s+[2-7]|chu\s+nhat)(?![\p{L}\p{N}_])/iu },
@@ -349,7 +358,7 @@ const TELEGRAM_TRAILING_SUFFIX_TOKENS: readonly TrailingSuffixToken[] = [
 ];
 
 const TELEGRAM_UNQUOTED_STRICT_CUTOFFS: readonly RegExp[] = [
-  /(?:^|\s)(?:(?:có|co)\s+)?chat\s*(?:id)?(?:\s*[:=#]\s*|\s+)-?\d{5,}(?![\p{L}\p{M}\p{N}_-])/iu,
+  new RegExp(String.raw`(?:^|\s)${TELEGRAM_LABELED_ID}(?![\p{L}\p{M}\p{N}_-])`, 'iu'),
   /(?:^|\s)\(\s*-\d{5,}\s*\)/,
   /\s-\d{5,}(?![\p{L}\p{M}\p{N}_-])/u,
   /(?:^|\s)(?:trên|qua|bằng|ở|tren|qua|bang|o)\s+telegram(?![\p{L}\p{N}_])/iu,
@@ -574,7 +583,7 @@ function skipLeadingCueModifiers(
 
   if (!TELEGRAM_GROUP_QUOTE_PAIRS.has(rest[0] ?? '')) {
     const { folded: foldedInitial, origStart: initialOrigStart } = foldWithOffsets(rest);
-    const tgMatch = /^telegram(?=$|\s*[:=\-–—.,;!?()[\]"'“‘«`]|(?:\s+(?:(?:co\s+)?ten(?:\s+la)?|la|named|called|moi|hang|luc|vao\s+luc|dinh\s+ky|every|daily|weekly|monthly|at\s+\d|(?:co\s+)?chat(?:\s*id)?(?:\s*[:=#]\s*|\s+)-?\d{5,}|-\d{5,}(?![\p{L}\p{M}\p{N}_-])))(?![a-z0-9_]))/iu.exec(
+    const tgMatch = /^telegram(?=$|\s*[:=\-–—.,;!?()[\]"'“‘«`]|(?:\s+(?:(?:co\s+)?ten(?:\s+la)?|la|named|called|moi|hang|luc|vao\s+luc|dinh\s+ky|every|daily|weekly|monthly|at\s+\d|(?:co\s+)?chat(?:_?id|\s+id)?(?:\s*[:=#]\s*|\s+)-?\d{5,}|-\d{5,}(?![\p{L}\p{M}\p{N}_-])))(?![a-z0-9_]))/iu.exec(
       foldedInitial,
     );
     if (tgMatch) {
@@ -735,7 +744,7 @@ function findUnquotedCutoff(rest: string): { origCut: number; cutStartedAtZero: 
     const inner = (m[1] ?? '').trim();
     if (
       /^-\d{5,}$/.test(inner) ||
-      /^(?:mỗi|hằng|hàng\s+(?:ngày|tuần|tháng)|vào\s+lúc|lúc\s+\d|định\s+kỳ|every\s+|at\s+\d|chat\s*(?:id)?\b)/iu.test(
+      /^(?:mỗi|hằng|hàng\s+(?:ngày|tuần|tháng)|vào\s+lúc|lúc\s+\d|định\s+kỳ|every\s+|at\s+\d|chat(?:_?id|\s+id)?\b)/iu.test(
         inner,
       )
     ) {
@@ -884,10 +893,7 @@ function parseGroupTail(
   const restOffset = offset + rawTail.length - rest.length;
 
   if (allowLeadingId && rest) {
-    const idMatch =
-      /^(?:-\d{5,}|(?:có|co)\s+chat\s*(?:id)?(?:\s*[:=#]\s*|\s+)-?\d{5,}|chat\s*(?:id)?(?:\s*[:=#]\s*|\s+)-?\d{5,}|\(\s*-\d{5,}\s*\))(?=$|[\s,.;:!?()[\]])/i.exec(
-        rest,
-      );
+    const idMatch = TELEGRAM_LEADING_ID_RE.exec(rest);
     if (idMatch) {
       const afterId = rest.slice(idMatch[0].length);
       const trimmedAfter = afterId.trim();
@@ -997,9 +1003,21 @@ const TELEGRAM_DEST_PREP_ID_RE = new RegExp(
   'gi',
 );
 
-const TELEGRAM_LABELED_CHAT_ID_RE =
-  /(?<![\p{L}\p{M}\p{N}_])(?:(?:có|co)\s+)?chat(?:\s*id(?![\p{L}\p{M}_])|(?=\s*[:=#+-]|\s*\p{N}))/giu;
-const TELEGRAM_LABELED_ID_VALUE_RE = /^(?:\s*[:=#]\s*|\s+)(-?\d{5,})/u;
+const TELEGRAM_LABELED_CHAT_ID_RE = new RegExp(
+  String.raw`(?<![\p{L}\p{M}\p{N}_])(?:(?:có|co)\s+)?(?:${TELEGRAM_CHAT_ID_LABEL}(?![\p{L}\p{M}_])|(?<bare>chat)(?![\p{L}\p{M}_]))`,
+  'giu',
+);
+const TELEGRAM_LABELED_ID_VALUE_RE = new RegExp(`^${TELEGRAM_ID_VALUE}`, 'u');
+const TELEGRAM_CHAT_DESTINATION_PREFIX_RE = new RegExp(
+  String.raw`(?:^|[\s,;:(])(?:${TELEGRAM_GROUP_DEST_PREP_PATTERN}|dich\s+nhan(?:\s+la)?)(?:\s+telegram)?[\s:=(]*$`,
+  'i',
+);
+const TELEGRAM_CHAT_SOURCE_PREFIX_RE =
+  /(?:^|[\s,;:(])(?:tu|from)(?:\s+(?:telegram|chat|cuoc\s+tro\s+chuyen|doan\s+chat|nhom|kenh|conversation|group|channel))*[\s:=(]*$/i;
+const TELEGRAM_PERSONAL_CHAT_RE =
+  /^\s+(?:riêng|rieng|cá\s+nhân|ca\s+nhan)(?:\s+telegram)?(?:\s+(?:của|cua|cho)\s+(?:tôi|toi))?(?![\p{L}\p{M}\p{N}_])/iu;
+const TELEGRAM_CHAT_SOURCE_WINDOW_RE =
+  /^\s+\d{1,4}\s*(?:h|giờ|gio|phút|phut|ngày|ngay|tuần|tuan|tháng|thang)\s+(?:qua|gần\s+nhất|gan\s+nhat)(?![\p{L}\p{M}\p{N}_])/iu;
 
 const TELEGRAM_NON_DEST_CLAUSE_BOUNDARY_RE =
   /(?:^|[,;\n])\s*(?:tổng\s+hợp|tóm\s+tắt|bao\s+gồm|gồm|lọc|đọc|lấy|gửi\s+kèm|kèm\s+theo|với\s+(?:nội\s+dung|thẻ|issue|ticket)|nội\s+dung|thẻ|issue|ticket)(?![\p{L}\p{M}\p{N}_])/iu;
@@ -1046,7 +1064,26 @@ function scanTelegramChatIds(request: string, quotedTitle?: QuotedTitleSpan): {
     const matchStart = m.index!;
     const labelEnd = matchStart + m[0].length;
     if (inQuotedTitle(matchStart, labelEnd)) continue;
-    const value = TELEGRAM_LABELED_ID_VALUE_RE.exec(normalized.slice(labelEnd));
+    const afterLabel = normalized.slice(labelEnd);
+    const prefix = foldVietnamese(normalized.slice(0, matchStart));
+    if (m.groups?.bare) {
+      const isDestination = TELEGRAM_CHAT_DESTINATION_PREFIX_RE.test(prefix);
+      if (!isDestination) {
+        // Only a recognized source window may bypass validation of a numeric value.
+        if (TELEGRAM_CHAT_SOURCE_WINDOW_RE.test(afterLabel)) continue;
+        if (!/^\s*(?:[:=#+-]|\p{N})/u.test(afterLabel)) continue;
+      } else {
+        // Personal chat phrases are handled by the resolver's account and scope checks.
+        const personal = TELEGRAM_PERSONAL_CHAT_RE.exec(afterLabel);
+        if (personal && isValidPostQuoteRemainder(afterLabel.slice(personal[0].length))) continue;
+      }
+    }
+    // A source chat must never become the recipient of a scheduled digest.
+    if (TELEGRAM_CHAT_SOURCE_PREFIX_RE.test(prefix)) {
+      invalidDestinationId = true;
+      continue;
+    }
+    const value = TELEGRAM_LABELED_ID_VALUE_RE.exec(afterLabel);
     if (!value) {
       invalidDestinationId = true;
       continue;
@@ -1300,7 +1337,7 @@ export function createTelegramDigestTargetResolver(
     }
 
     const explicitIds = scannedChatIds.ids;
-    const foldedRequest = foldVietnamese(requestText);
+    const foldedRequest = foldVietnamese(normalizedRequest).replace(/\s+/g, ' ');
     const privateChat = verifiedChats.find((c) => c.chatId === telegramUserId);
 
     const mentionsPersonal =
