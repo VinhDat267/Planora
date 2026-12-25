@@ -146,6 +146,9 @@ export class TrelloTokenManager {
           this.options.onReconnectRequired?.(userId);
         }
         if (err instanceof StepError) {
+          if (err.code === 'CREDENTIAL_RESOLUTION_FAILED' && err.category === 'SERVER_ERROR') {
+            throw err;
+          }
           if (err.statusCode === 429) throw this.failure('RATE_LIMIT', 429);
           if (err.category === 'SERVER_ERROR') throw this.failure('SERVER_ERROR', err.statusCode);
           if (err.category === 'AUTH_ERROR') throw this.failure('AUTH_ERROR', err.statusCode ?? 400);

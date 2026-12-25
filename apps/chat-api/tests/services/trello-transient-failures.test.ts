@@ -4,6 +4,11 @@ import { createTrelloConnectionLookup } from '../../src/services/trello/connecti
 import { TrelloOAuthClient, TrelloOAuthError } from '../../src/services/trello/oauth-client.js';
 import { AdapterFactory } from '../../src/services/adapter-factory.js';
 import { createTrelloServiceAdapterDelegate } from '../../src/services/plugins/native/trello.js';
+import {
+  LeaseTokenManager,
+  NativeServiceCredentialLeaseStore,
+} from '../../src/services/plugins/token-manager.js';
+import { TrelloTokenManager } from '../../src/services/trello/token-manager.js';
 import { TRELLO_TRANSPORT } from '../../src/services/transports/trello.js';
 
 const encryptionKey = '0123456789abcdef0123456789abcdef';
@@ -196,5 +201,74 @@ describe('Trello shared transport checkConnection', () => {
     const ok = await TRELLO_TRANSPORT.checkConnection({ accessToken: 'fake-token' }, fetchFn, new AbortController().signal);
     expect(ok).toBe(true);
     expect(String(fetchFn.mock.calls[0]?.[0])).toBe('https://api.trello.com/1/members/me');
+  });
+});
+
+describe('F7: Native Trello LeaseTokenManager transient DB snapshot failure', () => {
+  it('maps transient readNativeCredentialSnapshot DB errors to 503 SERVER_ERROR CREDENTIAL_RESOLUTION_FAILED without revoking the grant', async () => {
+    const validSnap = {
+      credentialId: '11111111-1111-4111-8111-111111111111',
+      status: 'active' as const,
+      refreshState: 'idle' as const,
+      leaseExpired: false,
+      decryptedConfig: {
+        accessToken: 'tr_valid_at',
+        refreshToken: 'tr_valid_rt',
+        tokenExpiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        username: 'alice',
+        memberId: 'm1',
+      },
+    };
+    const readNativeCredentialSnapshot = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('ETIMEDOUT: transient DB socket error'))
+      .mockResolvedValueOnce(validSnap);
+    const markReconnectRequired = vi.fn().mockResolvedValue(true);
+
+    const fakeCredRepo = {
+      readNativeCredentialSnapshot,
+      getPersonalConnectionStatus: vi.fn().mockResolvedValue({
+        id: validSnap.credentialId,
+        status: 'active',
+        config: encryptCredentials(validSnap.decryptedConfig, encryptionKey),
+      }),
+      markReconnectRequired,
+    } as any;
+
+    const nativeStore = new NativeServiceCredentialLeaseStore(
+      fakeCredRepo,
+      async () => ({
+        tokenUrl: 'http://127.0.0.1:4100/oauth/token',
+        clientId: 'cid',
+        clientSecret: 'csec',
+        tokenEndpointAuthMethod: 'client_secret_post',
+        tokenRequestEncoding: 'json',
+        rotatingRefreshTokens: true,
+      }),
+    );
+    const leaseTokenManager = new LeaseTokenManager({
+      nativeStore,
+    });
+    const onReconnectRequired = vi.fn();
+    const trelloTokens = new TrelloTokenManager({
+      client: {} as any,
+      credentials: fakeCredRepo,
+      leaseTokenManager,
+      onReconnectRequired,
+    });
+
+    const provider = trelloTokens.forConnection(userId, validSnap.credentialId, 'tr_valid_rt');
+    await expect(provider.getAccessToken()).rejects.toMatchObject({
+      category: 'SERVER_ERROR',
+      code: 'CREDENTIAL_RESOLUTION_FAILED',
+      statusCode: 503,
+      details: { requestSent: false },
+    });
+    expect(onReconnectRequired).not.toHaveBeenCalled();
+    expect(markReconnectRequired).not.toHaveBeenCalled();
+
+    // Next call in same process succeeds cleanly with cached/live valid token
+    const token = await provider.getAccessToken();
+    expect(token).toBe('tr_valid_at');
   });
 });

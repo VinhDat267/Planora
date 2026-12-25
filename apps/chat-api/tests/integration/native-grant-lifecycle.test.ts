@@ -33,6 +33,7 @@ import {
 } from '../../src/services/plugins/oauth-engine.js';
 import { LeaseTokenManager } from '../../src/services/plugins/token-manager.js';
 import { GitHubTokenManager } from '../../src/services/github/token-manager.js';
+import { createGitHubConnectionLookup } from '../../src/services/github/connection-reference.js';
 import { GitHubOAuthClient } from '../../src/services/github/oauth-client.js';
 import {
   createGitHubOAuthHandler,
@@ -786,6 +787,94 @@ describe.skipIf(!process.env.DATABASE_URL)(
       expect(tokenExchanges).toHaveLength(1);
       const exchangedParams = new URLSearchParams(tokenExchanges[0]!.body);
       expect(exchangedParams.get('redirect_uri')).toBe(redirect.href);
+    });
+
+    it('F7: snapshot read failure leaves active grant available for next lookup and preserves concurrent rotation', async () => {
+      const stackA = buildOAuthStack(poolA);
+      const stackB = buildOAuthStack(poolB);
+      const userId = await createSyntheticUser(ctx.pool, 'F7 Transient DB', 'f7gh');
+      const scopeId = `personal:${userId}`;
+
+      const futureExpiry = new Date(Date.now() + 3600_000);
+      const saved = await stackA.credRepo.saveCredentials(
+        'github',
+        encryptCredentials(
+          {
+            accessToken: 'ghu_f7_initial',
+            refreshToken: 'ghr_f7_initial',
+            tokenExpiresAt: futureExpiry.toISOString(),
+            accessTokenExpiresAt: futureExpiry.getTime(),
+            githubUserId: '4242',
+            login: 'octo-pilot',
+            connectedAt: new Date().toISOString(),
+          },
+          ENCRYPTION_KEY,
+        ),
+        userId,
+      );
+      await stackA.teamRepo.replace({
+        scopeId,
+        chosenBy: userId,
+        repos: [{ repoId: '1001', fullName: 'org/api', name: 'api' }],
+      });
+
+      const ghClient = new GitHubOAuthClient(stackA.oauth);
+      const lookupA = createGitHubConnectionLookup({
+        credentialRepo: stackA.credRepo,
+        teamRepo: stackA.teamRepo,
+        encryptionKey: ENCRYPTION_KEY,
+        tokens: stackA.githubTokens,
+        client: ghClient,
+      });
+
+      const readSpy = vi
+        .spyOn(stackA.credRepo, 'readNativeCredentialSnapshot')
+        .mockRejectedValueOnce(new Error('ECONNRESET: transient PG I/O hiccup'));
+
+      try {
+        const first = await lookupA(userId, scopeId);
+        const rowAfterFirst = await stackA.credRepo.getPersonalConnectionStatus('github', userId);
+        expect([first.status, rowAfterFirst?.status, refreshCalls]).toEqual(['unavailable', 'active', 0]);
+
+        // Second lookup in the same process succeeds immediately
+        const second = await lookupA(userId, scopeId);
+        expect(second.status).toBe('connected');
+        expect(second.connection?.credentialId).toBe(saved.id);
+
+        // Concurrent rotation on worker B + transient read error on worker A must preserve B's new token & UUID
+        const rotatedExpiry = new Date(Date.now() + 7200_000);
+        await poolB.query(
+          `UPDATE service_credentials SET config = $1 WHERE id = $2`,
+          [
+            encryptCredentials(
+              {
+                accessToken: 'ghu_f7_rotated_by_b',
+                refreshToken: 'ghr_f7_rotated_by_b',
+                tokenExpiresAt: rotatedExpiry.toISOString(),
+                accessTokenExpiresAt: rotatedExpiry.getTime(),
+                githubUserId: '4242',
+                login: 'octo-pilot',
+                connectedAt: new Date().toISOString(),
+              },
+              ENCRYPTION_KEY,
+            ),
+            saved.id,
+          ],
+        );
+        readSpy.mockRejectedValueOnce(new Error('57P01: admin shutdown transient'));
+        const third = await lookupA(userId, scopeId);
+        expect(third.status).toBe('unavailable');
+
+        const rowAfterThird = await stackA.credRepo.getPersonalConnectionStatus('github', userId);
+        expect(rowAfterThird?.id).toBe(saved.id);
+        expect(rowAfterThird?.status).toBe('active');
+        expect(decryptCredentials(rowAfterThird!.config, ENCRYPTION_KEY).accessToken).toBe('ghu_f7_rotated_by_b');
+
+        const fourth = await lookupA(userId, scopeId);
+        expect(fourth.status).toBe('connected');
+      } finally {
+        readSpy.mockRestore();
+      }
     });
   },
 );

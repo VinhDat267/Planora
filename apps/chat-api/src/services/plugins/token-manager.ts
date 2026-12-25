@@ -314,6 +314,39 @@ async function withMappedStoreErrors<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+function mapNativeStoreErrorToStepError(err: unknown): StepError {
+  if (err instanceof StepError) {
+    return err;
+  }
+  if (err instanceof ConnectorPolicyError || err instanceof ConnectorCredentialError) {
+    const category = err.status === 400 ? 'VALIDATION' : 'AUTH_ERROR';
+    return new StepError({
+      message: err.message,
+      category,
+      code: err.code,
+      statusCode: err.status,
+      retryable: false,
+      details: { code: err.code, requestSent: false },
+    });
+  }
+  return new StepError({
+    message: err instanceof Error && err.message ? err.message : 'Native credential store operation failed.',
+    category: 'SERVER_ERROR',
+    code: 'CREDENTIAL_RESOLUTION_FAILED',
+    statusCode: 503,
+    retryable: true,
+    details: { requestSent: false },
+  });
+}
+
+async function withMappedNativeStoreErrors<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    throw mapNativeStoreErrorToStepError(err);
+  }
+}
+
 function isTerminalOAuthError(err: unknown): err is PluginOAuthError {
   if (!(err instanceof PluginOAuthError)) {
     return false;
@@ -946,7 +979,7 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
     if (scope.kind !== 'native') {
       throw new Error('NativeServiceCredentialLeaseStore requires a native scope.');
     }
-    return withMappedStoreErrors(async () => {
+    return withMappedNativeStoreErrors(async () => {
       const snap = await this.credentialRepo.readNativeCredentialSnapshot(this.toLookup(scope));
       if (!snap) {
         return {
@@ -979,7 +1012,7 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
     if (scope.kind !== 'native') {
       throw new Error('NativeServiceCredentialLeaseStore requires a native scope.');
     }
-    return withMappedStoreErrors(async () => {
+    return withMappedNativeStoreErrors(async () => {
       const cfg = await this.resolveOAuthConfig(scope);
       const res = options?.shouldAcquireLease
         ? await this.credentialRepo.acquireNativeRefreshLease(this.toLookup(scope), leaseTtlMs, {
