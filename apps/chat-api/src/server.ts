@@ -939,7 +939,7 @@ async function bootstrap() {
     ? new PluginOAuthEngine({
         stateRepo: pluginOAuthStateRepo,
         httpClient: nativeOAuthHttpClient,
-        appBaseUrl: env.APP_BASE_URL,
+        appBaseUrl: env.NATIVE_OAUTH_BASE_URL,
         addressPolicy: nativeOAuthAddressPolicy,
       })
     : undefined;

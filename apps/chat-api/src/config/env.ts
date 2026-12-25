@@ -160,6 +160,8 @@ export interface EnvConfig {
   /** False only in live without SMTP: signup and every email route answer 503 (AUTH-02b). Sandbox uses the outbox. */
   EMAIL_ENABLED: boolean;
   APP_BASE_URL: string;
+  /** Derived web origin for native OAuth dedicated callbacks (prefers explicit APP_BASE_URL, else validated GitHub/Trello redirect origin). */
+  NATIVE_OAUTH_BASE_URL: string;
   SMTP_HOST: string;
   SMTP_PORT: number;
   SMTP_USER: string;
@@ -391,6 +393,11 @@ export function validateEnv(env: Record<string, string | undefined> = process.en
     }
   }
 
+  const NATIVE_OAUTH_BASE_URL = resolveNativeOAuthOrigin(
+    { APP_BASE_URL, GITHUB_OAUTH, TRELLO_OAUTH },
+    Boolean(env.APP_BASE_URL?.trim()),
+  );
+
   return {
     MYSLACK_OAUTH: slackOAuthEnv(env, isLive),
     DATABASE_URL,
@@ -429,12 +436,27 @@ export function validateEnv(env: Record<string, string | undefined> = process.en
     SLACK_SANDBOX_API_BASE_URL,
     EMAIL_ENABLED,
     APP_BASE_URL,
+    NATIVE_OAUTH_BASE_URL,
     SMTP_HOST: env.SMTP_HOST || '',
     SMTP_PORT,
     SMTP_USER: env.SMTP_USER || '',
     SMTP_PASSWORD: env.SMTP_PASSWORD || '',
     MAIL_FROM,
   };
+}
+
+export function resolveNativeOAuthOrigin(
+  env: Pick<EnvConfig, 'APP_BASE_URL' | 'GITHUB_OAUTH' | 'TRELLO_OAUTH'>,
+  appBaseExplicit: boolean,
+): string {
+  if (appBaseExplicit) {
+    return env.APP_BASE_URL;
+  }
+  const providerRedirect = env.GITHUB_OAUTH?.redirectUri ?? env.TRELLO_OAUTH?.redirectUri;
+  if (providerRedirect) {
+    return new URL(providerRedirect).origin;
+  }
+  return env.APP_BASE_URL;
 }
 
 /** Google revoke affects every client of a project, including disabled services' existing grants. */

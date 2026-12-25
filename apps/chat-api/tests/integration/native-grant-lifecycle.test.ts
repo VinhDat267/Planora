@@ -17,6 +17,7 @@ import {
 } from '../helpers/jira-test-db.js';
 import { generateAccessToken } from '../../src/auth/jwt.js';
 import { createApp } from '../../src/app.js';
+import { validateEnv } from '../../src/config/env.js';
 import { CredentialRepo } from '../../src/db/repositories/credential-repo.js';
 import { GitHubTeamRepo } from '../../src/db/repositories/github-team-repo.js';
 import { TrelloTeamRepo } from '../../src/db/repositories/trello-team-repo.js';
@@ -697,6 +698,94 @@ describe.skipIf(!process.env.DATABASE_URL)(
         expect(cb.status, `provider ${providerCode}`).toBe(expectedHttp);
         expect(cb.body.code, `provider ${providerCode}`).toBe(expectedCode);
       }
+    });
+
+    it('F9: native callback follows configured web origin without SMTP and sends matching redirect_uri at start and token exchange', async () => {
+      const liveDerived = validateEnv({
+        RUNTIME_MODE: 'live',
+        DATABASE_URL: 'postgresql://local',
+        JWT_SECRET: 'private-secret-at-least-32-characters',
+        ENCRYPTION_KEY: 'a'.repeat(32),
+        GEMINI_API_KEY: 'fake-for-validation',
+        GITHUB_OAUTH_CLIENT_ID: 'gh-native-client',
+        GITHUB_OAUTH_CLIENT_SECRET: 'gh-native-secret',
+        GITHUB_OAUTH_REDIRECT_URI: 'https://ati.example/connections/github/callback',
+      });
+      const derivedOrigin = liveDerived.NATIVE_OAUTH_BASE_URL;
+      const oauth = {
+        clientId: 'gh-native-client',
+        clientSecret: 'gh-native-secret',
+        redirectUri: 'https://ati.example/connections/github/callback',
+        authorizationUrl: `${providerOrigin}/login/oauth/authorize`,
+        tokenUrl: `${providerOrigin}/login/oauth/access_token`,
+        apiBaseUrl: providerOrigin,
+        scope: 'repo read:user',
+      };
+      const credRepo = new CredentialRepo(poolA, ENCRYPTION_KEY);
+      const stateRepo = new PluginOAuthStateRepo(poolA);
+      const legacyStates = new GoogleAuthRepo(poolA);
+      const sessionRepo = new SessionRepo(poolA);
+      const workspaceRepo = new WorkspaceRepo(poolA);
+      const oauthEngine = new PluginOAuthEngine({
+        stateRepo,
+        httpClient,
+        appBaseUrl: derivedOrigin,
+        addressPolicy: NATIVE_LOOPBACK_POLICY,
+      });
+      const githubOAuthHandler = createGitHubOAuthHandler({
+        oauth,
+        credentialRepo: credRepo,
+        workspaceRepo,
+        encryptionKey: ENCRYPTION_KEY,
+        httpClient,
+        addressPolicy: NATIVE_LOOPBACK_POLICY,
+      });
+      const app = createApp({
+        jwtSecret: JWT_SECRET,
+        sessionRepo,
+        states: legacyStates,
+        credentialRepo: credRepo,
+        workspaceRepo,
+        encryptionKey: ENCRYPTION_KEY,
+        externalConnectors: {
+          enabled: false,
+          oauthEnabled: false,
+          oauthEngine,
+          nativeOAuthHandlers: new Map([['github', githubOAuthHandler]]),
+          addressPolicy: NATIVE_LOOPBACK_POLICY,
+        },
+      });
+      const issuerKey = computeDedicatedIssuerKey({
+        expectedIssuer: new URL(oauth.authorizationUrl).origin,
+        authorizationOrigin: new URL(oauth.authorizationUrl).origin,
+        tokenOrigin: new URL(oauth.tokenUrl).origin,
+        clientId: oauth.clientId,
+      });
+
+      const userId = await createSyntheticUser(ctx.pool, 'F9 Origin User', 'f9gh');
+      const sess = await createSession(ctx.pool, userId);
+
+      const start = await request(app)
+        .post('/api/connections/native/github/oauth/start')
+        .set('Authorization', `Bearer ${sess.token}`)
+        .send({});
+      expect(start.status).toBe(200);
+      const authUrl = new URL(start.body.authorizationUrl);
+      const redirect = new URL(authUrl.searchParams.get('redirect_uri')!);
+      expect(redirect.origin).toBe('https://ati.example');
+      expect(redirect.pathname).toBe(`/connections/native/github/${issuerKey}/callback`);
+
+      const state = authUrl.searchParams.get('state')!;
+      const cookie = firstSetCookie(start);
+      const cb = await request(app)
+        .post(`/api/connections/native/github/${issuerKey}/callback`)
+        .set('Authorization', `Bearer ${sess.token}`)
+        .set('Cookie', cookie)
+        .send({ code: 'f9-origin-code', state });
+      expect(cb.status).toBe(200);
+      expect(tokenExchanges).toHaveLength(1);
+      const exchangedParams = new URLSearchParams(tokenExchanges[0]!.body);
+      expect(exchangedParams.get('redirect_uri')).toBe(redirect.href);
     });
   },
 );
