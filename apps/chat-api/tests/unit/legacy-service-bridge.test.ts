@@ -262,7 +262,9 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
     expect([...registeredIds].sort()).toEqual([...expectedIds].sort());
     expect(registry.list()).toHaveLength(13);
     for (const plugin of registry.list()) {
-      expect(plugin.kind).toBe(plugin.id === 'github' ? 'native' : 'legacy_bridge');
+      expect(plugin.kind).toBe(
+        plugin.id === 'github' || plugin.id === 'trello' ? 'native' : 'legacy_bridge',
+      );
     }
 
     // Metadata helper exists in @wap/tool-schemas without altering SERVICE_REGISTRY
@@ -648,10 +650,12 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
       extraPlugins: [acmePlugin],
     });
 
-    // Legacy invariance
-    expect(getRegisteredServices({ pluginRegistry: legacyOnlyRegistry }).map((s) => s.id)).toEqual(
-      getRegisteredServices().map((s) => s.id),
-    );
+    // Legacy invariance (excluding built-in native plugin trello removed from SERVICE_TRANSPORTS)
+    expect(
+      getRegisteredServices({ pluginRegistry: legacyOnlyRegistry })
+        .map((s) => s.id)
+        .filter((id) => id !== 'trello'),
+    ).toEqual(getRegisteredServices().map((s) => s.id));
     expect(
       getRegisteredServices({ pluginRegistry: extendedRegistry }).map((s) => s.id),
     ).toContain('acme_crm');
@@ -698,7 +702,9 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
     const baseRes = await request(baseApp).get('/api/services').set('Authorization', `Bearer ${token}`);
     const bridgeOnlyRes = await request(bridgeOnlyApp).get('/api/services').set('Authorization', `Bearer ${token}`);
     expect(baseRes.status).toBe(200);
-    expect(bridgeOnlyRes.body.services).toEqual(baseRes.body.services);
+    expect(
+      bridgeOnlyRes.body.services.filter((s: { id: string }) => s.id !== 'trello'),
+    ).toEqual(baseRes.body.services);
 
     const nativeRes = await request(nativeApp).get('/api/services').set('Authorization', `Bearer ${token}`);
     expect(nativeRes.status).toBe(200);

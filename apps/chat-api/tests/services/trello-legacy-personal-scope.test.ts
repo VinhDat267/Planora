@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { encryptCredentials } from '@wap/tool-adapters';
 import { createTrelloConnectionLookup } from '../../src/services/trello/connection-reference.js';
 import { AdapterFactory } from '../../src/services/adapter-factory.js';
+import { createTrelloServiceAdapterDelegate } from '../../src/services/plugins/native/trello.js';
 
 const key = '0123456789abcdef0123456789abcdef';
 const userId = 'user-demo-1';
@@ -87,7 +88,7 @@ describe('Trello legacy/personal scope alignment', () => {
       }),
     };
     const capturedAllowed: string[][] = [];
-    const factory = new AdapterFactory({
+    const trelloDeps = {
       credentialRepo: makeCredentialRepo(),
       encryptionKey: key,
       trelloTeamRepo: teamRepo as any,
@@ -97,10 +98,15 @@ describe('Trello legacy/personal scope alignment', () => {
       trelloOAuthClient: {
         boards: async () => [{ id: 'board-personal', name: 'Personal Board', member: true }],
       } as any,
-      createTrelloAdapter: ({ allowedBoardIds }) => {
+      createTrelloAdapter: ({ allowedBoardIds }: { allowedBoardIds: string[] }) => {
         capturedAllowed.push(allowedBoardIds);
         return { execute: async () => ({ ok: true }) };
       },
+    };
+    const factory = new AdapterFactory({
+      credentialRepo: trelloDeps.credentialRepo,
+      encryptionKey: key,
+      serviceAdapters: new Map([['trello', createTrelloServiceAdapterDelegate(trelloDeps)]]),
     });
 
     await factory.getAdapterForService('trello', { userId, phase: 'planning', workspaceMode: 'legacy', workspaceId: null });

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createSandboxAdapter } from '../../src/sandbox/index.js';
 import { AdapterFactory } from '../../src/services/adapter-factory.js';
+import { createTrelloServiceAdapterDelegate } from '../../src/services/plugins/native/trello.js';
 import { createToolRuntimeFactory } from '../../src/config/gmail-tools-runtime.js';
 import { TRELLO_FAKE } from '../../src/sandbox/fake-results/trello.js';
 import { StepError } from '@wap/tool-adapters';
@@ -93,15 +94,15 @@ describe('Task 11: Trello sandbox and personal connection enforcement', () => {
       }),
     };
 
-    const realFactory = new AdapterFactory({
+    const trelloDeps = {
       credentialRepo: credRepo,
       encryptionKey: key,
       trelloTokens,
       trelloTeamRepo,
-      createTrelloAdapter: ({ allowedBoardIds }) => {
+      createTrelloAdapter: ({ allowedBoardIds }: { allowedBoardIds: string[] }) => {
         const sandbox = createSandboxAdapter('trello');
         return {
-          execute: async (tool, args, ctx) => {
+          execute: async (tool: string, args: any, ctx?: any) => {
             const targetBoardId = ctx?.boardId ?? args?.boardId;
             if (targetBoardId && !allowedBoardIds.includes(String(targetBoardId))) {
               throw new StepError({
@@ -113,6 +114,11 @@ describe('Task 11: Trello sandbox and personal connection enforcement', () => {
           },
         };
       },
+    };
+    const realFactory = new AdapterFactory({
+      credentialRepo: credRepo,
+      encryptionKey: key,
+      serviceAdapters: new Map([['trello', createTrelloServiceAdapterDelegate(trelloDeps)]]),
     });
 
     const factory = createToolRuntimeFactory(

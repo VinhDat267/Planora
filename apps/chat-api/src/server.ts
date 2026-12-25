@@ -115,6 +115,10 @@ import {
   createGitHubServiceAdapterDelegate,
   type GitHubPluginDeps,
 } from './services/plugins/native/github.js';
+import {
+  createTrelloServiceAdapterDelegate,
+  type TrelloPluginDeps,
+} from './services/plugins/native/trello.js';
 import { createGitHubOAuthHandler } from './services/plugins/native/github-oauth.js';
 import type { NativePluginOAuthHandler } from './routes/connections/plugin-oauth.js';
 import { createGitHubSourceParamsResolver } from './services/schedules/github-digest-source.js';
@@ -136,7 +140,7 @@ import {
   ReportArtifactStore,
   createProviderFromEnv,
 } from '@wap/planner';
-import { ALL_TOOLS, GITHUB_SERVICE, type PluginKind } from '@wap/tool-schemas';
+import { ALL_TOOLS, GITHUB_SERVICE, TRELLO_SERVICE, type PluginKind } from '@wap/tool-schemas';
 import { createSandboxAdapter } from './sandbox/index.js';
 import { createSandboxProvider, createBackupSandboxProvider } from './sandbox/scenarios.js';
 import { selectDigestTextProvider } from './config/digest-ai.js';
@@ -1058,11 +1062,49 @@ async function bootstrap() {
     },
   };
 
+  const trelloPluginDeps: TrelloPluginDeps = {
+    credentialRepo: credRepo,
+    encryptionKey: env.ENCRYPTION_KEY,
+    trelloTeamRepo,
+    trelloOAuthClient,
+    trelloTokens,
+    trelloConnection,
+    trelloApiBaseUrl: env.TRELLO_OAUTH?.apiBaseUrl,
+    oauth: trelloAvailable ? env.TRELLO_OAUTH : undefined,
+    ...(env.RUNTIME_MODE === 'sandbox'
+      ? {
+          createTrelloAdapter: ({ allowedBoardIds }) => {
+            const sandbox = createSandboxAdapter('trello');
+            return {
+              execute: async (tool, args, ctx) => {
+                const targetBoardId = ctx?.boardId ?? args?.boardId;
+                if (targetBoardId && !allowedBoardIds.includes(String(targetBoardId))) {
+                  throw new StepError({
+                    category: 'AUTH_ERROR',
+                    message: 'Bảng không nằm trong phạm vi được phép.',
+                    details: { requestSent: false },
+                  });
+                }
+                return sandbox.execute(tool, args, ctx);
+              },
+            };
+          },
+        }
+      : {}),
+    routeOptions: {
+      onConnectionChanged: (userId: string) => {
+        realAdapterFactory.clearPersonal(userId, TRELLO_SERVICE.id);
+        trelloTokens?.clear(userId);
+      },
+    },
+  };
+
   pluginRegistry = createPluginRegistry({
     ...(externalConnectorHost ? { externalConnectorHost } : {}),
     digestDestinations,
     nativePluginDeps: {
       [GITHUB_SERVICE.id]: githubPluginDeps,
+      [TRELLO_SERVICE.id]: trelloPluginDeps,
     },
     legacyBridgeDeps: {
       credentialRepo: credRepo,
@@ -1376,6 +1418,7 @@ async function bootstrap() {
 
   const serviceAdapters = new Map<string, ServiceAdapterDelegate>([
     [GITHUB_SERVICE.id, createGitHubServiceAdapterDelegate(githubPluginDeps)],
+    [TRELLO_SERVICE.id, createTrelloServiceAdapterDelegate(trelloPluginDeps)],
   ]);
 
   realAdapterFactory = new AdapterFactory({

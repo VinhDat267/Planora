@@ -4,7 +4,6 @@ import {
   NotionAdapter,
   StepError,
   TelegramAdapter,
-  TrelloAdapter,
   type GmailAccessTokenProvider,
   createPersonalJiraAdapter,
   type PersonalJiraAdapterConfig,
@@ -50,7 +49,6 @@ import type { TelegramMessageRepo } from '../db/repositories/telegram-message-re
 import type { NotionConnectionRepo } from '../db/repositories/notion-connection-repo.js';
 import { NotionOAuthError } from './notion/oauth-client.js';
 import type { NotionTokenManager } from './notion/token-manager.js';
-import { toTrelloStepError, trelloSignal } from './trello/failure.js';
 import type { JiraDispatchGuard, DispatchScope } from './jira/jira-dispatch-guard.js';
 import type { JiraLeaseManager } from './jira/jira-lease-manager.js';
 
@@ -155,8 +153,6 @@ const mycalendarError = (category: 'AUTH_ERROR' | 'VALIDATION', message: string)
   new StepError({ category, message, retryable: false });
 const mysheetsError = (category: 'AUTH_ERROR' | 'VALIDATION', message: string) =>
   new StepError({ category, message, retryable: false });
-const trelloError = (category: 'AUTH_ERROR' | 'VALIDATION', message: string) =>
-  new StepError({ category, message, retryable: false });
 const telegramError = (category: 'AUTH_ERROR' | 'VALIDATION', message: string) =>
   new StepError({ category, message, retryable: false });
 const notionError = (category: 'AUTH_ERROR' | 'VALIDATION', message: string) =>
@@ -208,7 +204,6 @@ export class AdapterFactory {
       if (serviceName === 'gmail') this.options.gmailTokens?.clear(userId);
       if (serviceName === 'mycalendar') this.options.mycalendarTokens?.clear(userId);
       if (serviceName === 'mysheets') this.options.mysheetsTokens?.clear(userId);
-      if (serviceName === 'trello') this.options.trelloTokens?.clear?.(userId);
       this.options.serviceAdapters?.get(serviceName)?.clearPersonal?.(userId);
       if (serviceName === 'myjira') (this.options.jiraTokens as any)?.clear?.(userId);
       return;
@@ -216,7 +211,6 @@ export class AdapterFactory {
     this.personalCache.delete(`gmail:${userId}`);
     this.personalCache.delete(`mycalendar:${userId}`);
     this.personalCache.delete(`mysheets:${userId}`);
-    this.personalCache.delete(`trello:${userId}`);
     this.personalCache.delete(`telegram:${userId}`);
     this.personalCache.delete(`notion:${userId}`);
     this.personalCache.delete(`myjira:${userId}`);
@@ -229,7 +223,6 @@ export class AdapterFactory {
     this.options.gmailTokens?.clear(userId);
     this.options.mycalendarTokens?.clear(userId);
     this.options.mysheetsTokens?.clear(userId);
-    this.options.trelloTokens?.clear?.(userId);
     if (this.options.serviceAdapters) {
       for (const delegate of this.options.serviceAdapters.values()) {
         delegate.clearPersonal?.(userId);
@@ -253,11 +246,6 @@ export class AdapterFactory {
     const delegated = this.options.serviceAdapters?.get(serviceName);
     if (delegated) {
       return delegated.getAdapter(context);
-    }
-    if (serviceName === 'trello') {
-      return this.trelloAdapter(context).catch((error: unknown) => {
-        throw toTrelloStepError(error);
-      });
     }
     if (serviceName === 'telegram') return this.telegramAdapter(context);
     if (getServiceMetadata(serviceName)?.supportsSharedFallback === false) {
@@ -610,103 +598,6 @@ export class AdapterFactory {
     });
     this.personalCache.set(key, { credentialId: record.id, adapter, scopeKey });
     return adapter;
-  }
-
-  /** Only the member's own active connection; at execution, credentialId match, team scope match and live membership match. */
-  private async trelloAdapter(context?: AdapterContext): Promise<AdapterExecutor> {
-    const userId = context?.userId;
-    if (!userId) throw trelloError('AUTH_ERROR', 'Trello cá nhân chỉ dùng được với kết nối của chính người dùng.');
-    const record = await this.credentialRepo.getPersonalCredentials('trello', userId);
-    if (!record || record.status !== 'active') throw trelloError('AUTH_ERROR', 'Trello chưa được kết nối hoặc cần kết nối lại.');
-
-    if (context?.phase === 'execution') {
-      const previewed = context.connections?.trello;
-      if (!previewed || !previewed.credentialId || record.id !== previewed.credentialId) {
-        throw trelloError('AUTH_ERROR', 'Kết nối Trello đã thay đổi, hãy lập lại kế hoạch.');
-      }
-    }
-
-    if (context?.workspaceMode === 'organization' && (!context.workspaceId || !String(context.workspaceId).trim())) {
-      throw trelloError('AUTH_ERROR', 'Không gian làm việc Tổ chức không hợp lệ.');
-    }
-    const scopeId =
-      context?.workspaceMode === 'personal' && context.userId
-        ? `personal:${context.userId}`
-        : context?.workspaceMode === 'organization' && context.workspaceId
-          ? context.workspaceId
-          : 'default';
-    let scope = this.options.trelloTeamRepo
-      ? scopeId === 'default'
-        ? await this.options.trelloTeamRepo.get(`personal:${userId}`)
-        : await this.options.trelloTeamRepo.get(scopeId)
-      : null;
-    if (scopeId === 'default' && (!scope || !scope.boards || scope.boards.length === 0) && this.options.trelloTeamRepo) {
-      scope = await this.options.trelloTeamRepo.get('default');
-    }
-    if (!scope || !scope.boards || scope.boards.length === 0) {
-      throw trelloError('AUTH_ERROR', 'Quản trị chưa chọn bảng Trello.');
-    }
-
-    const currentTeamBoardIds = new Set<string>(scope.boards.map((b: any) => String(b.boardId)));
-    if (context?.phase === 'execution') {
-      const previewed = context.connections?.trello;
-      if (previewed) {
-        const inTeamScope = previewed.boardIds.filter((id: string) => currentTeamBoardIds.has(id));
-        if (inTeamScope.length === 0) {
-          throw trelloError('AUTH_ERROR', 'Bảng Trello trong kế hoạch đã bị bỏ khỏi phạm vi nhóm.');
-        }
-      }
-    }
-
-    let refreshToken: string | undefined;
-    try {
-      const config = decryptCredentials(record.config, this.encryptionKey);
-      refreshToken = config.refreshToken;
-    } catch {
-      throw trelloError('AUTH_ERROR', 'Trello cần được kết nối lại.');
-    }
-
-    if (!refreshToken) {
-      throw trelloError('AUTH_ERROR', 'Trello cần được kết nối lại.');
-    }
-
-    if (!this.options.trelloTokens) {
-      throw trelloError('VALIDATION', 'Trello chưa sẵn sàng trên máy chủ này.');
-    }
-
-    const provider = this.options.trelloTokens.forConnection(userId, record.id, refreshToken);
-    const accessToken = await provider.getAccessToken({ signal: trelloSignal(10_000, context?.signal) });
-    let liveMemberBoardIds = currentTeamBoardIds;
-    if (this.options.trelloOAuthClient) {
-      const callerBoards = await this.options.trelloOAuthClient.boards(
-        accessToken,
-        scope.workspaceId,
-        trelloSignal(10_000, context?.signal)
-      );
-      liveMemberBoardIds = new Set<string>(callerBoards.filter((b: any) => b.member === true).map((b: any) => String(b.id)));
-    }
-
-    const previewedBoardIds: string[] = (context?.connections?.trello?.boardIds ?? Array.from(currentTeamBoardIds)) as string[];
-    const allowedBoardIds: string[] = previewedBoardIds.filter(
-      (id: string) => currentTeamBoardIds.has(id) && liveMemberBoardIds.has(id)
-    );
-
-    if (allowedBoardIds.length === 0) {
-      if (context?.phase === 'execution') {
-        throw trelloError('AUTH_ERROR', 'Bạn không còn là thành viên của bảng Trello trong kế hoạch.');
-      }
-      throw trelloError('AUTH_ERROR', 'Không có bảng Trello nào hợp lệ để thực thi.');
-    }
-
-    if (this.options.createTrelloAdapter) {
-      return this.options.createTrelloAdapter({ userId, accessToken, allowedBoardIds });
-    }
-
-    return new TrelloAdapter({
-      credentials: { accessToken },
-      allowedBoardIds,
-      baseUrl: this.options.trelloApiBaseUrl,
-    });
   }
 
   /** Only the member's own active connection; at execution, credentialId match, selectedChats match and live group membership match. */

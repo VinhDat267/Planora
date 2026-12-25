@@ -12,8 +12,6 @@ import {
   NOTION_OAUTH_TOOLS,
   TELEGRAM_TOOLS,
   TELEGRAM_OAUTH_TOOLS,
-  TRELLO_TOOLS,
-  TRELLO_OAUTH_TOOLS,
   SERVICE_REGISTRY,
   getServiceMetadata,
   getToolsForService,
@@ -32,7 +30,6 @@ import type { CredentialRepo } from '../db/repositories/credential-repo.js';
 import type { NotionConnectionRepo } from '../db/repositories/notion-connection-repo.js';
 import { createNotionConnectionLookup } from './notion/connection-reference.js';
 import type { ServiceTransport } from './transports/types.js';
-import { TRELLO_TRANSPORT } from './transports/trello.js';
 import { SLACK_TRANSPORT } from './transports/slack.js';
 import { GITHUB_TRANSPORT } from './transports/github.js';
 import { SHEETS_TRANSPORT } from './transports/sheets.js';
@@ -69,7 +66,7 @@ const MYSHEETS_DRIVE_TOOLS = new Set([
 ]);
 
 export const SERVICE_TRANSPORTS: Record<string, ServiceTransport> = Object.fromEntries(
-  [TRELLO_TRANSPORT, SLACK_TRANSPORT, GITHUB_TRANSPORT, SHEETS_TRANSPORT, CALENDAR_TRANSPORT, NOTION_TRANSPORT, TELEGRAM_TRANSPORT, JIRA_TRANSPORT].map(transport => [transport.id, transport]),
+  [SLACK_TRANSPORT, GITHUB_TRANSPORT, SHEETS_TRANSPORT, CALENDAR_TRANSPORT, NOTION_TRANSPORT, TELEGRAM_TRANSPORT, JIRA_TRANSPORT].map(transport => [transport.id, transport]),
 );
 
 export interface GetRegisteredServicesOptions {
@@ -400,80 +397,6 @@ export async function resolveMySheetsCatalogEntry(
   }
 }
 
-export async function resolveTrelloCatalogEntry(
-  credentialRepo: CredentialRepo | undefined,
-  encryptionKey: string | undefined,
-  options: {
-    userId?: string;
-    workspaceMode?: 'legacy' | 'personal' | 'organization';
-    workspaceId?: string | null;
-    trelloTeamRepo?: any;
-    trelloOAuthClient?: any;
-    trelloTokens?: any;
-    trelloConnection?: (userId: string, scopeId?: string) => Promise<any>;
-  },
-): Promise<CatalogEntryResolution | null> {
-  if (!options.userId) return null;
-  const trelloScopeId =
-    options.workspaceMode === 'organization' && options.workspaceId
-      ? options.workspaceId
-      : options.workspaceMode === 'personal' && options.userId
-        ? `personal:${options.userId}`
-        : undefined;
-  if (options.trelloConnection) {
-    try {
-      const trello = trelloScopeId
-        ? await options.trelloConnection(options.userId, trelloScopeId)
-        : await options.trelloConnection(options.userId);
-      if (trello?.status === 'connected' && trello.connection?.boardIds?.length > 0) {
-        return {
-          tools: [...TRELLO_TOOLS, ...TRELLO_OAUTH_TOOLS],
-          credentialId:
-            typeof trello.connection?.credentialId === 'string' && trello.connection.credentialId
-              ? trello.connection.credentialId
-              : 'trello',
-          identityVersion: 1,
-        };
-      }
-    } catch {
-      // ignore
-    }
-    return null;
-  }
-  if (options.trelloTeamRepo && options.trelloOAuthClient && options.trelloTokens && credentialRepo && encryptionKey !== undefined) {
-    const cred = await credentialRepo.getPersonalCredentials('trello', options.userId);
-    if (cred && cred.status === 'active') {
-      try {
-        const scope = trelloScopeId
-          ? await options.trelloTeamRepo.get(trelloScopeId)
-          : await options.trelloTeamRepo.get();
-        if (scope && scope.boards && scope.boards.length > 0) {
-          const dec = decryptCredentials(cred.config, encryptionKey);
-          if (dec.refreshToken) {
-            const provider = options.trelloTokens.forConnection(options.userId, cred.id, dec.refreshToken);
-            const accessToken = await provider.getAccessToken();
-            const callerBoards = await options.trelloOAuthClient.boards(
-              accessToken,
-              scope.workspaceId,
-              AbortSignal.timeout(10_000),
-            );
-            if (scope.boards.some((b: any) => callerBoards.some((cb: any) => cb.id === b.boardId && cb.member === true))) {
-              return {
-                tools: [...TRELLO_TOOLS, ...TRELLO_OAUTH_TOOLS],
-                credentialId: typeof cred.id === 'string' && cred.id ? cred.id : 'trello',
-                identityVersion: 1,
-              };
-            }
-          }
-        }
-      } catch {
-        // stale or unreadable connection does not add tools
-      }
-    }
-  }
-  return null;
-}
-
 export async function resolveTelegramCatalogEntry(
   credentialRepo: CredentialRepo | undefined,
   encryptionKey: string | undefined,
@@ -720,9 +643,6 @@ export async function resolveToolCatalogFor(
 
     const mysheets = await resolveMySheetsCatalogEntry(credentialRepo, encryptionKey, options);
     if (mysheets) catalog = [...catalog, ...mysheets.tools];
-
-    const trello = await resolveTrelloCatalogEntry(credentialRepo, encryptionKey, options);
-    if (trello) catalog = [...catalog, ...trello.tools];
 
     const telegram = await resolveTelegramCatalogEntry(credentialRepo, encryptionKey, options);
     if (telegram) catalog = [...catalog, ...telegram.tools];

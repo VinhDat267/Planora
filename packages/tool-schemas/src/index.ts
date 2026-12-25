@@ -46,6 +46,7 @@ export * from './report-evidence.js';
 export * from './workflow-context.js';
 export * from './registry/index.js';
 export * from './registry/github.js';
+export * from './registry/trello.js';
 export * from './registry/gmail.js';
 export * from './registry/mycalendar.js';
 export * from './registry/mysheets.js';

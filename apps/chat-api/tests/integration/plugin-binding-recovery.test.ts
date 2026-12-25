@@ -2216,7 +2216,12 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     const ok = await exec.approveAndStart(plan.id, ownerId, { planHash });
     expect(ok.success).toBe(true);
     await vi.waitFor(async () => {
-      expect((await planRepo.getPlan(plan.id))?.status).toBe('completed');
+      const st = await planRepo.getPlan(plan.id);
+      if (st?.status === 'partial') {
+        const steps = await stepRepo.listSteps(plan.id);
+        throw new Error(`Unexpected partial: ${JSON.stringify(steps.map((s) => ({ step: s.step_id, status: s.status, err: s.error_json })))}`);
+      }
+      expect(st?.status).toBe('completed');
     });
     expect(executedArgs).toEqual({
       tool: 'github.create_issue',
@@ -2252,5 +2257,167 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     await pool.query('DELETE FROM github_team_repos WHERE scope_id = $1', [workspaceId]);
     await pool.query('DELETE FROM github_team_scope WHERE id = $1', [workspaceId]);
     await pool.query('DELETE FROM service_credentials WHERE id = $1', [ghCredId]);
+  });
+
+  it('replays pre-E1 pending plans with only connections.trello through the native Trello plugin and blocks drift', async () => {
+    const encKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const trelloCredRepo = new CredentialRepo(pool, encKey);
+    const workspaceId = (await workspaceRepo.create(ownerId, 'Trello Legacy Replay WS')).id;
+    const trCredId = randomUUID();
+    await pool.query(
+      `INSERT INTO service_credentials (id, service, user_id, workspace_id, config, status)
+       VALUES ($1, 'trello', $2, NULL, $3, 'active')`,
+      [
+        trCredId,
+        ownerId,
+        encryptCredentials(
+          {
+            refreshToken: 'trello_refresh_replay',
+            memberId: 'tm-replay-1',
+            username: 'replay_trello',
+            connectedAt: new Date().toISOString(),
+          },
+          encKey,
+        ),
+      ],
+    );
+    await pool.query(
+      `INSERT INTO trello_team_scope (id, workspace_id, workspace_name, chosen_by)
+       VALUES ($1, 'tw-replay', 'Trello Replay WS', $2)`,
+      [workspaceId, ownerId],
+    );
+    await pool.query(
+      `INSERT INTO trello_team_boards (scope_id, workspace_id, board_id, board_name, position)
+       VALUES ($1, 'tw-replay', 'board-replay-1', 'Replay Board', 1)`,
+      [workspaceId],
+    );
+
+    let executedArgs: any = null;
+    const registry = createPluginRegistry({
+      nativePluginDeps: {
+        trello: {
+          credentialRepo: trelloCredRepo,
+          encryptionKey: encKey,
+          trelloTeamRepo: {
+            get: async (scopeId = 'default') =>
+              scopeId === workspaceId
+                ? {
+                    workspaceId: 'tw-replay',
+                    workspaceName: 'Trello Replay WS',
+                    boards: [{ boardId: 'board-replay-1', boardName: 'Replay Board' }],
+                  }
+                : null,
+          },
+          trelloTokens: {
+            forConnection: () => ({
+              getAccessToken: async () => 'trello_access_replay',
+            }),
+          },
+          trelloOAuthClient: {
+            boards: async () => [
+              { id: 'board-replay-1', name: 'Replay Board', workspaceId: 'tw-replay', member: true },
+            ],
+          },
+          createTrelloAdapter: () => ({
+            execute: async (tool, args) => {
+              executedArgs = { tool, args };
+              return {
+                id: 'card-replay-1',
+                name: args.title,
+                listId: args.listId,
+                url: 'https://trello.com/c/card-replay-1',
+              };
+            },
+          }),
+        },
+      },
+    });
+
+    const convId = (
+      await pool.query(
+        `INSERT INTO conversations (user_id, workspace_id, workspace_mode)
+         VALUES ($1, $2, 'organization') RETURNING id`,
+        [ownerId, workspaceId],
+      )
+    ).rows[0].id as string;
+
+    const legacyPlanJson: PlanResponse = {
+      kind: 'plan',
+      thinking: 'Pre-E1 legacy Trello pending plan',
+      summary: 'Create card',
+      warnings: [],
+      steps: [
+        {
+          id: 's1',
+          tool: 'trello.create_card',
+          description: 'Create card',
+          args: { listId: 'list-replay-1', title: 'Replay Card OK' },
+          dependsOn: [],
+        },
+      ],
+      connections: {
+        trello: {
+          credentialId: trCredId,
+          memberId: 'tm-replay-1',
+          username: 'replay_trello',
+          boardIds: ['board-replay-1'],
+        },
+      },
+    };
+    const planText = JSON.stringify(legacyPlanJson);
+    const planHash = createHash('sha256').update(planText).digest('hex');
+    const plan = await planRepo.createPlan({
+      convId,
+      planJson: legacyPlanJson,
+      planText,
+      planHash,
+      expiresAt: new Date(Date.now() + 120_000),
+    });
+
+    const exec = makeExecService(registry);
+    const ok = await exec.approveAndStart(plan.id, ownerId, { planHash });
+    expect(ok.success).toBe(true);
+    await vi.waitFor(async () => {
+      const st = await planRepo.getPlan(plan.id);
+      if (st?.status === 'partial') {
+        const steps = await stepRepo.listSteps(plan.id);
+        throw new Error(`Unexpected partial: ${JSON.stringify(steps.map((s) => ({ step: s.step_id, status: s.status, err: s.error_json })))}`);
+      }
+      expect(st?.status).toBe('completed');
+    });
+    expect(executedArgs).toEqual({
+      tool: 'trello.create_card',
+      args: { listId: 'list-replay-1', title: 'Replay Card OK' },
+    });
+
+    // Credential drift blocks pending legacy Trello plan with 409 and 0 extra dispatches
+    executedArgs = null;
+    const driftedPlanJson: PlanResponse = {
+      ...legacyPlanJson,
+      connections: {
+        trello: {
+          credentialId: randomUUID(),
+          memberId: 'tm-replay-1',
+          username: 'replay_trello',
+          boardIds: ['board-replay-1'],
+        },
+      },
+    };
+    const driftedText = JSON.stringify(driftedPlanJson);
+    const driftedHash = createHash('sha256').update(driftedText).digest('hex');
+    const driftedPlan = await planRepo.createPlan({
+      convId,
+      planJson: driftedPlanJson,
+      planText: driftedText,
+      planHash: driftedHash,
+      expiresAt: new Date(Date.now() + 120_000),
+    });
+    const blocked = await exec.approveAndStart(driftedPlan.id, ownerId, { planHash: driftedHash });
+    expect(blocked.status).toBe(409);
+    expect(executedArgs).toBeNull();
+
+    await pool.query('DELETE FROM trello_team_boards WHERE scope_id = $1', [workspaceId]);
+    await pool.query('DELETE FROM trello_team_scope WHERE id = $1', [workspaceId]);
+    await pool.query('DELETE FROM service_credentials WHERE id = $1', [trCredId]);
   });
 });

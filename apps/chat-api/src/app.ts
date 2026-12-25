@@ -335,8 +335,12 @@ export function createApp(options: AppOptions): Express {
     tokens: githubTokens, adminUserIds: options.serviceAdminUserIds,
     workspaceRepo: options.workspaceRepo,
   };
+  const sharedTrelloRouter = createTrelloConnectionRoutes(trelloRoutes);
   const sharedGitHubRouter = createGitHubConnectionRoutes(githubRoutes);
   const sharedPluginRouters = new Map<string, ReturnType<typeof createGitHubConnectionRoutes>>();
+  if (options.trello?.oauth) {
+    sharedPluginRouters.set('trello', sharedTrelloRouter);
+  }
   if (options.github?.oauth) {
     sharedPluginRouters.set('github', sharedGitHubRouter);
   }
@@ -602,7 +606,7 @@ export function createApp(options: AppOptions): Express {
   }));
   if (mycalendarRoutes) app.use('/api/connections/mycalendar', createMyCalendarConnectionRoutes(mycalendarRoutes));
   if (mysheetsRoutes) app.use('/api/connections/mysheets', createMySheetsConnectionRoutes(mysheetsRoutes));
-  app.use('/api/connections/trello', createTrelloConnectionRoutes(trelloRoutes));
+  app.use('/api/connections/trello', sharedTrelloRouter);
   app.use('/api/connections/github', sharedGitHubRouter);
   app.use('/api/connections/telegram', createTelegramConnectionRoutes(telegramRoutes));
   app.use('/api/connections/notion', createNotionConnectionRoutes(notionRoutes));

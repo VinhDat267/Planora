@@ -1,5 +1,6 @@
 import {
   GITHUB_SERVICE,
+  TRELLO_SERVICE,
   type DigestDestinationCapability,
   type PluginRoutingMetadata,
   type ServicePlugin,
@@ -9,10 +10,12 @@ import {
   type LegacyServiceBridgeDeps,
 } from './legacy-service-bridge.js';
 import { createGitHubPlugin, type GitHubPluginDeps } from './native/github.js';
+import { createTrelloPlugin, type TrelloPluginDeps } from './native/trello.js';
 import { PluginRegistry } from './registry.js';
 
 export interface NativePluginDepsMap {
   [GITHUB_SERVICE.id]?: GitHubPluginDeps;
+  [TRELLO_SERVICE.id]?: TrelloPluginDeps;
 }
 
 export interface CreatePluginRegistryOptions {
@@ -51,6 +54,31 @@ function resolveGitHubPluginDeps(options: CreatePluginRegistryOptions): GitHubPl
   };
 }
 
+function resolveTrelloPluginDeps(options: CreatePluginRegistryOptions): TrelloPluginDeps {
+  const explicit = options.nativePluginDeps?.[TRELLO_SERVICE.id];
+  const legacy = options.legacyBridgeDeps;
+  if (!legacy) {
+    return explicit ?? {};
+  }
+  return {
+    credentialRepo: explicit?.credentialRepo ?? legacy.credentialRepo,
+    encryptionKey: explicit?.encryptionKey ?? legacy.encryptionKey,
+    trelloTeamRepo: explicit?.trelloTeamRepo ?? legacy.trelloTeamRepo,
+    trelloOAuthClient: explicit?.trelloOAuthClient ?? legacy.trelloOAuthClient,
+    trelloTokens: explicit?.trelloTokens ?? legacy.trelloTokens,
+    trelloConnection: explicit?.trelloConnection ?? legacy.trelloConnection,
+    ...(explicit?.trelloApiBaseUrl !== undefined ? { trelloApiBaseUrl: explicit.trelloApiBaseUrl } : {}),
+    ...(explicit?.createTrelloAdapter !== undefined ? { createTrelloAdapter: explicit.createTrelloAdapter } : {}),
+    ...(explicit?.sandboxAdapterBuilder !== undefined ? { sandboxAdapterBuilder: explicit.sandboxAdapterBuilder } : {}),
+    ...(explicit?.oauth !== undefined ? { oauth: explicit.oauth } : {}),
+    ...(explicit?.routeOptions !== undefined ? { routeOptions: explicit.routeOptions } : {}),
+    ...(explicit?.createRoutes !== undefined ? { createRoutes: explicit.createRoutes } : {}),
+    ...(explicit?.digestSource !== undefined ? { digestSource: explicit.digestSource } : {}),
+    ...(explicit?.enableDigestSource !== undefined ? { enableDigestSource: explicit.enableDigestSource } : {}),
+    ...(explicit?.getDigestAdapter !== undefined ? { getDigestAdapter: explicit.getDigestAdapter } : {}),
+  };
+}
+
 /** Registers built-in native plugins, remaining LegacyServiceBridge plugins, and any extra/external plugins. */
 export function registerServices(
   registry: PluginRegistry,
@@ -73,6 +101,7 @@ export function registerServices(
 
   const builtInNativePlugins: ServicePlugin[] = [
     createGitHubPlugin(resolveGitHubPluginDeps(options)),
+    createTrelloPlugin(resolveTrelloPluginDeps(options)),
   ];
   const builtInNativeIds = new Set(builtInNativePlugins.map((plugin) => plugin.id));
 

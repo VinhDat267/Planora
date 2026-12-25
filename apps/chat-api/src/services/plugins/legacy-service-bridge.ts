@@ -38,7 +38,6 @@ import {
   resolveNotionPersonalCatalogEntry,
   resolveSharedServiceCatalogEntry,
   resolveTelegramCatalogEntry,
-  resolveTrelloCatalogEntry,
   type CatalogEntryResolution,
 } from '../registered-services.js';
 
@@ -208,17 +207,6 @@ async function resolveRegistryServiceEntry(
   }
 
   if (meta.authKind === 'personal_oauth' || meta.authKind === 'personal_pairing') {
-    if (meta.personalStrategy === 'boards') {
-      return resolveTrelloCatalogEntry(deps.credentialRepo, deps.encryptionKey, {
-        userId: ctx.userId,
-        workspaceMode: ctx.workspaceMode,
-        workspaceId: ctx.workspaceId,
-        trelloTeamRepo: deps.trelloTeamRepo,
-        trelloOAuthClient: deps.trelloOAuthClient,
-        trelloTokens: deps.trelloTokens,
-        trelloConnection: deps.trelloConnection,
-      });
-    }
     if (meta.personalStrategy === 'chats') {
       return resolveTelegramCatalogEntry(deps.credentialRepo, deps.encryptionKey, {
         userId: ctx.userId,
