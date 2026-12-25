@@ -27,6 +27,7 @@ import {
 import type { AdapterContext, ServiceAdapterDelegate } from '../../adapter-factory.js';
 import type { GitHubConnectionLookupResult } from '../../github/connection-reference.js';
 import { GitHubOAuthError } from '../../github/oauth-client.js';
+import { filterGitHubMemberRepos } from '../../github/repository-identity.js';
 import type { GitHubTokenManager } from '../../github/token-manager.js';
 import { createGitHubDigestSource } from '../../schedules/github-digest-source.js';
 
@@ -263,21 +264,7 @@ export async function buildGitHubRuntimeAdapter(
       accessToken,
       timeoutSignal(10_000, context?.signal),
     );
-    const memberFullNames = new Set<string>(
-      callerRepos
-        .filter((r: any) => r.member !== false)
-        .map((r: any) => String(r.fullName).toLowerCase()),
-    );
-    const memberIds = new Set<string>(
-      callerRepos
-        .filter((r: any) => r.member !== false && r.id !== undefined && r.id !== null)
-        .map((r: any) => String(r.id)),
-    );
-    liveTeamMemberRepos = scope.repos.filter(
-      (r) =>
-        memberFullNames.has(String(r.fullName).toLowerCase()) ||
-        (r.repoId !== undefined && memberIds.has(String(r.repoId))),
-    );
+    liveTeamMemberRepos = filterGitHubMemberRepos(scope.repos, callerRepos);
     liveMemberRepos = new Set<string>(liveTeamMemberRepos.map((r) => String(r.fullName).toLowerCase()));
   }
 
@@ -405,21 +392,7 @@ async function resolveGitHubIdentity(
       accessToken,
       timeoutSignal(10_000, ctx.signal),
     );
-    const memberFullNames = new Set(
-      callerRepos
-        .filter((r: any) => r.member !== false)
-        .map((r: any) => String(r.fullName).toLowerCase()),
-    );
-    const memberIds = new Set(
-      callerRepos
-        .filter((r: any) => r.member !== false && r.id !== undefined && r.id !== null)
-        .map((r: any) => String(r.id)),
-    );
-    const memberRepos = teamRepos.filter(
-      (r) =>
-        memberFullNames.has(String(r.fullName).toLowerCase()) ||
-        (r.repoId !== undefined && memberIds.has(String(r.repoId))),
-    );
+    const memberRepos = filterGitHubMemberRepos(teamRepos, callerRepos);
     if (memberRepos.length === 0) return null;
 
     return {

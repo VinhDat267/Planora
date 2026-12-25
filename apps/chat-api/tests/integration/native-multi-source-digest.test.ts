@@ -19,6 +19,7 @@ import { TrelloTeamRepo } from '../../src/db/repositories/trello-team-repo.js';
 import { WorkspaceRepo } from '../../src/db/repositories/workspace-repo.js';
 import { AdapterFactory } from '../../src/services/adapter-factory.js';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
+import { createGitHubConnectionLookup } from '../../src/services/github/connection-reference.js';
 import {
   computeGitHubIdentityHash,
   computeGitHubScopeHash,
@@ -858,6 +859,150 @@ describe.skipIf(!process.env.DATABASE_URL)(
           message: GENERIC_DIGEST_DISABLED_ON_SERVER,
         });
       }
+    });
+
+    it('F1: blocks V1 digest delivery with 0 sends when live GitHub repo id/fullName pair drifts before read or before delivery', async () => {
+      const fx = await seedPersonalUser('f1_repo_pair_drift');
+      let liveRepos: Array<{ id: string; name: string; fullName: string; private: boolean; member?: boolean }> = [
+        { id: '101', name: 'ati', fullName: 'acme/ati', private: true },
+      ];
+      const fakeTokens = {
+        forConnection: () => ({ getAccessToken: async () => 'ghu_e32' }),
+      } as any;
+      const fakeClient = {
+        repos: async () => liveRepos,
+      } as any;
+      const liveGhConn = createGitHubConnectionLookup({
+        credentialRepo: credRepo,
+        teamRepo: ghTeamRepo,
+        encryptionKey: ENCRYPTION_KEY,
+        tokens: fakeTokens,
+        client: fakeClient,
+      });
+
+      const runCase = async (phase: 'before_read' | 'before_deliver', driftedRepos: typeof liveRepos) => {
+        liveRepos = [{ id: '101', name: 'ati', fullName: 'acme/ati', private: true }];
+        let sendCalls = 0;
+        const ghPlugin = createGitHubPlugin({
+          credentialRepo: credRepo,
+          encryptionKey: ENCRYPTION_KEY,
+          githubTeamRepo: ghTeamRepo,
+          githubConnection: liveGhConn,
+          getDigestAdapter: async () => ({
+            execute: async () => {
+              if (phase === 'before_deliver') {
+                liveRepos = driftedRepos;
+              }
+              return [{ number: 42, title: 'PR', html_url: 'https://github.com/acme/ati/pull/42' }];
+            },
+          }),
+        });
+        const deliver = vi.fn(async () => {
+          sendCalls += 1;
+          return { externalId: '7001' };
+        });
+        const tgPlugin = makeTelegramDestPlugin(fx.tgCred.id, ['-100999888'], deliver);
+        const registry = new PluginRegistry();
+        registry.register(ghPlugin);
+        registry.register(tgPlugin);
+
+        const bindingResolver = createGenericDigestBindingResolver({
+          sourceParamsResolvers: new Map([
+            [GITHUB_SERVICE.id, createGitHubSourceParamsResolver({ githubConnection: liveGhConn })],
+          ]),
+          destinationTargetResolvers: new Map([
+            [
+              'telegram',
+              createTelegramDigestTargetResolver({
+                pool,
+                telegramConnection: async () => ({
+                  status: 'connected',
+                  connection: {
+                    credentialId: fx.tgCred.id,
+                    telegramUserId: '555001',
+                    username: 'tg-e32',
+                    chatIds: ['-100999888'],
+                  },
+                  selectedChats: [{ chatId: '-100999888', title: 'ATI Team', type: 'supergroup' }],
+                }),
+              } as any),
+            ],
+          ]),
+          requiredSourceResolverPluginIds: new Set([GITHUB_SERVICE.id]),
+        });
+
+        const candidate = await resolveGenericDigestCandidate({
+          userId: fx.userId,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sourcePluginIds: ['github'],
+          destinationPluginId: 'telegram',
+          request: 'Mỗi sáng 8 giờ lấy PR quá 2 ngày trên repo acme/ati gửi Telegram',
+          services: ['github', 'telegram'],
+          recurrence: RECURRENCE,
+          plugins: registry.list(),
+          bindingResolver,
+          includeAiSummary: false,
+          timeZone: 'Asia/Ho_Chi_Minh',
+        });
+        expect(candidate.canAutoDigest).toBe(true);
+        if (!candidate.canAutoDigest) throw new Error('Expected eligible candidate');
+
+        const convId = (
+          await pool.query("INSERT INTO conversations(user_id, workspace_mode) VALUES($1, 'personal') RETURNING id", [
+            fx.userId,
+          ])
+        ).rows[0].id as string;
+        const scheduleId = (
+          await pool.query(
+            `INSERT INTO schedules(user_id, conv_id, name, request, recurrence, services, status, next_run_at, workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at)
+             VALUES($1, $2, $3, 'F1 drift digest', $4::jsonb, ARRAY['github','telegram'], 'active', $5, 'personal', NULL, 'digest', $6::jsonb, $7, now())
+             RETURNING id`,
+            [
+              fx.userId,
+              convId,
+              `F1 ${phase}`,
+              JSON.stringify(RECURRENCE),
+              DUE_AT,
+              JSON.stringify(candidate.config),
+              candidate.configHash,
+            ],
+          )
+        ).rows[0].id as string;
+        await certifyScheduleFixture(pool, scheduleId);
+
+        const runId = (
+          await pool.query(
+            `INSERT INTO schedule_runs(schedule_id, schedule_version, conv_id, due_at, status, trigger)
+             VALUES($1, 1, $2, $3, 'planning', 'manual') RETURNING id`,
+            [scheduleId, convId, DUE_AT.toISOString()],
+          )
+        ).rows[0].id as string;
+
+        if (phase === 'before_read') {
+          liveRepos = driftedRepos;
+        }
+
+        const runner = createGenericDigestRunner({
+          pool,
+          pluginRegistry: registry,
+          verifyLocalInTx: createVerifyNativeDigestScopeInTx(),
+        });
+        await expect(
+          runner.runGenericDigest(runId, AbortSignal.timeout(5000)),
+        ).rejects.toThrow();
+        expect(sendCalls).toBe(0);
+      };
+
+      // Split ID and fullName into two separate live rows before read and before deliver
+      await runCase('before_read', [
+        { id: '101', name: 'renamed', fullName: 'acme/renamed', private: true },
+        { id: '999', name: 'ati', fullName: 'acme/ati', private: true },
+      ]);
+      await runCase('before_deliver', [
+        { id: '101', name: 'renamed', fullName: 'acme/renamed', private: true },
+        { id: '999', name: 'ati', fullName: 'acme/ati', private: true },
+      ]);
     });
   },
 );

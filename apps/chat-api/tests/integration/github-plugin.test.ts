@@ -77,7 +77,7 @@ interface MockGitHubRequest {
 
 interface MockGitHubState {
   user: { id: number; login: string };
-  repos: Array<{ id: number; name: string; full_name: string; private: boolean; permissions?: { push?: boolean } }>;
+  repos: Array<{ id?: number | string; name: string; full_name: string; private: boolean; permissions?: { push?: boolean }; member?: boolean }>;
   requests: MockGitHubRequest[];
   reviewerRejectLogins: Set<string>;
   stallCommentWrite: boolean;
@@ -1387,5 +1387,284 @@ describe('Phase 5.3a D1: GitHub native runtime plugin', () => {
       (r) => r.method === 'POST' && r.path.includes('/octo-test/solo/issues/5/comments'),
     );
     expect(legacyPosts).toHaveLength(1);
+  });
+
+  it('F1: requires matching live GitHub repository id and fullName on the same record across preview, approval, adapter, and legacy plans', async () => {
+    const env = await setupGitHubEnv();
+    await env.saveGrant(ownerId);
+    await teamRepo.replace({
+      scopeId: orgAId,
+      chosenBy: ownerId,
+      repos: [
+        { repoId: '101', fullName: 'org-a/api', name: 'api' },
+        { repoId: '102', fullName: 'org-b/web', name: 'web' },
+      ],
+    });
+
+    const convOrgA = (
+      await pool.query(
+        `INSERT INTO conversations (user_id, workspace_id, workspace_mode)
+         VALUES ($1, $2, 'organization') RETURNING id`,
+        [ownerId, orgAId],
+      )
+    ).rows[0].id as string;
+
+    const savePlan = async (planObj: Record<string, unknown>) => {
+      const planText = JSON.stringify(planObj);
+      const planHash = createHash('sha256').update(planText).digest('hex');
+      return planRepo.createPlan({
+        convId: convOrgA,
+        planJson: planObj as unknown as PlanResponse,
+        planText,
+        planHash,
+        expiresAt: new Date(Date.now() + 120_000),
+      });
+    };
+
+    const delegate = createGitHubServiceAdapterDelegate({
+      credentialRepo: credRepo,
+      encryptionKey: ENCRYPTION_KEY,
+      githubTeamRepo: teamRepo,
+      githubOAuthClient: env.oauthClient,
+      githubTokens: env.tokens,
+      githubApiBaseUrl: env.baseUrl,
+    });
+    const factory = new AdapterFactory({
+      credentialRepo: credRepo,
+      encryptionKey: ENCRYPTION_KEY,
+      serviceAdapters: new Map([['github', delegate]]),
+    });
+    const execService = new ExecutionService({
+      planRepo,
+      stepRepo,
+      convRepo,
+      msgRepo,
+      workspaceRepo,
+      pool,
+      pluginRegistry: env.registry,
+      enforceReportGrounding: false,
+      adapterFactory: factory,
+    });
+
+    const ownerSession = await sessionRepo.create(ownerId, undefined);
+    const ownerToken = generateAccessToken(
+      { id: ownerId, email: 'owner@example.test', name: 'Owner' },
+      JWT_SECRET,
+      ownerSession.sessionId,
+    ).accessToken;
+    const execApp = createApp({
+      jwtSecret: JWT_SECRET,
+      runtimeMode: 'live',
+      sessionRepo,
+      states: new GoogleAuthRepo(pool),
+      credentialRepo: credRepo,
+      workspaceRepo,
+      convRepo,
+      planRepo,
+      pool,
+      encryptionKey: ENCRYPTION_KEY,
+      executionService: execService,
+      pluginRegistry: env.registry,
+    });
+
+    const previewRuntime = await env.registry.resolveForPlugins(
+      { userId: ownerId, workspaceMode: 'organization', workspaceId: orgAId, phase: 'planning' },
+      { pluginIds: new Set(['github']), faultIsolate: false },
+    );
+    const makeBoundCommentPlan = (body: string) =>
+      bindPlanToRuntime(
+        {
+          kind: 'plan',
+          thinking: 'F1 repo identity test',
+          summary: 'Comment on org-a/api',
+          warnings: [],
+          steps: [
+            {
+              id: 'step_1',
+              tool: 'github.add_comment',
+              description: 'Comment on org-a/api issue 7',
+              args: { repo: 'org-a/api', issueNumber: 7, body },
+              dependsOn: [],
+            },
+          ],
+        },
+        previewRuntime.runtime,
+      );
+
+    // 1. Drift scenarios after preview (DB unchanged, only live GitHub repos change)
+    const driftCases: Array<{
+      name: string;
+      repos: MockGitHubState['repos'];
+    }> = [
+      {
+        name: 'renamed repo (same id, different fullName)',
+        repos: [
+          { id: 101, name: 'renamed', full_name: 'org-a/renamed', private: true },
+          { id: 102, name: 'web', full_name: 'org-b/web', private: true },
+        ],
+      },
+      {
+        name: 'replaced id (different id, same fullName)',
+        repos: [
+          { id: 999, name: 'api', full_name: 'org-a/api', private: true },
+          { id: 102, name: 'web', full_name: 'org-b/web', private: true },
+        ],
+      },
+      {
+        name: 'split across two separate records',
+        repos: [
+          { id: 101, name: 'renamed', full_name: 'org-a/renamed', private: true },
+          { id: 999, name: 'api', full_name: 'org-a/api', private: true },
+          { id: 102, name: 'web', full_name: 'org-b/web', private: true },
+        ],
+      },
+      {
+        name: 'missing id on live repo',
+        repos: [
+          { id: '', name: 'api', full_name: 'org-a/api', private: true },
+          { id: 102, name: 'web', full_name: 'org-b/web', private: true },
+        ],
+      },
+    ];
+
+    for (const drift of driftCases) {
+      mockState.requests.length = 0;
+      mockState.repos = drift.repos;
+      const saved = await savePlan(makeBoundCommentPlan(`drift: ${drift.name}`));
+      const driftApprove = await request(execApp)
+        .post(`/api/plans/${saved.id}/approve`)
+        .set('Authorization', `Bearer ${ownerToken}`)
+        .set('X-Workspace-Id', orgAId)
+        .send({ planHash: saved.plan_hash });
+      expect(driftApprove.status, drift.name).toBe(409);
+      const posts = mockState.requests.filter((r) => r.method === 'POST');
+      expect(posts, drift.name).toHaveLength(0);
+
+      // Post-approval adapter execution must also fail closed with AUTH_ERROR + requestSent: false
+      await expect(
+        delegate.getAdapter({
+          userId: ownerId,
+          workspaceMode: 'organization',
+          workspaceId: orgAId,
+          phase: 'execution',
+          repo: 'org-a/api',
+          binding: previewRuntime.runtime.bindings['native:github'],
+        }),
+      ).rejects.toMatchObject({
+        category: 'AUTH_ERROR',
+        details: { requestSent: false },
+      });
+
+      // Second valid repo (102 / org-b/web) remains available in lookup
+      const liveLookup = await env.lookup(ownerId, orgAId);
+      expect(liveLookup.status, drift.name).toBe('connected');
+      expect(liveLookup.memberRepos.map((r) => r.fullName), drift.name).toEqual(['org-b/web']);
+    }
+
+    // 2. member: false on live repo record is rejected via direct lookup & non-lookup resolveRuntime
+    const fakeMemberFalseClient = {
+      repos: async () => [
+        { id: '101', name: 'api', fullName: 'org-a/api', private: true, member: false },
+      ],
+    } as any;
+    const memberFalseLookup = createGitHubConnectionLookup({
+      credentialRepo: credRepo,
+      teamRepo,
+      encryptionKey: ENCRYPTION_KEY,
+      tokens: env.tokens,
+      client: fakeMemberFalseClient,
+    });
+    expect((await memberFalseLookup(ownerId, orgAId)).status).toBe('needs_membership');
+
+    const directNoLookupRegistry = createPluginRegistry({
+      nativePluginDeps: {
+        github: {
+          credentialRepo: credRepo,
+          encryptionKey: ENCRYPTION_KEY,
+          githubTeamRepo: teamRepo,
+          githubOAuthClient: fakeMemberFalseClient,
+          githubTokens: env.tokens,
+          githubApiBaseUrl: env.baseUrl,
+        },
+      },
+    });
+    const directRes = await directNoLookupRegistry.resolveForPlugins(
+      { userId: ownerId, workspaceMode: 'organization', workspaceId: orgAId, phase: 'planning' },
+      { pluginIds: new Set(['github']), faultIsolate: false },
+    );
+    expect(directRes.runtime.tools).toHaveLength(0);
+
+    // 3. Case-only change (ORG-A/API with same id 101) succeeds
+    mockState.requests.length = 0;
+    mockState.repos = [
+      { id: 101, name: 'API', full_name: 'ORG-A/API', private: true },
+      { id: 102, name: 'web', full_name: 'org-b/web', private: true },
+    ];
+    const savedCase = await savePlan(makeBoundCommentPlan('case-only change'));
+    const caseApprove = await request(execApp)
+      .post(`/api/plans/${savedCase.id}/approve`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .set('X-Workspace-Id', orgAId)
+      .send({ planHash: savedCase.plan_hash });
+    expect(caseApprove.status).toBe(200);
+    await vi.waitFor(async () => {
+      expect((await planRepo.getPlan(savedCase.id))?.status).toBe('completed');
+    });
+    expect(mockState.requests.filter((r) => r.method === 'POST')).toHaveLength(1);
+
+    // 4. Legacy connections.github-only plan still replays on matching pair and blocks on swapped pair
+    const liveCred = await credRepo.getPersonalCredentials('github', ownerId);
+    const makeLegacyPlan = (body: string) => ({
+      kind: 'plan',
+      thinking: 'Legacy GitHub plan',
+      summary: 'Legacy comment',
+      warnings: [],
+      connections: {
+        github: {
+          credentialId: liveCred!.id,
+          githubUserId: '42001',
+          login: 'octo-test',
+          repos: ['org-a/api'],
+        },
+      },
+      steps: [
+        {
+          id: 'step_1',
+          tool: 'github.add_comment',
+          description: 'Comment on org-a/api issue 7',
+          args: { repo: 'org-a/api', issueNumber: 7, body },
+          dependsOn: [],
+        },
+      ],
+    });
+    mockState.requests.length = 0;
+    mockState.repos = [
+      { id: 101, name: 'renamed', full_name: 'org-a/renamed', private: true },
+      { id: 999, name: 'api', full_name: 'org-a/api', private: true },
+    ];
+    const savedLegacyDrift = await savePlan(makeLegacyPlan('legacy split drift'));
+    const legacyDriftApprove = await request(execApp)
+      .post(`/api/plans/${savedLegacyDrift.id}/approve`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .set('X-Workspace-Id', orgAId)
+      .send({ planHash: savedLegacyDrift.plan_hash });
+    expect(legacyDriftApprove.status).toBe(409);
+    expect(mockState.requests.filter((r) => r.method === 'POST')).toHaveLength(0);
+
+    mockState.requests.length = 0;
+    mockState.repos = [
+      { id: 101, name: 'api', full_name: 'org-a/api', private: true },
+    ];
+    const savedLegacyValid = await savePlan(makeLegacyPlan('legacy valid'));
+    const legacyValidApprove = await request(execApp)
+      .post(`/api/plans/${savedLegacyValid.id}/approve`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .set('X-Workspace-Id', orgAId)
+      .send({ planHash: savedLegacyValid.plan_hash });
+    expect(legacyValidApprove.status).toBe(200);
+    await vi.waitFor(async () => {
+      expect((await planRepo.getPlan(savedLegacyValid.id))?.status).toBe('completed');
+    });
+    expect(mockState.requests.filter((r) => r.method === 'POST')).toHaveLength(1);
   });
 });
