@@ -9840,9 +9840,23 @@ describe('F7 · P2-01: reject unmatched explicit Telegram digest group names', (
     }
   }, 25_000);
 
-  it('F12 refuses confirm with malformed ID and F13 pins an explicitly approved quoted group', async () => {
+  it.each([
+    {
+      scenario: 'F12 malformed ID and F13 quoted title',
+      badRequest: 'Gửi bản tin Trello vào chatId: -100 997 711 222 mỗi sáng',
+      initialRequest: 'Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng',
+      editRequest: 'Gửi bản tin Trello vào nhóm “OPS-12345” (-100222333444) mỗi sáng',
+      target: { chatId: '-100222333444', title: 'OPS-12345', type: 'supergroup' as const },
+    },
+    {
+      scenario: 'F14 chat_id and F15 source time window',
+      badRequest: 'Gửi bản tin Trello vào chat_id: -100 222 333 444 mỗi sáng',
+      initialRequest: 'Tổng hợp lượt chat 24h qua vào nhóm Alpha Ops mỗi sáng',
+      editRequest: 'Tổng hợp chat 7 ngày qua vào chat_id: 700001 mỗi sáng',
+      target: { chatId: '700001', title: 'Private', type: 'private' as const },
+    },
+  ])('$scenario: rejects malformed IDs and pins the approved edit', async ({ badRequest, initialRequest, editRequest, target }) => {
     const alpha = { chatId: '-100888999000', title: 'Alpha Ops', type: 'supergroup' as const };
-    const coded = { chatId: '-100222333444', title: 'OPS-12345', type: 'supergroup' as const };
     const env = await setupF7Env([alpha]);
     const now = new Date('2026-12-22T00:59:00.000Z');
     const recurrence: ScheduleRecurrence = { type: 'daily', time: '08:00' };
@@ -9873,7 +9887,6 @@ describe('F7 · P2-01: reject unmatched explicit Telegram digest group names', (
       const confirm = (messageId: string, expectedConfigHash: string) => runtime.service.confirmProposal({
         userId: env.owner.id, convId, messageId, now, approvalMode: 'auto_digest', expectedConfigHash,
       });
-      const badRequest = 'Gửi bản tin Trello vào chatId: -100 997 711 222 mỗi sáng';
       const bad = await resolveGenericDigestCandidate({ ...baseReq, request: badRequest });
       const badMsg = await makeProposal(badRequest, bad);
       await expect(confirm(badMsg.id, bad.canAutoDigest ? bad.configHash : '0'.repeat(64)))
@@ -9881,13 +9894,13 @@ describe('F7 · P2-01: reject unmatched explicit Telegram digest group names', (
       expect(bad.canAutoDigest).toBe(false);
       expect((await db.pool.query('SELECT count(*)::int AS n FROM schedules WHERE conv_id=$1', [convId])).rows[0].n).toBe(0);
 
-      const initialRequest = 'Gửi bản tin Trello vào nhóm Alpha Ops mỗi sáng';
       const initial = await resolveGenericDigestCandidate({ ...baseReq, request: initialRequest });
       if (!initial.canAutoDigest) throw new Error(JSON.stringify(initial));
+      expect(initial.config.destination.target).toEqual({ chatId: alpha.chatId });
       const initialMsg = await makeProposal(initialRequest, initial);
       const created = await confirm(initialMsg.id, initial.configHash);
       const pinned = (await db.pool.query<ScheduleRow>('SELECT * FROM schedules WHERE id=$1', [created.schedule.id])).rows[0]!;
-      env.setChats([alpha, coded]);
+      env.setChats([alpha, target]);
 
       for (const request of [badRequest, 'Gửi bản tin Trello vào chatId: abc', 'Gửi bản tin Trello vào nhóm “OPS-12345” (-100888999000)']) {
         const candidate = await resolveGenericDigestCandidate({ ...baseReq, request, existingConfig: initial.config });
@@ -9899,17 +9912,16 @@ describe('F7 · P2-01: reject unmatched explicit Telegram digest group names', (
         expect(row.digest_config_hash).toBe(pinned.digest_config_hash);
         expect(row.version).toBe(pinned.version);
       }
-      const quotedRequest = 'Gửi bản tin Trello vào nhóm “OPS-12345” (-100222333444) mỗi sáng';
-      const quoted = await resolveGenericDigestCandidate({ ...baseReq, request: quotedRequest, existingConfig: initial.config });
-      if (!quoted.canAutoDigest) throw new Error(JSON.stringify(quoted));
-      expect(quoted.config.destination.target).toEqual({ chatId: coded.chatId });
-      expect(quoted.configHash).not.toBe(initial.configHash);
-      const editMsg = await makeProposal(quotedRequest, quoted, pinned);
+      const edited = await resolveGenericDigestCandidate({ ...baseReq, request: editRequest, existingConfig: initial.config });
+      if (!edited.canAutoDigest) throw new Error(JSON.stringify(edited));
+      expect(edited.config.destination.target).toEqual({ chatId: target.chatId });
+      expect(edited.configHash).not.toBe(initial.configHash);
+      const editMsg = await makeProposal(editRequest, edited, pinned);
       await expect(confirm(editMsg.id, initial.configHash)).rejects.toMatchObject({ code: 'DIGEST_PREVIEW_CHANGED' });
-      await confirm(editMsg.id, quoted.configHash);
+      await confirm(editMsg.id, edited.configHash);
       const updated = (await db.pool.query<ScheduleRow>('SELECT * FROM schedules WHERE id=$1', [pinned.id])).rows[0]!;
-      expect((updated.digest_config as GenericDigestConfigV1).destination.target).toEqual({ chatId: coded.chatId });
-      expect(updated.digest_config_hash).toBe(quoted.configHash);
+      expect((updated.digest_config as GenericDigestConfigV1).destination.target).toEqual({ chatId: target.chatId });
+      expect(updated.digest_config_hash).toBe(edited.configHash);
       expect(env.tgPosts).toHaveLength(0);
     } finally {
       await runtime.runner.stop();
