@@ -103,4 +103,37 @@ describe('Telegram Bot 1-Click Pairing configuration', () => {
       'TELEGRAM_DEEPLINK_BASE_URL',
     );
   });
+
+  it('F3: sandbox rejects remote Telegram API bases, trailing-slash bypasses, spoofed suffixes, userinfo, query, and fragment', () => {
+    const forbidden = [
+      'https://api.telegram.org',
+      'https://api.telegram.org/',
+      'https://api.telegram.org//',
+      'https://evil.example',
+      'http://localhost.evil.example:4100',
+      'http://127.0.0.1.evil.example:4100',
+      'http://user:pass@127.0.0.1:4100',
+      'http://127.0.0.1:4100?token=1',
+      'http://127.0.0.1:4100#frag',
+    ];
+    for (const url of forbidden) {
+      expect(
+        () => validateEnv({ ...telegram, RUNTIME_MODE: 'sandbox', TELEGRAM_API_BASE_URL: url }),
+        `Should reject sandbox TELEGRAM_API_BASE_URL: ${url}`,
+      ).toThrow('TELEGRAM_API_BASE_URL');
+    }
+
+    expect(
+      validateEnv({ ...telegram, RUNTIME_MODE: 'sandbox', TELEGRAM_API_BASE_URL: 'http://127.0.0.1:4100///' })
+        .TELEGRAM_BOT?.apiBaseUrl,
+    ).toBe('http://127.0.0.1:4100');
+    expect(
+      validateEnv({ ...telegram, RUNTIME_MODE: 'sandbox', TELEGRAM_API_BASE_URL: 'http://localhost:4100//' })
+        .TELEGRAM_BOT?.apiBaseUrl,
+    ).toBe('http://localhost:4100');
+    expect(
+      validateEnv({ ...telegram, RUNTIME_MODE: 'sandbox', TELEGRAM_API_BASE_URL: 'http://[::1]:4100/' })
+        .TELEGRAM_BOT?.apiBaseUrl,
+    ).toBe('http://[::1]:4100');
+  });
 });

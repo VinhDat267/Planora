@@ -762,11 +762,11 @@ function telegramBotConfig(env: Record<string, string | undefined>, isLive: bool
       return undefined;
     }
     try {
-      const url = new URL(rawApiBase);
-      if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.hash) throw new Error();
-      endpoints.apiBaseUrl = url.href.replace(/\/$/, '');
+      endpoints.apiBaseUrl = parseSandboxLoopbackUrl(rawApiBase);
     } catch {
-      throw new Error('TELEGRAM_API_BASE_URL must be an HTTP(S) endpoint without credentials or fragment');
+      throw new Error(
+        'TELEGRAM_API_BASE_URL must be a loopback HTTP(S) endpoint without credentials, query, or fragment in sandbox mode',
+      );
     }
 
     const rawDeepLinkBase = env.TELEGRAM_DEEPLINK_BASE_URL?.trim();
@@ -774,7 +774,7 @@ function telegramBotConfig(env: Record<string, string | undefined>, isLive: bool
       try {
         const url = new URL(rawDeepLinkBase);
         if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.hash) throw new Error();
-        endpoints.deepLinkBaseUrl = url.href.replace(/\/$/, '');
+        endpoints.deepLinkBaseUrl = url.href.replace(/\/+$/, '');
       } catch {
         throw new Error('TELEGRAM_DEEPLINK_BASE_URL must be an HTTP(S) endpoint without credentials or fragment');
       }
@@ -787,6 +787,38 @@ function telegramBotConfig(env: Record<string, string | undefined>, isLive: bool
     callbackUrl,
     ...endpoints,
   };
+}
+
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
+
+function parseSandboxLoopbackUrl(rawUrl: string): string {
+  const url = new URL(rawUrl);
+  if (
+    !['https:', 'http:'].includes(url.protocol) ||
+    !LOOPBACK_HOSTNAMES.has(url.hostname) ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) {
+    throw new Error();
+  }
+  return url.href.replace(/\/+$/, '');
+}
+
+export function isValidatedSandboxTelegramLoopback(
+  runtimeMode: 'live' | 'sandbox',
+  telegramBot?: TelegramBotConfig,
+): boolean {
+  if (runtimeMode !== 'sandbox' || !telegramBot?.apiBaseUrl) {
+    return false;
+  }
+  try {
+    parseSandboxLoopbackUrl(telegramBot.apiBaseUrl);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function jiraOAuth(env: Record<string, string | undefined>, isLive: boolean): JiraOAuthConfig | undefined {

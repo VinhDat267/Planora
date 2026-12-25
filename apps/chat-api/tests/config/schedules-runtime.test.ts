@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { encryptCredentials } from '@wap/tool-adapters';
 import type { ServicePlugin } from '@wap/tool-schemas';
 import { validateEnv } from '../../src/config/env.js';
@@ -819,6 +819,151 @@ describe('createScheduleRuntime', () => {
     } finally {
       await new Promise<void>((resolve) => tgServer.close(() => resolve()));
       await new Promise<void>((resolve) => slackServer.close(() => resolve()));
+    }
+  });
+
+  it('F3: blocks 307 redirects to remote hosts with 0 external calls and never retries lost-ACK Telegram writes', async () => {
+    const owner = await db.person();
+    const credentialRepo = new CredentialRepo(db.pool, TEST_ENC_KEY);
+    const tgCred = await credentialRepo.upsertPersonalCredentials({
+      service: 'telegram',
+      userId: owner.id,
+      config: encryptCredentials(
+        {
+          telegramUserId: '555111223',
+          username: 'tg_f3',
+          selectedChats: [{ chatId: '555111223', title: 'F3 DM', type: 'private' }],
+        },
+        TEST_ENC_KEY,
+      ),
+    });
+
+    let mode: 'redirect' | 'drop_ack' | 'ok' = 'redirect';
+    let postCount = 0;
+    const tgServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.from(c));
+      if (req.url?.includes('/sendMessage')) {
+        postCount += 1;
+        if (mode === 'redirect') {
+          res.writeHead(307, { Location: 'https://api.telegram.org/bot123456:direct_test_token/sendMessage' });
+          res.end();
+          return;
+        }
+        if (mode === 'drop_ack') {
+          req.socket.destroy();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: { message_id: 7777, date: Math.floor(Date.now() / 1000), chat: { id: 555111223, type: 'private' } },
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, result: { id: 555111223, type: 'private' } }));
+    });
+    await new Promise<void>((resolve) => tgServer.listen(0, '127.0.0.1', resolve));
+    const tgBaseUrl = `http://127.0.0.1:${(tgServer.address() as any).port}`;
+
+    let remoteCalls = 0;
+    const realFetch = globalThis.fetch;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: any, init?: any) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const parsed = new URL(urlStr);
+      if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname)) {
+        remoteCalls += 1;
+        throw new Error(`Blocked remote call to ${parsed.hostname}`);
+      }
+      return realFetch(input, init);
+    });
+
+    try {
+      const factory = new AdapterFactory({
+        credentialRepo,
+        encryptionKey: TEST_ENC_KEY,
+        telegramBot: {
+          botToken: '123456:direct_test_token',
+          botUsername: 'f3_bot',
+          apiBaseUrl: tgBaseUrl,
+        },
+      });
+      const adapter = await factory.getAdapterForService('telegram', {
+        userId: owner.id,
+        phase: 'execution',
+        workspaceMode: 'personal',
+        connections: {
+          telegram: {
+            credentialId: tgCred.id,
+            telegramUserId: '555111223',
+            username: 'tg_f3',
+            chatIds: ['555111223'],
+          },
+        },
+      });
+      // Tool send: 307 redirect must fail without calling remote host
+      await expect(
+        adapter.execute('telegram.send_message', { chatId: '555111223', text: 'F3 redirect tool' }),
+      ).rejects.toThrow();
+      expect(remoteCalls).toBe(0);
+
+      // Digest send: 307 redirect must fail without calling remote host
+      const { digestDestinations } = wireServerGenericDigestRuntime({
+        pool: db.pool,
+        credentialRepo,
+        encryptionKey: TEST_ENC_KEY,
+        telegramBaseUrl: tgBaseUrl,
+        telegramBotToken: '123456:direct_test_token',
+        adapterFactory: factory,
+      });
+      const tgCap = digestDestinations.get('telegram')!;
+      const makeDigestInput = (key: string) => ({
+        config: {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [],
+          destination: {
+            pluginId: 'telegram',
+            binding: { pluginId: 'telegram', bindingKey: 'native:telegram', credentialId: tgCred.id, identityVersion: 1 },
+            target: { chatId: '555111223', title: 'F3 DM' },
+          },
+          includeAiSummary: false,
+          configHash: 'h',
+        },
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        scheduleId: '00000000-0000-4000-8000-000000000011',
+        runId: '00000000-0000-4000-8000-000000000012',
+        idempotencyKey: key,
+        renderedText: 'F3 digest',
+        assertDispatchAuthority: async () => undefined,
+        signal: AbortSignal.timeout(5000),
+      });
+      await expect(tgCap.deliver(makeDigestInput('f3-redir') as any)).rejects.toThrow();
+      expect(remoteCalls).toBe(0);
+
+      // Lost ACK: must not issue a second POST
+      mode = 'drop_ack';
+      postCount = 0;
+      await expect(tgCap.deliver(makeDigestInput('f3-drop') as any)).rejects.toThrow();
+      expect(postCount).toBe(1);
+      expect(remoteCalls).toBe(0);
+
+      // Valid loopback fixture: delivers exactly once
+      mode = 'ok';
+      postCount = 0;
+      const delivered = await tgCap.deliver(makeDigestInput('f3-ok') as any);
+      expect(delivered.externalId).toBe('telegram:555111223:7777');
+      expect(postCount).toBe(1);
+      expect(remoteCalls).toBe(0);
+    } finally {
+      fetchSpy.mockRestore();
+      await new Promise<void>((resolve) => tgServer.close(() => resolve()));
     }
   });
 });

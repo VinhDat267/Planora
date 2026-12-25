@@ -3,7 +3,7 @@ import {SlackDerivedExpiryFanout} from './services/slack/slack-derived-expiry.js
 import { EventEmitter } from 'node:events';
 import { createMemoryConversationRepositories } from './db/repositories/memory-conversations.js';
 import { ConversationDeleteConflictError, isRemovableConversationPlanStatus } from './db/repositories/conversation-history.js';
-import { validateEnv, JIRA_ENDPOINTS } from './config/env.js';
+import { validateEnv, isValidatedSandboxTelegramLoopback, JIRA_ENDPOINTS } from './config/env.js';
 import { getPool } from './db/pool.js';
 import {
   ConversationRepo,
@@ -1033,6 +1033,10 @@ async function bootstrap() {
       }),
     ],
   ]);
+  const telegramUsesLoopbackBaseUrl = isValidatedSandboxTelegramLoopback(
+    env.RUNTIME_MODE,
+    env.TELEGRAM_BOT,
+  );
   const { digestDestinations, bindingResolver } = wireServerGenericDigestRuntime({
     pool,
     credentialRepo: credRepo,
@@ -1044,9 +1048,7 @@ async function bootstrap() {
     telegramBaseUrl: env.TELEGRAM_BOT?.apiBaseUrl,
     sourceParamsResolvers,
     requiredSourceResolverPluginIds: new Set([GITHUB_SERVICE.id, TRELLO_SERVICE.id]),
-    ...(env.RUNTIME_MODE === 'sandbox' &&
-    env.TELEGRAM_BOT?.apiBaseUrl &&
-    env.TELEGRAM_BOT.apiBaseUrl !== 'https://api.telegram.org'
+    ...(telegramUsesLoopbackBaseUrl
       ? {
           telegramFetchFn: globalThis.fetch,
         }
@@ -1472,11 +1474,6 @@ async function bootstrap() {
   if (env.RUNTIME_MODE === 'sandbox' && env.SLACK_SANDBOX_API_BASE_URL) {
     sandboxServiceBaseUrls.set('slack', env.SLACK_SANDBOX_API_BASE_URL);
   }
-  const telegramUsesLoopbackBaseUrl = Boolean(
-    env.RUNTIME_MODE === 'sandbox' &&
-      env.TELEGRAM_BOT?.apiBaseUrl &&
-      env.TELEGRAM_BOT.apiBaseUrl !== 'https://api.telegram.org',
-  );
 
   realAdapterFactory = new AdapterFactory({
     credentialRepo: credRepo,
