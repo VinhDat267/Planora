@@ -1,16 +1,23 @@
-import type {
-  DigestDestinationCapability,
-  PluginRoutingMetadata,
-  ServicePlugin,
+import {
+  GITHUB_SERVICE,
+  type DigestDestinationCapability,
+  type PluginRoutingMetadata,
+  type ServicePlugin,
 } from '@wap/tool-schemas';
 import {
   createLegacyServiceBridgePlugins,
   type LegacyServiceBridgeDeps,
 } from './legacy-service-bridge.js';
+import { createGitHubPlugin, type GitHubPluginDeps } from './native/github.js';
 import { PluginRegistry } from './registry.js';
+
+export interface NativePluginDepsMap {
+  [GITHUB_SERVICE.id]?: GitHubPluginDeps;
+}
 
 export interface CreatePluginRegistryOptions {
   legacyBridgeDeps?: LegacyServiceBridgeDeps;
+  nativePluginDeps?: NativePluginDepsMap;
   digestDestinations?: ReadonlyMap<string, DigestDestinationCapability>;
   extraPlugins?: readonly ServicePlugin[];
   externalConnectorHost?: ServicePlugin;
@@ -19,7 +26,29 @@ export interface CreatePluginRegistryOptions {
 
 export type RegisterServicesOptions = CreatePluginRegistryOptions;
 
-/** Registers LegacyServiceBridge plugins followed by any additional native/external plugins. */
+function resolveGitHubPluginDeps(options: CreatePluginRegistryOptions): GitHubPluginDeps {
+  const explicit = options.nativePluginDeps?.[GITHUB_SERVICE.id];
+  const legacy = options.legacyBridgeDeps;
+  if (!legacy) {
+    return explicit ?? {};
+  }
+  return {
+    credentialRepo: explicit?.credentialRepo ?? legacy.credentialRepo,
+    encryptionKey: explicit?.encryptionKey ?? legacy.encryptionKey,
+    githubTeamRepo: explicit?.githubTeamRepo ?? legacy.githubTeamRepo,
+    githubOAuthClient: explicit?.githubOAuthClient ?? legacy.githubOAuthClient,
+    githubTokens: explicit?.githubTokens ?? legacy.githubTokens,
+    githubConnection: explicit?.githubConnection ?? legacy.githubConnection,
+    ...(explicit?.githubApiBaseUrl !== undefined ? { githubApiBaseUrl: explicit.githubApiBaseUrl } : {}),
+    ...(explicit?.createGitHubAdapter !== undefined ? { createGitHubAdapter: explicit.createGitHubAdapter } : {}),
+    ...(explicit?.sandboxAdapterBuilder !== undefined ? { sandboxAdapterBuilder: explicit.sandboxAdapterBuilder } : {}),
+    ...(explicit?.oauth !== undefined ? { oauth: explicit.oauth } : {}),
+    ...(explicit?.routeOptions !== undefined ? { routeOptions: explicit.routeOptions } : {}),
+    ...(explicit?.createRoutes !== undefined ? { createRoutes: explicit.createRoutes } : {}),
+  };
+}
+
+/** Registers built-in native plugins, remaining LegacyServiceBridge plugins, and any extra/external plugins. */
 export function registerServices(
   registry: PluginRegistry,
   options: CreatePluginRegistryOptions = {},
@@ -39,7 +68,17 @@ export function registerServices(
       }
     : options.legacyBridgeDeps;
 
-  for (const plugin of createLegacyServiceBridgePlugins(legacyBridgeDeps)) {
+  const builtInNativePlugins: ServicePlugin[] = [
+    createGitHubPlugin(resolveGitHubPluginDeps(options)),
+  ];
+  const builtInNativeIds = new Set(builtInNativePlugins.map((plugin) => plugin.id));
+
+  for (const plugin of createLegacyServiceBridgePlugins(legacyBridgeDeps, {
+    excludeIds: builtInNativeIds,
+  })) {
+    registry.register(plugin);
+  }
+  for (const plugin of builtInNativePlugins) {
     registry.register(plugin);
   }
   for (const plugin of options.extraPlugins ?? []) {
@@ -63,9 +102,10 @@ export function extractPluginRoutingMetadata(registry?: PluginRegistry): PluginR
     if (pluginKind === 'legacy_bridge') continue;
     if (!plugin.routing && pluginKind === 'external') continue;
     const scopeKey =
-      plugin.auth && 'scopeKey' in plugin.auth && typeof plugin.auth.scopeKey === 'string'
+      plugin.routing?.scopeKey ??
+      (plugin.auth && 'scopeKey' in plugin.auth && typeof plugin.auth.scopeKey === 'string'
         ? plugin.auth.scopeKey
-        : undefined;
+        : undefined);
     entries.push({
       pluginId: plugin.id,
       displayName: plugin.displayName,

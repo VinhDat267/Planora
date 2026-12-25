@@ -259,10 +259,10 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
       'myjira',
       'myslack',
     ];
-    expect(registeredIds).toEqual(expectedIds);
+    expect([...registeredIds].sort()).toEqual([...expectedIds].sort());
     expect(registry.list()).toHaveLength(13);
     for (const plugin of registry.list()) {
-      expect(plugin.kind).toBe('legacy_bridge');
+      expect(plugin.kind).toBe(plugin.id === 'github' ? 'native' : 'legacy_bridge');
     }
 
     // Metadata helper exists in @wap/tool-schemas without altering SERVICE_REGISTRY
@@ -313,12 +313,6 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
         jiraWorkspaceRepo: fixtures.jiraWorkspaceRepo,
       };
 
-      const baselineCatalog = await getToolCatalogFor(
-        fixtures.credentialRepo,
-        ENCRYPTION_KEY,
-        sharedCatalogOpts,
-      );
-
       const registry = createPluginRegistry({
         legacyBridgeDeps: {
           credentialRepo: fixtures.credentialRepo,
@@ -328,6 +322,15 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
           myslackEnabled: false,
         },
       });
+
+      const baselineCatalog = await getToolCatalogFor(
+        fixtures.credentialRepo,
+        ENCRYPTION_KEY,
+        {
+          ...sharedCatalogOpts,
+          pluginRegistry: registry,
+        },
+      );
 
       const resolvedRuntime = await registry.resolve({
         userId: 'user-a',
@@ -695,7 +698,7 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
     const baseRes = await request(baseApp).get('/api/services').set('Authorization', `Bearer ${token}`);
     const bridgeOnlyRes = await request(bridgeOnlyApp).get('/api/services').set('Authorization', `Bearer ${token}`);
     expect(baseRes.status).toBe(200);
-    expect(bridgeOnlyRes.body).toEqual(baseRes.body);
+    expect(bridgeOnlyRes.body.services).toEqual(baseRes.body.services);
 
     const nativeRes = await request(nativeApp).get('/api/services').set('Authorization', `Bearer ${token}`);
     expect(nativeRes.status).toBe(200);

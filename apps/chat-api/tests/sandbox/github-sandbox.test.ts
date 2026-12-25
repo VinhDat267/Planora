@@ -1,7 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { GITHUB_SERVICE } from '@wap/tool-schemas';
 import { createSandboxAdapter } from '../../src/sandbox/index.js';
 import { AdapterFactory } from '../../src/services/adapter-factory.js';
 import { createToolRuntimeFactory } from '../../src/config/gmail-tools-runtime.js';
+import { createGitHubServiceAdapterDelegate } from '../../src/services/plugins/native/github.js';
 import { GITHUB_FAKE } from '../../src/sandbox/fake-results/github.js';
 import { StepError, encryptCredentials } from '@wap/tool-adapters';
 
@@ -112,24 +114,33 @@ describe('Task 10: GitHub sandbox and personal connection enforcement', () => {
     const realFactory = new AdapterFactory({
       credentialRepo: credRepo,
       encryptionKey: key,
-      githubTokens,
-      githubTeamRepo,
-      createGitHubAdapter: ({ allowedRepos }) => {
-        const sandbox = createSandboxAdapter('github');
-        const allowedLower = new Set(allowedRepos.map((r) => r.toLowerCase()));
-        return {
-          execute: async (tool, args, ctx) => {
-            const targetRepo = ctx?.repo ?? args?.repo;
-            if (targetRepo && !allowedLower.has(String(targetRepo).toLowerCase())) {
-              throw new StepError({
-                category: 'AUTH_ERROR',
-                message: 'Repository không nằm trong phạm vi được phép.',
-              });
-            }
-            return sandbox.execute(tool, args, ctx);
-          },
-        };
-      },
+      serviceAdapters: new Map([
+        [
+          GITHUB_SERVICE.id,
+          createGitHubServiceAdapterDelegate({
+            credentialRepo: credRepo,
+            encryptionKey: key,
+            githubTokens,
+            githubTeamRepo,
+            createGitHubAdapter: ({ allowedRepos }) => {
+              const sandbox = createSandboxAdapter('github');
+              const allowedLower = new Set(allowedRepos.map((r) => r.toLowerCase()));
+              return {
+                execute: async (tool, args, ctx) => {
+                  const targetRepo = ctx?.repo ?? args?.repo;
+                  if (targetRepo && !allowedLower.has(String(targetRepo).toLowerCase())) {
+                    throw new StepError({
+                      category: 'AUTH_ERROR',
+                      message: 'Repository không nằm trong phạm vi được phép.',
+                    });
+                  }
+                  return sandbox.execute(tool, args, ctx);
+                },
+              };
+            },
+          }),
+        ],
+      ]),
     });
 
     const factory = createToolRuntimeFactory(

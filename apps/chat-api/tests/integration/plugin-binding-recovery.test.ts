@@ -2110,4 +2110,147 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       writerClient.release();
     }
   }, 20_000);
+
+  it('Phase 5.3a D1 (PG16): replays pre-D1 connections.github pending plan through native plugin and blocks drifted credentialId or workspace switch', async () => {
+    const ghCredId = randomUUID();
+    const ghConfig = encryptCredentials(
+      {
+        accessToken: 'gho_pg_d1_fixture',
+        githubUserId: '77777',
+        login: 'pg-octo',
+        connectedAt: new Date().toISOString(),
+      },
+      '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    );
+    await pool.query(
+      `INSERT INTO service_credentials (id, service, user_id, workspace_id, config, status)
+       VALUES ($1, 'github', $2, NULL, $3, 'active')`,
+      [ghCredId, ownerId, ghConfig],
+    );
+    await pool.query(
+      `INSERT INTO github_team_scope (id, chosen_by, updated_at)
+       VALUES ($1, $2, now())
+       ON CONFLICT (id) DO UPDATE SET chosen_by = EXCLUDED.chosen_by, updated_at = now()`,
+      [workspaceId, ownerId],
+    );
+    await pool.query('DELETE FROM github_team_repos WHERE scope_id = $1', [workspaceId]);
+    await pool.query(
+      `INSERT INTO github_team_repos (scope_id, repo_id, full_name, name, position)
+       VALUES ($1, '301', 'org-a/d1', 'd1', 1)`,
+      [workspaceId],
+    );
+
+    let executedArgs: any = null;
+    const registry = createPluginRegistry({
+      nativePluginDeps: {
+        github: {
+          githubConnection: async (_uid, scopeId) => {
+            if (scopeId !== workspaceId) {
+              return { status: 'needs_scope', teamRepos: [], memberRepos: [] };
+            }
+            return {
+              status: 'connected',
+              connection: {
+                credentialId: ghCredId,
+                githubUserId: '77777',
+                login: 'pg-octo',
+                repos: ['org-a/d1'],
+              },
+              teamRepos: [{ repoId: '301', fullName: 'org-a/d1', name: 'd1' }],
+              memberRepos: [{ repoId: '301', fullName: 'org-a/d1', name: 'd1' }],
+            };
+          },
+          sandboxAdapterBuilder: () => ({
+            execute: async (tool, args) => {
+              executedArgs = { tool, args };
+              return { id: '999', number: 1, title: args.title, url: 'https://github.com/org-a/d1/issues/1', repo: args.repo };
+            },
+          }),
+        },
+      },
+    });
+    expect(registry.get('github')?.kind).toBe('native');
+
+    const convId = randomUUID();
+    await pool.query(
+      `INSERT INTO conversations (id, user_id, status, workspace_id, workspace_mode)
+       VALUES ($1, $2, 'chatting', $3, 'organization')`,
+      [convId, ownerId, workspaceId],
+    );
+
+    const legacyPlanJson: PlanResponse = {
+      kind: 'plan',
+      thinking: 'Pre-D1 legacy GitHub pending plan',
+      summary: 'Create issue',
+      warnings: [],
+      steps: [
+        {
+          id: 's1',
+          tool: 'github.create_issue',
+          description: 'Create issue',
+          args: { repo: 'org-a/d1', title: 'Replay OK' },
+          dependsOn: [],
+        },
+      ],
+      connections: {
+        github: {
+          credentialId: ghCredId,
+          githubUserId: '77777',
+          login: 'pg-octo',
+          repos: ['org-a/d1'],
+        },
+      },
+    };
+    const planText = JSON.stringify(legacyPlanJson);
+    const planHash = createHash('sha256').update(planText).digest('hex');
+    const plan = await planRepo.createPlan({
+      convId,
+      planJson: legacyPlanJson,
+      planText,
+      planHash,
+      expiresAt: new Date(Date.now() + 120_000),
+    });
+
+    const exec = makeExecService(registry);
+    // 1. Valid replay executes via native plugin
+    const ok = await exec.approveAndStart(plan.id, ownerId, { planHash });
+    expect(ok.success).toBe(true);
+    await vi.waitFor(async () => {
+      expect((await planRepo.getPlan(plan.id))?.status).toBe('completed');
+    });
+    expect(executedArgs).toEqual({
+      tool: 'github.create_issue',
+      args: { repo: 'org-a/d1', title: 'Replay OK' },
+    });
+
+    // 2. Credential drift blocks pending legacy plan with 409 and 0 extra dispatches
+    executedArgs = null;
+    const driftedPlanJson: PlanResponse = {
+      ...legacyPlanJson,
+      connections: {
+        github: {
+          credentialId: randomUUID(),
+          githubUserId: '77777',
+          login: 'pg-octo',
+          repos: ['org-a/d1'],
+        },
+      },
+    };
+    const driftedText = JSON.stringify(driftedPlanJson);
+    const driftedHash = createHash('sha256').update(driftedText).digest('hex');
+    const driftedPlan = await planRepo.createPlan({
+      convId,
+      planJson: driftedPlanJson,
+      planText: driftedText,
+      planHash: driftedHash,
+      expiresAt: new Date(Date.now() + 120_000),
+    });
+    const blocked = await exec.approveAndStart(driftedPlan.id, ownerId, { planHash: driftedHash });
+    expect(blocked.status).toBe(409);
+    expect(executedArgs).toBeNull();
+
+    await pool.query('DELETE FROM github_team_repos WHERE scope_id = $1', [workspaceId]);
+    await pool.query('DELETE FROM github_team_scope WHERE id = $1', [workspaceId]);
+    await pool.query('DELETE FROM service_credentials WHERE id = $1', [ghCredId]);
+  });
 });

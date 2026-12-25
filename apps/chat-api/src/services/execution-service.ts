@@ -264,6 +264,7 @@ export class ExecutionService {
       workspaceMode,
       ...(rawWorkspaceMode !== undefined ? { rawWorkspaceMode } : {}),
       workspaceId,
+      runtimeMode: this.runtimeMode,
       phase,
       actorId: ownerId,
       conversationId: conversation?.id,
@@ -1083,6 +1084,44 @@ export class ExecutionService {
                 return this.slackRead.adapter(slackSnapshot.userId);
               }
               const stepContext = typeof (step as any).repo === 'string' ? { ...context, repo: (step as any).repo } : context;
+              if (resolvedRuntime?.pluginKindByTool.get(step.tool) === 'native') {
+                const nativeBindingKey = resolvedRuntime.toolBindings[step.tool];
+                if (nativeBindingKey) {
+                  const nativeBinding = resolvedRuntime.bindings[nativeBindingKey];
+                  const effectiveRawWorkspaceMode: WorkspaceMode | undefined =
+                    resolvedRuntimeCtx && Object.hasOwn(resolvedRuntimeCtx, 'rawWorkspaceMode')
+                      ? resolvedRuntimeCtx.rawWorkspaceMode
+                      : conversation?.workspace_mode === 'personal' ||
+                          conversation?.workspace_mode === 'organization' ||
+                          conversation?.workspace_mode === 'legacy'
+                        ? conversation.workspace_mode
+                        : undefined;
+                  const execCtx: PluginExecutionContext = {
+                    userId: stepContext.userId,
+                    workspaceMode: resolvedRuntimeCtx?.workspaceMode ?? stepContext.workspaceMode ?? 'legacy',
+                    ...(effectiveRawWorkspaceMode !== undefined
+                      ? { rawWorkspaceMode: effectiveRawWorkspaceMode }
+                      : {}),
+                    workspaceId: resolvedRuntimeCtx?.workspaceId ?? stepContext.workspaceId ?? null,
+                    runtimeMode: this.runtimeMode,
+                    phase: 'execution',
+                    actorId: stepContext.userId,
+                    conversationId: convId,
+                    planId,
+                    stepId: step.id,
+                    repo: stepContext.repo,
+                    stepLeaseMap: stepContext.stepLeaseMap,
+                    binding: nativeBinding,
+                    connections: stepContext.connections,
+                    signal: runOptions?.signal,
+                  };
+                  const adapter = await resolvedRuntime.createAdapter(nativeBindingKey, execCtx);
+                  return this.wrapWithSourceDispatchGuard(adapter, planId, step, dispatch, {
+                    workspaceMode: execCtx.workspaceMode,
+                    workspaceId: execCtx.workspaceId ?? null,
+                  });
+                }
+              }
               const adapter = await this.adapterFactory.getAdapterForService(serviceName, stepContext);
               return this.wrapWithSourceDispatchGuard(adapter, planId, step, dispatch, {
                 workspaceMode: stepContext.workspaceMode,

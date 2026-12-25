@@ -31,7 +31,6 @@ import {
   type JiraGuardedProviderOptions,
 } from '../jira/jira-provider-guard.js';
 import {
-  resolveGitHubCatalogEntry,
   resolveGmailCatalogEntry,
   resolveMyCalendarCatalogEntry,
   resolveMyJiraCatalogEntry,
@@ -218,17 +217,6 @@ async function resolveRegistryServiceEntry(
         trelloOAuthClient: deps.trelloOAuthClient,
         trelloTokens: deps.trelloTokens,
         trelloConnection: deps.trelloConnection,
-      });
-    }
-    if (meta.personalStrategy === 'repos') {
-      return resolveGitHubCatalogEntry(deps.credentialRepo, deps.encryptionKey, {
-        userId: ctx.userId,
-        workspaceMode: ctx.workspaceMode,
-        workspaceId: ctx.workspaceId,
-        githubTeamRepo: deps.githubTeamRepo,
-        githubOAuthClient: deps.githubOAuthClient,
-        githubTokens: deps.githubTokens,
-        githubConnection: deps.githubConnection,
       });
     }
     if (meta.personalStrategy === 'chats') {
@@ -426,8 +414,12 @@ function createMySlackBridgePlugin(deps: LegacyServiceBridgeDeps): ServicePlugin
  */
 export function createLegacyServiceBridgePlugins(
   deps: LegacyServiceBridgeDeps = {},
+  options?: { excludeIds?: ReadonlySet<string> },
 ): ServicePlugin[] {
-  const registryPlugins: ServicePlugin[] = listServiceRegistryMetadata().map((meta) => {
+  const excludeIds = options?.excludeIds;
+  const registryPlugins: ServicePlugin[] = listServiceRegistryMetadata()
+    .filter((meta) => !excludeIds?.has(meta.id))
+    .map((meta) => {
     const digestDestination = deps.digestDestinations?.get(meta.id);
     return {
       id: meta.id,
@@ -453,7 +445,9 @@ export function createLegacyServiceBridgePlugins(
     };
   });
 
-  const optInPlugins: ServicePlugin[] = listPersonalOptInMetadata().map((meta) => {
+  const optInPlugins: ServicePlugin[] = listPersonalOptInMetadata()
+    .filter((meta) => !excludeIds?.has(meta.id))
+    .map((meta) => {
     const digestDestination = deps.digestDestinations?.get(meta.id);
     return {
       id: meta.id,
@@ -479,7 +473,11 @@ export function createLegacyServiceBridgePlugins(
     };
   });
 
-  return [...registryPlugins, ...optInPlugins, createMySlackBridgePlugin(deps)];
+  const plugins = [...registryPlugins, ...optInPlugins];
+  if (!excludeIds?.has(MYSLACK_PLUGIN_ID)) {
+    plugins.push(createMySlackBridgePlugin(deps));
+  }
+  return plugins;
 }
 
 /**

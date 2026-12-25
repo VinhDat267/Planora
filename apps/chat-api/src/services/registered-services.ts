@@ -4,8 +4,6 @@ import { hasGoogleCredentialOrigin } from './gmail/credential-origin.js';
 import { ToolOwnershipConflictError } from './plugins/tool-ownership.js';
 import {
   ALL_TOOLS,
-  GITHUB_OAUTH_TOOLS,
-  GITHUB_TOOLS,
   GMAIL_TOOLS,
   MYCALENDAR_TOOLS,
   MYJIRA_TOOLS,
@@ -17,6 +15,7 @@ import {
   TRELLO_TOOLS,
   TRELLO_OAUTH_TOOLS,
   SERVICE_REGISTRY,
+  getServiceMetadata,
   getToolsForService,
   isPlainObject,
   isServiceAccountDefinition,
@@ -83,9 +82,10 @@ export function pluginToServiceDefinition(plugin: ServicePlugin): ServiceDefinit
       ? plugin.auth.scopes
       : [];
   const scopeKey =
-    plugin.auth && 'scopeKey' in plugin.auth && typeof plugin.auth.scopeKey === 'string' && plugin.auth.scopeKey
+    plugin.routing?.scopeKey ??
+    (plugin.auth && 'scopeKey' in plugin.auth && typeof plugin.auth.scopeKey === 'string' && plugin.auth.scopeKey
       ? plugin.auth.scopeKey
-      : 'resources';
+      : 'resources');
   const scopeLabel =
     plugin.auth && 'scopeLabel' in plugin.auth && typeof plugin.auth.scopeLabel === 'string' && plugin.auth.scopeLabel
       ? plugin.auth.scopeLabel
@@ -474,100 +474,6 @@ export async function resolveTrelloCatalogEntry(
   return null;
 }
 
-export async function resolveGitHubCatalogEntry(
-  credentialRepo: CredentialRepo | undefined,
-  encryptionKey: string | undefined,
-  options: {
-    userId?: string;
-    workspaceMode?: 'legacy' | 'personal' | 'organization';
-    workspaceId?: string | null;
-    githubTeamRepo?: any;
-    githubOAuthClient?: any;
-    githubTokens?: any;
-    githubConnection?: (userId: string, scopeId?: string) => Promise<any>;
-  },
-): Promise<CatalogEntryResolution | null> {
-  if (!options.userId) return null;
-  const githubScopeId =
-    options.workspaceMode === 'organization'
-      ? options.workspaceId ?? undefined
-      : options.userId
-        ? `personal:${options.userId}`
-        : undefined;
-  if (options.githubConnection) {
-    try {
-      const github = githubScopeId
-        ? await options.githubConnection(options.userId, githubScopeId)
-        : options.workspaceMode === 'organization'
-          ? null
-          : await options.githubConnection(options.userId);
-      if (github?.status === 'connected' && github.connection?.repos?.length > 0) {
-        return {
-          tools: [...GITHUB_TOOLS, ...GITHUB_OAUTH_TOOLS],
-          credentialId:
-            typeof github.connection?.credentialId === 'string' && github.connection.credentialId
-              ? github.connection.credentialId
-              : 'github',
-          identityVersion: 1,
-        };
-      }
-    } catch {
-      // ignore
-    }
-    return null;
-  }
-  if (options.githubTeamRepo && options.githubOAuthClient && options.githubTokens && credentialRepo && encryptionKey !== undefined) {
-    const cred = await credentialRepo.getPersonalCredentials('github', options.userId);
-    if (cred && cred.status === 'active') {
-      try {
-        const teamRepos = typeof options.githubTeamRepo.repos === 'function'
-          ? await options.githubTeamRepo.repos()
-          : githubScopeId
-            ? (await options.githubTeamRepo.get?.(githubScopeId))?.repos ?? []
-            : [];
-        if (Array.isArray(teamRepos) && teamRepos.length > 0) {
-          const dec = decryptCredentials(cred.config, encryptionKey);
-          if (dec.accessToken) {
-            const provider = options.githubTokens.forConnection(options.userId, cred.id, {
-              accessToken: dec.accessToken,
-              refreshToken: dec.refreshToken,
-            });
-            const accessToken = await provider.getAccessToken();
-            const fetchRepos =
-              typeof options.githubOAuthClient.repos === 'function'
-                ? options.githubOAuthClient.repos
-                : options.githubOAuthClient.repositories;
-            const callerRepos = await fetchRepos.call(
-              options.githubOAuthClient,
-              accessToken,
-              AbortSignal.timeout(10_000),
-            );
-            if (
-              teamRepos.some((r: any) =>
-                callerRepos.some(
-                  (cr: any) =>
-                    (String(cr.fullName || '').toLowerCase() === String(r.fullName || '').toLowerCase() ||
-                      String(cr.id) === String(r.repoId ?? r.id)) &&
-                    cr.member !== false,
-                ),
-              )
-            ) {
-              return {
-                tools: [...GITHUB_TOOLS, ...GITHUB_OAUTH_TOOLS],
-                credentialId: typeof cred.id === 'string' && cred.id ? cred.id : 'github',
-                identityVersion: 1,
-              };
-            }
-          }
-        }
-      } catch {
-        // stale or unreadable connection does not add tools
-      }
-    }
-  }
-  return null;
-}
-
 export async function resolveTelegramCatalogEntry(
   credentialRepo: CredentialRepo | undefined,
   encryptionKey: string | undefined,
@@ -729,8 +635,7 @@ export async function getConfiguredToolCatalog(
 ) {
   const available = new Set<string>();
   for (const definition of getRegisteredServices()) {
-    if (definition.id === 'trello' || definition.id === 'github' || definition.id === 'telegram') continue;
-    if (definition.id === 'jira') continue;
+    if (getServiceMetadata(definition.id)?.supportsSharedFallback === false) continue;
     const resolved = await resolveSharedServiceCatalogEntry(definition, credentialRepo, encryptionKey, scope);
     if (resolved) {
       available.add(definition.id);
@@ -804,11 +709,7 @@ export async function resolveToolCatalogFor(
       myjiraEnabled: options.myjiraEnabled,
     })
   ).filter(
-    (tool) =>
-      tool.service !== 'trello' &&
-      tool.service !== 'github' &&
-      tool.service !== 'telegram' &&
-      tool.service !== 'jira'
+    (tool) => getServiceMetadata(tool.service)?.supportsSharedFallback !== false
   );
   if (options.userId) {
     const gmail = await resolveGmailCatalogEntry(credentialRepo, encryptionKey, options);
@@ -822,9 +723,6 @@ export async function resolveToolCatalogFor(
 
     const trello = await resolveTrelloCatalogEntry(credentialRepo, encryptionKey, options);
     if (trello) catalog = [...catalog, ...trello.tools];
-
-    const github = await resolveGitHubCatalogEntry(credentialRepo, encryptionKey, options);
-    if (github) catalog = [...catalog, ...github.tools];
 
     const telegram = await resolveTelegramCatalogEntry(credentialRepo, encryptionKey, options);
     if (telegram) catalog = [...catalog, ...telegram.tools];

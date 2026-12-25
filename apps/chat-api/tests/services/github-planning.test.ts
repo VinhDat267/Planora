@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { encryptCredentials } from '@wap/tool-adapters';
-import { GITHUB_OAUTH_TOOLS, GITHUB_TOOLS, type PlanResponse } from '@wap/tool-schemas';
+import { GITHUB_OAUTH_TOOLS, GITHUB_SERVICE, GITHUB_TOOLS, type PlanResponse } from '@wap/tool-schemas';
 import { getToolCatalogFor } from '../../src/services/registered-services.js';
 import { runtimeToolCatalog, mayFallbackToShared } from '../../src/config/gmail-tools-runtime.js';
 import { ChatService } from '../../src/services/chat-service.js';
@@ -9,6 +9,8 @@ import { resourceLabels } from '../../src/services/resource-labels.js';
 import { AdapterFactory } from '../../src/services/adapter-factory.js';
 import { createGitHubConnectionLookup } from '../../src/services/github/connection-reference.js';
 import { GitHubOAuthClient } from '../../src/services/github/oauth-client.js';
+import { createPluginRegistry } from '../../src/services/plugins/register.js';
+import { createGitHubServiceAdapterDelegate } from '../../src/services/plugins/native/github.js';
 import { WorkingMemory, validatePlan } from '@wap/planner';
 
 describe('Task 6: GitHub personal OAuth planning, catalog, refusal, and execution guards', () => {
@@ -71,11 +73,17 @@ describe('Task 6: GitHub personal OAuth planning, catalog, refusal, and executio
       const catalog = await getToolCatalogFor(repo, encryptionKey, {
         userId,
         gmailEnabled: false,
-        githubConnection: async () => ({
-          status: 'connected',
-          connection: { credentialId: 'cred-1', githubUserId: '1001', login: 'octocat', repos: ['nhom/ati'] },
-          teamRepos: [{ repoId: '101', fullName: 'nhom/ati', name: 'ati' }],
-          memberRepos: [{ repoId: '101', fullName: 'nhom/ati', name: 'ati' }],
+        pluginRegistry: createPluginRegistry({
+          nativePluginDeps: {
+            github: {
+              githubConnection: async () => ({
+                status: 'connected',
+                connection: { credentialId: 'cred-1', githubUserId: '1001', login: 'octocat', repos: ['nhom/ati'] },
+                teamRepos: [{ repoId: '101', fullName: 'nhom/ati', name: 'ati' }],
+                memberRepos: [{ repoId: '101', fullName: 'nhom/ati', name: 'ati' }],
+              }),
+            },
+          },
         }),
       });
       const githubTools = catalog.filter((t) => t.service === 'github');
@@ -133,15 +141,24 @@ describe('Task 6: GitHub personal OAuth planning, catalog, refusal, and executio
       const catalog = await getToolCatalogFor(repo, encryptionKey, {
         userId,
         gmailEnabled: false,
-        githubTeamRepo: {
-          repos: async () => [{ repoId: '101', fullName: 'nhom/ati', name: 'ati' }],
-        },
-        githubOAuthClient: client,
-        githubTokens: {
-          forConnection: () => ({
-            getAccessToken: async () => 'gho_tok',
-          }),
-        },
+        pluginRegistry: createPluginRegistry({
+          nativePluginDeps: {
+            github: {
+              credentialRepo: repo,
+              encryptionKey,
+              githubTeamRepo: {
+                get: async () => null,
+                repos: async () => [{ repoId: '101', fullName: 'nhom/ati', name: 'ati' }],
+              },
+              githubOAuthClient: client,
+              githubTokens: {
+                forConnection: () => ({
+                  getAccessToken: async () => 'gho_tok',
+                }),
+              },
+            },
+          },
+        }),
       });
       const githubTools = catalog.filter((t) => t.service === 'github');
       expect(githubTools.length).toBe(GITHUB_TOOLS.length + GITHUB_OAUTH_TOOLS.length);
@@ -160,11 +177,17 @@ describe('Task 6: GitHub personal OAuth planning, catalog, refusal, and executio
       const catalogEligible = await runtimeToolCatalog('sandbox', repoEligible, encryptionKey, {
         userId,
         gmailEnabled: false,
-        githubConnection: async () => ({
-          status: 'connected',
-          connection: { credentialId: 'cred-1', githubUserId: '1001', login: 'octocat', repos: ['nhom/ati'] },
-          teamRepos: [{ repoId: '101', fullName: 'nhom/ati', name: 'ati' }],
-          memberRepos: [{ repoId: '101', fullName: 'nhom/ati', name: 'ati' }],
+        pluginRegistry: createPluginRegistry({
+          nativePluginDeps: {
+            github: {
+              githubConnection: async () => ({
+                status: 'connected',
+                connection: { credentialId: 'cred-1', githubUserId: '1001', login: 'octocat', repos: ['nhom/ati'] },
+                teamRepos: [{ repoId: '101', fullName: 'nhom/ati', name: 'ati' }],
+                memberRepos: [{ repoId: '101', fullName: 'nhom/ati', name: 'ati' }],
+              }),
+            },
+          },
         }),
       });
       expect(catalogEligible.filter((t) => t.service === 'github').length).toBe(
@@ -411,8 +434,17 @@ describe('Task 6: GitHub personal OAuth planning, catalog, refusal, and executio
       const factory = new AdapterFactory({
         credentialRepo: mockCredRepo as any,
         encryptionKey,
-        githubTokens: mockTokens as any,
-        githubOAuthClient: mockOAuthClient as any,
+        serviceAdapters: new Map([
+          [
+            GITHUB_SERVICE.id,
+            createGitHubServiceAdapterDelegate({
+              credentialRepo: mockCredRepo as any,
+              encryptionKey,
+              githubTokens: mockTokens as any,
+              githubOAuthClient: mockOAuthClient as any,
+            }),
+          ],
+        ]),
       });
 
       const context = {
@@ -454,9 +486,18 @@ describe('Task 6: GitHub personal OAuth planning, catalog, refusal, and executio
       const factory = new AdapterFactory({
         credentialRepo: mockCredRepo as any,
         encryptionKey,
-        githubTokens: mockTokens as any,
-        githubOAuthClient: mockOAuthClient as any,
-        githubTeamRepo: mockTeamRepo as any,
+        serviceAdapters: new Map([
+          [
+            GITHUB_SERVICE.id,
+            createGitHubServiceAdapterDelegate({
+              credentialRepo: mockCredRepo as any,
+              encryptionKey,
+              githubTokens: mockTokens as any,
+              githubOAuthClient: mockOAuthClient as any,
+              githubTeamRepo: mockTeamRepo as any,
+            }),
+          ],
+        ]),
       });
 
       const context = {
@@ -500,9 +541,18 @@ describe('Task 6: GitHub personal OAuth planning, catalog, refusal, and executio
       const factory = new AdapterFactory({
         credentialRepo: mockCredRepo as any,
         encryptionKey,
-        githubTokens: mockTokens as any,
-        githubOAuthClient: mockOAuthClient as any,
-        githubTeamRepo: mockTeamRepo as any,
+        serviceAdapters: new Map([
+          [
+            GITHUB_SERVICE.id,
+            createGitHubServiceAdapterDelegate({
+              credentialRepo: mockCredRepo as any,
+              encryptionKey,
+              githubTokens: mockTokens as any,
+              githubOAuthClient: mockOAuthClient as any,
+              githubTeamRepo: mockTeamRepo as any,
+            }),
+          ],
+        ]),
       });
 
       const context = {
@@ -550,14 +600,23 @@ describe('Task 6: GitHub personal OAuth planning, catalog, refusal, and executio
       const factory = new AdapterFactory({
         credentialRepo: mockCredRepo as any,
         encryptionKey,
-        githubTokens: mockTokens as any,
-        githubOAuthClient: mockOAuthClient as any,
-        githubTeamRepo: mockTeamRepo as any,
-        githubApiBaseUrl: 'http://127.0.0.1:9999',
-        createGitHubAdapter: (input) => {
-          createdWith = input;
-          return { execute: vi.fn() } as any;
-        },
+        serviceAdapters: new Map([
+          [
+            GITHUB_SERVICE.id,
+            createGitHubServiceAdapterDelegate({
+              credentialRepo: mockCredRepo as any,
+              encryptionKey,
+              githubTokens: mockTokens as any,
+              githubOAuthClient: mockOAuthClient as any,
+              githubTeamRepo: mockTeamRepo as any,
+              githubApiBaseUrl: 'http://127.0.0.1:9999',
+              createGitHubAdapter: (input) => {
+                createdWith = input;
+                return { execute: vi.fn() } as any;
+              },
+            }),
+          ],
+        ]),
       });
 
       const context = {
@@ -643,9 +702,17 @@ describe('Task 6: GitHub personal OAuth planning, catalog, refusal, and executio
       const catalog = await getToolCatalogFor(mockRepo as any, encryptionKey, {
         userId,
         gmailEnabled: false,
-        githubTeamRepo: mockTeamRepo as any,
-        githubOAuthClient: mockOAuthClient as any,
-        githubTokens: mockTokens as any,
+        pluginRegistry: createPluginRegistry({
+          nativePluginDeps: {
+            github: {
+              credentialRepo: mockRepo as any,
+              encryptionKey,
+              githubTeamRepo: mockTeamRepo as any,
+              githubOAuthClient: mockOAuthClient as any,
+              githubTokens: mockTokens as any,
+            },
+          },
+        }),
       });
 
       expect(mockTeamRepo.repos).toHaveBeenCalledTimes(1);
@@ -735,9 +802,18 @@ describe('Task 6: GitHub personal OAuth planning, catalog, refusal, and executio
       const factory = new AdapterFactory({
         credentialRepo: mockCredRepo as any,
         encryptionKey,
-        githubTokens: mockTokens as any,
-        githubOAuthClient: mockOAuthClient as any,
-        githubTeamRepo: mockTeamRepo as any,
+        serviceAdapters: new Map([
+          [
+            GITHUB_SERVICE.id,
+            createGitHubServiceAdapterDelegate({
+              credentialRepo: mockCredRepo as any,
+              encryptionKey,
+              githubTokens: mockTokens as any,
+              githubOAuthClient: mockOAuthClient as any,
+              githubTeamRepo: mockTeamRepo as any,
+            }),
+          ],
+        ]),
       });
 
       await expect(

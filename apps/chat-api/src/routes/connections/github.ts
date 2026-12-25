@@ -38,6 +38,7 @@ const CONVERSATION_PATH = /^\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4
 
 export interface GitHubConnectionsOptions {
   jwtSecret: string;
+  cookiePath?: string;
   sessionRepo?: SessionRepo;
   states?: GoogleAuthRepo;
   credentialRepo?: CredentialRepo;
@@ -214,7 +215,7 @@ export function createGitHubConnectionRoutes(options: GitHubConnectionsOptions):
         sameSite: 'lax',
         secure: options.oauth?.redirectUri ? new URL(options.oauth.redirectUri).protocol === 'https:' : false,
         maxAge: 600_000,
-        path: COOKIE_PATH,
+        path: options.cookiePath ?? (req.baseUrl || COOKIE_PATH),
       });
       res.setHeader('Cache-Control', 'no-store');
       res.json({ url });

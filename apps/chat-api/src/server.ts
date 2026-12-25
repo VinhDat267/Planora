@@ -48,7 +48,7 @@ import type { JiraConnectionLookupResult, JiraDigestProjectItem } from './servic
 import { NotionDigestSourceAuthority, NotionDigestSourceDenied } from './services/notion/digest-source-authority.js';
 import { createNotionDigestRunner, type RunNotionDigest } from './services/schedules/notion-digest-runner.js';
 import type { GenericDigestBindingResolver } from './services/schedules/generic-digest-candidate.js';
-import { AdapterFactory, PostgresSheetsAppendLeaseStore, type AdapterContext } from './services/adapter-factory.js';
+import { AdapterFactory, PostgresSheetsAppendLeaseStore, type AdapterContext, type ServiceAdapterDelegate } from './services/adapter-factory.js';
 import { GmailConnectionRepo } from './db/repositories/gmail-connection-repo.js';
 import { SlackConnectionRepo } from './db/repositories/slack-connection-repo.js';
 import { SlackSourceRepo } from './db/repositories/slack-source-repo.js';
@@ -112,6 +112,10 @@ import { JiraLeaseManager } from './services/jira/jira-lease-manager.js';
 import { JiraDispatchGuard } from './services/jira/jira-dispatch-guard.js';
 import { createPluginRegistry, extractPluginRoutingMetadata } from './services/plugins/register.js';
 import {
+  createGitHubServiceAdapterDelegate,
+  type GitHubPluginDeps,
+} from './services/plugins/native/github.js';
+import {
   createDefaultExternalReadPolicy,
   createPluginAwareGatherSearch,
 } from './services/plugins/gather-dispatch.js';
@@ -127,7 +131,7 @@ import {
   ReportArtifactStore,
   createProviderFromEnv,
 } from '@wap/planner';
-import { ALL_TOOLS, type PluginKind } from '@wap/tool-schemas';
+import { ALL_TOOLS, GITHUB_SERVICE, type PluginKind } from '@wap/tool-schemas';
 import { createSandboxAdapter } from './sandbox/index.js';
 import { createSandboxProvider, createBackupSandboxProvider } from './sandbox/scenarios.js';
 import { selectDigestTextProvider } from './config/digest-ai.js';
@@ -930,9 +934,55 @@ async function bootstrap() {
   });
   genericDigestBindingResolver = bindingResolver;
 
+  const githubPluginDeps: GitHubPluginDeps = {
+    credentialRepo: credRepo,
+    encryptionKey: env.ENCRYPTION_KEY,
+    githubTeamRepo,
+    githubOAuthClient,
+    githubTokens,
+    githubConnection,
+    githubApiBaseUrl: env.GITHUB_OAUTH?.apiBaseUrl,
+    oauth: githubAvailable ? env.GITHUB_OAUTH : undefined,
+    ...(env.RUNTIME_MODE === 'sandbox' && !githubLookup
+      ? {
+          sandboxAdapterBuilder: (context?: AdapterContext) =>
+            wrapSandboxAdapterWithScope('github', createSandboxAdapter('github'), context),
+        }
+      : env.RUNTIME_MODE === 'sandbox'
+        ? {
+            createGitHubAdapter: ({ allowedRepos }) => {
+              const sandbox = createSandboxAdapter('github');
+              const allowedLower = new Set(allowedRepos.map((r) => r.toLowerCase()));
+              return {
+                execute: async (tool, args, ctx) => {
+                  const targetRepo = ctx?.repo ?? args?.repo;
+                  if (targetRepo && !allowedLower.has(String(targetRepo).toLowerCase())) {
+                    throw new StepError({
+                      category: 'AUTH_ERROR',
+                      message: 'Repository không nằm trong phạm vi được phép.',
+                      details: { requestSent: false },
+                    });
+                  }
+                  return sandbox.execute(tool, args, ctx);
+                },
+              };
+            },
+          }
+        : {}),
+    routeOptions: {
+      onConnectionChanged: (userId: string) => {
+        realAdapterFactory.clearPersonal(userId, GITHUB_SERVICE.id);
+        githubTokens?.clear(userId);
+      },
+    },
+  };
+
   pluginRegistry = createPluginRegistry({
     ...(externalConnectorHost ? { externalConnectorHost } : {}),
     digestDestinations,
+    nativePluginDeps: {
+      [GITHUB_SERVICE.id]: githubPluginDeps,
+    },
     legacyBridgeDeps: {
       credentialRepo: credRepo,
       encryptionKey: env.ENCRYPTION_KEY,
@@ -953,11 +1003,6 @@ async function bootstrap() {
       trelloOAuthClient,
       trelloTokens,
       trelloConnection,
-      githubEnabled: githubAvailable,
-      githubTeamRepo,
-      githubOAuthClient,
-      githubTokens,
-      githubConnection,
       telegramEnabled: telegramAvailable,
       telegramConnection,
       notionEnabled: notionAvailable,
@@ -1248,9 +1293,14 @@ async function bootstrap() {
     onReconnectRequired: (userId) => realAdapterFactory.clearPersonal(userId, 'mysheets'),
   }) : undefined;
 
+  const serviceAdapters = new Map<string, ServiceAdapterDelegate>([
+    [GITHUB_SERVICE.id, createGitHubServiceAdapterDelegate(githubPluginDeps)],
+  ]);
+
   realAdapterFactory = new AdapterFactory({
     credentialRepo: credRepo,
     encryptionKey: env.ENCRYPTION_KEY,
+    serviceAdapters,
     gmailTokens,
     createGmailAdapter: gmailAvailable ? ({ tokens }) => runtimeGmailAdapter(env.RUNTIME_MODE, tokens, env.GMAIL_OAUTH!.apiBaseUrl) : undefined,
     mycalendarTokens,
@@ -1282,23 +1332,6 @@ async function bootstrap() {
           const targetBoardId = ctx?.boardId ?? args?.boardId;
           if (targetBoardId && !allowedBoardIds.includes(String(targetBoardId))) {
             throw new StepError({ category: 'AUTH_ERROR', message: 'Bảng không nằm trong phạm vi được phép.', details: { requestSent: false } });
-          }
-          return sandbox.execute(tool, args, ctx);
-        },
-      };
-    } : undefined,
-    githubTokens,
-    githubTeamRepo,
-    githubOAuthClient,
-    githubApiBaseUrl: env.GITHUB_OAUTH?.apiBaseUrl,
-    createGitHubAdapter: env.RUNTIME_MODE === 'sandbox' ? ({ allowedRepos }) => {
-      const sandbox = createSandboxAdapter('github');
-      const allowedLower = new Set(allowedRepos.map((r) => r.toLowerCase()));
-      return {
-        execute: async (tool, args, ctx) => {
-          const targetRepo = ctx?.repo ?? args?.repo;
-          if (targetRepo && !allowedLower.has(String(targetRepo).toLowerCase())) {
-            throw new StepError({ category: 'AUTH_ERROR', message: 'Repository không nằm trong phạm vi được phép.', details: { requestSent: false } });
           }
           return sandbox.execute(tool, args, ctx);
         },
