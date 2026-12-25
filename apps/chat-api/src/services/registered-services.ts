@@ -30,6 +30,7 @@ import type { CredentialRepo } from '../db/repositories/credential-repo.js';
 import type { NotionConnectionRepo } from '../db/repositories/notion-connection-repo.js';
 import { createNotionConnectionLookup } from './notion/connection-reference.js';
 import type { ServiceTransport } from './transports/types.js';
+import { TRELLO_TRANSPORT } from './transports/trello.js';
 import { SLACK_TRANSPORT } from './transports/slack.js';
 import { GITHUB_TRANSPORT } from './transports/github.js';
 import { SHEETS_TRANSPORT } from './transports/sheets.js';
@@ -66,7 +67,7 @@ const MYSHEETS_DRIVE_TOOLS = new Set([
 ]);
 
 export const SERVICE_TRANSPORTS: Record<string, ServiceTransport> = Object.fromEntries(
-  [SLACK_TRANSPORT, GITHUB_TRANSPORT, SHEETS_TRANSPORT, CALENDAR_TRANSPORT, NOTION_TRANSPORT, TELEGRAM_TRANSPORT, JIRA_TRANSPORT].map(transport => [transport.id, transport]),
+  [TRELLO_TRANSPORT, SLACK_TRANSPORT, GITHUB_TRANSPORT, SHEETS_TRANSPORT, CALENDAR_TRANSPORT, NOTION_TRANSPORT, TELEGRAM_TRANSPORT, JIRA_TRANSPORT].map(transport => [transport.id, transport]),
 );
 
 export interface GetRegisteredServicesOptions {

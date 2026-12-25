@@ -16,12 +16,13 @@ import {ExecutionService} from '../../src/services/execution-service.js';
 import {createApp} from '../../src/app.js';
 import {generateAccessToken} from '../../src/auth/jwt.js';
 import {SLACK_USER_SCOPES} from '../../src/services/slack/oauth-client.js';
-import {defaultSlackAssistantConfig, GITHUB_SERVICE} from '@wap/tool-schemas';
+import {defaultSlackAssistantConfig, GITHUB_SERVICE, TRELLO_SERVICE} from '@wap/tool-schemas';
 import {CredentialRepo} from '../../src/db/repositories/credential-repo.js';
 import {TrelloTeamRepo} from '../../src/db/repositories/trello-team-repo.js';
 import {GitHubTeamRepo} from '../../src/db/repositories/github-team-repo.js';
 import {AdapterFactory} from '../../src/services/adapter-factory.js';
 import {createGitHubServiceAdapterDelegate} from '../../src/services/plugins/native/github.js';
+import {createTrelloServiceAdapterDelegate} from '../../src/services/plugins/native/trello.js';
 import {encryptCredentials} from '@wap/tool-adapters';
 import {SlackEventReceiptRepo} from '../../src/db/repositories/slack-event-receipt-repo.js';
 import {SlackIngressService} from '../../src/services/slack/slack-ingress-service.js';
@@ -633,16 +634,22 @@ describe('SLACK-06A protected inbox, refine/prepare/reject CAS, and cross-servic
   const factory=new AdapterFactory({
    credentialRepo:creds,
    encryptionKey:TEST_KEY,
-   trelloTeamRepo:trelloTeam,
-   trelloTokens:{forConnection:()=>({getAccessToken:async()=>'synthetic-access'})},
-   trelloOAuthClient:{boards:async()=>[{id:'B_1',member:true}]},
-   serviceAdapters:new Map([[GITHUB_SERVICE.id,createGitHubServiceAdapterDelegate({
-    credentialRepo:creds,
-    encryptionKey:TEST_KEY,
-    githubTeamRepo:ghTeam,
-    githubTokens:{forConnection:()=>({getAccessToken:async()=>'synthetic-access'})},
-    githubOAuthClient:{repos:async()=>[{fullName:'acme/repo',member:true}]},
-   })]]),
+   serviceAdapters:new Map([
+    [TRELLO_SERVICE.id,createTrelloServiceAdapterDelegate({
+     credentialRepo:creds,
+     encryptionKey:TEST_KEY,
+     trelloTeamRepo:trelloTeam,
+     trelloTokens:{forConnection:()=>({getAccessToken:async()=>'synthetic-access'})},
+     trelloOAuthClient:{boards:async()=>[{id:'B_1',member:true}]},
+    })],
+    [GITHUB_SERVICE.id,createGitHubServiceAdapterDelegate({
+     credentialRepo:creds,
+     encryptionKey:TEST_KEY,
+     githubTeamRepo:ghTeam,
+     githubTokens:{forConnection:()=>({getAccessToken:async()=>'synthetic-access'})},
+     githubOAuthClient:{repos:async()=>[{fullName:'acme/repo',member:true}]},
+    })],
+   ]),
    gmailTokens:{forConnection:()=>({getAccessToken:async()=>'synthetic-token'})} as any,
    createGmailAdapter:()=>({execute:async()=>({id:'d1'})}),
    mycalendarTokens:{forConnection:()=>({getAccessToken:async()=>'synthetic-token'})} as any,

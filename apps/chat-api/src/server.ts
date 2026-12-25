@@ -1494,10 +1494,6 @@ async function bootstrap() {
     mysheetsOAuthClientId,
     createMySheetsAdapter: mysheetsAvailable ? (input) => runtimeMySheetsAdapter(env.RUNTIME_MODE, input, env.MYSHEETS_OAUTH!.apiBaseUrl) : undefined,
     sheetsAppendLeaseStore: pool ? new PostgresSheetsAppendLeaseStore(pool) : undefined,
-    trelloTokens,
-    trelloTeamRepo,
-    trelloOAuthClient,
-    trelloApiBaseUrl: env.TRELLO_OAUTH?.apiBaseUrl,
     telegramBot: env.TELEGRAM_BOT,
     telegramBotClient,
     telegramMessageStore: telegramMessageRepo,
@@ -1509,18 +1505,6 @@ async function bootstrap() {
     jiraDispatchGuard,
     jiraNativeVerifier: jiraNativeVerifier ?? undefined,
     jiraApiBaseUrl: env.JIRA_OAUTH?.fixtureBaseUrl ?? JIRA_ENDPOINTS.apiBaseUrl,
-    createTrelloAdapter: env.RUNTIME_MODE === 'sandbox' ? ({ allowedBoardIds }) => {
-      const sandbox = createSandboxAdapter('trello');
-      return {
-        execute: async (tool, args, ctx) => {
-          const targetBoardId = ctx?.boardId ?? args?.boardId;
-          if (targetBoardId && !allowedBoardIds.includes(String(targetBoardId))) {
-            throw new StepError({ category: 'AUTH_ERROR', message: 'Bảng không nằm trong phạm vi được phép.', details: { requestSent: false } });
-          }
-          return sandbox.execute(tool, args, ctx);
-        },
-      };
-    } : undefined,
     createTelegramAdapter: env.RUNTIME_MODE === 'sandbox' && !telegramUsesLoopbackBaseUrl ? ({ allowedChats }) => {
       const sandbox = createSandboxAdapter('telegram');
       return {

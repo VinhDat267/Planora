@@ -949,9 +949,10 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
           const auth = plugin.auth;
           const scopes = auth && 'scopes' in auth && Array.isArray(auth.scopes) ? auth.scopes : [];
           const scopeKey =
-            auth && 'scopeKey' in auth && typeof auth.scopeKey === 'string' && auth.scopeKey
+            plugin.routing?.scopeKey ??
+            (auth && 'scopeKey' in auth && typeof auth.scopeKey === 'string' && auth.scopeKey
               ? auth.scopeKey
-              : 'resources';
+              : 'resources');
           const scopeLabel =
             auth && 'scopeLabel' in auth && typeof auth.scopeLabel === 'string' && auth.scopeLabel
               ? auth.scopeLabel

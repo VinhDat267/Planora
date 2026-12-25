@@ -105,11 +105,6 @@ export interface AdapterFactoryOptions {
   mysheetsTokens?: GmailTokenManager;
   mysheetsOAuthClientId?: string;
   sheetsAppendLeaseStore?: SheetsAppendLeaseStore;
-  createTrelloAdapter?: (input: { userId: string; accessToken: string; allowedBoardIds: string[] }) => AdapterExecutor;
-  trelloTokens?: any;
-  trelloTeamRepo?: any;
-  trelloOAuthClient?: any;
-  trelloApiBaseUrl?: string;
   telegramBot?: {
     botToken: string;
     botUsername: string;
