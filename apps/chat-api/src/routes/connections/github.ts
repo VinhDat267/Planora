@@ -237,6 +237,12 @@ export function createGitHubConnectionRoutes(options: GitHubConnectionsOptions):
     }
 
     try {
+      const credRepo = options.credentialRepo!;
+      const preEpoch =
+        typeof credRepo.getNativeGrantEpoch === 'function'
+          ? await credRepo.getNativeGrantEpoch('github', user.id)
+          : null;
+
       const consumed = await options.states!.consumeState(
         state,
         browser,
@@ -249,12 +255,6 @@ export function createGitHubConnectionRoutes(options: GitHubConnectionsOptions):
         fail(res, 'GITHUB_STATE_INVALID');
         return;
       }
-
-      const credRepo = options.credentialRepo!;
-      const preEpoch =
-        typeof credRepo.getNativeGrantEpoch === 'function'
-          ? await credRepo.getNativeGrantEpoch('github', user.id)
-          : null;
 
       let tokens;
       try {
@@ -307,6 +307,14 @@ export function createGitHubConnectionRoutes(options: GitHubConnectionsOptions):
               error: 'Phiên kết nối GitHub đã bị huỷ hoặc thay thế. Vui lòng kết nối lại.',
               code: 'OAUTH_GRANT_SUPERSEDED',
             });
+            return;
+          }
+          if (saved.code === 'INVALID_SESSION') {
+            res.status(401).json({ error: 'Phiên đăng nhập không còn hợp lệ.', code: 'INVALID_SESSION' });
+            return;
+          }
+          if (saved.code === 'WORKSPACE_ACCESS_DENIED') {
+            res.status(403).json({ error: 'Không có quyền trong không gian làm việc này.', code: 'WORKSPACE_ACCESS_DENIED' });
             return;
           }
           fail(res, 'GITHUB_CONNECT_FAILED');

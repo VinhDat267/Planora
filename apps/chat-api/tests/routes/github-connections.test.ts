@@ -271,4 +271,69 @@ describe('GitHub connection routes', () => {
     const stored = await credentials.getPersonalConnectionStatus('github', alice.id);
     expect(stored?.status).toBe('active');
   });
+
+  it('rejects stale legacy /callback after disconnect and never resurrects revoked credential', async () => {
+    const app = build();
+    const startRes = await request(app)
+      .post('/api/connections/github/start')
+      .set('Authorization', bearer(alice))
+      .send({});
+    expect(startRes.status).toBe(200);
+    const authUrl = new URL(startRes.body.url);
+    const state = authUrl.searchParams.get('state')!;
+    const setCookie = startRes.headers['set-cookie']?.[0];
+    expect(setCookie).toBeTruthy();
+
+    // User disconnects BEFORE legacy callback completes
+    const delRes = await request(app)
+      .delete('/api/connections/github')
+      .set('Authorization', bearer(alice));
+    expect(delRes.status).toBe(200);
+
+    // Replay stale legacy callback
+    const cbRes = await request(app)
+      .post('/api/connections/github/callback')
+      .set('Authorization', bearer(alice))
+      .set('Cookie', [setCookie!])
+      .send({ state, code: 'valid-code' });
+    expect([400, 409]).toContain(cbRes.status);
+    expect(await credentials.getPersonalConnectionStatus('github', alice.id)).toBeNull();
+  });
+
+  it('maps INVALID_SESSION to 401 and WORKSPACE_ACCESS_DENIED to 403 on legacy callback', async () => {
+    let forcedCode: 'INVALID_SESSION' | 'WORKSPACE_ACCESS_DENIED' = 'INVALID_SESSION';
+    const fakeCredRepo = Object.create(credentials);
+    fakeCredRepo.getNativeGrantEpoch = async () => 0;
+    fakeCredRepo.saveNativeOAuthGrantAtomic = async () => ({ ok: false, code: forcedCode });
+
+    const app = build({}, { credentialRepo: fakeCredRepo });
+    const startRes1 = await request(app)
+      .post('/api/connections/github/start')
+      .set('Authorization', bearer(alice))
+      .send({});
+    const state1 = new URL(startRes1.body.url).searchParams.get('state')!;
+    const cookie1 = startRes1.headers['set-cookie']?.[0]!;
+
+    const res401 = await request(app)
+      .post('/api/connections/github/callback')
+      .set('Authorization', bearer(alice))
+      .set('Cookie', [cookie1])
+      .send({ state: state1, code: 'valid-code' });
+    expect(res401.status).toBe(401);
+
+    forcedCode = 'WORKSPACE_ACCESS_DENIED';
+    const startRes2 = await request(app)
+      .post('/api/connections/github/start')
+      .set('Authorization', bearer(alice))
+      .send({});
+    const state2 = new URL(startRes2.body.url).searchParams.get('state')!;
+    const cookie2 = startRes2.headers['set-cookie']?.[0]!;
+
+    const res403 = await request(app)
+      .post('/api/connections/github/callback')
+      .set('Authorization', bearer(alice))
+      .set('Cookie', [cookie2])
+      .send({ state: state2, code: 'valid-code' });
+    expect(res403.status).toBe(403);
+  });
 });

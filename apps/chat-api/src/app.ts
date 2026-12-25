@@ -131,6 +131,7 @@ export interface TrelloAppOptions {
   onConnectionChanged?: (userId: string) => void;
   tokens?: Pick<TrelloTokenManager, 'forConnection'>;
   teamRepo?: TrelloTeamRepo;
+  cookiePath?: string;
 }
 
 /** GitHub as each member's own OAuth connection and team repositories. */
@@ -319,6 +320,7 @@ export function createApp(options: AppOptions): Express {
     onConnectionChanged: options.trello?.onConnectionChanged,
     conversationOwner: options.convRepo ? async (id: string) => (await options.convRepo!.getConversation(id))?.user_id ?? null : undefined,
     tokens: trelloTokens, adminUserIds: options.serviceAdminUserIds,
+    cookiePath: options.trello?.cookiePath,
     workspaceRepo: options.workspaceRepo,
   };
   const githubTeamRepo = options.githubTeamRepo ?? options.github?.teamRepo ?? (options.credentialRepo ? new GitHubTeamRepo((options.credentialRepo as any).pool) : undefined);

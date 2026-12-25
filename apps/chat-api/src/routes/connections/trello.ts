@@ -187,7 +187,7 @@ export function createTrelloConnectionRoutes(options: TrelloConnectionsOptions):
         sameSite: 'lax',
         secure: options.oauth?.redirectUri ? new URL(options.oauth.redirectUri).protocol === 'https:' : false,
         maxAge: 600_000,
-        path: COOKIE_PATH,
+        path: options.cookiePath ?? (req.baseUrl || COOKIE_PATH),
       });
       res.setHeader('Cache-Control', 'no-store');
       res.json({ url });
@@ -209,6 +209,12 @@ export function createTrelloConnectionRoutes(options: TrelloConnectionsOptions):
     }
 
     try {
+      const credRepo = options.credentialRepo!;
+      const preEpoch =
+        typeof credRepo.getNativeGrantEpoch === 'function'
+          ? await credRepo.getNativeGrantEpoch('trello', user.id)
+          : null;
+
       const consumed = await options.states!.consumeState(
         state,
         browser,
@@ -221,12 +227,6 @@ export function createTrelloConnectionRoutes(options: TrelloConnectionsOptions):
         fail(res, 'TRELLO_STATE_INVALID');
         return;
       }
-
-      const credRepo = options.credentialRepo!;
-      const preEpoch =
-        typeof credRepo.getNativeGrantEpoch === 'function'
-          ? await credRepo.getNativeGrantEpoch('trello', user.id)
-          : null;
 
       let tokens;
       try {

@@ -89,11 +89,19 @@ async function bumpNativeGrantEpochAndClearStates(
     await client.query('SAVEPOINT sp_native_state_clear');
     try {
       await client.query(
-        `DELETE FROM plugin_oauth_states
-         WHERE plugin_id = $1
-           AND connector_id IS NULL
-           AND user_id = $2
-           AND (expected_grant_identity_version IS NULL OR expected_grant_identity_version < $3)`,
+        `WITH victim AS (
+           SELECT state_hash
+           FROM plugin_oauth_states
+           WHERE plugin_id = $1
+             AND connector_id IS NULL
+             AND user_id = $2
+             AND (expected_grant_identity_version IS NULL OR expected_grant_identity_version < $3)
+           ORDER BY state_hash ASC
+           FOR UPDATE
+         )
+         DELETE FROM plugin_oauth_states p
+         USING victim v
+         WHERE p.state_hash = v.state_hash`,
         [service, userId, nextVersion],
       );
       await client.query('RELEASE SAVEPOINT sp_native_state_clear');
@@ -103,6 +111,36 @@ async function bumpNativeGrantEpochAndClearStates(
         await client.query('RELEASE SAVEPOINT sp_native_state_clear');
       } else {
         throw err;
+      }
+    }
+    const legacyMode =
+      service === 'github' ? 'connect_github' : service === 'trello' ? 'connect_trello' : null;
+    if (legacyMode) {
+      await client.query('SAVEPOINT sp_legacy_oauth_state_clear');
+      try {
+        await client.query(
+          `WITH victim AS (
+             SELECT id
+             FROM oauth_states
+             WHERE user_id = $1
+               AND mode = $2
+               AND used_at IS NULL
+             ORDER BY id ASC
+             FOR UPDATE
+           )
+           DELETE FROM oauth_states o
+           USING victim v
+           WHERE o.id = v.id`,
+          [userId, legacyMode],
+        );
+        await client.query('RELEASE SAVEPOINT sp_legacy_oauth_state_clear');
+      } catch (err: any) {
+        if (err?.code === '42P01' || err?.code === '42703') {
+          await client.query('ROLLBACK TO SAVEPOINT sp_legacy_oauth_state_clear');
+          await client.query('RELEASE SAVEPOINT sp_legacy_oauth_state_clear');
+        } else {
+          throw err;
+        }
       }
     }
     return nextVersion;
