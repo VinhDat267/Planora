@@ -664,6 +664,7 @@ export function createGitHubPlugin(deps: GitHubPluginDeps = {}): ServicePlugin {
               Authorization: `Bearer ${directToken}`,
               Accept: 'application/vnd.github+json',
               'X-GitHub-Api-Version': '2022-11-28',
+              'User-Agent': 'Planora',
             },
             signal: timeoutSignal(10_000, ctx.signal),
           });

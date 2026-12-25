@@ -322,10 +322,10 @@ export function createGitHubSourceParamsResolver(
           };
         }
         const pinnedId = pinnedIdByFullName.get(key);
-        if (pinnedId && live.repoId && live.repoId !== pinnedId) {
+        if (pinnedId && live.repoId !== pinnedId) {
           return {
             ok: false,
-            reason: `Repository GitHub '${repo}' đã thay đổi định danh (${pinnedId} -> ${live.repoId}). Vui lòng duyệt lại.`,
+            reason: `Repository GitHub '${repo}' đã thay đổi định danh (${pinnedId} -> ${live.repoId || 'unknown'}). Vui lòng duyệt lại.`,
           };
         }
       }

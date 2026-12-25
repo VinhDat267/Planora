@@ -1530,7 +1530,7 @@ describe('Phase 5.3a D1: GitHub native runtime plugin', () => {
     for (const drift of driftCases) {
       mockState.requests.length = 0;
       mockState.repos = drift.repos;
-      const saved = await savePlan(makeBoundCommentPlan(`drift: ${drift.name}`));
+      const saved = await savePlan(makeBoundCommentPlan(`drift: ${drift.name}`) as unknown as Record<string, unknown>);
       const driftApprove = await request(execApp)
         .post(`/api/plans/${saved.id}/approve`)
         .set('Authorization', `Bearer ${ownerToken}`)
@@ -1600,7 +1600,7 @@ describe('Phase 5.3a D1: GitHub native runtime plugin', () => {
       { id: 101, name: 'API', full_name: 'ORG-A/API', private: true },
       { id: 102, name: 'web', full_name: 'org-b/web', private: true },
     ];
-    const savedCase = await savePlan(makeBoundCommentPlan('case-only change'));
+    const savedCase = await savePlan(makeBoundCommentPlan('case-only change') as unknown as Record<string, unknown>);
     const caseApprove = await request(execApp)
       .post(`/api/plans/${savedCase.id}/approve`)
       .set('Authorization', `Bearer ${ownerToken}`)

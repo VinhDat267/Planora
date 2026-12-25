@@ -1092,7 +1092,7 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
   ): Promise<{ committed: boolean }> {
     const nativeSnapshot = lease.opaque as NativeRefreshLeaseSnapshot;
     const payloadWithExpiry = buildNextNativeConfigPayload(nextPayload, tokenExpiresAt);
-    return withMappedStoreErrors(() =>
+    return withMappedNativeStoreErrors(() =>
       this.credentialRepo.commitNativeConditionalRefresh(nativeSnapshot, payloadWithExpiry),
     );
   }
@@ -1101,7 +1101,7 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
     _scope: AcquireAccessTokenScope,
     lease: AcquiredRefreshLease,
   ): Promise<{ action: 'invalidated' | 'noop' }> {
-    return withMappedStoreErrors(async () => {
+    return withMappedNativeStoreErrors(async () => {
       const res = await this.credentialRepo.releaseOrInvalidateNativeRefreshLease({
         credentialId: lease.credentialId,
         refreshAttemptId: lease.refreshAttemptId,
@@ -1116,7 +1116,7 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
     lease: AcquiredRefreshLease,
     options: { rotatingRefreshTokens: boolean; reason: string },
   ): Promise<{ action: 'invalidated' | 'released' | 'noop' }> {
-    return withMappedStoreErrors(async () => {
+    return withMappedNativeStoreErrors(async () => {
       const res = await this.credentialRepo.releaseOrInvalidateNativeRefreshLease({
         credentialId: lease.credentialId,
         refreshAttemptId: lease.refreshAttemptId,
@@ -1135,7 +1135,7 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
     if (scope.kind !== 'native') {
       throw new Error('NativeServiceCredentialLeaseStore requires a native scope.');
     }
-    return withMappedStoreErrors(async () => {
+    return withMappedNativeStoreErrors(async () => {
       const cfg = await this.nativeOAuthConfig?.({
         service: scope.service,
         userId: scope.userId,

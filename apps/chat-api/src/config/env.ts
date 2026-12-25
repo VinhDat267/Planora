@@ -821,7 +821,9 @@ function parseSandboxLoopbackUrl(rawUrl: string): string {
     url.username ||
     url.password ||
     url.search ||
-    url.hash
+    url.hash ||
+    rawUrl.includes('?') ||
+    rawUrl.includes('#')
   ) {
     throw new Error();
   }

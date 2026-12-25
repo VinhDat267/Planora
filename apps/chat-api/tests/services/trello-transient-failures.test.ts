@@ -248,6 +248,7 @@ describe('F7: Native Trello LeaseTokenManager transient DB snapshot failure', ()
     );
     const leaseTokenManager = new LeaseTokenManager({
       nativeStore,
+      httpClient: {} as any,
     });
     const onReconnectRequired = vi.fn();
     const trelloTokens = new TrelloTokenManager({
@@ -270,5 +271,43 @@ describe('F7: Native Trello LeaseTokenManager transient DB snapshot failure', ()
     // Next call in same process succeeds cleanly with cached/live valid token
     const token = await provider.getAccessToken();
     expect(token).toBe('tr_valid_at');
+  });
+
+  it('maps transient DB errors inside NativeServiceCredentialLeaseStore.cleanupExpiredLease to 503 SERVER_ERROR without revoking', async () => {
+    const readNativeCredentialSnapshot = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('57P01: transient DB disconnect during lease cleanup'));
+    const fakeCredRepo = {
+      readNativeCredentialSnapshot,
+      releaseOrInvalidateNativeRefreshLease: vi.fn(),
+    } as any;
+
+    const nativeStore = new NativeServiceCredentialLeaseStore(
+      fakeCredRepo,
+      async () => ({
+        tokenUrl: 'http://127.0.0.1:4100/oauth/token',
+        clientId: 'cid',
+        clientSecret: 'csec',
+        tokenEndpointAuthMethod: 'client_secret_post',
+        tokenRequestEncoding: 'json',
+        rotatingRefreshTokens: true,
+        requireReplacementRefreshToken: true,
+      }),
+    );
+
+    await expect(
+      nativeStore.cleanupExpiredLease({
+        kind: 'native',
+        service: 'trello',
+        userId,
+        workspaceId: null,
+      }),
+    ).rejects.toMatchObject({
+      category: 'SERVER_ERROR',
+      code: 'CREDENTIAL_RESOLUTION_FAILED',
+      statusCode: 503,
+      details: { requestSent: false },
+    });
+    expect(fakeCredRepo.releaseOrInvalidateNativeRefreshLease).not.toHaveBeenCalled();
   });
 });
