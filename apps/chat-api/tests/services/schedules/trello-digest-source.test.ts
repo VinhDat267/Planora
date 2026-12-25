@@ -612,5 +612,53 @@ describe.skipIf(!process.env.DATABASE_URL)(
         expect(repeatedValidRes.params.boardIds).toEqual(['b1', 'b2']);
       }
     });
+
+    it('matches longest board name with boundaries ("Sprint 2" vs "Sprint") and preserves exact names containing "and" ("Sales and Marketing")', async () => {
+      const resolver = createTrelloSourceParamsResolver({
+        trelloConnection: async () => ({
+          status: 'connected',
+          connection: { credentialId: 'c1', boardIds: ['b1', 'b2', 'b3'] },
+          memberBoards: [
+            { boardId: 'b1', boardName: 'Sprint' },
+            { boardId: 'b2', boardName: 'Sprint 2' },
+            { boardId: 'b3', boardName: 'Sales and Marketing' },
+          ],
+        }),
+      });
+      const fakePlugin = createTrelloPlugin({ trelloConnection: async () => ({ status: 'disconnected' }) });
+      const baseCtx = {
+        purpose: 'select' as const,
+        userId: 'u1',
+        workspaceMode: 'personal' as const,
+        workspaceId: null,
+        plugin: fakePlugin,
+        services: ['trello', 'telegram'],
+        binding: { pluginId: 'trello', bindingKey: 'native:trello', credentialId: 'c1', identityVersion: 1 },
+      };
+
+      const sprint2Res = await resolver({
+        ...baseCtx,
+        request: 'Gửi bản tin Trello bảng Sprint 2 mỗi sáng',
+      });
+      expect(sprint2Res.ok).toBe(true);
+      if (sprint2Res.ok) {
+        expect(sprint2Res.params.boardIds).toEqual(['b2']);
+      }
+
+      const compoundNameRes = await resolver({
+        ...baseCtx,
+        request: 'Gửi bản tin Trello bảng Sales and Marketing mỗi sáng',
+      });
+      expect(compoundNameRes.ok).toBe(true);
+      if (compoundNameRes.ok) {
+        expect(compoundNameRes.params.boardIds).toEqual(['b3']);
+      }
+
+      const unknownWithValidRes = await resolver({
+        ...baseCtx,
+        request: 'Gửi bản tin Trello bảng Sprint 2 và Secret Board mỗi sáng',
+      });
+      expect(unknownWithValidRes.ok).toBe(false);
+    });
   },
 );

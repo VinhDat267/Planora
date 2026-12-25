@@ -482,18 +482,55 @@ export function createTrelloSourceParamsResolver(
     const matchedBoards = new Map<string, string>();
     const matchedByNameCount = new Map<string, number>();
 
+    const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const buildBoundaryRegex = (value: string) =>
+      new RegExp(`(?<![\\p{L}\\p{N}_-])${escapeRegExp(value)}(?![\\p{L}\\p{N}_-])`, 'giu');
+
+    // Match distinct board names longest-first on a masked copy so "Sprint 2" does not
+    // double-match substring "Sprint", while duplicate identical names still trigger ambiguity.
+    const boardsByNameLower = new Map<string, typeof memberBoards>();
     for (const item of memberBoards) {
       const bNameLower = item.boardName.toLowerCase();
-      const bIdLower = item.boardId.toLowerCase();
-      const idExplicitlyInReq = Boolean(
-        bIdLower &&
-          new RegExp(`(?:^|[^a-z0-9_-])${bIdLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^a-z0-9_-])`, 'i').test(lowerReq),
-      );
-      const nameInReq = Boolean(bNameLower && lowerReq.includes(bNameLower));
-      if (nameInReq || idExplicitlyInReq) {
+      if (bNameLower) {
+        const group = boardsByNameLower.get(bNameLower) ?? [];
+        group.push(item);
+        boardsByNameLower.set(bNameLower, group);
+      }
+    }
+    const sortedNames = [...boardsByNameLower.keys()].sort((a, b) => b.length - a.length);
+    let maskedReq = lowerReq;
+    const matchedIdsByName = new Set<string>();
+
+    for (const nameLower of sortedNames) {
+      const re = buildBoundaryRegex(nameLower);
+      const matches = [...maskedReq.matchAll(re)];
+      if (matches.length === 0) continue;
+      for (const item of boardsByNameLower.get(nameLower)!) {
         matchedBoards.set(item.boardId, item.boardName);
-        if (nameInReq && !idExplicitlyInReq) {
-          matchedByNameCount.set(bNameLower, (matchedByNameCount.get(bNameLower) ?? 0) + 1);
+        matchedIdsByName.add(item.boardId);
+        matchedByNameCount.set(nameLower, (matchedByNameCount.get(nameLower) ?? 0) + 1);
+      }
+      for (const m of matches) {
+        const start = m.index ?? 0;
+        maskedReq =
+          maskedReq.slice(0, start) +
+          '\u0000'.repeat(m[0].length) +
+          maskedReq.slice(start + m[0].length);
+      }
+    }
+
+    for (const item of memberBoards) {
+      const bIdLower = item.boardId.toLowerCase();
+      if (!bIdLower) continue;
+      const idExplicitlyInReq = new RegExp(
+        `(?<![\\p{L}\\p{N}_-])${escapeRegExp(bIdLower)}(?![\\p{L}\\p{N}_-])`,
+        'iu',
+      ).test(lowerReq);
+      if (idExplicitlyInReq) {
+        matchedBoards.set(item.boardId, item.boardName);
+        if (matchedIdsByName.has(item.boardId) && item.boardName) {
+          const nameLower = item.boardName.toLowerCase();
+          matchedByNameCount.set(nameLower, Math.max(0, (matchedByNameCount.get(nameLower) ?? 1) - 1));
         }
       }
     }
@@ -510,37 +547,29 @@ export function createTrelloSourceParamsResolver(
     const explicitBoardTarget = extractExplicitBoardTarget(normalizedRequest);
     if (explicitBoardTarget) {
       const targetLower = explicitBoardTarget.toLowerCase();
-      const targetMatched = memberBoards.some((b) => {
-        const nameLower = b.boardName.toLowerCase();
-        const idLower = b.boardId.toLowerCase();
-        return (
-          (nameLower && (targetLower === nameLower || targetLower.includes(nameLower) || nameLower.includes(targetLower))) ||
-          (idLower && targetLower === idLower)
-        );
-      });
-      if (!targetMatched) {
-        return {
-          ok: false,
-          reason: `Bảng Trello '${explicitBoardTarget}' không nằm trong phạm vi được phép.`,
-        };
-      }
-      // Also verify every board target listed after "bảng <target> và/and/, ..." isn't an unknown board.
-      const andParts = explicitBoardTarget
-        .split(/\s*(?:,|(?:\s+(?:và|and)\s+))\s*/i)
-        .map((s) => s.replace(/^(?:bảng|board)\s+/i, '').trim())
-        .filter(Boolean);
-      for (const part of andParts) {
-        const partLower = part.toLowerCase();
-        const partMatched = memberBoards.some(
-          (b) =>
-            (b.boardName && b.boardName.toLowerCase() === partLower) ||
-            (b.boardId && b.boardId.toLowerCase() === partLower),
-        );
-        if (!partMatched) {
-          return {
-            ok: false,
-            reason: `Bảng Trello '${part}' không nằm trong phạm vi được phép.`,
-          };
+      const exactFullMatch = memberBoards.some(
+        (b) =>
+          (b.boardName && b.boardName.toLowerCase() === targetLower) ||
+          (b.boardId && b.boardId.toLowerCase() === targetLower),
+      );
+      if (!exactFullMatch) {
+        const andParts = explicitBoardTarget
+          .split(/\s*(?:,|(?:\s+(?:và|and)\s+))\s*/i)
+          .map((s) => s.replace(/^(?:bảng|board)\s+/i, '').trim())
+          .filter(Boolean);
+        for (const part of andParts) {
+          const partLower = part.toLowerCase();
+          const partMatched = memberBoards.some(
+            (b) =>
+              (b.boardName && b.boardName.toLowerCase() === partLower) ||
+              (b.boardId && b.boardId.toLowerCase() === partLower),
+          );
+          if (!partMatched) {
+            return {
+              ok: false,
+              reason: `Bảng Trello '${part}' không nằm trong phạm vi được phép.`,
+            };
+          }
         }
       }
     }
