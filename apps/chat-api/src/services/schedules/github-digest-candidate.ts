@@ -2,10 +2,6 @@ import { createHash } from 'node:crypto';
 import type { GithubDigestConfig, ScheduleDigestCandidate, ScheduleRecurrence } from '@wap/tool-schemas';
 import { extractSlackDigestChannelHint } from './slack-digest-channel.js';
 
-export function isLegacyGithubDigestService(services: readonly string[]): boolean {
-  return services.includes('github');
-}
-
 export function canonicalizeDigestConfig(config: GithubDigestConfig): GithubDigestConfig {
   return {
     credentialId: config.credentialId,

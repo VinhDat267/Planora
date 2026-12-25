@@ -91,8 +91,11 @@ import {
 import {
   canonicalizeDigestConfig,
   computeDigestConfigHash,
-  isLegacyGithubDigestService,
 } from './github-digest-candidate.js';
+import {
+  classifyLegacyDigestScheduleKind,
+  loadLegacyMultiSourceDigestLookups,
+} from './legacy-digest-policy.js';
 import { loadLiveGithubLookupForLegacyDigest } from './github-digest-source.js';
 import {
   approvedTelegramNotionBinding,
@@ -128,7 +131,6 @@ import {
   canonicalizeTrelloDigestConfig,
   computeTrelloDigestConfigHash,
   getTrelloDigestPinnedCredentialIds,
-  isLegacyTrelloDigestService,
 } from './trello-digest-candidate.js';
 import {
   isValidGmailDigestQuery,
@@ -954,151 +956,22 @@ export class ScheduleService {
       const candidateConfig = (metadata.digestCandidate as any)?.config;
       const isGenericDigestSchedule =
         isGenericDigestProposal || existing?.kind === 'digest';
-      const hasGithubDigestCandidate =
-        !isGenericDigestSchedule &&
-        Boolean(candidateConfig) &&
-        Array.isArray(candidateConfig.repos) &&
-        typeof candidateConfig.staleDays === 'number';
-      const hasTrelloDigestCandidate =
-        !isGenericDigestSchedule &&
-        Boolean(candidateConfig) && Array.isArray(candidateConfig.boards);
-      const hasNotionDigestCandidate =
-        !isGenericDigestSchedule &&
-        Boolean(candidateConfig) && Array.isArray(candidateConfig.databases);
-      const hasMyJiraDigestCandidate =
-        !isGenericDigestSchedule &&
-        Boolean(candidateConfig) && Array.isArray(candidateConfig.projects);
-      const candidateHasTelegramSources =
-        !isGenericDigestSchedule &&
-        Boolean(candidateConfig && typeof candidateConfig === 'object' && 'sources' in candidateConfig);
-      const candidateIsSlackMultiSource =
-        !isGenericDigestSchedule &&
-        Boolean(
-          candidateConfig &&
-            typeof candidateConfig === 'object' &&
-            'sources' in candidateConfig &&
-            candidateConfig.destination === 'slack',
-        );
-      const candidateHasNotionDatabases =
-        !isGenericDigestSchedule &&
-        Boolean(candidateConfig && typeof candidateConfig === 'object' && 'databases' in candidateConfig);
-      const isCalendarSchedule =
-        !isGenericDigestSchedule &&
-        !metadata.reauthorize &&
-        (existing?.kind === 'calendar_digest' ||
-          (!candidateHasTelegramSources &&
-            !hasGithubDigestCandidate &&
-            !hasTrelloDigestCandidate &&
-            !hasNotionDigestCandidate &&
-            !hasMyJiraDigestCandidate &&
-            existing?.kind !== 'digest' &&
-            existing?.kind !== 'telegram_digest' &&
-            existing?.kind !== 'slack_digest' &&
-            existing?.kind !== 'github_digest' &&
-            existing?.kind !== 'trello_digest' &&
-            existing?.kind !== 'notion_digest' &&
-            existing?.kind !== 'myjira_digest' &&
-            existing?.kind !== 'sheets_digest' &&
-            (metadata.services.includes('mycalendar') ||
-              (metadata.services.includes('calendar') && !isLegacyGithubDigestService(metadata.services)))));
-      const isSheetsSchedule =
-        !isGenericDigestSchedule &&
-        ((Boolean(metadata.reauthorize) && existing?.kind === 'sheets_digest') ||
-          existing?.kind === 'sheets_digest' ||
-          (!candidateHasTelegramSources &&
-            !hasGithubDigestCandidate &&
-            !hasTrelloDigestCandidate &&
-            !hasNotionDigestCandidate &&
-            !hasMyJiraDigestCandidate &&
-            existing?.kind !== 'digest' &&
-            existing?.kind !== 'telegram_digest' &&
-            existing?.kind !== 'slack_digest' &&
-            existing?.kind !== 'github_digest' &&
-            existing?.kind !== 'trello_digest' &&
-            existing?.kind !== 'notion_digest' &&
-            existing?.kind !== 'myjira_digest' &&
-            existing?.kind !== 'calendar_digest' &&
-            (metadata.services.includes('mysheets') || metadata.services.includes('sheets'))));
-      const isGithubSchedule =
-        !isGenericDigestSchedule &&
-        !metadata.reauthorize &&
-        !isCalendarSchedule &&
-        !isSheetsSchedule &&
-        !candidateIsSlackMultiSource &&
-        existing?.kind !== 'slack_digest' &&
-        (hasGithubDigestCandidate ||
-          (existing?.kind === 'github_digest' && !candidateHasTelegramSources) ||
-          (!candidateHasTelegramSources &&
-            !metadata.services.includes('telegram') &&
-            (isLegacyGithubDigestService(metadata.services) || existing?.kind === 'github_digest')));
-      const isTrelloSchedule =
-        !isGenericDigestSchedule &&
-        !metadata.reauthorize &&
-        !isCalendarSchedule &&
-        !isSheetsSchedule &&
-        !isGithubSchedule &&
-        !candidateIsSlackMultiSource &&
-        existing?.kind !== 'slack_digest' &&
-        (hasTrelloDigestCandidate ||
-          (existing?.kind === 'trello_digest' && !candidateHasTelegramSources) ||
-          (!candidateHasTelegramSources &&
-            !metadata.services.includes('telegram') &&
-            (isLegacyTrelloDigestService(metadata.services) || existing?.kind === 'trello_digest')));
-      const isNotionSchedule =
-        !isGenericDigestSchedule &&
-        !metadata.reauthorize &&
-        !isCalendarSchedule &&
-        !isSheetsSchedule &&
-        !isGithubSchedule &&
-        !isTrelloSchedule &&
-        !candidateIsSlackMultiSource &&
-        existing?.kind !== 'slack_digest' &&
-        (hasNotionDigestCandidate ||
-          candidateHasNotionDatabases ||
-          (existing?.kind === 'notion_digest' && !candidateHasTelegramSources) ||
-          (!candidateHasTelegramSources &&
-            !metadata.services.includes('telegram') &&
-            (metadata.services.includes('notion') || existing?.kind === 'notion_digest')));
-      const isMyJiraSchedule =
-        !isGenericDigestSchedule &&
-        !metadata.reauthorize &&
-        !isCalendarSchedule &&
-        !isSheetsSchedule &&
-        !isGithubSchedule &&
-        !isTrelloSchedule &&
-        !isNotionSchedule &&
-        !candidateIsSlackMultiSource &&
-        existing?.kind !== 'slack_digest' &&
-        (hasMyJiraDigestCandidate ||
-          (existing?.kind === 'myjira_digest' && !candidateHasTelegramSources) ||
-          (!candidateHasTelegramSources &&
-            !metadata.services.includes('telegram') &&
-            (metadata.services.includes('myjira') || existing?.kind === 'myjira_digest')));
-      const isTelegramSchedule =
-        !isGenericDigestSchedule &&
-        (!metadata.reauthorize || existing?.kind === 'telegram_digest') &&
-        !isCalendarSchedule &&
-        !isSheetsSchedule &&
-        !isGithubSchedule &&
-        !isTrelloSchedule &&
-        !isNotionSchedule &&
-        !isMyJiraSchedule &&
-        !candidateIsSlackMultiSource &&
-        existing?.kind !== 'slack_digest' &&
-        (metadata.services.includes('telegram') ||
-          existing?.kind === 'telegram_digest' ||
-          (candidateHasTelegramSources && !candidateIsSlackMultiSource));
-      const isSlackSchedule =
-        !isGenericDigestSchedule &&
-        (!metadata.reauthorize || existing?.kind === 'slack_digest') &&
-        !isCalendarSchedule &&
-        !isSheetsSchedule &&
-        !isGithubSchedule &&
-        !isTrelloSchedule &&
-        !isNotionSchedule &&
-        !isMyJiraSchedule &&
-        !isTelegramSchedule &&
-        (candidateIsSlackMultiSource || existing?.kind === 'slack_digest');
+      const legacyKind = classifyLegacyDigestScheduleKind({
+        isGenericDigestSchedule,
+        reauthorize: Boolean(metadata.reauthorize),
+        services: metadata.services,
+        existingKind: existing?.kind ?? null,
+        candidateConfig:
+          candidateConfig && typeof candidateConfig === 'object' ? candidateConfig : null,
+      });
+      const isCalendarSchedule = legacyKind === 'calendar_digest';
+      const isSheetsSchedule = legacyKind === 'sheets_digest';
+      const isGithubSchedule = legacyKind === 'github_digest';
+      const isTrelloSchedule = legacyKind === 'trello_digest';
+      const isNotionSchedule = legacyKind === 'notion_digest';
+      const isMyJiraSchedule = legacyKind === 'myjira_digest';
+      const isTelegramSchedule = legacyKind === 'telegram_digest';
+      const isSlackSchedule = legacyKind === 'slack_digest';
       let digestFields: {
         kind: 'plan' | 'digest' | 'sheets_digest' | 'calendar_digest' | 'github_digest' | 'telegram_digest' | 'slack_digest' | 'trello_digest' | 'notion_digest' | 'myjira_digest';
         digestConfig: unknown | null;
@@ -2553,25 +2426,18 @@ export class ScheduleService {
         for (const r of extraRes.rows) genericExpectedCredIds.add(r.id);
       }
     } else if (snap.kind === 'slack_digest') {
-      const needsGmail =
-        snap.services.includes('gmail') ||
-        Boolean(prevSlackConfig?.sources?.some((s) => s.service === 'gmail'));
-      const [gmailBinding, githubLookup, jiraLookup] = await Promise.all([
-        needsGmail
-          ? loadGmailDigestBinding(
-              this.options.pool,
-              userId,
-              this.options.gmailOAuthClientId,
-              this.options.encryptionKey,
-            )
-          : Promise.resolve(null),
-        isLegacyGithubDigestService(snap.services)
-          ? this.loadLiveGithubLookup(this.options.pool, userId)
-          : Promise.resolve(null),
-        snap.services.includes('myjira') && trustedScope.workspaceMode === 'organization'
-          ? this.options.jiraConnection?.(userId, trustedScope.workspaceId)
-          : Promise.resolve(null),
-      ]);
+      const { gmailBinding, githubLookup, jiraLookup } = await loadLegacyMultiSourceDigestLookups({
+        pool: this.options.pool,
+        userId,
+        services: snap.services,
+        prevSources: prevSlackConfig?.sources,
+        gmailOAuthClientId: this.options.gmailOAuthClientId,
+        encryptionKey: this.options.encryptionKey,
+        workspaceMode: trustedScope.workspaceMode,
+        workspaceId: trustedScope.workspaceId,
+        loadGithubLookup: (p, uid) => this.loadLiveGithubLookup(p, uid),
+        jiraConnection: this.options.jiraConnection,
+      });
       const effectiveIncludeAi =
         typeof input.includeAiSummary === 'boolean'
           ? input.includeAiSummary
@@ -2640,25 +2506,20 @@ export class ScheduleService {
       if (telegramNotionSource(prevTgConfig) || snap.services.includes('notion')) {
         throw new ScheduleConflict('REAUTHORIZATION_NOT_READY', NOTION_DIGEST_REAPPROVAL);
       }
-      const needsGmail =
-        snap.services.includes('gmail') ||
-        Boolean(prevTgConfig?.sources?.some((s) => s.service === 'gmail'));
-      const [telegramLookup, gmailBinding, githubLookup, jiraLookup] = await Promise.all([
+      const [telegramLookup, { gmailBinding, githubLookup, jiraLookup }] = await Promise.all([
         this.loadLiveTelegramLookup(this.options.pool, userId),
-        needsGmail
-          ? loadGmailDigestBinding(
-              this.options.pool,
-              userId,
-              this.options.gmailOAuthClientId,
-              this.options.encryptionKey,
-            )
-          : Promise.resolve(null),
-        isLegacyGithubDigestService(snap.services)
-          ? this.loadLiveGithubLookup(this.options.pool, userId)
-          : Promise.resolve(null),
-        snap.services.includes('myjira') && trustedScope.workspaceMode === 'organization'
-          ? this.options.jiraConnection?.(userId, trustedScope.workspaceId)
-          : Promise.resolve(null),
+        loadLegacyMultiSourceDigestLookups({
+          pool: this.options.pool,
+          userId,
+          services: snap.services,
+          prevSources: prevTgConfig?.sources,
+          gmailOAuthClientId: this.options.gmailOAuthClientId,
+          encryptionKey: this.options.encryptionKey,
+          workspaceMode: trustedScope.workspaceMode,
+          workspaceId: trustedScope.workspaceId,
+          loadGithubLookup: (p, uid) => this.loadLiveGithubLookup(p, uid),
+          jiraConnection: this.options.jiraConnection,
+        }),
       ]);
       const effectiveIncludeAi =
         typeof input.includeAiSummary === 'boolean'

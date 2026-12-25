@@ -53,6 +53,7 @@ const exceptions = [
   { file: 'apps/chat-api/src/services/schedules/slack-digest-candidate.ts', pattern: /^(?:slack|telegram)(?:\.[A-Za-z_][\w]*)?$/, reason: 'Scheduled multi-source Slack digest candidate validates read sources and resolves target Slack channel.' },
   { file: 'apps/chat-api/src/services/schedules/slack-digest-runner.ts', pattern: /^(?:trello|slack|telegram)(?:\.[A-Za-z_][\w]*)?$/, reason: 'Scheduled multi-source Slack digest runner verifies workspace Slack credential, resolves mentions, and posts Block Kit digests.' },
   { file: 'apps/chat-api/src/services/slack/slack-mention-resolver.ts', pattern: /^slack\.search_users$/, reason: 'Best-effort workspace member directory lookup via slack.search_users for safe assignee mentions.' },
+  { file: 'apps/chat-api/src/services/schedules/legacy-digest-policy.ts', pattern: /^(?:github|trello|sheets|calendar|slack|telegram|notion|jira|gmail)$/, reason: 'Legacy digest kind classification and lookup loader extracted out of schedule-service.ts.' },
   { file: 'apps/chat-api/src/services/schedules/schedule-service.ts', pattern: /^(?:sheets|calendar|slack|telegram|notion|jira)(?:\.[A-Za-z_][\w]*)?$/, reason: 'Digest schedule confirmation checks service kind.' },
   { file: 'apps/chat-api/src/services/schedules/run-state.ts', pattern: /^slack$/, reason: 'Identifies the immutable destination of a previously dispatched Slack digest.' },
   { file: 'apps/chat-api/src/services/schedules/schedule-runner.ts', pattern: /^slack$/, reason: 'Identifies a Slack dispatch snapshot for startup recovery after the schedule kind changed.' },
@@ -138,6 +139,12 @@ it('keeps native pilot literal counts at zero in core files', () => {
   expect(count('apps/chat-api/src/services/registered-services.ts', 'trello')).toBe(0);
   expect(count('apps/chat-api/src/services/adapter-factory.ts', 'github')).toBe(0);
   expect(count('apps/chat-api/src/services/adapter-factory.ts', 'trello')).toBe(0);
+  const scheduleServiceSource = readFileSync(
+    join(root, 'apps/chat-api/src/services/schedules/schedule-service.ts'),
+    'utf8',
+  );
   expect(count('apps/chat-api/src/services/schedules/schedule-service.ts', 'github')).toBe(0);
   expect(count('apps/chat-api/src/services/schedules/schedule-service.ts', 'trello')).toBe(0);
+  expect(scheduleServiceSource).not.toMatch(/\bisLegacyGithubDigestService\b/);
+  expect(scheduleServiceSource).not.toMatch(/\bisLegacyTrelloDigestService\b/);
 });

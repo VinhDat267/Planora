@@ -3,10 +3,6 @@ import type { TrelloDigestConfig, TrelloDigestCandidate, ScheduleRecurrence } fr
 import { canonicalizeRecurrence } from './github-digest-candidate.js';
 import { extractSlackDigestChannelHint } from './slack-digest-channel.js';
 
-export function isLegacyTrelloDigestService(services: readonly string[]): boolean {
-  return services.includes('trello');
-}
-
 export function canonicalizeTrelloDigestConfig(config: TrelloDigestConfig): TrelloDigestConfig {
   return {
     credentialId: config.credentialId,
