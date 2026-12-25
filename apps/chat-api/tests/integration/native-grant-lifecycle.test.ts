@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -244,9 +244,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
       const githubOAuthHandler = createGitHubOAuthHandler({
         oauth,
         credentialRepo: credRepo,
-        sessionRepo,
         workspaceRepo,
-        stateRepo,
         encryptionKey: ENCRYPTION_KEY,
         githubTokens,
         httpClient,
@@ -632,6 +630,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
     let apiAuthHeaders: string[];
     let nextTokenStatus: () => number;
     let nextTokenPayload: () => Record<string, unknown>;
+    let nextMemberStatus: () => number;
     let nextMemberPayload: () => { id: string; username: string };
     let onTokenRequest: ((req: IncomingMessage, body: string) => Promise<void> | void) | undefined;
 
@@ -652,6 +651,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         expires_in: 3600,
         token_type: 'Bearer',
       });
+      nextMemberStatus = () => 200;
       nextMemberPayload = () => ({ id: 'mem-trello-1', username: 'trello-pilot' });
 
       providerServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
@@ -675,7 +675,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         }
         if (url.pathname === '/members/me' && req.method === 'GET') {
           apiAuthHeaders.push(String(req.headers.authorization ?? ''));
-          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.writeHead(nextMemberStatus(), { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(nextMemberPayload()));
           return;
         }
@@ -714,6 +714,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         expires_in: 3600,
         token_type: 'Bearer',
       });
+      nextMemberStatus = () => 200;
       nextMemberPayload = () => ({ id: 'mem-trello-1', username: 'trello-pilot' });
     });
 
@@ -782,9 +783,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
       const trelloOAuthHandler = createTrelloOAuthHandler({
         oauth,
         credentialRepo: credRepo,
-        sessionRepo,
         workspaceRepo,
-        stateRepo,
         encryptionKey: ENCRYPTION_KEY,
         trelloTokens,
         httpClient,
@@ -1355,5 +1354,64 @@ describe.skipIf(!process.env.DATABASE_URL)(
       );
       expect([refreshCalls, staleCommits, Number(activeLeasesRes.rows[0]?.count ?? '0')]).toEqual([1, 0, 0]);
     }, 15_000);
+
+    it('routes native OAuth userinfo through SafeHttpClient and maps provider errors to 401/502 (never 500)', async () => {
+      const stack = buildTrelloStack(poolA);
+      const userId = await createSyntheticUser(ctx.pool, 'SafeHttp UserInfo', 'safeui');
+      const sess = await createSession(ctx.pool, userId);
+      const callbackPath = `/api/connections/native/trello/${stack.issuerKey}/callback`;
+      const reqSpy = vi.spyOn(httpClient, 'request');
+
+      try {
+        const s1 = await request(stack.app)
+          .post('/api/connections/native/trello/oauth/start')
+          .set('Authorization', `Bearer ${sess.token}`)
+          .send({});
+        expect(s1.status).toBe(200);
+        const st1 = new URL(s1.body.authorizationUrl).searchParams.get('state')!;
+        const ck1 = firstSetCookie(s1);
+        const cb1 = await request(stack.app)
+          .post(callbackPath)
+          .set('Authorization', `Bearer ${sess.token}`)
+          .set('Cookie', ck1)
+          .send({ code: 'ok-safe-http', state: st1 });
+        expect(cb1.status).toBe(200);
+        const requestedPaths = reqSpy.mock.calls.map(([u]) => u.pathname);
+        expect(requestedPaths).toContain('/oauth/token');
+        expect(requestedPaths).toContain('/members/me');
+
+        nextMemberStatus = () => 503;
+        const s2 = await request(stack.app)
+          .post('/api/connections/native/trello/oauth/start')
+          .set('Authorization', `Bearer ${sess.token}`)
+          .send({});
+        const st2 = new URL(s2.body.authorizationUrl).searchParams.get('state')!;
+        const ck2 = firstSetCookie(s2);
+        const cb2 = await request(stack.app)
+          .post(callbackPath)
+          .set('Authorization', `Bearer ${sess.token}`)
+          .set('Cookie', ck2)
+          .send({ code: 'err-503', state: st2 });
+        expect(cb2.status).toBe(502);
+        expect(cb2.body.code).toBe('OAUTH_USERINFO_FAILED');
+
+        nextMemberStatus = () => 401;
+        const s3 = await request(stack.app)
+          .post('/api/connections/native/trello/oauth/start')
+          .set('Authorization', `Bearer ${sess.token}`)
+          .send({});
+        const st3 = new URL(s3.body.authorizationUrl).searchParams.get('state')!;
+        const ck3 = firstSetCookie(s3);
+        const cb3 = await request(stack.app)
+          .post(callbackPath)
+          .set('Authorization', `Bearer ${sess.token}`)
+          .set('Cookie', ck3)
+          .send({ code: 'err-401', state: st3 });
+        expect(cb3.status).toBe(401);
+        expect(cb3.body.code).toBe('OAUTH_PROVIDER_REJECTED');
+      } finally {
+        reqSpy.mockRestore();
+      }
+    });
   },
 );

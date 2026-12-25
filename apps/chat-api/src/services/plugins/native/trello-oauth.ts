@@ -3,12 +3,11 @@ import {
   encryptCredentials,
   type AddressPolicyConfig,
   type SafeHttpClient,
+  type StepError,
 } from '@wap/tool-adapters';
 import { TRELLO_SERVICE } from '@wap/tool-schemas';
 import type { TrelloOAuthConfig } from '../../../config/env.js';
 import type { CredentialRepo } from '../../../db/repositories/credential-repo.js';
-import type { PluginOAuthStateRepo } from '../../../db/repositories/plugin-oauth-state-repo.js';
-import type { SessionRepo } from '../../../db/repositories/session-repo.js';
 import type { WorkspaceRepo } from '../../../db/repositories/workspace-repo.js';
 import type {
   NativePluginOAuthCallbackContext,
@@ -19,6 +18,10 @@ import { canonicalJson } from '../../external/policy.js';
 import { TRELLO_OAUTH_SCOPE, TrelloOAuthClient } from '../../trello/oauth-client.js';
 import type { TrelloTokenManager } from '../../trello/token-manager.js';
 import { PluginOAuthError } from '../oauth-engine.js';
+import {
+  createSafeFetchForNativeOAuth,
+  mapProviderUserInfoError,
+} from './oauth-http-adapter.js';
 
 const SERVICE_ID = TRELLO_SERVICE.id;
 const CONVERSATION_RETURN_RE =
@@ -27,9 +30,7 @@ const CONVERSATION_RETURN_RE =
 export interface TrelloOAuthDeps {
   oauth: TrelloOAuthConfig;
   credentialRepo: CredentialRepo;
-  sessionRepo?: Pick<SessionRepo, 'findActiveUser'>;
   workspaceRepo?: Pick<WorkspaceRepo, 'findMember'>;
-  stateRepo?: PluginOAuthStateRepo;
   encryptionKey: string;
   trelloTokens?: Pick<TrelloTokenManager, 'clear'>;
   onConnectionChanged?: (userId: string) => void;
@@ -68,7 +69,6 @@ function extractSafeHosts(oauth: TrelloOAuthConfig) {
 
 export function createTrelloOAuthHandler(deps: TrelloOAuthDeps): NativePluginOAuthHandler {
   const clock = deps.clock ?? Date.now;
-  const client = new TrelloOAuthClient(deps.oauth, deps.fetchFn);
   const expectedIssuer = new URL(deps.oauth.authorizationUrl).origin;
   const authConfigHash = computeTrelloOAuthConfigHash(deps.oauth);
   const scopes = parseScopes(TRELLO_OAUTH_SCOPE);
@@ -231,7 +231,22 @@ export function createTrelloOAuthHandler(deps: TrelloOAuthDeps): NativePluginOAu
         );
       }
 
-      const member = await client.member(tokenRes.accessToken, ctx.signal);
+      let capturedStepError: StepError | undefined;
+      const safeFetch = createSafeFetchForNativeOAuth({
+        httpClient: deps.httpClient,
+        addressPolicy: deps.addressPolicy,
+        fetchFn: deps.fetchFn,
+        onStepError: (err) => {
+          capturedStepError = err;
+        },
+      });
+      const memberClient = new TrelloOAuthClient(deps.oauth, safeFetch);
+      let member;
+      try {
+        member = await memberClient.member(tokenRes.accessToken, ctx.signal);
+      } catch (err) {
+        throw mapProviderUserInfoError(err, capturedStepError);
+      }
       const nowMs = clock();
       const encrypted = encryptCredentials(
         {

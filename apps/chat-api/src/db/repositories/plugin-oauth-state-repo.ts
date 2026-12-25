@@ -454,39 +454,6 @@ export class PluginOAuthStateRepo {
     return res.rowCount ?? 0;
   }
 
-  async deleteStatesForNativeGrant(
-    pluginId: string,
-    userId: string,
-    belowGrantIdentityVersion?: number,
-  ): Promise<number> {
-    assertValidation(
-      typeof pluginId === 'string' && PLUGIN_ID_REGEX.test(pluginId) && pluginId !== 'external',
-      'pluginId must be a valid native plugin identifier.',
-    );
-    assertValidation(
-      typeof userId === 'string' && UUID_REGEX.test(userId),
-      'userId must be a valid UUID.',
-    );
-    const params: Array<string | number> = [pluginId, userId.toLowerCase()];
-    const clauses: string[] = [`plugin_id = $1`, `connector_id IS NULL`, `user_id = $2`];
-    if (belowGrantIdentityVersion !== undefined) {
-      assertValidation(
-        Number.isSafeInteger(belowGrantIdentityVersion) && belowGrantIdentityVersion >= 1,
-        'belowGrantIdentityVersion must be a positive safe integer.',
-      );
-      params.push(belowGrantIdentityVersion);
-      clauses.push(
-        `(expected_grant_identity_version IS NULL OR expected_grant_identity_version < $${params.length})`,
-      );
-    }
-    const res = await this.pool.query(
-      `DELETE FROM plugin_oauth_states
-       WHERE ${clauses.join('\n         AND ')}`,
-      params,
-    );
-    return res.rowCount ?? 0;
-  }
-
   async pruneExpired(nowMs: number = Date.now()): Promise<number> {
     if (!Number.isFinite(nowMs)) {
       throw new PluginOAuthError(400, 'INVALID_TIMESTAMP', 'nowMs must be a finite number.', {

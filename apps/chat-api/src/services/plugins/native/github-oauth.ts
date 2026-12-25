@@ -3,12 +3,11 @@ import {
   encryptCredentials,
   type AddressPolicyConfig,
   type SafeHttpClient,
+  type StepError,
 } from '@wap/tool-adapters';
 import { GITHUB_SERVICE } from '@wap/tool-schemas';
 import type { GitHubOAuthConfig } from '../../../config/env.js';
 import type { CredentialRepo } from '../../../db/repositories/credential-repo.js';
-import type { PluginOAuthStateRepo } from '../../../db/repositories/plugin-oauth-state-repo.js';
-import type { SessionRepo } from '../../../db/repositories/session-repo.js';
 import type { WorkspaceRepo } from '../../../db/repositories/workspace-repo.js';
 import type {
   NativePluginOAuthCallbackContext,
@@ -19,6 +18,10 @@ import { canonicalJson } from '../../external/policy.js';
 import { GitHubOAuthClient } from '../../github/oauth-client.js';
 import type { GitHubTokenManager } from '../../github/token-manager.js';
 import { PluginOAuthError } from '../oauth-engine.js';
+import {
+  createSafeFetchForNativeOAuth,
+  mapProviderUserInfoError,
+} from './oauth-http-adapter.js';
 
 const SERVICE_ID = GITHUB_SERVICE.id;
 const CONVERSATION_RETURN_RE =
@@ -27,9 +30,7 @@ const CONVERSATION_RETURN_RE =
 export interface GitHubOAuthDeps {
   oauth: GitHubOAuthConfig;
   credentialRepo: CredentialRepo;
-  sessionRepo?: Pick<SessionRepo, 'findActiveUser'>;
   workspaceRepo?: Pick<WorkspaceRepo, 'findMember'>;
-  stateRepo?: PluginOAuthStateRepo;
   encryptionKey: string;
   githubTokens?: Pick<GitHubTokenManager, 'clear'>;
   onConnectionChanged?: (userId: string) => void;
@@ -69,7 +70,6 @@ function extractSafeHosts(oauth: GitHubOAuthConfig) {
 
 export function createGitHubOAuthHandler(deps: GitHubOAuthDeps): NativePluginOAuthHandler {
   const clock = deps.clock ?? Date.now;
-  const client = new GitHubOAuthClient(deps.oauth, deps.fetchFn);
   const expectedIssuer = new URL(deps.oauth.authorizationUrl).origin;
   const authConfigHash = computeGitHubOAuthConfigHash(deps.oauth);
   const scopes = parseScopes(deps.oauth.scope);
@@ -221,7 +221,22 @@ export function createGitHubOAuthHandler(deps: GitHubOAuthDeps): NativePluginOAu
         signal: ctx.signal,
       });
 
-      const ghUser = await client.user(tokenRes.accessToken, ctx.signal);
+      let capturedStepError: StepError | undefined;
+      const safeFetch = createSafeFetchForNativeOAuth({
+        httpClient: deps.httpClient,
+        addressPolicy: deps.addressPolicy,
+        fetchFn: deps.fetchFn,
+        onStepError: (err) => {
+          capturedStepError = err;
+        },
+      });
+      const userClient = new GitHubOAuthClient(deps.oauth, safeFetch);
+      let ghUser;
+      try {
+        ghUser = await userClient.user(tokenRes.accessToken, ctx.signal);
+      } catch (err) {
+        throw mapProviderUserInfoError(err, capturedStepError);
+      }
       const nowMs = clock();
       const encrypted = encryptCredentials(
         {
