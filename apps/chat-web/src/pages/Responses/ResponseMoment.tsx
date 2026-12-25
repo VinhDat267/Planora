@@ -189,6 +189,15 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
     if (pending.current) return;
     const owns = trelloSessionOwner(); pending.current = true; setStarting(true); setStartError('');
     try {
+      if (typeof apiClient.startNativeOAuth === 'function') {
+        try {
+          const native = await apiClient.startNativeOAuth('trello', returnTo ? { returnTo } : {});
+          if (mounted.current && owns()) redirectToTrello(native.authorizationUrl);
+          return;
+        } catch (err: any) {
+          if (err?.status !== 404) throw err;
+        }
+      }
       const { url } = await apiClient.startTrelloConnection(returnTo ? { returnTo } : {});
       if (mounted.current && owns()) redirectToTrello(url);
     } catch { if (mounted.current && owns()) setStartError('Không thể bắt đầu kết nối Trello. Hãy kiểm tra mạng và thử lại.'); }
@@ -198,6 +207,15 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
     if (pending.current) return;
     const owns = githubSessionOwner(); pending.current = true; setStarting(true); setStartError('');
     try {
+      if (typeof apiClient.startNativeOAuth === 'function') {
+        try {
+          const native = await apiClient.startNativeOAuth('github', returnTo ? { returnTo } : {});
+          if (mounted.current && owns()) redirectToGitHub(native.authorizationUrl);
+          return;
+        } catch (err: any) {
+          if (err?.status !== 404) throw err;
+        }
+      }
       const { url } = await apiClient.startGitHubConnection(returnTo ? { returnTo } : {});
       if (mounted.current && owns()) redirectToGitHub(url);
     } catch { if (mounted.current && owns()) setStartError('Không thể bắt đầu kết nối GitHub. Hãy kiểm tra mạng và thử lại.'); }

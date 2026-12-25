@@ -59,6 +59,7 @@ function GitHubWorkspaceConnection({
   const [pendingNativeRedirect, setPendingNativeRedirect] = useState<{
     authorizationUrl: string;
     hosts: { authorizeHost: string; tokenHost: string; apiHost: string };
+    ownerKey: string;
   } | null>(null);
 
   const [candidateRepos, setCandidateRepos] = useState<
@@ -114,12 +115,13 @@ function GitHubWorkspaceConnection({
   }, []);
 
   useEffect(() => {
+    setPendingNativeRedirect(null);
     const updateRole = () => {
       if (ownsWorkspace()) setWorkspace(getActiveWorkspaceSummary());
     };
     updateRole();
     return subscribeWorkspace(updateRole);
-  }, [workspaceScopeId]);
+  }, [workspaceScopeId, user?.id]);
 
   useEffect(() => {
     const focus = () => {
@@ -177,6 +179,7 @@ function GitHubWorkspaceConnection({
               setPendingNativeRedirect({
                 authorizationUrl: native.authorizationUrl,
                 hosts: native.hosts,
+                ownerKey: `${user?.id ?? ''}::${workspaceScopeId}`,
               });
               return;
             }
@@ -530,9 +533,15 @@ function GitHubWorkspaceConnection({
               type="button"
               className={button}
               onClick={() => {
-                const target = pendingNativeRedirect.authorizationUrl;
+                const pendingState = pendingNativeRedirect;
                 setPendingNativeRedirect(null);
-                redirectToGitHub(target);
+                if (
+                  !ownsWorkspace() ||
+                  `${user?.id ?? ''}::${getActiveWorkspaceId()}` !== pendingState.ownerKey
+                ) {
+                  return;
+                }
+                redirectToGitHub(pendingState.authorizationUrl);
               }}
             >
               Tiếp tục tới GitHub

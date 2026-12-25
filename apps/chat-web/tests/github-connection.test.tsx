@@ -252,10 +252,14 @@ describe('Task 9: GitHub OAuth connection UI and chat moments', () => {
   });
 
   describe('2. Chat refusal with GitHub', () => {
-    it('refusal with unavailableServices github renders #github-connect calling startGitHubConnection with returnTo and enables resend when connected', async () => {
-      const startSpy = vi.spyOn(apiClient, 'startGitHubConnection').mockResolvedValue({
-        url: 'https://github.com/login/oauth/authorize?state=xyz',
-      });
+    it('refusal with unavailableServices github renders #github-connect calling startNativeOAuth with returnTo and enables resend when connected', async () => {
+      const nativeSpy = vi.spyOn(apiClient, 'startNativeOAuth').mockResolvedValue({
+        authorizationUrl: 'https://github.com/login/oauth/authorize?state=xyz',
+        state: 'xyz',
+        issuerVerificationMode: 'dedicated_redirect_uri',
+        redirectUri: 'http://127.0.0.1:5174/connections/native/github/0123456789abcdef/callback',
+      } as any);
+      const startSpy = vi.spyOn(apiClient, 'startGitHubConnection');
       const assignMock = vi.fn();
       vi.stubGlobal('location', { ...window.location, assign: assignMock, protocol: 'http:', hostname: 'localhost' });
       const onResendSpy = vi.fn();
@@ -277,10 +281,11 @@ describe('Task 9: GitHub OAuth connection UI and chat moments', () => {
 
       fireEvent.click(connectBtn);
       await waitFor(() => {
-        expect(startSpy).toHaveBeenCalledWith({
+        expect(nativeSpy).toHaveBeenCalledWith('github', {
           returnTo: '/c/11111111-2222-3333-4444-555555555555',
         });
       });
+      expect(startSpy).not.toHaveBeenCalled();
 
       unmount();
 
