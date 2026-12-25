@@ -178,7 +178,10 @@ test('GITHUB-DIGEST: [USER_FLOW_E2E] admin selects team repos, member connects f
     const connectFromChatBtn = page.locator('#github-connect');
     await expect(connectFromChatBtn).toBeVisible();
     const callbackResponsePromise = page.waitForResponse(
-      (res) => res.url().includes('/api/connections/github/callback') && res.request().method() === 'POST',
+      (res) =>
+        (res.url().includes('/api/connections/native/github/') || res.url().includes('/api/connections/github/callback')) &&
+        res.url().endsWith('/callback') &&
+        res.request().method() === 'POST',
     );
     await connectFromChatBtn.click();
     const callbackResponse = await callbackResponsePromise;

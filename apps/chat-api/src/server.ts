@@ -1548,6 +1548,9 @@ async function bootstrap() {
         return Promise.resolve(wrapSandboxAdapterWithScope('telegram', createSandboxAdapter('telegram'), context));
       }
       if (sandboxGmailConnection && serviceName === 'gmail') return Promise.resolve(createSandboxAdapter('gmail'));
+      if (loopbackServices?.has(serviceName) && !context?.expectedCredential && !context?.binding) {
+        return Promise.resolve(createSandboxAdapter(serviceName));
+      }
       return realAdapterFactory.getAdapterForService(serviceName, context);
     },
     (serviceName) => createSandboxAdapter(serviceName),
