@@ -403,7 +403,7 @@ describe('Phase 5.4a E1: Trello native runtime plugin', () => {
     return { oauthConfig, oauthClient, tokens, lookup, saveGrant, registry };
   }
 
-  it('trello native parity: matches 17-tool baseline, native kind, no digestSource yet, and single github/trello registration', async () => {
+  it('trello native parity: matches 17-tool baseline, native kind, digestSource attached (E3.1), and single github/trello registration', async () => {
     const env = await setupTrelloEnv();
     await env.saveGrant(ownerId);
     await teamRepo.replace({
@@ -416,7 +416,7 @@ describe('Phase 5.4a E1: Trello native runtime plugin', () => {
 
     const trelloPlugin = env.registry.get('trello');
     expect(trelloPlugin?.kind).toBe('native');
-    expect(trelloPlugin?.digestSource).toBeUndefined();
+    expect(trelloPlugin?.digestSource).toBeDefined();
 
     const allPlugins = env.registry.list();
     const githubCount = allPlugins.filter((p) => p.id === 'github').length;

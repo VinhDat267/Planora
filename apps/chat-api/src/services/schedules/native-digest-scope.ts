@@ -1,7 +1,8 @@
-import { GITHUB_SERVICE } from '@wap/tool-schemas';
+import { GITHUB_SERVICE, TRELLO_SERVICE } from '@wap/tool-schemas';
 import type { VerifyGenericDigestLocalInTxFn } from './generic-digest-authority.js';
 
 const GITHUB_ID = GITHUB_SERVICE.id;
+const TRELLO_ID = TRELLO_SERVICE.id;
 
 function deriveScopeId(
   workspaceMode: 'personal' | 'organization',
@@ -126,6 +127,73 @@ export function createVerifyNativeDigestScopeInTx(): VerifyGenericDigestLocalInT
               ok: false,
               code: 'REAUTHORIZATION_REQUIRED',
               reason: `Repository GitHub '${fullNameLower}' đã bị thay đổi ID (${pinnedRepoId} -> ${activeRepoId}). Vui lòng duyệt lại lịch.`,
+            };
+          }
+        }
+      } else if (source.pluginId === TRELLO_ID) {
+        const rawBoardIds = source.params?.boardIds;
+        if (!Array.isArray(rawBoardIds) || rawBoardIds.length === 0) {
+          return {
+            ok: false,
+            code: 'REAUTHORIZATION_REQUIRED',
+            reason: 'Danh sách bảng Trello đã ghim không hợp lệ.',
+          };
+        }
+        const pinnedBoardIds: string[] = [];
+        for (const id of rawBoardIds) {
+          if (typeof id !== 'string' || !id.trim()) {
+            return {
+              ok: false,
+              code: 'REAUTHORIZATION_REQUIRED',
+              reason: 'Danh sách bảng Trello đã ghim không hợp lệ.',
+            };
+          }
+          pinnedBoardIds.push(id.trim());
+        }
+
+        const pinnedTrelloWorkspaceId =
+          typeof source.binding?.metadata?.trelloWorkspaceId === 'string' &&
+          source.binding.metadata.trelloWorkspaceId.trim()
+            ? source.binding.metadata.trelloWorkspaceId.trim()
+            : undefined;
+
+        // 1. Lock parent scope row FOR SHARE (matches TrelloTeamRepo.replace lock order)
+        const parentRes = await client.query<{ id: string; workspace_id: string }>(
+          'SELECT id, workspace_id FROM trello_team_scope WHERE id = $1 FOR SHARE',
+          [scopeId],
+        );
+        if ((parentRes.rowCount ?? 0) === 0) {
+          return {
+            ok: false,
+            code: 'REAUTHORIZATION_REQUIRED',
+            reason: 'Phạm vi bảng Trello đã bị gỡ hoặc thay đổi. Vui lòng duyệt lại lịch.',
+          };
+        }
+        const activeWorkspaceId = String(parentRes.rows[0]!.workspace_id ?? '').trim();
+        if (pinnedTrelloWorkspaceId && activeWorkspaceId !== pinnedTrelloWorkspaceId) {
+          return {
+            ok: false,
+            code: 'REAUTHORIZATION_REQUIRED',
+            reason: 'Không gian làm việc Trello đã thay đổi. Vui lòng duyệt lại lịch.',
+          };
+        }
+
+        // 2. Lock child board rows FOR SHARE in deterministic order
+        const boardsRes = await client.query<{ board_id: string; board_name: string }>(
+          `SELECT board_id, board_name
+           FROM trello_team_boards
+           WHERE scope_id = $1
+           ORDER BY board_id ASC, board_name ASC
+           FOR SHARE`,
+          [scopeId],
+        );
+        const activeBoardIds = new Set(boardsRes.rows.map((r) => String(r.board_id).trim()));
+        for (const boardId of pinnedBoardIds) {
+          if (!activeBoardIds.has(boardId)) {
+            return {
+              ok: false,
+              code: 'REAUTHORIZATION_REQUIRED',
+              reason: `Bảng Trello '${boardId}' đã bị rút khỏi phạm vi được phép.`,
             };
           }
         }

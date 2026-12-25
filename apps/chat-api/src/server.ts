@@ -123,6 +123,7 @@ import { createGitHubOAuthHandler } from './services/plugins/native/github-oauth
 import { createTrelloOAuthHandler } from './services/plugins/native/trello-oauth.js';
 import type { NativePluginOAuthHandler } from './routes/connections/plugin-oauth.js';
 import { createGitHubSourceParamsResolver } from './services/schedules/github-digest-source.js';
+import { createTrelloSourceParamsResolver } from './services/schedules/trello-digest-source.js';
 import { createVerifyNativeDigestScopeInTx } from './services/schedules/native-digest-scope.js';
 import type { GenericDigestSourceParamsResolver } from './services/schedules/generic-digest-binding-resolver.js';
 import {
@@ -1027,6 +1028,12 @@ async function bootstrap() {
         githubConnection: (userId, scopeId) => githubConnection?.(userId, scopeId) ?? Promise.resolve(null),
       }),
     ],
+    [
+      TRELLO_SERVICE.id,
+      createTrelloSourceParamsResolver({
+        trelloConnection: (userId, scopeId) => trelloConnection?.(userId, scopeId) ?? Promise.resolve(null),
+      }),
+    ],
   ]);
   const { digestDestinations, bindingResolver } = wireServerGenericDigestRuntime({
     pool,
@@ -1038,7 +1045,7 @@ async function bootstrap() {
     telegramBotToken: env.TELEGRAM_BOT?.botToken,
     telegramBaseUrl: env.TELEGRAM_BOT?.apiBaseUrl,
     sourceParamsResolvers,
-    requiredSourceResolverPluginIds: new Set([GITHUB_SERVICE.id]),
+    requiredSourceResolverPluginIds: new Set([GITHUB_SERVICE.id, TRELLO_SERVICE.id]),
     ...(env.RUNTIME_MODE === 'live'
       ? { slackBaseUrl: 'https://slack.com/api', slackFetchFn: globalThis.fetch }
       : env.SLACK_SANDBOX_API_BASE_URL
@@ -1105,26 +1112,33 @@ async function bootstrap() {
     trelloConnection,
     trelloApiBaseUrl: env.TRELLO_OAUTH?.apiBaseUrl,
     oauth: trelloAvailable ? env.TRELLO_OAUTH : undefined,
-    ...(env.RUNTIME_MODE === 'sandbox'
+    getDigestAdapter: (serviceName, context) =>
+      lazyDigestAdapterFactory.getAdapterForService(serviceName, context),
+    ...(env.RUNTIME_MODE === 'sandbox' && !trelloLookup
       ? {
-          createTrelloAdapter: ({ allowedBoardIds }) => {
-            const sandbox = createSandboxAdapter('trello');
-            return {
-              execute: async (tool, args, ctx) => {
-                const targetBoardId = ctx?.boardId ?? args?.boardId;
-                if (targetBoardId && !allowedBoardIds.includes(String(targetBoardId))) {
-                  throw new StepError({
-                    category: 'AUTH_ERROR',
-                    message: 'Bảng không nằm trong phạm vi được phép.',
-                    details: { requestSent: false },
-                  });
-                }
-                return sandbox.execute(tool, args, ctx);
-              },
-            };
-          },
+          sandboxAdapterBuilder: (context?: AdapterContext) =>
+            wrapSandboxAdapterWithScope('trello', createSandboxAdapter('trello'), context),
         }
-      : {}),
+      : env.RUNTIME_MODE === 'sandbox'
+        ? {
+            createTrelloAdapter: ({ allowedBoardIds }) => {
+              const sandbox = createSandboxAdapter('trello');
+              return {
+                execute: async (tool, args, ctx) => {
+                  const targetBoardId = ctx?.boardId ?? args?.boardId;
+                  if (targetBoardId && !allowedBoardIds.includes(String(targetBoardId))) {
+                    throw new StepError({
+                      category: 'AUTH_ERROR',
+                      message: 'Bảng không nằm trong phạm vi được phép.',
+                      details: { requestSent: false },
+                    });
+                  }
+                  return sandbox.execute(tool, args, ctx);
+                },
+              };
+            },
+          }
+        : {}),
     routeOptions: {
       onConnectionChanged: (userId: string) => {
         realAdapterFactory.clearPersonal(userId, TRELLO_SERVICE.id);

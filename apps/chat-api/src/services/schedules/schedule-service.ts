@@ -128,6 +128,7 @@ import {
   canonicalizeTrelloDigestConfig,
   computeTrelloDigestConfigHash,
   getTrelloDigestPinnedCredentialIds,
+  isLegacyTrelloDigestService,
 } from './trello-digest-candidate.js';
 import {
   isValidGmailDigestQuery,
@@ -1042,7 +1043,7 @@ export class ScheduleService {
           (existing?.kind === 'trello_digest' && !candidateHasTelegramSources) ||
           (!candidateHasTelegramSources &&
             !metadata.services.includes('telegram') &&
-            (metadata.services.includes('trello') || existing?.kind === 'trello_digest')));
+            (isLegacyTrelloDigestService(metadata.services) || existing?.kind === 'trello_digest')));
       const isNotionSchedule =
         !isGenericDigestSchedule &&
         !metadata.reauthorize &&

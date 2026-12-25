@@ -28,6 +28,7 @@ import type { AdapterContext, ServiceAdapterDelegate } from '../../adapter-facto
 import type { TrelloConnectionLookupResult } from '../../trello/connection-reference.js';
 import { isTrelloAuthFailure, toTrelloStepError, trelloSignal } from '../../trello/failure.js';
 import type { TrelloTokenManager } from '../../trello/token-manager.js';
+import { createTrelloDigestSource } from '../../schedules/trello-digest-source.js';
 
 const SERVICE_ID = TRELLO_SERVICE.id;
 const BINDING_KEY = `native:${SERVICE_ID}`;
@@ -422,8 +423,21 @@ async function resolveTrelloIdentity(
 }
 
 export function createTrelloPlugin(deps: TrelloPluginDeps = {}): ServicePlugin {
-  // E1 intentionally does NOT attach digestSource yet (deferred to E3).
-  const digestSource = deps.enableDigestSource ? deps.digestSource : undefined;
+  const digestSource =
+    deps.enableDigestSource === false
+      ? undefined
+      : (deps.digestSource ??
+        createTrelloDigestSource({
+          trelloConnection: deps.trelloConnection,
+          getAdapter:
+            deps.getDigestAdapter ??
+            ((serviceName, context) => {
+              if (serviceName !== SERVICE_ID) {
+                throw makeTrelloError('VALIDATION', `Unexpected service '${serviceName}' in Trello digest source.`);
+              }
+              return buildTrelloRuntimeAdapter(deps, context);
+            }),
+        }));
   return {
     id: SERVICE_ID,
     kind: 'native',

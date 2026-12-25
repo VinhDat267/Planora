@@ -53,7 +53,7 @@ const exceptions = [
   { file: 'apps/chat-api/src/services/schedules/slack-digest-candidate.ts', pattern: /^(?:slack|telegram)(?:\.[A-Za-z_][\w]*)?$/, reason: 'Scheduled multi-source Slack digest candidate validates read sources and resolves target Slack channel.' },
   { file: 'apps/chat-api/src/services/schedules/slack-digest-runner.ts', pattern: /^(?:trello|slack|telegram)(?:\.[A-Za-z_][\w]*)?$/, reason: 'Scheduled multi-source Slack digest runner verifies workspace Slack credential, resolves mentions, and posts Block Kit digests.' },
   { file: 'apps/chat-api/src/services/slack/slack-mention-resolver.ts', pattern: /^slack\.search_users$/, reason: 'Best-effort workspace member directory lookup via slack.search_users for safe assignee mentions.' },
-  { file: 'apps/chat-api/src/services/schedules/schedule-service.ts', pattern: /^(?:sheets|calendar|slack|telegram|trello|notion|jira)(?:\.[A-Za-z_][\w]*)?$/, reason: 'Digest schedule confirmation checks service kind.' },
+  { file: 'apps/chat-api/src/services/schedules/schedule-service.ts', pattern: /^(?:sheets|calendar|slack|telegram|notion|jira)(?:\.[A-Za-z_][\w]*)?$/, reason: 'Digest schedule confirmation checks service kind.' },
   { file: 'apps/chat-api/src/services/schedules/run-state.ts', pattern: /^slack$/, reason: 'Identifies the immutable destination of a previously dispatched Slack digest.' },
   { file: 'apps/chat-api/src/services/schedules/schedule-runner.ts', pattern: /^slack$/, reason: 'Identifies a Slack dispatch snapshot for startup recovery after the schedule kind changed.' },
   { file: 'apps/chat-api/src/services/schedules/digest-scope-guard.ts', pattern: /^(?:github|slack|telegram|trello|jira)$/, reason: 'PR-R1-C1 + myjira_digest + slack_digest live digest scope guard maps digest kinds to pinned credentials and verifies jira_grant_sites product type in SQL.' },
@@ -132,12 +132,12 @@ it('contains no service-specific core branches beyond exact documented exception
   });
   expect(violations).toEqual([]);
 });
-it('keeps native pilot literal counts at or below E1 ceilings in core files', () => {
+it('keeps native pilot literal counts at zero in core files', () => {
   const count = (file: string, id: string) => literals(readFileSync(join(root, file), 'utf8'), [id]).length;
   expect(count('apps/chat-api/src/services/registered-services.ts', 'github')).toBe(0);
   expect(count('apps/chat-api/src/services/registered-services.ts', 'trello')).toBe(0);
   expect(count('apps/chat-api/src/services/adapter-factory.ts', 'github')).toBe(0);
   expect(count('apps/chat-api/src/services/adapter-factory.ts', 'trello')).toBe(0);
   expect(count('apps/chat-api/src/services/schedules/schedule-service.ts', 'github')).toBe(0);
-  expect(count('apps/chat-api/src/services/schedules/schedule-service.ts', 'trello')).toBeLessThanOrEqual(1);
+  expect(count('apps/chat-api/src/services/schedules/schedule-service.ts', 'trello')).toBe(0);
 });
