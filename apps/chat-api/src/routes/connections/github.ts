@@ -280,10 +280,22 @@ export function createGitHubConnectionRoutes(options: GitHubConnectionsOptions):
       }
 
       const now = clock();
+      const accessTokenExpiresAt =
+        typeof tokens.expiresInSeconds === 'number' &&
+        Number.isFinite(tokens.expiresInSeconds) &&
+        tokens.expiresInSeconds > 0
+          ? now + Math.round(tokens.expiresInSeconds * 1000)
+          : undefined;
       const config = encryptCredentials(
         {
           accessToken: tokens.accessToken,
           ...(tokens.refreshToken ? { refreshToken: tokens.refreshToken } : {}),
+          ...(accessTokenExpiresAt !== undefined
+            ? {
+                accessTokenExpiresAt,
+                tokenExpiresAt: new Date(accessTokenExpiresAt).toISOString(),
+              }
+            : {}),
           login: ghUser.login,
           githubUserId: ghUser.id,
           connectedAt: new Date(now).toISOString(),

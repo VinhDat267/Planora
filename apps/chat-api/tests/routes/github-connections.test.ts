@@ -202,6 +202,51 @@ describe('GitHub connection routes', () => {
     expect(dec.login).toBe('alice_octo');
     expect(dec.githubUserId).toBe('98765');
     expect(dec.accessToken).toBe('gho_fake_access_token');
+    expect(dec.accessTokenExpiresAt).toBeUndefined();
+    expect(dec.tokenExpiresAt).toBeUndefined();
+  });
+
+  it('F5: legacy callback persists accessTokenExpiresAt (ms) and tokenExpiresAt (ISO) when expires_in is returned', async () => {
+    const expiringFetch: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      if (url === 'https://github.com/login/oauth/access_token') {
+        return new Response(
+          JSON.stringify({
+            access_token: 'ghu_expiring_access_token',
+            refresh_token: 'ghr_expiring_refresh_token',
+            expires_in: 28800,
+            token_type: 'bearer',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return fakeFetch(input, init);
+    };
+
+    const app = build({ fetchFn: expiringFetch });
+    const startRes = await request(app)
+      .post('/api/connections/github/start')
+      .set('Authorization', bearer(alice))
+      .send({});
+    expect(startRes.status).toBe(200);
+    const authUrl = new URL(startRes.body.url);
+    const state = authUrl.searchParams.get('state')!;
+    const cookie = (startRes.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+
+    const cbRes = await request(app)
+      .post('/api/connections/github/callback')
+      .set('Authorization', bearer(alice))
+      .set('Cookie', cookie)
+      .send({ code: 'expiring-code', state });
+    expect(cbRes.status).toBe(200);
+
+    const stored = await credentials.getPersonalConnectionStatus('github', alice.id);
+    expect(stored?.status).toBe('active');
+    const dec = decryptCredentials(stored!.config, key);
+    expect(dec.accessToken).toBe('ghu_expiring_access_token');
+    expect(dec.refreshToken).toBe('ghr_expiring_refresh_token');
+    expect(dec.accessTokenExpiresAt).toBe(now + 28800 * 1000);
+    expect(dec.tokenExpiresAt).toBe(new Date(now + 28800 * 1000).toISOString());
   });
 
   it('DELETE /api/connections/github deletes only the caller connection and marks reconnect_required when token is revoked (401)', async () => {

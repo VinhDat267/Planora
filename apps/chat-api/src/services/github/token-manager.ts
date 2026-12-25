@@ -165,6 +165,7 @@ export class GitHubTokenManager {
             expectedCredentialId: credentialId,
           },
           signal: effectiveSignal,
+          refreshIfExpiryUnknown: true,
           ...(options.forceRefresh ? { forceRefresh: true } : {}),
           ...(options.failedAccessTokenHash ? { failedAccessTokenHash: options.failedAccessTokenHash } : {}),
         });

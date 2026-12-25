@@ -876,6 +876,153 @@ describe.skipIf(!process.env.DATABASE_URL)(
         readSpy.mockRestore();
       }
     });
+
+    it('F5: two workers refresh one legacy GitHub grant without expiry and leave gho_ access-only untouched', async () => {
+      const stackA = buildOAuthStack(poolA);
+      const stackB = buildOAuthStack(poolB);
+      const userId = await createSyntheticUser(ctx.pool, 'F5 Legacy GitHub', 'f5gh');
+      const oldToken = 'ghu_legacy_no_expiry_token';
+      const oldRefresh = 'ghr_legacy_no_expiry_refresh';
+
+      const saved = await stackA.credRepo.saveCredentials(
+        'github',
+        encryptCredentials(
+          {
+            accessToken: oldToken,
+            refreshToken: oldRefresh,
+            githubUserId: '5501',
+            login: 'legacy-octo',
+            connectedAt: new Date().toISOString(),
+          },
+          ENCRYPTION_KEY,
+        ),
+        userId,
+      );
+
+      let releaseRefresh!: () => void;
+      const refreshGate = new Promise<void>((resolve) => {
+        releaseRefresh = resolve;
+      });
+      let refreshEntered!: () => void;
+      const refreshEnteredPromise = new Promise<void>((resolve) => {
+        refreshEntered = resolve;
+      });
+
+      nextTokenPayload = () => ({
+        access_token: 'ghu_f5_rotated_token',
+        refresh_token: 'ghr_f5_rotated_refresh',
+        expires_in: 3600,
+        token_type: 'bearer',
+      });
+      onTokenRequest = async () => {
+        refreshEntered();
+        await refreshGate;
+      };
+
+      // Synchronize both workers reading the exact same initial legacy snapshot before refresh resolves
+      let initialReads = 0;
+      let releaseInitialReads!: () => void;
+      const bothRead = new Promise<void>((resolve) => {
+        releaseInitialReads = resolve;
+      });
+      const origReadA = stackA.credRepo.readNativeCredentialSnapshot.bind(stackA.credRepo);
+      const origReadB = stackB.credRepo.readNativeCredentialSnapshot.bind(stackB.credRepo);
+      let firstA = true;
+      let firstB = true;
+      const spyA = vi
+        .spyOn(stackA.credRepo, 'readNativeCredentialSnapshot')
+        .mockImplementation(async (...args) => {
+          const snap = await origReadA(...args);
+          if (firstA) {
+            firstA = false;
+            initialReads += 1;
+            if (initialReads >= 2) releaseInitialReads();
+            await withTimeout(bothRead, 5_000, 'both workers initial read');
+          }
+          return snap;
+        });
+      const spyB = vi
+        .spyOn(stackB.credRepo, 'readNativeCredentialSnapshot')
+        .mockImplementation(async (...args) => {
+          const snap = await origReadB(...args);
+          if (firstB) {
+            firstB = false;
+            initialReads += 1;
+            if (initialReads >= 2) releaseInitialReads();
+            await withTimeout(bothRead, 5_000, 'both workers initial read');
+          }
+          return snap;
+        });
+
+      try {
+        const providerA = stackA.githubTokens.forConnection(userId, saved.id, {
+          accessToken: oldToken,
+          refreshToken: oldRefresh,
+        });
+        const providerB = stackB.githubTokens.forConnection(userId, saved.id, {
+          accessToken: oldToken,
+          refreshToken: oldRefresh,
+        });
+
+        const pA = providerA.getAccessToken({ signal: AbortSignal.timeout(10_000) });
+        const pB = providerB.getAccessToken({ signal: AbortSignal.timeout(10_000) });
+
+        // Wait until the leader actually enters the HTTP token refresh endpoint, then release
+        await withTimeout(refreshEnteredPromise, 5_000, 'leader entering refresh endpoint');
+        releaseRefresh();
+
+        const results = await Promise.all([pA, pB]);
+        expect(refreshCalls).toBe(1);
+        expect(new Set(results).size).toBe(1);
+        expect(results[0]).toBe('ghu_f5_rotated_token');
+        expect(results[0]).not.toBe(oldToken);
+
+        // Third call on a fresh worker uses the freshly persisted token + expiry with 0 extra refreshes
+        const stackC = buildOAuthStack(poolA);
+        const providerC = stackC.githubTokens.forConnection(userId, saved.id, {
+          accessToken: oldToken,
+          refreshToken: oldRefresh,
+        });
+        const third = await providerC.getAccessToken({ signal: AbortSignal.timeout(10_000) });
+        expect(third).toBe('ghu_f5_rotated_token');
+        expect(refreshCalls).toBe(1);
+
+        // Verify persisted expiry in DB
+        const persisted = await stackA.credRepo.getPersonalConnectionStatus('github', userId);
+        const dec = decryptCredentials(persisted!.config, ENCRYPTION_KEY);
+        expect(dec.accessToken).toBe('ghu_f5_rotated_token');
+        expect(dec.refreshToken).toBe('ghr_f5_rotated_refresh');
+        expect(typeof dec.tokenExpiresAt).toBe('string');
+
+        // Access-only gho_ token (no refreshToken, no expiry) must not trigger refresh
+        refreshCalls = 0;
+        const ghoUser = await createSyntheticUser(ctx.pool, 'F5 Permanent GHO', 'f5gho');
+        const ghoSaved = await stackA.credRepo.saveCredentials(
+          'github',
+          encryptCredentials(
+            {
+              accessToken: 'gho_permanent_access_only',
+              githubUserId: '5502',
+              login: 'perm-octo',
+              connectedAt: new Date().toISOString(),
+            },
+            ENCRYPTION_KEY,
+          ),
+          ghoUser,
+        );
+        const ghoProvider = stackA.githubTokens.forConnection(ghoUser, ghoSaved.id, {
+          accessToken: 'gho_permanent_access_only',
+        });
+        const ghoToken = await ghoProvider.getAccessToken({ signal: AbortSignal.timeout(10_000) });
+        expect(ghoToken).toBe('gho_permanent_access_only');
+        expect(refreshCalls).toBe(0);
+      } finally {
+        releaseRefresh();
+        releaseInitialReads();
+        spyA.mockRestore();
+        spyB.mockRestore();
+      }
+    });
   },
 );
 

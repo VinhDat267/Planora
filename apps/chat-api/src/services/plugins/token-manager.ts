@@ -54,6 +54,8 @@ export interface AcquireAccessTokenRequest {
   scope: AcquireAccessTokenScope;
   signal: AbortSignal;
   forceRefresh?: boolean;
+  /** When true, an active token with a refresh token but unknown (null) expiry is refreshed under lease. */
+  refreshIfExpiryUnknown?: boolean;
   failedAccessTokenHash?: string;
 }
 
@@ -1163,6 +1165,7 @@ interface LeaderOutcome {
 
 interface LeaderContext {
   forceRefresh: boolean;
+  refreshIfExpiryUnknown: boolean;
   failedAccessTokenHash?: string;
   initialAccessHash: string | null;
   initialCredentialId: string;
@@ -1237,7 +1240,7 @@ export class LeaseTokenManager {
 
   private tryExtractUsableToken(
     snap: CurrentTokenSnapshot,
-    req: Pick<AcquireAccessTokenRequest, 'forceRefresh' | 'failedAccessTokenHash'>,
+    req: Pick<AcquireAccessTokenRequest, 'forceRefresh' | 'refreshIfExpiryUnknown' | 'failedAccessTokenHash'>,
     ignoreForceRefresh: boolean,
     strictSkew: boolean,
   ): ManagedAccessToken | null {
@@ -1252,7 +1255,12 @@ export class LeaseTokenManager {
       return null;
     }
 
-    if (req.forceRefresh && !ignoreForceRefresh) {
+    const needsUnknownExpiryRefresh =
+      Boolean(req.refreshIfExpiryUnknown) &&
+      snap.tokenExpiresAt === null &&
+      Boolean(snap.refreshToken);
+
+    if ((req.forceRefresh || needsUnknownExpiryRefresh) && !ignoreForceRefresh) {
       if (!req.failedAccessTokenHash || accessTokenHash === req.failedAccessTokenHash) {
         return null;
       }
@@ -1298,6 +1306,7 @@ export class LeaseTokenManager {
       current,
       {
         forceRefresh: ctx.forceRefresh && !tokenChanged,
+        refreshIfExpiryUnknown: ctx.refreshIfExpiryUnknown && !tokenChanged,
         failedAccessTokenHash: ctx.failedAccessTokenHash,
       },
       false,
@@ -1360,6 +1369,7 @@ export class LeaseTokenManager {
           store,
           {
             forceRefresh: Boolean(req.forceRefresh),
+            refreshIfExpiryUnknown: Boolean(req.refreshIfExpiryUnknown),
             failedAccessTokenHash: req.failedAccessTokenHash,
             initialAccessHash,
             initialCredentialId: currentCredentialId,
