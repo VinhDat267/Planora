@@ -1117,8 +1117,8 @@ export class ExecutionService {
                   };
                   const adapter = await resolvedRuntime.createAdapter(nativeBindingKey, execCtx);
                   return this.wrapWithSourceDispatchGuard(adapter, planId, step, dispatch, {
-                    workspaceMode: execCtx.workspaceMode,
-                    workspaceId: execCtx.workspaceId ?? null,
+                    workspaceMode: stepContext.workspaceMode,
+                    workspaceId: stepContext.workspaceId ?? null,
                   });
                 }
               }

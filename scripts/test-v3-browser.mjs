@@ -163,6 +163,7 @@ if (isMainModule) {
   const { startGmailBrowserFixture } = await import('./gmail-browser-fixture.mjs');
   const { startSlackOAuthFixture } = await import('./slack-oauth-fixture.mjs');
   const { startGitHubOAuthFixture } = await import('./github-oauth-fixture.mjs');
+  const { startSlackDigestFixture } = await import('./slack-digest-fixture.mjs');
 
   assertBrowserV3Environment(process.env);
   if (!process.env.DATABASE_URL || !process.env.CHAT_ADMIN_EMAIL || !process.env.CHAT_ADMIN_PASSWORD) {
@@ -200,11 +201,14 @@ if (isMainModule) {
       env.APP_BASE_URL = `http://127.0.0.1:${env.V3_WEB_PORT || 5174}`;
     }
     let stopPassFixture;
+    let stopSlackPassFixture;
     try {
       if (passArgs.some(arg => /github-oauth-and-digest/.test(arg))) {
         const redirectUri = `http://127.0.0.1:${env.V3_WEB_PORT || 5174}/connections/github/callback`;
         const fixture = await startGitHubOAuthFixture({ redirectUri });
+        const slackFixture = await startSlackDigestFixture();
         stopPassFixture = fixture.stop;
+        stopSlackPassFixture = slackFixture.stop;
         Object.assign(env, {
           GITHUB_OAUTH_CLIENT_ID: 'github-fixture-client',
           GITHUB_OAUTH_CLIENT_SECRET: 'github-fixture-secret',
@@ -212,6 +216,7 @@ if (isMainModule) {
           GITHUB_OAUTH_AUTH_URL: `${fixture.origin}/authorize`,
           GITHUB_OAUTH_TOKEN_URL: `${fixture.origin}/token`,
           GITHUB_API_BASE_URL: fixture.origin,
+          SLACK_SANDBOX_API_BASE_URL: slackFixture.origin,
         });
       }
       const result = spawnSync(process.execPath, [cli, 'test', '--config', 'apps/chat-web/playwright.config.ts', ...passArgs], {
@@ -220,6 +225,7 @@ if (isMainModule) {
       if (result.error) throw result.error;
       process.exitCode = result.status ?? 0;
     } finally {
+      await stopSlackPassFixture?.();
       await stopPassFixture?.();
     }
     process.exit(process.exitCode ?? 0);
@@ -252,6 +258,7 @@ if (isMainModule) {
     if (scenario.name === 'answer') env.PLANNER_SEARCH_MODE = 'llm';
     if (scenario.name === 'auth02') env.AUTH_SIGNUP_ENABLED = 'true';
     let stopFixture;
+    let stopExtraFixture;
     try {
       if (['slack_oauth','slack_read','slack_write','slack_assistant'].includes(scenario.name)) {
         if(['slack_oauth','slack_assistant'].includes(scenario.name))delete env.SANDBOX_SCENARIO;
@@ -301,7 +308,9 @@ if (isMainModule) {
       if (scenario.name === 'schedule') {
         const redirectUri = `http://127.0.0.1:${env.V3_WEB_PORT || 5174}/connections/github/callback`;
         const fixture = await startGitHubOAuthFixture({ redirectUri });
+        const slackFixture = await startSlackDigestFixture();
         stopFixture = fixture.stop;
+        stopExtraFixture = slackFixture.stop;
         Object.assign(env, {
           GITHUB_OAUTH_CLIENT_ID: 'github-fixture-client',
           GITHUB_OAUTH_CLIENT_SECRET: 'github-fixture-secret',
@@ -309,6 +318,7 @@ if (isMainModule) {
           GITHUB_OAUTH_AUTH_URL: `${fixture.origin}/authorize`,
           GITHUB_OAUTH_TOKEN_URL: `${fixture.origin}/token`,
           GITHUB_API_BASE_URL: fixture.origin,
+          SLACK_SANDBOX_API_BASE_URL: slackFixture.origin,
         });
       }
       const grepPattern = process.env.GREP ?? scenario.grep;
@@ -321,6 +331,7 @@ if (isMainModule) {
         break;
       }
     } finally {
+      await stopExtraFixture?.();
       await stopFixture?.();
     }
   }

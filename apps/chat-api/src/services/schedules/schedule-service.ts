@@ -88,7 +88,12 @@ import {
   verifySheetsDigestCandidateInTx,
   type FetchOrgSheetsMetadataFn,
 } from './sheets-digest-candidate.js';
-import { canonicalizeDigestConfig, computeDigestConfigHash } from './github-digest-candidate.js';
+import {
+  canonicalizeDigestConfig,
+  computeDigestConfigHash,
+  isLegacyGithubDigestService,
+} from './github-digest-candidate.js';
+import { loadLiveGithubLookupForLegacyDigest } from './github-digest-source.js';
 import {
   approvedTelegramNotionBinding,
   computeTelegramDigestConfigHash,
@@ -994,7 +999,7 @@ export class ScheduleService {
             existing?.kind !== 'myjira_digest' &&
             existing?.kind !== 'sheets_digest' &&
             (metadata.services.includes('mycalendar') ||
-              (metadata.services.includes('calendar') && !metadata.services.includes('github')))));
+              (metadata.services.includes('calendar') && !isLegacyGithubDigestService(metadata.services)))));
       const isSheetsSchedule =
         !isGenericDigestSchedule &&
         ((Boolean(metadata.reauthorize) && existing?.kind === 'sheets_digest') ||
@@ -1024,7 +1029,7 @@ export class ScheduleService {
           (existing?.kind === 'github_digest' && !candidateHasTelegramSources) ||
           (!candidateHasTelegramSources &&
             !metadata.services.includes('telegram') &&
-            (metadata.services.includes('github') || existing?.kind === 'github_digest')));
+            (isLegacyGithubDigestService(metadata.services) || existing?.kind === 'github_digest')));
       const isTrelloSchedule =
         !isGenericDigestSchedule &&
         !metadata.reauthorize &&
@@ -2208,37 +2213,7 @@ export class ScheduleService {
 
   private async loadLiveGithubLookup(db: Queryable, userId: string) {
     const encryptionKey = this.options.encryptionKey ?? process.env.ENCRYPTION_KEY ?? '';
-    if (!encryptionKey || !isUuid(userId)) {
-      return { status: 'not_connected' as const };
-    }
-    const res = await db.query<{ id: string; config: string; status: string }>(
-      `SELECT id, config, status
-         FROM service_credentials
-        WHERE service = 'github' AND user_id = $1 AND workspace_id IS NULL
-        ORDER BY created_at DESC LIMIT 1`,
-      [userId],
-    );
-    const row = res.rows[0];
-    if (!row || row.status !== 'active') {
-      return { status: 'not_connected' as const };
-    }
-    try {
-      const decrypted = decryptCredentials(row.config, encryptionKey) as Record<string, any>;
-      const repos = Array.isArray(decrypted.repos)
-        ? decrypted.repos.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
-        : [];
-      return {
-        status: 'connected' as const,
-        connection: {
-          credentialId: row.id,
-          githubUserId: String(decrypted.githubUserId ?? ''),
-          login: String(decrypted.login ?? ''),
-          repos,
-        },
-      };
-    } catch {
-      return { status: 'not_connected' as const };
-    }
+    return loadLiveGithubLookupForLegacyDigest(db, userId, encryptionKey);
   }
 
   private async assertSheetsDigestCanResumeInTx(client: pg.PoolClient, row: ScheduleRow): Promise<void> {
@@ -2589,7 +2564,7 @@ export class ScheduleService {
               this.options.encryptionKey,
             )
           : Promise.resolve(null),
-        snap.services.includes('github')
+        isLegacyGithubDigestService(snap.services)
           ? this.loadLiveGithubLookup(this.options.pool, userId)
           : Promise.resolve(null),
         snap.services.includes('myjira') && trustedScope.workspaceMode === 'organization'
@@ -2677,7 +2652,7 @@ export class ScheduleService {
               this.options.encryptionKey,
             )
           : Promise.resolve(null),
-        snap.services.includes('github')
+        isLegacyGithubDigestService(snap.services)
           ? this.loadLiveGithubLookup(this.options.pool, userId)
           : Promise.resolve(null),
         snap.services.includes('myjira') && trustedScope.workspaceMode === 'organization'

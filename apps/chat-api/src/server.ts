@@ -1003,7 +1003,13 @@ async function bootstrap() {
     requiredSourceResolverPluginIds: new Set([GITHUB_SERVICE.id]),
     ...(env.RUNTIME_MODE === 'live'
       ? { slackBaseUrl: 'https://slack.com/api', slackFetchFn: globalThis.fetch }
-      : {}),
+      : env.SLACK_SANDBOX_API_BASE_URL
+        ? {
+            slackBaseUrl: env.SLACK_SANDBOX_API_BASE_URL,
+            slackFetchFn: globalThis.fetch,
+            slackUseDirectHttp: true,
+          }
+        : {}),
   });
   genericDigestBindingResolver = bindingResolver;
 

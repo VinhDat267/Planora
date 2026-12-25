@@ -1,3 +1,5 @@
+import type pg from 'pg';
+import { decryptCredentials } from '@wap/tool-adapters';
 import {
   GITHUB_SERVICE,
   isPlainObject,
@@ -6,9 +8,48 @@ import {
   type DigestSourceReadResult,
 } from '@wap/tool-schemas';
 import { isValidGitHubRepoFullName } from '../../db/repositories/github-team-repo.js';
+import { isUuid } from '../../db/repositories/uuid.js';
 import type { GenericDigestSourceParamsResolver } from './generic-digest-binding-resolver.js';
 
 const GITHUB_ID = GITHUB_SERVICE.id;
+
+export async function loadLiveGithubLookupForLegacyDigest(
+  db: Pick<pg.Pool, 'query'>,
+  userId: string,
+  encryptionKey: string,
+) {
+  if (!encryptionKey || !isUuid(userId)) {
+    return { status: 'not_connected' as const };
+  }
+  const res = await db.query<{ id: string; config: string; status: string }>(
+    `SELECT id, config, status
+       FROM service_credentials
+      WHERE service = $2 AND user_id = $1 AND workspace_id IS NULL
+      ORDER BY created_at DESC LIMIT 1`,
+    [userId, GITHUB_ID],
+  );
+  const row = res.rows[0];
+  if (!row || row.status !== 'active') {
+    return { status: 'not_connected' as const };
+  }
+  try {
+    const decrypted = decryptCredentials(row.config, encryptionKey) as Record<string, any>;
+    const repos = Array.isArray(decrypted.repos)
+      ? decrypted.repos.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+      : [];
+    return {
+      status: 'connected' as const,
+      connection: {
+        credentialId: row.id,
+        githubUserId: String(decrypted.githubUserId ?? ''),
+        login: String(decrypted.login ?? ''),
+        repos,
+      },
+    };
+  } catch {
+    return { status: 'not_connected' as const };
+  }
+}
 
 const WRITE_INTENT_PATTERNS = [
   /\b(?:create|close|reopen|update|edit|assign|unassign|merge)\s+(?:(?:a|an|the|new|draft|old|open|stale|existing|all)\s+){0,4}(?:issues?|prs?|pull[\s-]+requests?)\b/i,
@@ -413,8 +454,11 @@ export function createGitHubDigestSource(deps: GitHubDigestDeps): DigestSourceCa
         signal: ctx.signal,
       });
 
-      const dueAt = new Date();
-      const sinceDate = new Date(dueAt.getTime() - 24 * 3600_000);
+      const dueAt = ctx.window.dueAt;
+      const fallbackWindowMs =
+        ctx.window.recurrence.type === 'weekly' ? 7 * 24 * 3600_000 : 24 * 3600_000;
+      const sinceDate =
+        ctx.window.previousScheduledDueAt ?? new Date(dueAt.getTime() - fallbackWindowMs);
       const snap = await readGitHubDigestSections({
         adapter,
         repos,

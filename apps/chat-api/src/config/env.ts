@@ -155,6 +155,8 @@ export interface EnvConfig {
   EXTERNAL_CONNECTORS_ENABLED: boolean;
   /** Default `off`; External OAuth2+PKCE is active only when BOTH `EXTERNAL_CONNECTORS_ENABLED` AND `EXTERNAL_OAUTH_ENABLED` are `true`. */
   EXTERNAL_OAUTH_ENABLED: boolean;
+  /** Sandbox-only loopback override for V1 Slack destination HTTP calls; forbidden in live mode. */
+  SLACK_SANDBOX_API_BASE_URL?: string;
   /** False only in live without SMTP: signup and every email route answer 503 (AUTH-02b). Sandbox uses the outbox. */
   EMAIL_ENABLED: boolean;
   APP_BASE_URL: string;
@@ -306,6 +308,32 @@ export function validateEnv(env: Record<string, string | undefined> = process.en
     throw new Error('EXTERNAL_OAUTH_ENABLED must be on or off');
   }
   const EXTERNAL_OAUTH_ENABLED = env.EXTERNAL_OAUTH_ENABLED === 'on';
+  let SLACK_SANDBOX_API_BASE_URL: string | undefined;
+  const rawSlackSandboxUrl = env.SLACK_SANDBOX_API_BASE_URL?.trim();
+  if (rawSlackSandboxUrl) {
+    if (isLive) {
+      throw new Error('SLACK_SANDBOX_API_BASE_URL is only allowed in sandbox mode');
+    }
+    try {
+      const parsed = new URL(rawSlackSandboxUrl);
+      const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname);
+      if (
+        !['http:', 'https:'].includes(parsed.protocol) ||
+        !loopback ||
+        parsed.username ||
+        parsed.password ||
+        parsed.search ||
+        parsed.hash
+      ) {
+        throw new Error();
+      }
+      SLACK_SANDBOX_API_BASE_URL = parsed.href.replace(/\/+$/, '');
+    } catch {
+      throw new Error(
+        'SLACK_SANDBOX_API_BASE_URL must be a loopback HTTP/HTTPS URL without credentials, query, or hash',
+      );
+    }
+  }
   const TRELLO_OAUTH = trelloOAuth(env, isLive);
   const GITHUB_OAUTH = githubOAuth(env, isLive);
   const TELEGRAM_BOT = telegramBotConfig(env, isLive);
@@ -398,6 +426,7 @@ export function validateEnv(env: Record<string, string | undefined> = process.en
     GENERIC_DIGEST_CREATE_ENABLED,
     EXTERNAL_CONNECTORS_ENABLED,
     EXTERNAL_OAUTH_ENABLED,
+    SLACK_SANDBOX_API_BASE_URL,
     EMAIL_ENABLED,
     APP_BASE_URL,
     SMTP_HOST: env.SMTP_HOST || '',

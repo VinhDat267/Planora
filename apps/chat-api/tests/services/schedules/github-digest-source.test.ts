@@ -17,10 +17,14 @@ import {
   createGenericDigestBindingResolver,
 } from '../../../src/services/schedules/generic-digest-binding-resolver.js';
 import {
+  createGitHubDigestSource,
   createGitHubSourceParamsResolver,
   normalizeGitHubDigestParams,
+  readGitHubDigestSections,
   validateGitHubDigestParams,
 } from '../../../src/services/schedules/github-digest-source.js';
+import { buildGenericDigestCandidate } from '../../../src/services/schedules/generic-digest-candidate.js';
+import { createGenericDigestRunner } from '../../../src/services/schedules/generic-digest-runner.js';
 import { createVerifyNativeDigestScopeInTx } from '../../../src/services/schedules/native-digest-scope.js';
 
 describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope locking', () => {
@@ -362,5 +366,252 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
     } finally {
       checkClient.release();
     }
+  });
+
+  it('late weekly tick uses scheduled due time across two sources and matches legacy reader parity', async () => {
+    const userId = await createSyntheticUser(ctx.pool, 'Weekly Window User', 'd3win');
+    const convId = (
+      await ctx.pool.query<{ id: string }>(
+        'INSERT INTO conversations (user_id) VALUES ($1) RETURNING id',
+        [userId],
+      )
+    ).rows[0]!.id;
+
+    const observedWindows: Array<{ pluginId: string; dueAtIso: string; prevIso: string | null }> = [];
+    const observedQueries: Array<{ repo: string; query: string }> = [];
+
+    const ghSource = createGitHubDigestSource({
+      getAdapter: async () => ({
+        execute: async (_tool: string, args: { repo: string; query: string }) => {
+          observedQueries.push({ repo: args.repo, query: args.query });
+          if (args.query.includes('created:>=')) {
+            return [{ number: 1, title: 'New issue' }];
+          }
+          if (args.query.includes('is:pr')) {
+            return [{ number: 2, title: 'Stale PR' }];
+          }
+          return [{ number: 3, title: 'Unassigned issue' }];
+        },
+      }),
+    });
+
+    const ghPlugin: ServicePlugin = {
+      id: 'github',
+      kind: 'native',
+      displayName: 'GitHub',
+      description: 'GitHub',
+      ui: { category: 'dev', iconKey: 'github', connectMode: 'oauth2' },
+      resolveRuntime: async () => ({
+        pluginId: 'github',
+        tools: [],
+        bindings: {
+          'native:github': {
+            pluginId: 'github',
+            bindingKey: 'native:github',
+            credentialId: 'cred-gh-win',
+            identityVersion: 1,
+          },
+        },
+        toolBindings: {},
+        createAdapter: async () => ({ execute: async () => ({}) }),
+      }),
+      digestSource: {
+        ...ghSource,
+        readItems: async (readCtx) => {
+          observedWindows.push({
+            pluginId: 'github',
+            dueAtIso: readCtx.window.dueAt.toISOString(),
+            prevIso: readCtx.window.previousScheduledDueAt?.toISOString() ?? null,
+          });
+          return ghSource.readItems(readCtx);
+        },
+      },
+    };
+
+    const secondSource: ServicePlugin = {
+      id: 'mock_second',
+      kind: 'native',
+      displayName: 'Second Source',
+      description: 'Second Source',
+      ui: { category: 'pm', iconKey: 'mock', connectMode: 'oauth2' },
+      resolveRuntime: async () => ({
+        pluginId: 'mock_second',
+        tools: [],
+        bindings: {
+          'native:mock_second': {
+            pluginId: 'mock_second',
+            bindingKey: 'native:mock_second',
+            credentialId: 'cred-sec-win',
+            identityVersion: 1,
+          },
+        },
+        toolBindings: {},
+        createAdapter: async () => ({ execute: async () => ({}) }),
+      }),
+      digestSource: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        validateParams: () => null,
+        readItems: async (readCtx) => {
+          observedWindows.push({
+            pluginId: 'mock_second',
+            dueAtIso: readCtx.window.dueAt.toISOString(),
+            prevIso: readCtx.window.previousScheduledDueAt?.toISOString() ?? null,
+          });
+          return { items: [{ id: 's1', title: 'Second item' }] };
+        },
+      },
+    };
+
+    const slackPlugin: ServicePlugin = {
+      id: 'slack',
+      kind: 'native',
+      displayName: 'Slack',
+      description: 'Slack',
+      ui: { category: 'chat', iconKey: 'slack', connectMode: 'shared_credentials' },
+      resolveRuntime: async () => ({
+        pluginId: 'slack',
+        tools: [],
+        bindings: {
+          'native:slack': {
+            pluginId: 'slack',
+            bindingKey: 'native:slack',
+            credentialId: 'cred-slack-win',
+            identityVersion: 1,
+          },
+        },
+        toolBindings: {},
+        createAdapter: async () => ({ execute: async () => ({}) }),
+      }),
+      digestDestination: {
+        supportedWorkspaceModes: ['personal', 'organization'],
+        validateTarget: () => null,
+        deliver: async () => ({ externalId: '1700000000.123456' }),
+      },
+    };
+
+    const plugins = [ghPlugin, secondSource, slackPlugin];
+    const recurrence = { type: 'weekly' as const, time: '08:00', days: [1 as const] };
+    const candidate = buildGenericDigestCandidate({
+      config: {
+        version: 1,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sources: [
+          {
+            pluginId: 'github',
+            binding: {
+              pluginId: 'github',
+              bindingKey: 'native:github',
+              credentialId: 'cred-gh-win',
+              identityVersion: 1,
+            },
+            params: { repos: ['org/app'], staleDays: 3 },
+          },
+          {
+            pluginId: 'mock_second',
+            binding: {
+              pluginId: 'mock_second',
+              bindingKey: 'native:mock_second',
+              credentialId: 'cred-sec-win',
+              identityVersion: 1,
+            },
+            params: {},
+          },
+        ],
+        destination: {
+          pluginId: 'slack',
+          binding: {
+            pluginId: 'slack',
+            bindingKey: 'native:slack',
+            credentialId: 'cred-slack-win',
+            identityVersion: 1,
+          },
+          target: { channelId: 'C1' },
+        },
+        includeAiSummary: false,
+      },
+      recurrence,
+      plugins,
+      now: new Date('2026-12-20T00:00:00.000Z'),
+      timeZone: 'Asia/Ho_Chi_Minh',
+    });
+    expect(candidate.canAutoDigest).toBe(true);
+    if (!candidate.canAutoDigest) return;
+
+    const currentDueAt = new Date('2026-12-21T01:00:00.000Z');
+    const prevScheduledSentDueAt = new Date('2026-12-14T01:00:00.000Z');
+    const interveningManualDueAt = new Date('2026-12-18T05:00:00.000Z');
+    const interveningFailedDueAt = new Date('2026-12-19T01:00:00.000Z');
+
+    const scheduleId = (
+      await ctx.pool.query<{ id: string }>(
+        `INSERT INTO schedules (
+           user_id, conv_id, name, request, recurrence, services, status, next_run_at,
+           kind, digest_config, digest_config_hash, digest_approved_at
+         ) VALUES ($1,$2,'Weekly GH','Weekly digest',$3::jsonb,'{github,mock_second,slack}','active',$4,'digest',$5::jsonb,$6,now())
+         RETURNING id`,
+        [userId, convId, JSON.stringify(recurrence), currentDueAt, JSON.stringify(candidate.config), candidate.configHash],
+      )
+    ).rows[0]!.id;
+
+    // Seed prior runs: scheduled sent (Dec 14), manual sent (Dec 18), scheduled failed (Dec 19)
+    await ctx.pool.query(
+      `INSERT INTO schedule_runs (schedule_id, schedule_version, trigger, due_at, status, delivery, delivery_started_at)
+       VALUES
+         ($1, 1, 'scheduled', $2, 'digest_sent', '{"externalId":"prev-sched"}'::jsonb, $2),
+         ($1, 1, 'manual', $3, 'digest_sent', '{"externalId":"prev-manual"}'::jsonb, $3),
+         ($1, 1, 'scheduled', $4, 'digest_failed', NULL, NULL)`,
+      [scheduleId, prevScheduledSentDueAt, interveningManualDueAt, interveningFailedDueAt],
+    );
+    const runId = (
+      await ctx.pool.query<{ id: string }>(
+        `INSERT INTO schedule_runs (schedule_id, schedule_version, trigger, due_at, status)
+         VALUES ($1, 1, 'scheduled', $2, 'planning')
+         RETURNING id`,
+        [scheduleId, currentDueAt],
+      )
+    ).rows[0]!.id;
+
+    const runner = createGenericDigestRunner({
+      pool: ctx.pool,
+      pluginRegistry: plugins,
+      // Worker clock is 9 hours late — must NOT be used for window calculations!
+      now: () => new Date('2026-12-21T10:00:00.000Z'),
+    });
+
+    await runner.runGenericDigest(runId, AbortSignal.timeout(5000));
+
+    // Both sources receive identical window anchored to scheduled due_at & last scheduled digest_sent
+    expect(observedWindows).toEqual([
+      {
+        pluginId: 'github',
+        dueAtIso: currentDueAt.toISOString(),
+        prevIso: prevScheduledSentDueAt.toISOString(),
+      },
+      {
+        pluginId: 'mock_second',
+        dueAtIso: currentDueAt.toISOString(),
+        prevIso: prevScheduledSentDueAt.toISOString(),
+      },
+    ]);
+    expect(observedQueries[0]?.query).toContain('created:>=2026-12-14T01:00:00Z');
+    expect(observedQueries[1]?.query).toContain('created:<=2026-12-18T01:00:00Z');
+
+    // Direct reader error aborts instead of returning partial data
+    await expect(
+      readGitHubDigestSections({
+        adapter: {
+          execute: async (_t, args) => {
+            if (args.repo === 'org/bad') throw new Error('boom');
+            return [];
+          },
+        },
+        repos: ['org/ok', 'org/bad'],
+        staleDays: 2,
+        sinceDate: prevScheduledSentDueAt,
+        dueAt: currentDueAt,
+        signal: AbortSignal.timeout(5000),
+      }),
+    ).rejects.toThrow('boom');
   });
 });

@@ -1,4 +1,4 @@
-import type { PlanConnections, ToolDefinition } from './types.js';
+import type { PlanConnections, ScheduleRecurrence, ToolDefinition } from './types.js';
 import type {
   DeliveryReceipt,
   GenericDigestConfigV1,
@@ -186,11 +186,18 @@ export type ScopeCandidateResult =
   | { ok: true; items: ScopeCandidate[]; truncated: boolean }
   | { ok: false; status: number; code: string; error: string };
 
+export interface DigestSourceReadWindow {
+  dueAt: Date;
+  recurrence: ScheduleRecurrence;
+  previousScheduledDueAt: Date | null;
+}
+
 export interface DigestSourceReadContext {
   userId?: string;
   workspaceMode: 'personal' | 'organization';
   workspaceId: string | null;
   entry: GenericDigestSourceEntry;
+  window: DigestSourceReadWindow;
   signal: AbortSignal;
 }
 

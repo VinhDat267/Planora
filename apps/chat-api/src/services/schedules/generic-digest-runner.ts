@@ -160,6 +160,7 @@ interface UnlockedRunScheduleRow {
   schedule_id: string;
   schedule_version: number;
   trigger: 'scheduled' | 'manual' | 'replan';
+  due_at: string | Date;
   run_status: string;
   delivery_started_at: string | null;
   delivery_resolution: string | null;
@@ -507,6 +508,7 @@ export async function runGenericDigest(
             r.schedule_id,
             r.schedule_version,
             r.trigger,
+            r.due_at,
             r.status AS run_status,
             r.delivery_started_at::text AS delivery_started_at,
             r.delivery_resolution,
@@ -660,6 +662,29 @@ export async function runGenericDigest(
         )
       : null;
 
+  // Resolve the deterministic read window ONCE from scheduled due_at (never worker clock).
+  const currentDueAt = row.due_at instanceof Date ? row.due_at : new Date(row.due_at);
+  const prevScheduledRes = await pool.query<{ prev_due_at: string | Date | null }>(
+    `SELECT MAX(due_at) AS prev_due_at
+       FROM schedule_runs
+      WHERE schedule_id = $1
+        AND trigger = 'scheduled'
+        AND status = 'digest_sent'
+        AND due_at < $2`,
+    [scheduleId, currentDueAt],
+  );
+  const rawPrevDueAt = prevScheduledRes.rows[0]?.prev_due_at;
+  const previousScheduledDueAt = rawPrevDueAt
+    ? rawPrevDueAt instanceof Date
+      ? rawPrevDueAt
+      : new Date(rawPrevDueAt)
+    : null;
+  const readWindow = {
+    dueAt: currentDueAt,
+    recurrence: row.recurrence,
+    previousScheduledDueAt,
+  };
+
   // Step 2: Read sources strictly in `config.sources` order (zero TX open).
   const sourceResults: DigestSourceReadResult[] = [];
   const renderedSections: RenderedGenericDigestSourceSection[] = [];
@@ -706,6 +731,7 @@ export async function runGenericDigest(
         workspaceMode,
         workspaceId,
         entry,
+        window: readWindow,
         signal,
       });
     } catch (err) {

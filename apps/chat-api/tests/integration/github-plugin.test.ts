@@ -1339,5 +1339,53 @@ describe('Phase 5.3a D1: GitHub native runtime plugin', () => {
       .send({ planHash: savedWsPlan.plan_hash });
     expect([403, 404, 409]).toContain(switchRes.status);
     expect(mockState.requests.filter((r) => r.method === 'POST')).toHaveLength(0);
+
+    // 8. Legacy workspace_mode conversation passes assertSourceDispatchAllowed for native GitHub plans
+    mockState.requests.length = 0;
+    await teamRepo.replace({
+      scopeId: `personal:${ownerId}`,
+      chosenBy: ownerId,
+      repos: [{ repoId: '103', fullName: 'octo-test/solo', name: 'solo' }],
+    });
+    const convLegacy = (
+      await pool.query(
+        `INSERT INTO conversations (user_id, workspace_id, workspace_mode)
+         VALUES ($1, NULL, 'legacy') RETURNING id`,
+        [ownerId],
+      )
+    ).rows[0].id as string;
+    const legacyRuntime = await env.registry.resolveForPlugins(
+      { userId: ownerId, workspaceMode: 'legacy', workspaceId: null, phase: 'planning' },
+      { pluginIds: new Set(['github']), faultIsolate: false },
+    );
+    const boundLegacyPlan = bindPlanToRuntime(
+      {
+        kind: 'plan',
+        thinking: 'Legacy workspace mode regression test',
+        summary: 'Add comment in legacy conversation',
+        warnings: [],
+        steps: [
+          {
+            id: 'step_1',
+            tool: 'github.add_comment',
+            description: 'Comment on octo-test/solo issue 5',
+            args: { repo: 'octo-test/solo', issueNumber: 5, body: 'Legacy mode comment' },
+            dependsOn: [],
+          },
+        ],
+      },
+      legacyRuntime.runtime,
+    );
+    const savedLegacyPlan = await savePlan(convLegacy, boundLegacyPlan);
+    await execService.approveAndStart(savedLegacyPlan.id, ownerId, {
+      planHash: savedLegacyPlan.plan_hash,
+    });
+    await vi.waitFor(async () => {
+      expect((await planRepo.getPlan(savedLegacyPlan.id))?.status).toBe('completed');
+    });
+    const legacyPosts = mockState.requests.filter(
+      (r) => r.method === 'POST' && r.path.includes('/octo-test/solo/issues/5/comments'),
+    );
+    expect(legacyPosts).toHaveLength(1);
   });
 });
