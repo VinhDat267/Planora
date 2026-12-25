@@ -594,6 +594,7 @@ async function bootstrap() {
               tokenEndpointAuthMethod: 'client_secret_post',
               tokenRequestEncoding: 'json',
               rotatingRefreshTokens: true,
+              requireReplacementRefreshToken: true,
             };
           }
           return null;

@@ -788,6 +788,7 @@ describe('TrelloTokenManager', () => {
                 tokenEndpointAuthMethod: 'client_secret_post',
                 tokenRequestEncoding: 'json',
                 rotatingRefreshTokens: true,
+                requireReplacementRefreshToken: true,
               }
             : null,
       });
@@ -1089,6 +1090,54 @@ describe('TrelloTokenManager', () => {
           readSrv.closeAllConnections?.();
           readSrv.close(() => resolve());
         });
+        await srv.close();
+      }
+    });
+
+    it('F6: rejects 200 JSON refresh omitting replacement refresh_token with OAUTH_RECONNECT_REQUIRED and never replays old token', async () => {
+      const user = await db.person('Lease Missing Replacement RT');
+      const onReconnect = vi.fn();
+      const srv = await startTokenServer(async () => ({
+        status: 200,
+        payload: {
+          access_token: 'at-no-replacement-rt',
+          expires_in: 3600,
+        },
+      }));
+      try {
+        const stackA = makeLeaseStack(srv.tokenUrl, onReconnect);
+        const stackB = makeLeaseStack(srv.tokenUrl);
+        const saved = await stackA.repo.saveCredentials(
+          'trello',
+          encryptCredentials({ refreshToken: 'rt-single-use-1', memberId: 'm1', username: 'u1' }, encryptionKey),
+          user.id,
+        );
+
+        await expect(
+          stackA.leaseTokenManager.access({
+            scope: {
+              kind: 'native',
+              service: 'trello',
+              userId: user.id,
+              workspaceId: null,
+              expectedCredentialId: saved.id,
+            },
+            signal: AbortSignal.timeout(5_000),
+          }),
+        ).rejects.toMatchObject({
+          category: 'AUTH_ERROR',
+          code: 'OAUTH_RECONNECT_REQUIRED',
+        });
+
+        await expect(
+          stackB.manager.forConnection(user.id, saved.id, 'rt-single-use-1').getAccessToken(),
+        ).rejects.toMatchObject({ category: 'AUTH_ERROR' });
+
+        expect(srv.received).toHaveLength(1);
+        const row = await stackA.repo.getPersonalConnectionStatus('trello', user.id);
+        expect(row?.status).toBe('reconnect_required');
+        expect(decryptCredentials(row!.config, encryptionKey).accessToken).toBeUndefined();
+      } finally {
         await srv.close();
       }
     });

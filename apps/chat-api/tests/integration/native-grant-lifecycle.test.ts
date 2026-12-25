@@ -1177,6 +1177,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
               tokenEndpointAuthMethod: 'client_secret_post',
               tokenRequestEncoding: 'json',
               rotatingRefreshTokens: true,
+              requireReplacementRefreshToken: true,
             };
           }
           if (service === 'github') {
@@ -1937,6 +1938,187 @@ describe.skipIf(!process.env.DATABASE_URL)(
         onTokenRequest = undefined;
         await restoreEpochTable();
       }
+    });
+
+    it('F6: Trello missing replacement invalidates only the leased grant (omitted, blank, reconnect race, and valid rotation)', async () => {
+      const stackA = buildTrelloStack(poolA);
+      const stackB = buildTrelloStack(poolB);
+
+      // 1. Omitted refresh_token in 200 JSON response -> 1 token exchange, reconnect_required, no uncommitted accessToken
+      const userMissing = await createSyntheticUser(ctx.pool, 'F6 Missing RT', 'f6miss');
+      const savedMissing = await stackA.credRepo.saveCredentials(
+        'trello',
+        encryptCredentials(
+          {
+            refreshToken: 'tr_old_rt_missing',
+            memberId: 'mem-f6-1',
+            username: 'f6-miss',
+            connectedAt: new Date().toISOString(),
+          },
+          ENCRYPTION_KEY,
+        ),
+        userMissing,
+      );
+      nextTokenPayload = () => ({
+        access_token: 'tr_uncommitted_at_missing',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      });
+      await expect(
+        stackA.trelloTokens
+          .forConnection(userMissing, savedMissing.id, 'tr_old_rt_missing')
+          .getAccessToken({ signal: AbortSignal.timeout(5_000) }),
+      ).rejects.toMatchObject({ category: 'AUTH_ERROR' });
+
+      // Second call from worker B must NOT replay the old refresh token
+      await expect(
+        stackB.trelloTokens
+          .forConnection(userMissing, savedMissing.id, 'tr_old_rt_missing')
+          .getAccessToken({ signal: AbortSignal.timeout(5_000) }),
+      ).rejects.toMatchObject({ category: 'AUTH_ERROR' });
+
+      expect(tokenExchanges).toHaveLength(1);
+      const rowMissing = await stackA.credRepo.getPersonalConnectionStatus('trello', userMissing);
+      expect(rowMissing?.status).toBe('reconnect_required');
+      const decMissing = decryptCredentials(rowMissing!.config, ENCRYPTION_KEY);
+      expect(decMissing.accessToken).not.toBe('tr_uncommitted_at_missing');
+
+      // 2. Whitespace-only refresh_token in 200 JSON response -> also rejected & invalidated
+      tokenExchanges = [];
+      const userBlank = await createSyntheticUser(ctx.pool, 'F6 Blank RT', 'f6blank');
+      const savedBlank = await stackA.credRepo.saveCredentials(
+        'trello',
+        encryptCredentials(
+          {
+            refreshToken: 'tr_old_rt_blank',
+            memberId: 'mem-f6-2',
+            username: 'f6-blank',
+            connectedAt: new Date().toISOString(),
+          },
+          ENCRYPTION_KEY,
+        ),
+        userBlank,
+      );
+      nextTokenPayload = () => ({
+        access_token: 'tr_uncommitted_at_blank',
+        refresh_token: '   ',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      });
+      await expect(
+        stackA.trelloTokens
+          .forConnection(userBlank, savedBlank.id, 'tr_old_rt_blank')
+          .getAccessToken({ signal: AbortSignal.timeout(5_000) }),
+      ).rejects.toMatchObject({ category: 'AUTH_ERROR' });
+      expect(tokenExchanges).toHaveLength(1);
+      const rowBlank = await stackA.credRepo.getPersonalConnectionStatus('trello', userBlank);
+      expect(rowBlank?.status).toBe('reconnect_required');
+      expect(decryptCredentials(rowBlank!.config, ENCRYPTION_KEY).accessToken).not.toBe(
+        'tr_uncommitted_at_blank',
+      );
+
+      // 3. Reconnect while worker A is mid-HTTP -> worker A's incomplete response MUST NOT mark the new grant reconnect_required
+      tokenExchanges = [];
+      const userRace = await createSyntheticUser(ctx.pool, 'F6 Race Reconnect', 'f6race');
+      const oldSaved = await stackA.credRepo.saveCredentials(
+        'trello',
+        encryptCredentials(
+          {
+            refreshToken: 'tr_old_rt_race',
+            memberId: 'mem-f6-3',
+            username: 'f6-race',
+            connectedAt: new Date().toISOString(),
+          },
+          ENCRYPTION_KEY,
+        ),
+        userRace,
+      );
+      let releaseRace!: () => void;
+      const raceHold = new Promise<void>((resolve) => {
+        releaseRace = resolve;
+      });
+      let enteredRace!: () => void;
+      const enteredRacePromise = new Promise<void>((resolve) => {
+        enteredRace = resolve;
+      });
+      nextTokenPayload = () => ({
+        access_token: 'tr_stale_uncommitted_race',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      });
+      onTokenRequest = async () => {
+        enteredRace();
+        await raceHold;
+      };
+      try {
+        const stalePromise = stackA.trelloTokens
+          .forConnection(userRace, oldSaved.id, 'tr_old_rt_race')
+          .getAccessToken({ signal: AbortSignal.timeout(5_000) });
+
+        await withTimeout(enteredRacePromise, 5_000, 'F6 stale refresh entering HTTP');
+
+        // User reconnects with a brand-new grant while stale HTTP is in flight
+        const reconnected = await stackB.credRepo.saveCredentials(
+          'trello',
+          encryptCredentials(
+            {
+              accessToken: 'tr_reconnected_at',
+              refreshToken: 'tr_reconnected_rt',
+              tokenExpiresAt: new Date(Date.now() + 3600_000).toISOString(),
+              memberId: 'mem-f6-3',
+              username: 'f6-race',
+              connectedAt: new Date().toISOString(),
+            },
+            ENCRYPTION_KEY,
+          ),
+          userRace,
+        );
+
+        releaseRace();
+        await expect(stalePromise).rejects.toMatchObject({ category: 'AUTH_ERROR' });
+
+        const postRaceRow = await stackB.credRepo.getPersonalConnectionStatus('trello', userRace);
+        expect(postRaceRow?.id).toBe(reconnected.id);
+        expect(postRaceRow?.status).toBe('active');
+        const decRace = decryptCredentials(postRaceRow!.config, ENCRYPTION_KEY);
+        expect(decRace.accessToken).toBe('tr_reconnected_at');
+        expect(decRace.refreshToken).toBe('tr_reconnected_rt');
+      } finally {
+        onTokenRequest = undefined;
+        releaseRace();
+      }
+
+      // 4. Valid rotation with replacement refresh_token still commits cleanly
+      tokenExchanges = [];
+      const userValid = await createSyntheticUser(ctx.pool, 'F6 Valid Rotation', 'f6ok');
+      const savedValid = await stackA.credRepo.saveCredentials(
+        'trello',
+        encryptCredentials(
+          {
+            refreshToken: 'tr_old_rt_ok',
+            memberId: 'mem-f6-4',
+            username: 'f6-ok',
+            connectedAt: new Date().toISOString(),
+          },
+          ENCRYPTION_KEY,
+        ),
+        userValid,
+      );
+      nextTokenPayload = () => ({
+        access_token: 'tr_new_at_ok',
+        refresh_token: 'tr_new_rt_ok',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      });
+      const validAccess = await stackA.trelloTokens
+        .forConnection(userValid, savedValid.id, 'tr_old_rt_ok')
+        .getAccessToken({ signal: AbortSignal.timeout(5_000) });
+      expect(validAccess).toBe('tr_new_at_ok');
+      const rowValid = await stackA.credRepo.getPersonalConnectionStatus('trello', userValid);
+      expect(rowValid?.status).toBe('active');
+      const decValid = decryptCredentials(rowValid!.config, ENCRYPTION_KEY);
+      expect(decValid.accessToken).toBe('tr_new_at_ok');
+      expect(decValid.refreshToken).toBe('tr_new_rt_ok');
     });
   },
 );

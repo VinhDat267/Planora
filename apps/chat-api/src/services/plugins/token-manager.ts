@@ -75,6 +75,8 @@ export interface NativeOAuthRefreshConfig {
   /** Trusted internal config only (default 'form'). */
   tokenRequestEncoding?: 'form' | 'json';
   rotatingRefreshTokens?: boolean;
+  /** When true, a 200 refresh response that omits a non-empty replacement refresh_token invalidates only the leased grant instead of reusing the consumed token. */
+  requireReplacementRefreshToken?: boolean;
 }
 
 export type NativeOAuthRefreshConfigResolver = (scope: {
@@ -110,6 +112,7 @@ export interface AcquiredRefreshLease {
   tokenEndpointAuthMethod: TokenEndpointAuthMethod;
   tokenRequestEncoding?: 'form' | 'json';
   rotatingRefreshTokens: boolean;
+  requireReplacementRefreshToken?: boolean;
   refreshToken: string;
   existingPayload: Record<string, unknown>;
   /** Authoritative access token read under row lock at lease acquisition (when available). */
@@ -1070,6 +1073,7 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
             ? { tokenRequestEncoding: cfg.tokenRequestEncoding }
             : {}),
           rotatingRefreshTokens: cfg.rotatingRefreshTokens !== false,
+          ...(cfg.requireReplacementRefreshToken ? { requireReplacementRefreshToken: true } : {}),
           refreshToken,
           existingPayload: res.snapshot.decryptedConfig,
           currentAccessToken: readTokenString(res.snapshot.decryptedConfig, ['accessToken', 'access_token']),
@@ -1826,7 +1830,18 @@ export class LeaseTokenManager {
       leaderSignal.removeEventListener('abort', onAbort);
     }
 
-    const nextRefreshToken = tokenRes.refreshToken ?? lease.refreshToken;
+    const replacementRefreshToken =
+      typeof tokenRes.refreshToken === 'string' ? tokenRes.refreshToken.trim() : '';
+    if (lease.requireReplacementRefreshToken && !replacementRefreshToken) {
+      await store
+        .invalidateOnAuthError(scope, lease, 'oauth_refresh_missing_replacement_token')
+        .catch(() => {});
+      throw createReconnectRequiredError(
+        'OAuth token refresh response omitted required replacement refresh token; reconnection required.',
+      );
+    }
+
+    const nextRefreshToken = replacementRefreshToken || lease.refreshToken;
     const nextPayload = buildNextTokenPayload(
       lease.existingPayload,
       tokenRes.accessToken,
