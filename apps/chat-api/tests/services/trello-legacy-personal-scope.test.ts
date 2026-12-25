@@ -2,7 +2,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { encryptCredentials } from '@wap/tool-adapters';
 import { createTrelloConnectionLookup } from '../../src/services/trello/connection-reference.js';
 import { AdapterFactory } from '../../src/services/adapter-factory.js';
-import { createTrelloServiceAdapterDelegate } from '../../src/services/plugins/native/trello.js';
+import {
+  createTrelloPlugin,
+  createTrelloServiceAdapterDelegate,
+} from '../../src/services/plugins/native/trello.js';
 
 const key = '0123456789abcdef0123456789abcdef';
 const userId = 'user-demo-1';
@@ -120,5 +123,81 @@ describe('Trello legacy/personal scope alignment', () => {
         workspaceId: '44a6149f-3ff1-418e-b900-5742e53cc96e',
       }),
     ).rejects.toThrow(/chưa chọn bảng Trello/i);
+  });
+
+  it('F8: createTrelloPlugin honors rawWorkspaceMode=legacy when normalized to personal, keeps normalized metadata, and isolates true personal', async () => {
+    const teamRepo = {
+      get: vi.fn(async (scopeId = 'default') => {
+        if (scopeId === 'default') {
+          return {
+            workspaceId: 'ws-trello-default',
+            workspaceName: 'Default Trello',
+            boards: [{ boardId: 'board-default-1', boardName: 'Default Board' }],
+          };
+        }
+        return null;
+      }),
+    };
+    const capturedAllowed: string[][] = [];
+    const plugin = createTrelloPlugin({
+      credentialRepo: makeCredentialRepo(),
+      encryptionKey: key,
+      trelloTeamRepo: teamRepo as any,
+      trelloTokens: {
+        forConnection: () => ({ getAccessToken: async () => 'access-1' }) as any,
+      } as any,
+      trelloOAuthClient: {
+        boards: async () => [{ id: 'board-default-1', name: 'Default Board', member: true }],
+      } as any,
+      createTrelloAdapter: ({ allowedBoardIds }: { allowedBoardIds: string[] }) => {
+        capturedAllowed.push(allowedBoardIds);
+        return { execute: async () => ({ ok: true }) };
+      },
+    });
+
+    // Normalized personal + rawWorkspaceMode='legacy' falls back to 'default' while keeping metadata.workspaceMode='personal'
+    const legacyRuntime = await plugin.resolveRuntime({
+      userId,
+      workspaceMode: 'personal',
+      rawWorkspaceMode: 'legacy',
+      workspaceId: null,
+      runtimeMode: 'live',
+      phase: 'execution',
+    });
+    expect(legacyRuntime).not.toBeNull();
+    expect(legacyRuntime!.bindings['native:trello']?.metadata?.workspaceMode).toBe('personal');
+    expect(legacyRuntime!.bindings['native:trello']?.metadata?.boardIds).toEqual(['board-default-1']);
+
+    const adapter = await legacyRuntime!.createAdapter('native:trello', {
+      userId,
+      workspaceMode: 'personal',
+      rawWorkspaceMode: 'legacy',
+      workspaceId: null,
+      phase: 'execution',
+      binding: legacyRuntime!.bindings['native:trello'],
+    });
+    await adapter.execute('trello.create_card', { listId: 'l1', title: 'Test' });
+    expect(capturedAllowed).toEqual([['board-default-1']]);
+
+    // True personal (rawWorkspaceMode='personal' or omitted) MUST NOT fall back to 'default'
+    expect(
+      await plugin.resolveRuntime({
+        userId,
+        workspaceMode: 'personal',
+        rawWorkspaceMode: 'personal',
+        workspaceId: null,
+        runtimeMode: 'live',
+        phase: 'execution',
+      }),
+    ).toBeNull();
+    expect(
+      await plugin.resolveRuntime({
+        userId,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        runtimeMode: 'live',
+        phase: 'execution',
+      }),
+    ).toBeNull();
   });
 });

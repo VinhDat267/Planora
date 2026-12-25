@@ -88,6 +88,21 @@ function extractLegacyTrelloConnection(
   return conn && typeof conn === 'object' ? conn : undefined;
 }
 
+export function effectiveTrelloScopeMode(
+  ctx: Pick<PluginRuntimeContext, 'workspaceMode' | 'rawWorkspaceMode'>,
+): WorkspaceMode {
+  if (ctx.workspaceMode === 'organization') {
+    return 'organization';
+  }
+  if (ctx.workspaceMode === 'legacy') {
+    return 'legacy';
+  }
+  if (ctx.workspaceMode === 'personal' && ctx.rawWorkspaceMode === 'legacy') {
+    return 'legacy';
+  }
+  return 'personal';
+}
+
 async function loadTeamScope(
   teamRepo: Pick<TrelloTeamRepo, 'get'> | undefined,
   workspaceMode: WorkspaceMode | undefined,
@@ -322,16 +337,17 @@ async function resolveTrelloIdentity(
   scopeId: string,
 ): Promise<ResolvedTrelloIdentity | null> {
   if (!ctx.userId) return null;
+  const scopeMode = effectiveTrelloScopeMode(ctx);
 
   if (deps.trelloConnection) {
     try {
-      const teamScope = await loadTeamScope(deps.trelloTeamRepo, ctx.workspaceMode, ctx.userId, ctx.workspaceId);
+      const teamScope = await loadTeamScope(deps.trelloTeamRepo, scopeMode, ctx.userId, ctx.workspaceId);
       const personalScope =
-        ctx.workspaceMode === 'legacy' && deps.trelloTeamRepo
+        scopeMode === 'legacy' && deps.trelloTeamRepo
           ? await deps.trelloTeamRepo.get(`personal:${ctx.userId}`)
           : null;
       const lookupScopeId =
-        ctx.workspaceMode === 'legacy'
+        scopeMode === 'legacy'
           ? personalScope && Array.isArray(personalScope.boards) && personalScope.boards.length > 0
             ? `personal:${ctx.userId}`
             : 'default'
@@ -395,7 +411,7 @@ async function resolveTrelloIdentity(
   if (!cred || cred.status !== 'active') return null;
 
   try {
-    const scope = await loadTeamScope(deps.trelloTeamRepo, ctx.workspaceMode, ctx.userId, ctx.workspaceId);
+    const scope = await loadTeamScope(deps.trelloTeamRepo, scopeMode, ctx.userId, ctx.workspaceId);
     if (!scope || !Array.isArray(scope.boards) || scope.boards.length === 0) return null;
 
     const dec = decryptCredentials(cred.config, deps.encryptionKey);
@@ -534,7 +550,7 @@ export function createTrelloPlugin(deps: TrelloPluginDeps = {}): ServicePlugin {
           }
           const adapterCtx: AdapterContext = {
             userId: execCtx.userId,
-            workspaceMode: execCtx.workspaceMode,
+            workspaceMode: effectiveTrelloScopeMode(execCtx),
             workspaceId: execCtx.workspaceId ?? null,
             phase: execCtx.phase ?? 'execution',
             actorId: execCtx.actorId,

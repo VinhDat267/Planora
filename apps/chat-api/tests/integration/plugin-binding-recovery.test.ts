@@ -2420,4 +2420,265 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     await pool.query('DELETE FROM trello_team_scope WHERE id = $1', [workspaceId]);
     await pool.query('DELETE FROM service_credentials WHERE id = $1', [trCredId]);
   });
+
+  it('F8: pre-E1 legacy conversation replays a pinned default board with WorkspaceRepo present (both production lookup and direct paths) while isolating personal/org/revoked', async () => {
+    const encKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const trelloCredRepo = new CredentialRepo(pool, encKey);
+    const { TrelloTeamRepo } = await import('../../src/db/repositories/trello-team-repo.js');
+    const { createTrelloConnectionLookup } = await import('../../src/services/trello/connection-reference.js');
+    const teamRepo = new TrelloTeamRepo(pool);
+    const orgWsId = (await workspaceRepo.create(ownerId, 'F8 Org Isolation WS')).id;
+    const trCredId = randomUUID();
+
+    await pool.query('DELETE FROM trello_team_boards WHERE scope_id IN ($1, $2)', ['default', `personal:${ownerId}`]);
+    await pool.query('DELETE FROM trello_team_scope WHERE id IN ($1, $2)', ['default', `personal:${ownerId}`]);
+
+    await pool.query(
+      `INSERT INTO service_credentials (id, service, user_id, workspace_id, config, status)
+       VALUES ($1, 'trello', $2, NULL, $3, 'active')`,
+      [
+        trCredId,
+        ownerId,
+        encryptCredentials(
+          {
+            refreshToken: 'trello_refresh_f8_legacy',
+            memberId: 'tm-f8-1',
+            username: 'f8_trello',
+            connectedAt: new Date().toISOString(),
+          },
+          encKey,
+        ),
+      ],
+    );
+    await teamRepo.replace({
+      scopeId: 'default',
+      workspaceId: 'tw-default-f8',
+      workspaceName: 'Default Legacy WS',
+      chosenBy: ownerId,
+      boards: [{ boardId: 'board-default-f8', boardName: 'Default Legacy Board' }],
+    });
+
+    let liveBoards: Array<{ id: string; name: string; workspaceId: string; member: boolean }> = [
+      { id: 'board-default-f8', name: 'Default Legacy Board', workspaceId: 'tw-default-f8', member: true },
+    ];
+    const posts: Array<{ tool: string; args: any; allowedBoardIds: string[] }> = [];
+
+    const makeRegistry = (useProductionLookup: boolean) => {
+      const tokens = {
+        forConnection: () => ({
+          getAccessToken: async () => 'trello_access_f8_legacy',
+        }),
+      };
+      const client = {
+        boards: async () => liveBoards,
+      };
+      const trelloConnection = useProductionLookup
+        ? createTrelloConnectionLookup({
+            credentialRepo: trelloCredRepo,
+            teamRepo,
+            encryptionKey: encKey,
+            tokens: tokens as any,
+            client: client as any,
+          })
+        : undefined;
+      return createPluginRegistry({
+        nativePluginDeps: {
+          trello: {
+            credentialRepo: trelloCredRepo,
+            encryptionKey: encKey,
+            trelloTeamRepo: teamRepo,
+            trelloTokens: tokens as any,
+            trelloOAuthClient: client as any,
+            ...(trelloConnection ? { trelloConnection } : {}),
+            createTrelloAdapter: ({ allowedBoardIds }) => ({
+              execute: async (tool, args) => {
+                posts.push({ tool, args, allowedBoardIds });
+                return {
+                  id: `card-f8-${posts.length}`,
+                  name: args.title,
+                  listId: args.listId,
+                  url: `https://trello.com/c/card-f8-${posts.length}`,
+                };
+              },
+            }),
+          },
+        },
+      });
+    };
+
+    const makeLegacyPlan = (boardId = 'board-default-f8', credId = trCredId): PlanResponse => ({
+      kind: 'plan',
+      thinking: 'Pre-E1 legacy Trello default board plan',
+      summary: 'Create card on default legacy board',
+      warnings: [],
+      steps: [
+        {
+          id: 's1',
+          tool: 'trello.create_card',
+          description: 'Create card',
+          args: { listId: 'list-f8-1', title: 'Legacy Replay Card' },
+          dependsOn: [],
+        },
+      ],
+      connections: {
+        trello: {
+          credentialId: credId,
+          memberId: 'tm-f8-1',
+          username: 'f8_trello',
+          boardIds: [boardId],
+        },
+      },
+    });
+
+    const createPendingPlan = async (convId: string, planJson: PlanResponse) => {
+      const planText = JSON.stringify(planJson);
+      const planHash = createHash('sha256').update(planText).digest('hex');
+      const plan = await planRepo.createPlan({
+        convId,
+        planJson,
+        planText,
+        planHash,
+        expiresAt: new Date(Date.now() + 120_000),
+      });
+      return { plan, planHash };
+    };
+
+    try {
+      const legacyConvId = (
+        await pool.query(
+          `INSERT INTO conversations (user_id, workspace_id, workspace_mode)
+           VALUES ($1, NULL, 'legacy') RETURNING id`,
+          [ownerId],
+        )
+      ).rows[0].id as string;
+
+      // 1a. Legacy conversation + WorkspaceRepo + production trelloConnection lookup -> replays pinned default board
+      posts.length = 0;
+      const { plan: plan1, planHash: hash1 } = await createPendingPlan(legacyConvId, makeLegacyPlan());
+      const execWithLookup = makeExecService(makeRegistry(true));
+      const ok1 = await execWithLookup.approveAndStart(plan1.id, ownerId, { planHash: hash1 });
+      expect(ok1.success).toBe(true);
+      await vi.waitFor(async () => {
+        const st = await planRepo.getPlan(plan1.id);
+        expect(st?.status).toBe('completed');
+      });
+      expect(posts).toHaveLength(1);
+      expect(posts[0]?.allowedBoardIds).toEqual(['board-default-f8']);
+
+      // 1b. Legacy conversation + WorkspaceRepo + direct (no trelloConnection) -> also replays pinned default board
+      posts.length = 0;
+      const { plan: plan2, planHash: hash2 } = await createPendingPlan(legacyConvId, makeLegacyPlan());
+      const execDirect = makeExecService(makeRegistry(false));
+      const ok2 = await execDirect.approveAndStart(plan2.id, ownerId, { planHash: hash2 });
+      expect(ok2.success).toBe(true);
+      await vi.waitFor(async () => {
+        const st = await planRepo.getPlan(plan2.id);
+        expect(st?.status).toBe('completed');
+      });
+      expect(posts).toHaveLength(1);
+      expect(posts[0]?.allowedBoardIds).toEqual(['board-default-f8']);
+
+      // 2. True personal conversation with ONLY default scope seeded must be blocked (0 posts)
+      posts.length = 0;
+      const personalConvId = (
+        await pool.query(
+          `INSERT INTO conversations (user_id, workspace_id, workspace_mode)
+           VALUES ($1, NULL, 'personal') RETURNING id`,
+          [ownerId],
+        )
+      ).rows[0].id as string;
+      const { plan: personalPlan, planHash: personalHash } = await createPendingPlan(
+        personalConvId,
+        makeLegacyPlan(),
+      );
+      const personalBlocked = await execWithLookup.approveAndStart(personalPlan.id, ownerId, {
+        planHash: personalHash,
+      });
+      expect(personalBlocked.status).toBe(409);
+      expect(posts).toHaveLength(0);
+
+      // 3. Organization conversation with ONLY default scope seeded must be blocked (0 posts)
+      posts.length = 0;
+      const orgConvId = (
+        await pool.query(
+          `INSERT INTO conversations (user_id, workspace_id, workspace_mode)
+           VALUES ($1, $2, 'organization') RETURNING id`,
+          [ownerId, orgWsId],
+        )
+      ).rows[0].id as string;
+      const { plan: orgPlan, planHash: orgHash } = await createPendingPlan(orgConvId, makeLegacyPlan());
+      const orgBlocked = await execWithLookup.approveAndStart(orgPlan.id, ownerId, { planHash: orgHash });
+      expect(orgBlocked.status).toBe(409);
+      expect(posts).toHaveLength(0);
+
+      // 4. Wrong credentialId in legacy conversation must be blocked (0 posts)
+      posts.length = 0;
+      const { plan: wrongCredPlan, planHash: wrongCredHash } = await createPendingPlan(
+        legacyConvId,
+        makeLegacyPlan('board-default-f8', randomUUID()),
+      );
+      const wrongCredBlocked = await execWithLookup.approveAndStart(wrongCredPlan.id, ownerId, {
+        planHash: wrongCredHash,
+      });
+      expect(wrongCredBlocked.status).toBe(409);
+      expect(posts).toHaveLength(0);
+
+      // 5. Revoked board membership in legacy conversation must be blocked (0 posts)
+      posts.length = 0;
+      liveBoards = [
+        { id: 'board-default-f8', name: 'Default Legacy Board', workspaceId: 'tw-default-f8', member: false },
+      ];
+      const { plan: revokedPlan, planHash: revokedHash } = await createPendingPlan(
+        legacyConvId,
+        makeLegacyPlan(),
+      );
+      const revokedBlocked = await execWithLookup.approveAndStart(revokedPlan.id, ownerId, {
+        planHash: revokedHash,
+      });
+      expect(revokedBlocked.status).toBe(409);
+      expect(posts).toHaveLength(0);
+
+      // 6. When personal:<userId> has its own board distinct from default, legacy prefers personal:<userId>
+      liveBoards = [
+        { id: 'board-default-f8', name: 'Default Legacy Board', workspaceId: 'tw-default-f8', member: true },
+        { id: 'board-personal-f8', name: 'Personal Board', workspaceId: 'tw-personal-f8', member: true },
+      ];
+      await teamRepo.replace({
+        scopeId: `personal:${ownerId}`,
+        workspaceId: 'tw-personal-f8',
+        workspaceName: 'Personal WS',
+        chosenBy: ownerId,
+        boards: [{ boardId: 'board-personal-f8', boardName: 'Personal Board' }],
+      });
+      posts.length = 0;
+      const { plan: defaultPinnedPlan, planHash: defaultPinnedHash } = await createPendingPlan(
+        legacyConvId,
+        makeLegacyPlan('board-default-f8'),
+      );
+      const overriddenBlocked = await execWithLookup.approveAndStart(defaultPinnedPlan.id, ownerId, {
+        planHash: defaultPinnedHash,
+      });
+      expect(overriddenBlocked.status).toBe(409);
+      expect(posts).toHaveLength(0);
+
+      const { plan: personalPinnedPlan, planHash: personalPinnedHash } = await createPendingPlan(
+        legacyConvId,
+        makeLegacyPlan('board-personal-f8'),
+      );
+      const personalPrefOk = await execWithLookup.approveAndStart(personalPinnedPlan.id, ownerId, {
+        planHash: personalPinnedHash,
+      });
+      expect(personalPrefOk.success).toBe(true);
+      await vi.waitFor(async () => {
+        const st = await planRepo.getPlan(personalPinnedPlan.id);
+        expect(st?.status).toBe('completed');
+      });
+      expect(posts).toHaveLength(1);
+      expect(posts[0]?.allowedBoardIds).toEqual(['board-personal-f8']);
+    } finally {
+      await pool.query('DELETE FROM trello_team_boards WHERE scope_id IN ($1, $2)', ['default', `personal:${ownerId}`]);
+      await pool.query('DELETE FROM trello_team_scope WHERE id IN ($1, $2)', ['default', `personal:${ownerId}`]);
+      await pool.query('DELETE FROM service_credentials WHERE id = $1', [trCredId]);
+    }
+  });
 });
