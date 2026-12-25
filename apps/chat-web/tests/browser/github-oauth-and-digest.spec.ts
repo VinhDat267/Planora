@@ -184,6 +184,12 @@ test('GITHUB-DIGEST: [USER_FLOW_E2E] admin selects team repos, member connects f
         res.request().method() === 'POST',
     );
     await connectFromChatBtn.click();
+    const hostConfirm = page.getByRole('region', { name: 'Xác nhận máy chủ GitHub' });
+    await expect(hostConfirm).toBeVisible();
+    await expect(hostConfirm).toContainText('Authorize:');
+    await expect(hostConfirm).toContainText('Token:');
+    await expect(hostConfirm).toContainText('API:');
+    await hostConfirm.getByRole('button', { name: 'Tiếp tục tới GitHub' }).click();
     const callbackResponse = await callbackResponsePromise;
     expect(callbackResponse.status()).toBe(200);
 

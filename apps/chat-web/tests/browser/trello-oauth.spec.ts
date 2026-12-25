@@ -2,6 +2,7 @@ import { test, expect, type Page } from '@playwright/test';
 import pg from 'pg';
 import { createHash, randomUUID } from 'node:crypto';
 import { hashPassword } from '../../../chat-api/src/db/repositories/user-repo.js';
+import { computeTrelloDigestConfigHash } from '../../../chat-api/src/services/schedules/trello-digest-candidate.js';
 import { fixtureConversation, fixtureMessage, certifyFixturePlan, certifyFixtureSchedule } from './persisted-artifacts.fixture.js';
 import {
   canonicalizeJsonValue,
@@ -723,28 +724,31 @@ test('TRELLO-E2E: extended Trello tools plan, guardrail warnings callout, Kanban
   }
 });
 
-test('TRELLO-E2E: saved legacy trello_digest remains runnable on /inbox', async ({ page }) => {
+test('TRELLO-E2E: saved legacy trello_digest renders on /inbox and fails closed on non-UUID sandbox pin', async ({ page }) => {
   test.skip(process.env.SCHEDULES_ENABLED !== 'on', 'requires SCHEDULES_ENABLED=on');
 
   const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
   let scheduleId: string | undefined;
+  let convId: string | undefined;
   try {
     await loginUser(page, process.env.CHAT_ADMIN_EMAIL!, process.env.CHAT_ADMIN_PASSWORD!);
     const adminId = (await db.query('SELECT id FROM users WHERE email = $1', [process.env.CHAT_ADMIN_EMAIL!])).rows[0].id as string;
-    const convId = await fixtureConversation(db, adminId);
+    convId = await fixtureConversation(db, adminId);
     const legacyConfig = {
       credentialId: 'sandbox-trello',
       trelloMemberId: 'sandbox-member',
-      username: 'admin_trello',
+      username: 'sandbox',
       boards: [{ id: 'b1', name: 'Sprint Board' }],
       channelId: '',
       channelName: '',
-      telegramChatId: '-100999888',
-      telegramChatTitle: 'Nhóm Kỹ Thuật ATI',
+      destination: 'telegram' as const,
+      telegramChatId: '-1001234567890',
+      telegramChatTitle: 'ATI Test',
+      telegramCredentialId: 'sandbox-telegram',
       dueSoonHours: 24,
     };
-    const recurrence = { type: 'daily', time: '08:00' };
-    const cfgHash = createHash('sha256').update(JSON.stringify({ kind: 'trello_digest', userId: adminId, recurrence, config: legacyConfig })).digest('hex');
+    const recurrence = { type: 'daily' as const, time: '08:00' };
+    const cfgHash = computeTrelloDigestConfigHash({ userId: adminId, recurrence, config: legacyConfig });
     scheduleId = (
       await db.query(
         `INSERT INTO schedules(user_id, conv_id, name, request, recurrence, services, status, next_run_at, workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at)
@@ -756,11 +760,29 @@ test('TRELLO-E2E: saved legacy trello_digest remains runnable on /inbox', async 
     await certifyFixtureSchedule(db, scheduleId);
 
     await page.goto('/inbox');
-    await expect(page.getByText('Legacy Trello Digest Saved')).toBeVisible();
+    await expect(page.getByText('Legacy Trello Digest Saved', { exact: true })).toBeVisible();
     await expect(page.getByText('Tự gửi', { exact: true }).first()).toBeVisible();
+
+    const token = await page.evaluate(() => localStorage.getItem('wap_access_token'));
+    expect(token).toBeTruthy();
+    const runRes = await page.request.post(`/api/schedules/${scheduleId}/run-now`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(runRes.status()).toBe(201);
+    await expect
+      .poll(async () => (await db.query('SELECT status, error FROM schedule_runs WHERE schedule_id = $1 ORDER BY created_at DESC LIMIT 1', [scheduleId])).rows[0])
+      .toMatchObject({
+        status: 'blocked',
+        error: expect.stringContaining('Kết nối Trello được ghim trong lịch không hợp lệ'),
+      });
   } finally {
     if (scheduleId) {
+      await db.query('DELETE FROM schedule_runs WHERE schedule_id = $1', [scheduleId]);
       await db.query('DELETE FROM schedules WHERE id = $1', [scheduleId]);
+    }
+    if (convId) {
+      await db.query('DELETE FROM messages WHERE conv_id = $1', [convId]);
+      await db.query('DELETE FROM conversations WHERE id = $1', [convId]);
     }
     await db.end();
   }
