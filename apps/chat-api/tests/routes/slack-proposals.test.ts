@@ -647,7 +647,7 @@ describe('SLACK-06A protected inbox, refine/prepare/reject CAS, and cross-servic
      encryptionKey:TEST_KEY,
      githubTeamRepo:ghTeam,
      githubTokens:{forConnection:()=>({getAccessToken:async()=>'synthetic-access'})},
-     githubOAuthClient:{repos:async()=>[{fullName:'acme/repo',member:true}]},
+     githubOAuthClient:{repos:async()=>[{id:'R_1',fullName:'acme/repo',member:true}]},
     })],
    ]),
    gmailTokens:{forConnection:()=>({getAccessToken:async()=>'synthetic-token'})} as any,
