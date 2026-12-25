@@ -745,5 +745,17 @@ describe('Phase 5.4a E1: Trello native runtime plugin', () => {
       (r) => r.method === 'PUT' && r.path === '/cards/card-a1-1',
     );
     expect([writePosts.length, Math.max(0, writePosts.length - 1)]).toEqual([1, 0]);
+
+    // Release stalled socket and await background executePlan completion before pool ends
+    if (mockServer) {
+      await mockServer.close();
+      mockServer = null;
+    }
+    await vi.waitFor(
+      () => {
+        expect((execService as any).activeRuns?.size ?? 0).toBe(0);
+      },
+      { timeout: 10_000 },
+    );
   });
 });

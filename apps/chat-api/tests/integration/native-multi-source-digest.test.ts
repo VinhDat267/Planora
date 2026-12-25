@@ -1,3 +1,4 @@
+import http from 'node:http';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type pg from 'pg';
 import {
@@ -16,6 +17,7 @@ import { CredentialRepo } from '../../src/db/repositories/credential-repo.js';
 import { GitHubTeamRepo } from '../../src/db/repositories/github-team-repo.js';
 import { TrelloTeamRepo } from '../../src/db/repositories/trello-team-repo.js';
 import { WorkspaceRepo } from '../../src/db/repositories/workspace-repo.js';
+import { AdapterFactory } from '../../src/services/adapter-factory.js';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
 import {
   computeGitHubIdentityHash,
@@ -31,11 +33,18 @@ import { createGitHubSourceParamsResolver } from '../../src/services/schedules/g
 import { createTrelloSourceParamsResolver } from '../../src/services/schedules/trello-digest-source.js';
 import { createVerifyNativeDigestScopeInTx } from '../../src/services/schedules/native-digest-scope.js';
 import { createGenericDigestBindingResolver } from '../../src/services/schedules/generic-digest-binding-resolver.js';
+import { createTelegramDigestTargetResolver } from '../../src/services/schedules/telegram-digest-candidate.js';
+import { createTelegramDigestDestinationCapability } from '../../src/services/schedules/telegram-digest-runner.js';
+import { DIGEST_DELIVERY_UNKNOWN } from '../../src/services/schedules/delivery-recovery.js';
 import {
   digestHash,
+  GENERIC_DIGEST_DISABLED_ON_SERVER,
   resolveGenericDigestCandidate,
 } from '../../src/services/schedules/generic-digest-candidate.js';
 import { createGenericDigestRunner } from '../../src/services/schedules/generic-digest-runner.js';
+import { classifyLegacyDigestScheduleKind } from '../../src/services/schedules/legacy-digest-policy.js';
+import { reconcileScheduleRuns, ScheduleRunner } from '../../src/services/schedules/schedule-runner.js';
+import { ScheduleService } from '../../src/services/schedules/schedule-service.js';
 import { certifyScheduleFixture } from '../../src/services/slack/slack-schedule-origin.js';
 
 const ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
@@ -251,20 +260,27 @@ describe.skipIf(!process.env.DATABASE_URL)(
         [TRELLO_SERVICE.id, createTrelloSourceParamsResolver({ trelloConnection: trConn })],
       ]);
 
+      const telegramConnection = async (uid: string) => {
+        if (uid !== fx.userId) return { status: 'not_connected' as const };
+        return {
+          status: 'connected' as const,
+          connection: {
+            credentialId: fx.tgCred.id,
+            telegramUserId: '555001',
+            username: 'tg-e32',
+            chatIds: ['-100999888'],
+          },
+          selectedChats: [{ chatId: '-100999888', title: 'ATI Team', type: 'supergroup' as const }],
+        };
+      };
+
       const destinationTargetResolvers = new Map([
         [
           'telegram',
-          async (ctx: any) => {
-            const explicitMatch = ctx.request.match(/(?:chat[\s_]*id|chatId)\s*[:=]?\s*(-?\d+)/i);
-            if (explicitMatch?.[1]) {
-              const id = explicitMatch[1];
-              if (!/^-?\d{5,20}$/.test(id) || id !== '-100999888') {
-                return { ok: false as const, reason: `Chat Telegram '${id}' không hợp lệ hoặc ngoài phạm vi.` };
-              }
-              return { ok: true as const, target: { chatId: id, title: 'ATI Team' } };
-            }
-            return { ok: true as const, target: { chatId: '-100999888', title: 'ATI Team' } };
-          },
+          createTelegramDigestTargetResolver({
+            pool,
+            telegramConnection: telegramConnection as any,
+          }),
         ],
       ]);
 
@@ -540,6 +556,308 @@ describe.skipIf(!process.env.DATABASE_URL)(
         timeZone: 'Asia/Ho_Chi_Minh',
       });
       expect(unmigratedAttempt.canAutoDigest).toBe(false);
+    });
+
+    it('blocks delivery at Barrier C (post-claim, pre-HTTP revoke) with 0 outbound HTTP requests', async () => {
+      const fxC = await seedPersonalUser('bar-c');
+      let httpHits = 0;
+      const tgServer = http.createServer((_req, res) => {
+        httpHits += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { message_id: 9001, chat: { id: -100999888, type: 'supergroup' } } }));
+      });
+      await new Promise<void>((resolve) => tgServer.listen(0, '127.0.0.1', resolve));
+      const tgBaseUrl = `http://127.0.0.1:${(tgServer.address() as any).port}`;
+
+      try {
+        const stackC = buildStack(fxC, {
+          deliverImpl: async (input) => {
+            // Barrier C: claim has already committed; revoke Trello board BEFORE assertDispatchAuthority & HTTP
+            await pool.query('DELETE FROM trello_team_boards WHERE scope_id = $1', [fxC.scopeId]);
+            await input.assertDispatchAuthority();
+            const resp = await fetch(`${tgBaseUrl}/bot123456:e32_bot_token/sendMessage`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ chat_id: '-100999888', text: input.renderedText }),
+            });
+            const body = (await resp.json()) as any;
+            return { externalId: String(body.result.message_id) };
+          },
+        });
+        const runC = await seedScheduleAndRun(fxC, false);
+        await expect(
+          stackC.runner.runGenericDigest(runC.runId, AbortSignal.timeout(5000)),
+        ).rejects.toThrow();
+        expect(httpHits).toBe(0);
+        const runRow = (await pool.query('SELECT status FROM schedule_runs WHERE id = $1', [runC.runId])).rows[0];
+        expect(runRow.status).not.toBe('digest_sent');
+      } finally {
+        await new Promise<void>((resolve) => tgServer.close(() => resolve()));
+      }
+    });
+
+    it('handles Telegram 429 (0 retries per #373) and lost-ACK + worker restart with initial snapshot preserved and 0 duplicate POSTs', async () => {
+      const fx = await seedPersonalUser('http-rec');
+      const botToken = '123456:e32_bot_token';
+      let mode: '429' | 'lost_ack' = '429';
+      let sendCount = 0;
+
+      const tgServer = http.createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        if (req.url === `/bot${botToken}/getChatMember` || req.url === `/bot${botToken}/getChat`) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              result: req.url.includes('getChatMember')
+                ? { status: 'member', user: { id: 555001, is_bot: false, first_name: 'TG' } }
+                : { id: -100999888, type: 'supergroup', title: 'ATI Team' },
+            }),
+          );
+          return;
+        }
+        if (req.url === `/bot${botToken}/sendMessage`) {
+          sendCount += 1;
+          if (mode === '429') {
+            res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '1' });
+            res.end(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 1 } }));
+            return;
+          }
+          // lost_ack: server received the message, then forcibly drops socket before responding
+          res.socket?.destroy();
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise<void>((resolve) => tgServer.listen(0, '127.0.0.1', resolve));
+      const tgBaseUrl = `http://127.0.0.1:${(tgServer.address() as any).port}`;
+
+      try {
+        const adapterFactory = new AdapterFactory({
+          credentialRepo: credRepo,
+          encryptionKey: ENCRYPTION_KEY,
+          telegramBot: { botToken, botUsername: 'e32_bot', apiBaseUrl: tgBaseUrl },
+          telegramBotClient: { getChatMember: async () => true },
+        });
+        const tgCap = createTelegramDigestDestinationCapability({
+          pool,
+          credentialRepo: credRepo,
+          encryptionKey: ENCRYPTION_KEY,
+          adapterFactory,
+          botClient: { getChatMember: async () => true },
+          botToken,
+          baseUrl: tgBaseUrl,
+        });
+
+        const baseStack = buildStack(fx);
+        const tgPluginReal: ServicePlugin = {
+          ...baseStack.registry.get('telegram')!,
+          digestDestination: tgCap,
+        };
+        const registry = new PluginRegistry();
+        registry.register(baseStack.registry.get('github')!);
+        registry.register(baseStack.registry.get('trello')!);
+        registry.register(tgPluginReal);
+
+        const runner = createGenericDigestRunner({
+          pool,
+          pluginRegistry: registry,
+          verifyLocalInTx: createVerifyNativeDigestScopeInTx(),
+        });
+
+        // 1. HTTP 429 once -> strictly 1 sendMessage POST (0 retries per #373) and needs_attention
+        const run429 = await seedScheduleAndRun(fx, false);
+        await expect(
+          runner.runGenericDigest(run429.runId, AbortSignal.timeout(5000)),
+        ).rejects.toThrow();
+        expect(sendCount).toBe(1);
+        const row429 = (
+          await pool.query('SELECT status, error FROM schedule_runs WHERE id = $1', [run429.runId])
+        ).rows[0];
+        expect(row429.status).toBe('needs_attention');
+
+        // 2. Lost-ACK -> needs_attention (DIGEST_DELIVERY_UNKNOWN), worker restart -> snapshot preserved & 0 second POST
+        mode = 'lost_ack';
+        sendCount = 0;
+        const runLost = await seedScheduleAndRun(fx, false);
+        await expect(
+          runner.runGenericDigest(runLost.runId, AbortSignal.timeout(5000)),
+        ).rejects.toThrow();
+        expect(sendCount).toBe(1);
+
+        const rowLost = (
+          await pool.query(
+            'SELECT status, error, dispatched_config FROM schedule_runs WHERE id = $1',
+            [runLost.runId],
+          )
+        ).rows[0];
+        expect(rowLost.status).toBe('needs_attention');
+        expect(rowLost.error).toContain(DIGEST_DELIVERY_UNKNOWN);
+        expect(rowLost.dispatched_config?.destination?.target?.chatId).toBe('-100999888');
+
+        // Simulate worker restart: reconcile + tick fresh ScheduleRunner
+        await reconcileScheduleRuns(pool);
+        const freshScheduleRunner = new ScheduleRunner({
+          pool,
+          timeZone: 'Asia/Ho_Chi_Minh',
+          recordState: async () => ({} as any),
+          planRun: async () => {
+            throw new Error('Planner must not run for uncertain dispatched digest');
+          },
+          runGenericDigest: (runId, signal) => runner.runGenericDigest(runId, signal),
+          now: () => new Date(DUE_AT.getTime() + 60_000),
+        });
+        await freshScheduleRunner.tick();
+        await freshScheduleRunner.stop();
+
+        expect(sendCount).toBe(1);
+        const afterRestart = (
+          await pool.query(
+            'SELECT status, dispatched_config FROM schedule_runs WHERE id = $1',
+            [runLost.runId],
+          )
+        ).rows[0];
+        expect(afterRestart.status).toBe('needs_attention');
+        expect(afterRestart.dispatched_config?.destination?.target?.chatId).toBe('-100999888');
+      } finally {
+        await new Promise<void>((resolve) => tgServer.close(() => resolve()));
+      }
+    });
+
+    it('pins pilot flag transitions ([oldKind, newKind], preview-on -> confirm-off, and legacy multi-source coexistence)', async () => {
+      const fx = await seedPersonalUser('flags');
+      const { registry, bindingResolver } = buildStack(fx);
+
+      // 1. Legacy classification stays accurate for existing multi-source schedules
+      expect(
+        classifyLegacyDigestScheduleKind({
+          isGenericDigestSchedule: false,
+          reauthorize: false,
+          services: ['github', 'slack'],
+          existingKind: 'slack_digest',
+          candidateConfig: { destination: 'slack', sources: [{ service: 'github' }] },
+        }),
+      ).toBe('slack_digest');
+      expect(
+        classifyLegacyDigestScheduleKind({
+          isGenericDigestSchedule: false,
+          reauthorize: false,
+          services: ['trello', 'telegram'],
+          existingKind: 'telegram_digest',
+          candidateConfig: { sources: [{ service: 'trello' }] },
+        }),
+      ).toBe('telegram_digest');
+
+      // 2. [oldKind, newKind] for both pilots when flag toggles off -> on
+      const ghOld = classifyLegacyDigestScheduleKind({
+        isGenericDigestSchedule: false,
+        reauthorize: false,
+        services: ['github', 'telegram'],
+        candidateConfig: { repos: ['acme/ati'], staleDays: 7 },
+      });
+      const trOld = classifyLegacyDigestScheduleKind({
+        isGenericDigestSchedule: false,
+        reauthorize: false,
+        services: ['trello', 'telegram'],
+        candidateConfig: { boards: [{ id: 'b1', name: 'Sprint Board' }] },
+      });
+      expect([ghOld, 'digest']).toEqual(['github_digest', 'digest']);
+      expect([trOld, 'digest']).toEqual(['trello_digest', 'digest']);
+
+      // 3. Preview with flag ON, confirm with flag OFF -> GENERIC_DIGEST_DISABLED_ON_SERVER for BOTH pilots
+      const ghV1 = await resolveGenericDigestCandidate({
+        userId: fx.userId,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['github'],
+        destinationPluginId: 'telegram',
+        request: 'lấy PR quá 7 ngày trên repo acme/ati gửi Telegram',
+        services: ['github', 'telegram'],
+        recurrence: RECURRENCE,
+        plugins: registry.list(),
+        bindingResolver,
+        includeAiSummary: false,
+        timeZone: 'Asia/Ho_Chi_Minh',
+      });
+      const trV1 = await resolveGenericDigestCandidate({
+        userId: fx.userId,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'telegram',
+        request: 'lấy thẻ trên bảng Sprint Board đến hạn trong 48 giờ gửi Telegram',
+        services: ['trello', 'telegram'],
+        recurrence: RECURRENCE,
+        plugins: registry.list(),
+        bindingResolver,
+        includeAiSummary: false,
+        timeZone: 'Asia/Ho_Chi_Minh',
+      });
+      expect(ghV1.canAutoDigest).toBe(true);
+      expect(trV1.canAutoDigest).toBe(true);
+
+      const convId = (
+        await pool.query("INSERT INTO conversations(user_id, workspace_mode) VALUES($1, 'personal') RETURNING id", [
+          fx.userId,
+        ])
+      ).rows[0].id as string;
+
+      const scheduleServiceOff = new ScheduleService({
+        pool,
+        timeZone: 'Asia/Ho_Chi_Minh',
+        genericDigestCreateEnabled: false,
+        getPluginRegistry: () => registry,
+        getGenericDigestBindingResolver: () => bindingResolver,
+      });
+
+      if (!ghV1.canAutoDigest || !trV1.canAutoDigest) {
+        throw new Error('Expected both V1 pilot candidates to be eligible');
+      }
+
+      for (const [label, candidate, services] of [
+        ['GitHub V1', ghV1, ['github', 'telegram']],
+        ['Trello V1', trV1, ['trello', 'telegram']],
+      ] as const) {
+        const msgId = (
+          await pool.query(
+            `INSERT INTO messages(conv_id, role, content, metadata)
+             VALUES($1, 'assistant', 'preview', $2::jsonb)
+             RETURNING id`,
+            [
+              convId,
+              JSON.stringify({
+                type: 'schedule_proposal',
+                services,
+                proposal: {
+                  kind: 'schedule',
+                  action: 'create',
+                  name: label,
+                  request: `Test ${label}`,
+                  recurrence: RECURRENCE,
+                  summary: `Summary ${label}`,
+                },
+                digestCandidate: candidate,
+              }),
+            ],
+          )
+        ).rows[0].id as string;
+
+        await expect(
+          scheduleServiceOff.confirmProposal({
+            userId: fx.userId,
+            convId,
+            messageId: msgId,
+            now: DUE_AT,
+            approvalMode: 'auto_digest',
+            expectedConfigHash: candidate.configHash,
+          }),
+        ).rejects.toMatchObject({
+          code: 'DIGEST_NOT_ELIGIBLE',
+          message: GENERIC_DIGEST_DISABLED_ON_SERVER,
+        });
+      }
     });
   },
 );

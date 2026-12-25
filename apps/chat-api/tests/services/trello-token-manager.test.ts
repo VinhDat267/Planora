@@ -1041,5 +1041,56 @@ describe('TrelloTokenManager', () => {
         await srv.close();
       }
     });
+
+    it('keeps grant active when a downstream Trello API read hits 5xx (distinct from rotating refresh 5xx)', async () => {
+      const user = await db.person('Read 503');
+      const onReconnect = vi.fn();
+      const srv = await startTokenServer(async () => ({
+        status: 200,
+        payload: {
+          access_token: 'at-read-503',
+          refresh_token: 'rt-read-503-next',
+          expires_in: 3600,
+        },
+      }));
+      const readSrv = createServer((_req, res) => {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: 'Upstream Unavailable' }));
+      });
+      await new Promise<void>((resolve) => readSrv.listen(0, '127.0.0.1', resolve));
+      const readPort = (readSrv.address() as any).port;
+      try {
+        const stack = makeLeaseStack(srv.tokenUrl, onReconnect);
+        const saved = await stack.repo.saveCredentials(
+          'trello',
+          encryptCredentials({ refreshToken: 'rt-read-503', memberId: 'm1', username: 'u1' }, encryptionKey),
+          user.id,
+        );
+        const token = await stack.manager
+          .forConnection(user.id, saved.id, 'rt-read-503')
+          .getAccessToken();
+        expect(token).toBe('at-read-503');
+
+        const apiClient = new TrelloOAuthClient({
+          clientId: 'cid',
+          clientSecret: 'csec',
+          redirectUri: 'http://127.0.0.1:5174/connections/trello/callback',
+          authorizationUrl: 'https://auth.atlassian.com/authorize',
+          tokenUrl: srv.tokenUrl,
+          apiBaseUrl: `http://127.0.0.1:${readPort}`,
+        });
+        await expect(
+          apiClient.member(token, AbortSignal.timeout(5000)),
+        ).rejects.toMatchObject({ status: 503 });
+        expect(onReconnect).not.toHaveBeenCalled();
+        expect((await stack.repo.getPersonalConnectionStatus('trello', user.id))?.status).toBe('active');
+      } finally {
+        await new Promise<void>((resolve) => {
+          readSrv.closeAllConnections?.();
+          readSrv.close(() => resolve());
+        });
+        await srv.close();
+      }
+    });
   });
 });
