@@ -382,7 +382,7 @@ if (isMainModule) {
           });
         }
       }
-      if (scenario.name === 'native_digest') {
+      if (scenario.name === 'native_digest' && !process.env.GREP) {
         const pass1 = spawnSync(
           process.execPath,
           [cli, 'test', '--config', 'apps/chat-web/playwright.config.ts', '--grep', 'NATIVE-DIGEST:'],

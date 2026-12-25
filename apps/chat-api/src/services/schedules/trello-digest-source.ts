@@ -286,7 +286,7 @@ function extractExplicitBoardTarget(request: string): string | null {
     return quotedMatch[1].trim();
   }
   const unquotedMatch = request.match(
-    /(?:trên|từ|của|cho|ở|về|tóm\s+tắt|báo\s+cáo|kiểm\s+tra|quét)?\s*(?:bảng|board)\s+([^\n,.;!?#]{1,60}?)(?=\s+(?:gửi|vào|qua|sang|tới|đến|lên|kênh|slack|telegram|mỗi|hàng|lúc|vào\s+lúc|trong\s+\d|sắp\s+đến\s+hạn|quá\s+hạn|chưa\s+gán)|[.,;!?]|$)/i,
+    /(?:trên|từ|của|cho|ở|về|tóm\s+tắt|báo\s+cáo|kiểm\s+tra|quét)?\s*(?:bảng|board)\s+([^\n.;!?#]{1,100}?)(?=\s+(?:gửi|vào|qua|sang|tới|đến|lên|kênh|slack|telegram|mỗi|hàng|lúc|vào\s+lúc|trong\s+\d|sắp\s+đến\s+hạn|quá\s+hạn|chưa\s+gán)|[.;!?]|$)/i,
   );
   const candidate = unquotedMatch?.[1]?.trim();
   if (!candidate) return null;
@@ -524,8 +524,11 @@ export function createTrelloSourceParamsResolver(
           reason: `Bảng Trello '${explicitBoardTarget}' không nằm trong phạm vi được phép.`,
         };
       }
-      // Also verify every board target listed after "bảng <target> và ..." isn't an unknown board.
-      const andParts = explicitBoardTarget.split(/\s+(?:và|and|,)\s+/i).map((s) => s.trim()).filter(Boolean);
+      // Also verify every board target listed after "bảng <target> và/and/, ..." isn't an unknown board.
+      const andParts = explicitBoardTarget
+        .split(/\s*(?:,|(?:\s+(?:và|and)\s+))\s*/i)
+        .map((s) => s.replace(/^(?:bảng|board)\s+/i, '').trim())
+        .filter(Boolean);
       for (const part of andParts) {
         const partLower = part.toLowerCase();
         const partMatched = memberBoards.some(

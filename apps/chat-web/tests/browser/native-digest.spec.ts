@@ -422,6 +422,18 @@ test('NATIVE-DIGEST-ROLLBACK-OFF: with GENERIC_DIGEST_CREATE_ENABLED=off on same
     await requestBox.fill('Mỗi sáng 8 giờ lấy PR quá 7 ngày trên repo GitHub owner/repo và thẻ Trello trên bảng Sprint Board đến hạn trong 48 giờ gửi Telegram');
     await requestBox.press('Enter');
     await expect(page.locator('[data-moment="schedule"]')).toBeVisible();
+    // With GENERIC_DIGEST_CREATE_ENABLED=off, the V1 auto-digest radio MUST be hidden or disabled
+    const autoRadioOff = page.locator('#schedule-mode-auto-digest');
+    const autoRadioCount = await autoRadioOff.count();
+    if (autoRadioCount > 0) {
+      await expect(autoRadioOff).toBeDisabled();
+    }
+    // Even if user clicks the default Confirm button, no new kind='digest' schedule may be created
+    const confirmManualBtn = page.getByRole('button', { name: 'Xác nhận', exact: true });
+    if (await confirmManualBtn.count()) {
+      await confirmManualBtn.click();
+      await expect(page.getByRole('status').filter({ hasText: 'Đang bật' })).toBeVisible();
+    }
     const afterCount = Number(
       (await db.query("SELECT count(*) AS c FROM schedules WHERE user_id = $1 AND kind = 'digest'", [drillUserId])).rows[0].c,
     );

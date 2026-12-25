@@ -290,7 +290,11 @@ export function createTrelloConnectionRoutes(options: TrelloConnectionsOptions):
             res.status(401).json({ error: 'Phiên đăng nhập không còn hợp lệ.', code: 'INVALID_SESSION' });
             return;
           }
-          res.status(403).json({ error: 'Không có quyền trong không gian làm việc này.', code: 'WORKSPACE_ACCESS_DENIED' });
+          if (saved.code === 'WORKSPACE_ACCESS_DENIED') {
+            res.status(403).json({ error: 'Không có quyền trong không gian làm việc này.', code: 'WORKSPACE_ACCESS_DENIED' });
+            return;
+          }
+          fail(res, 'TRELLO_CONNECT_FAILED');
           return;
         }
       } else {

@@ -594,6 +594,23 @@ describe.skipIf(!process.env.DATABASE_URL)(
         request: 'Tóm tắt bảng Secret Board và Sprint Board gửi Telegram',
       });
       expect(unknownBoardRes.ok).toBe(false);
+
+      // Comma-separated out-of-scope board must also fail closed
+      const commaUnknownRes = await resolver({
+        ...baseCtx,
+        request: 'Tóm tắt bảng Sprint Board, Secret Board gửi Telegram',
+      });
+      expect(commaUnknownRes.ok).toBe(false);
+
+      // Repeated "bảng" prefix after "và" with valid boards must succeed
+      const repeatedValidRes = await resolver({
+        ...baseCtx,
+        request: 'Tóm tắt bảng Sprint Board và bảng Ops Board gửi Telegram',
+      });
+      expect(repeatedValidRes.ok).toBe(true);
+      if (repeatedValidRes.ok) {
+        expect(repeatedValidRes.params.boardIds).toEqual(['b1', 'b2']);
+      }
     });
   },
 );
