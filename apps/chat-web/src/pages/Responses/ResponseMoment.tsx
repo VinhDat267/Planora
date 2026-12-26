@@ -165,9 +165,9 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
     metadata?.refusalCause === 'resource_permission' ||
     metadata?.refusalCause === 'policy_restricted'
       ? metadata.refusalCause
-      : /JIRA_LLM_EGRESS_DISABLED|JIRA_LEGACY_SHARED_DISABLED|chỉ khả dụng (?:ở|trong)/i.test(reason)
+      : /JIRA_LLM_EGRESS_DISABLED|JIRA_LEGACY_SHARED_DISABLED|chỉ khả dụng (?:ở|trong)|không ở trong ngữ cảnh Jira|không phải chủ sở hữu hội thoại|Workspace tổ chức không hoạt động|không phải thành viên hoạt động của Jira|Tính năng Jira chưa được kích hoạt|Hội thoại không tồn tại|không hợp lệ hoặc không được hỗ trợ/i.test(reason)
       ? 'policy_restricted'
-      : /chỉ cho xem|chỉ có quyền (?:xem|đọc)|không nằm trong (?:danh sách|phạm vi)/i.test(reason)
+      : /chỉ cho xem|chỉ có quyền (?:xem|đọc)|chưa có quyền ghi|không nằm trong (?:danh sách|phạm vi)|chưa được cấp quyền truy cập Jira site|chưa được chọn trong workspace|không tồn tại trong workspace|đã bị vô hiệu hóa|đã bị chuyển sang project|thiếu siteId hợp lệ/i.test(reason)
       ? 'resource_permission'
       : 'service_unavailable';
   const isRefusalCauseResolved = (): boolean => {
@@ -567,11 +567,12 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
             const blockedLabel =
               effectiveCause === 'policy_restricted'
                 ? 'Bị giới hạn theo chính sách'
+                : blockedResource?.issue === 'missing_write_scope' ||
+                  (!blockedResource && /chưa có quyền ghi|JIRA_WRITE_SCOPE_REQUIRED/i.test(reason))
+                ? `Đã kết nối · Thiếu quyền ghi${blockedAccountSuffix}`
                 : blockedResource?.issue === 'read_only' ||
                   (!blockedResource && /chỉ cho xem|chỉ có quyền (?:xem|đọc)/i.test(reason))
                 ? `Đã kết nối · Chỉ có quyền xem${blockedAccountSuffix}`
-                : blockedResource?.issue === 'missing_write_scope'
-                ? `Đã kết nối · Thiếu quyền ghi${blockedAccountSuffix}`
                 : `Đã kết nối · Ngoài phạm vi đã chọn${blockedAccountSuffix}`;
             const good = !blockedByCause && (gmailConnected || mycalConnected || mysheetsConnected || trelloConnected || githubConnected || notionConnected || telegramConnected || myjiraConnected || status === 'healthy');
             return <div key={service.id} className="flex items-center justify-between px-2.5 py-1.5 sm:p-3 rounded-xl bg-white border border-[#E8E0D6] shadow-sm gap-2 flex-wrap">
@@ -670,7 +671,7 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
       )}
       <div className="pt-2 border-t border-[#F3F4F6] dark:border-[#2A231E] flex flex-wrap items-center gap-2.5 sm:gap-3" id="s1-action-area">
         {resend && <button type="button" onClick={() => onResend(request)} className={primary}>Gửi lại yêu cầu</button>}
-        {ids.has('mysheets') && mysheetsStatus === 'connected' && (
+        {effectiveCause !== 'policy_restricted' && ids.has('mysheets') && mysheetsStatus === 'connected' && usable('mysheets') && (
           <a href="/settings#mysheets" aria-disabled={starting || undefined} onClick={event => {
             if (connectFromChat && (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0)) return;
             event.preventDefault();
@@ -678,7 +679,7 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
             navigate(selectPath);
           }} className={`${effectiveCause === 'resource_permission' && !causeResolved ? primary : secondary} flex items-center gap-1.5`}>Chọn lại bảng tính<span aria-hidden="true">→</span></a>
         )}
-        {effectiveCause === 'resource_permission' && !causeResolved && ids.has('mycalendar') && mycalStatus === 'connected' && (
+        {effectiveCause === 'resource_permission' && !causeResolved && ids.has('mycalendar') && mycalStatus === 'connected' && usable('mycalendar') && (
           <a href="/settings#mycalendar" aria-disabled={starting || undefined} onClick={event => {
             if (connectFromChat && (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0)) return;
             event.preventDefault();
@@ -686,14 +687,14 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
             navigate(selectPath);
           }} className={`${primary} flex items-center gap-1.5`}>Chọn lại lịch Google Calendar<span aria-hidden="true">→</span></a>
         )}
-        {effectiveCause === 'resource_permission' && !causeResolved && ids.has('telegram') && telegramStatus === 'connected' && (
+        {effectiveCause === 'resource_permission' && !causeResolved && ids.has('telegram') && telegramStatus === 'connected' && usable('telegram') && (
           <a href="/settings#telegram" aria-disabled={starting || undefined} onClick={event => {
             if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
             event.preventDefault();
             navigate('/settings#telegram');
           }} className={`${primary} flex items-center gap-1.5`}>Chọn lại chat Telegram<span aria-hidden="true">→</span></a>
         )}
-        {ids.has('notion') && notionStatus === 'connected' && (
+        {effectiveCause !== 'policy_restricted' && ids.has('notion') && notionStatus === 'connected' && usable('notion') && (
           <a href="/settings#notion" aria-disabled={starting || undefined} onClick={event => {
             if (connectFromChat && (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0)) return;
             event.preventDefault();
@@ -701,7 +702,7 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
             navigate(selectPath);
           }} className={`${effectiveCause === 'resource_permission' && !causeResolved ? primary : secondary} flex items-center gap-1.5`}>Chọn lại database Notion<span aria-hidden="true">→</span></a>
         )}
-        {effectiveCause === 'resource_permission' && !causeResolved && ids.has('myjira') && myjiraStatus === 'connected' && (
+        {effectiveCause === 'resource_permission' && !causeResolved && ids.has('myjira') && myjiraStatus === 'connected' && usable('myjira') && (
           <a href={JIRA_SETTINGS_PATH} aria-disabled={starting || undefined} onClick={event => {
             if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
             event.preventDefault();

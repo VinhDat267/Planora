@@ -169,6 +169,8 @@ describe('R7-01: structured refusalCause and blockedResource classification acro
     expect(ghTemp.blockedResource).toBeUndefined();
 
     // 7. End-to-end handleUserMessage emits & persists refusalCause + blockedResource via refusalOf
+    const e2eEvents = new EventEmitter();
+    const e2eEmitted = new Promise<any>((resolve) => e2eEvents.once('refusal', resolve));
     const e2eService = new ChatService({
       convRepo: convRepo as any,
       msgRepo: msgRepo as any,
@@ -180,7 +182,7 @@ describe('R7-01: structured refusalCause and blockedResource classification acro
           steps: [{ id: 's1', tool: 'mysheets.append_rows', description: 'Thêm dòng', args: { spreadsheetId: 'sheet-ro', range: 'Sheet1!A:B', values: [['x']] }, dependsOn: [] }],
         }),
       } as any,
-      eventEmitter: { emit: (event, payload) => emitted.push({ event, payload }) },
+      eventEmitter: { emit: (event, payload) => { e2eEvents.emit(event, payload); } },
       mysheetsConnection: async () => ({
         credentialId: 'cred-ms',
         email: 'u1@gmail.test',
@@ -193,9 +195,8 @@ describe('R7-01: structured refusalCause and blockedResource classification acro
       userId: 'u1',
       content: 'Thêm dòng vào Bảng chỉ xem',
     });
-    await new Promise((r) => setTimeout(r, 30));
-    const sseRefusal = emitted.find((e) => e.event === 'refusal');
-    expect(sseRefusal?.payload).toMatchObject({
+    const sseRefusalPayload = await e2eEmitted;
+    expect(sseRefusalPayload).toMatchObject({
       refusalCause: 'resource_permission',
       blockedResource: { serviceId: 'mysheets', resourceId: 'sheet-ro', issue: 'read_only' },
     });
@@ -206,7 +207,7 @@ describe('R7-01: structured refusalCause and blockedResource classification acro
       blockedResource: { serviceId: 'mysheets', resourceId: 'sheet-ro', issue: 'read_only' },
     });
 
-    // 8. MyJira write-scope missing -> resource_permission + missing_write_scope; disconnected -> service_unavailable
+    // 8. MyJira write-scope missing -> resource_permission + missing_write_scope; project out-of-scope -> resource_permission + out_of_scope; disconnected -> service_unavailable
     const jiraWriteSvc = new ChatService({
       convRepo: convRepo as any,
       msgRepo: msgRepo as any,
@@ -228,6 +229,29 @@ describe('R7-01: structured refusalCause and blockedResource classification acro
       kind: 'refusal',
       refusalCause: 'resource_permission',
       blockedResource: { serviceId: 'myjira', issue: 'missing_write_scope' },
+    });
+
+    const jiraProjSvc = new ChatService({
+      convRepo: convRepo as any,
+      msgRepo: msgRepo as any,
+      planner: noopPlanner,
+      eventEmitter: noopEmitter,
+      jiraBinder: {
+        bindPlan: async () => {
+          throw new JiraBindingError("Project 'ATI' không tồn tại hoặc chưa được chọn trong workspace.", 'PROJECT_NOT_SELECTED');
+        },
+      } as any,
+    });
+    const jiraProjRefusal = await bind(jiraProjSvc, {
+      kind: 'plan',
+      thinking: 'jira',
+      summary: 'Tạo Jira',
+      steps: [{ id: 's1', tool: 'myjira.create_issue', description: 'Tạo', args: { siteId: 'site-1', projectKey: 'ATI', summary: 'x' }, dependsOn: [] }],
+    });
+    expect(jiraProjRefusal).toMatchObject({
+      kind: 'refusal',
+      refusalCause: 'resource_permission',
+      blockedResource: { serviceId: 'myjira', issue: 'out_of_scope' },
     });
 
     const jiraDisconnSvc = new ChatService({
@@ -252,5 +276,85 @@ describe('R7-01: structured refusalCause and blockedResource classification acro
       refusalCause: 'service_unavailable',
     });
     expect(jiraDisconnRefusal.blockedResource).toBeUndefined();
+
+    // 9. Policy-restricted paths: org personal-Notion returns early without tainting companion Gmail or emitting "Hãy kết nối" suggestion; legacy Jira & G2A egress-off also emit policy_restricted
+    const orgConvRepo = {
+      ...convRepo,
+      getConversation: async () => ({ id: 'org-conv', user_id: 'u1', workspace_mode: 'organization', workspace_id: 'ws-org-1' }),
+    };
+    const orgNotionSvc = new ChatService({
+      convRepo: orgConvRepo as any,
+      msgRepo: msgRepo as any,
+      planner: noopPlanner,
+      eventEmitter: noopEmitter,
+      gmailConnection: async () => null,
+      notionConnection: async () => ({ status: 'connected', connection: { credentialId: 'c', workspaceId: 'w', workspaceName: 'W', botId: 'b', identityVersion: 1, databaseIds: ['d1'] } }),
+    });
+    const orgNotionRefusal = await (orgNotionSvc as any).bindConnections(
+      {
+        kind: 'plan',
+        thinking: 'org personal notion + gmail',
+        summary: 'Đọc Gmail và thêm comment Notion',
+        steps: [
+          { id: 's1', tool: 'gmail.list_messages', description: 'Đọc Gmail', args: {}, dependsOn: [] },
+          { id: 's2', tool: 'notion.add_comment', description: 'Bình luận Notion', args: { pageId: 'p1', text: 'ok' }, dependsOn: [] },
+        ],
+      },
+      'u1',
+      undefined,
+      undefined,
+      undefined,
+      'ws-org-1',
+      undefined,
+      undefined,
+      undefined,
+      'org-conv',
+    );
+    expect(orgNotionRefusal).toMatchObject({
+      kind: 'refusal',
+      refusalCause: 'policy_restricted',
+      unavailableServices: [{ id: 'notion', name: 'Notion' }],
+    });
+    expect(orgNotionRefusal.suggestion).not.toMatch(/Hãy kết nối dịch vụ ở mục "Của riêng bạn"/);
+
+    const legacyJiraSvc = new ChatService({
+      convRepo: convRepo as any,
+      msgRepo: msgRepo as any,
+      planner: noopPlanner,
+      eventEmitter: noopEmitter,
+      enforceJiraG2AContainment: true,
+    });
+    const legacyJiraRefusal = await bind(legacyJiraSvc, {
+      kind: 'plan',
+      thinking: 'legacy jira',
+      summary: 'Tìm Jira',
+      steps: [{ id: 's1', tool: 'jira.search_issues', description: 'Tìm', args: { query: 'bug' }, dependsOn: [] }],
+    });
+    expect(legacyJiraRefusal).toMatchObject({
+      kind: 'refusal',
+      refusalCause: 'policy_restricted',
+      unavailableServices: [{ id: 'myjira', name: 'Jira' }],
+    });
+
+    const egressEvents = new EventEmitter();
+    const egressEmitted = new Promise<any>((resolve) => egressEvents.once('refusal', resolve));
+    const jiraEgressOffSvc = new ChatService({
+      convRepo: convRepo as any,
+      msgRepo: msgRepo as any,
+      planner: noopPlanner,
+      eventEmitter: { emit: (event, payload) => { egressEvents.emit(event, payload); } },
+      enforceJiraG2AContainment: true,
+      jiraLlmEgressEnabled: false,
+    });
+    await jiraEgressOffSvc.handleUserMessage({
+      conversationId: conv.id,
+      userId: 'u1',
+      content: 'Tìm issue myjira',
+    });
+    const egressPayload = await egressEmitted;
+    expect(egressPayload).toMatchObject({
+      refusalCause: 'policy_restricted',
+      unavailableServices: [{ id: 'myjira', name: 'Jira' }],
+    });
   });
 });

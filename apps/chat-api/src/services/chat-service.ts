@@ -573,7 +573,6 @@ export class ChatService {
 
     const unavailableServices: Array<{ id: string; name: string }> = [];
     const reasons: string[] = [];
-    let hasPolicyRestriction = false;
     let gmailConn: NonNullable<PlanConnections['gmail']> | undefined;
     let mycalConn: NonNullable<PlanConnections['mycalendar']> | undefined;
     let mysheetsConn: NonNullable<PlanConnections['mysheets']> | undefined;
@@ -1607,9 +1606,13 @@ export class ChatService {
       const usesPersonalOnlyNotion = bound.steps.some((step) => PERSONAL_NOTION_TOOL_NAMES.has(step.tool));
       if (isOrgConv) {
         if (usesPersonalOnlyNotion) {
-          hasPolicyRestriction = true;
-          unavailableServices.push({ id: 'notion', name: 'Notion' });
-          reasons.push('Công cụ Notion cá nhân chỉ khả dụng ở Không gian cá nhân.');
+          return {
+            kind: 'refusal',
+            reason: 'Công cụ Notion cá nhân chỉ khả dụng ở Không gian cá nhân.',
+            suggestion: 'Hãy chuyển sang Không gian cá nhân hoặc dùng kết nối Notion dùng chung của nhóm.',
+            unavailableServices: [{ id: 'notion', name: 'Notion' }],
+            refusalCause: 'policy_restricted',
+          };
         }
       } else {
         const notion = await this.notionConnection?.(userId);
@@ -1778,15 +1781,23 @@ export class ChatService {
 
     if (usesMyJira) {
       if (!this.jiraBinder) {
-        hasPolicyRestriction = true;
-        unavailableServices.push({ id: 'myjira', name: 'Jira' });
-        reasons.push('Tính năng Jira chưa được kích hoạt trên hệ thống.');
+        return {
+          kind: 'refusal',
+          reason: 'Tính năng Jira chưa được kích hoạt trên hệ thống.',
+          suggestion: 'Hãy liên hệ quản trị viên để kích hoạt tính năng Jira trong không gian làm việc.',
+          unavailableServices: [{ id: 'myjira', name: 'Jira' }],
+          refusalCause: 'policy_restricted',
+        };
       } else {
         const conv = await getConversationRow();
         if (!conv) {
-          hasPolicyRestriction = true;
-          unavailableServices.push({ id: 'myjira', name: 'Jira' });
-          reasons.push('Hội thoại không tồn tại.');
+          return {
+            kind: 'refusal',
+            reason: 'Hội thoại không tồn tại.',
+            suggestion: 'Hãy mở một hội thoại hợp lệ trong không gian làm việc tổ chức và thử lại.',
+            unavailableServices: [{ id: 'myjira', name: 'Jira' }],
+            refusalCause: 'policy_restricted',
+          };
         } else {
           try {
             myjiraConn = await this.jiraBinder.bindPlan(
@@ -1820,7 +1831,7 @@ export class ChatService {
         // Gmail alone keeps the sentence it had before MyCalendar.
         suggestion: `Hãy kết nối ${unavailableServices.length === 1 && unavailableServices[0]!.id === 'gmail' ? 'Gmail' : 'dịch vụ'} ở mục "Của riêng bạn" trong trang Kết nối dịch vụ, rồi gửi lại yêu cầu.`,
         unavailableServices,
-        refusalCause: hasPolicyRestriction ? 'policy_restricted' : 'service_unavailable',
+        refusalCause: 'service_unavailable',
       };
     }
 

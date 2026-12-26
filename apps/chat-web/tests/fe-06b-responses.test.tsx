@@ -1369,5 +1369,139 @@ it('R7-01: preserves resource permission and policy refusals on connected Sheets
   expect(screen.queryByText(/đã sẵn sàng cho yêu cầu này/)).toBeNull();
   expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
   jiraView.unmount();
+
+  // 7. MyJira missing_write_scope -> preserves backend copy, badge "Thiếu quyền ghi", CTA to /settings#jira, fails closed (no resend)
+  useChatStore.getState().reset();
+  useChatStore.getState().setConversationId('R7JW');
+  useChatStore.getState().addMessage({ id: 'u-r7jw', role: 'user', content: 'Tạo issue Jira mới' });
+  act(() => {
+    handleSSEEvent(
+      'refusal',
+      JSON.stringify({
+        reason: 'Kết nối Jira hiện tại chỉ có quyền đọc; chưa có quyền ghi (write:jira-work).',
+        suggestion: 'Hãy vào Cài đặt > Kết nối dịch vụ > Jira và bấm Cấp lại quyền ghi Jira để thực hiện thao tác này.',
+        unavailableServices: [{ id: 'myjira', name: 'Jira' }],
+        refusalCause: 'resource_permission',
+        blockedResource: { serviceId: 'myjira', issue: 'missing_write_scope' },
+      }),
+      undefined,
+      'R7JW',
+    );
+  });
+  const jiraWriteView = render(renderWithServices([jiraConnectedSvc]));
+  expect(await screen.findByText(/Kết nối Jira hiện tại chỉ có quyền đọc/)).toBeInTheDocument();
+  expect(screen.getByText(/Đã kết nối · Thiếu quyền ghi/)).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  const jiraScopeLink = screen.getByRole('link', { name: /Kiểm tra quyền Atlassian Jira/ });
+  fireEvent.click(jiraScopeLink);
+  expect(navigate).toHaveBeenCalledWith('/settings#jira');
+  jiraWriteView.unmount();
+
+  // 8. Sheets out_of_scope + selectedSpreadsheets undefined fail-closed + disconnecting afterwards shows reconnect link
+  useChatStore.getState().reset();
+  useChatStore.getState().setConversationId('R7SO');
+  useChatStore.getState().addMessage({ id: 'u-r7so', role: 'user', content: 'Đọc bảng tính ngoài phạm vi' });
+  act(() => {
+    handleSSEEvent(
+      'refusal',
+      JSON.stringify({
+        reason: 'Bảng tính "sheet-foreign" không nằm trong danh sách bảng tính Google Sheets bạn đã cho phép Planora sử dụng.',
+        suggestion: 'Hãy chọn thêm bảng tính này bằng Google Picker.',
+        unavailableServices: [{ id: 'mysheets', name: 'Google Sheets của bạn' }],
+        refusalCause: 'resource_permission',
+        blockedResource: { serviceId: 'mysheets', resourceId: 'sheet-foreign', issue: 'out_of_scope' },
+      }),
+      undefined,
+      'R7SO',
+    );
+  });
+  const sheetsOosView = render(renderWithServices([{ ...sheetsRoSvc, selectedSpreadsheets: undefined }]));
+  expect(await screen.findByText(/Bảng tính "sheet-foreign" không nằm trong danh sách/)).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  // Disconnect mysheets -> switches cleanly to reconnect link, still no resend
+  sheetsOosView.rerender(
+    renderWithServices([{ ...sheetsRoSvc, personalStatus: 'not_connected', connected: false, configured: false, connectionStatus: 'unconfigured' }]),
+  );
+  expect(screen.getByRole('link', { name: /Kết nối Google Sheets/ })).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  // Reconnect with sheet-foreign in allowedScope -> verified resolved, unlocks resend
+  sheetsOosView.rerender(
+    renderWithServices([{ ...sheetsRoSvc, allowedScope: ['sheet-ro', 'sheet-foreign'] }]),
+  );
+  expect(await screen.findByRole('button', { name: 'Gửi lại yêu cầu' })).toBeEnabled();
+  sheetsOosView.unmount();
+
+  // 9. Legacy persisted Jira DB refusals (without refusalCause) fail closed safely when myjira is connected
+  for (const legacyCase of [
+    {
+      id: 'L-PROJ',
+      reason: "Project 'ATI' không tồn tại hoặc chưa được chọn trong workspace.",
+      expectedBadge: /Ngoài phạm vi đã chọn/,
+    },
+    {
+      id: 'L-SITE',
+      reason: "Bạn chưa được cấp quyền truy cập Jira site 'site-1'.",
+      expectedBadge: /Ngoài phạm vi đã chọn/,
+    },
+    {
+      id: 'L-WRITE',
+      reason: 'Kết nối Jira hiện tại chỉ có quyền đọc; chưa có quyền ghi (write:jira-work).',
+      expectedBadge: /Thiếu quyền ghi/,
+    },
+    {
+      id: 'L-CTX',
+      reason: 'Hội thoại không ở trong ngữ cảnh Jira hợp lệ của tổ chức.',
+      expectedBadge: /Bị giới hạn theo chính sách/,
+    },
+  ]) {
+    useChatStore.getState().reset();
+    useChatStore.getState().setConversationId(legacyCase.id);
+    vi.mocked(apiClient.getConversation).mockResolvedValue({
+      conversation: { id: legacyCase.id },
+      messages: [
+        { id: `u-${legacyCase.id}`, role: 'user', content: 'Cập nhật Jira' },
+        {
+          id: `r-${legacyCase.id}`,
+          role: 'assistant',
+          content: `Từ chối yêu cầu: ${legacyCase.reason}`,
+          metadata: {
+            type: 'refusal',
+            reason: legacyCase.reason,
+            unavailableServices: [{ id: 'myjira', name: 'Jira' }],
+          },
+        },
+      ],
+    } as never);
+    await loadConversationHistory(legacyCase.id, () => true);
+    const v = render(renderWithServices([jiraConnectedSvc]));
+    expect(await screen.findByText(legacyCase.reason)).toBeInTheDocument();
+    expect(screen.getByText(legacyCase.expectedBadge)).toBeInTheDocument();
+    expect(screen.queryByText(/đã sẵn sàng cho yêu cầu này/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+    v.unmount();
+  }
+
+  // 10. Org-Notion policy_restricted hides BOTH resend and "Chọn lại database Notion" even when personal Notion is connected
+  useChatStore.getState().reset();
+  useChatStore.getState().setConversationId('R7NP');
+  useChatStore.getState().addMessage({ id: 'u-r7np', role: 'user', content: 'Bình luận Notion trong Org' });
+  act(() => {
+    handleSSEEvent(
+      'refusal',
+      JSON.stringify({
+        reason: 'Công cụ Notion cá nhân chỉ khả dụng ở Không gian cá nhân.',
+        suggestion: 'Hãy chuyển sang Không gian cá nhân hoặc dùng kết nối Notion dùng chung của nhóm.',
+        unavailableServices: [{ id: 'notion', name: 'Notion' }],
+        refusalCause: 'policy_restricted',
+      }),
+      undefined,
+      'R7NP',
+    );
+  });
+  const orgNotionView = render(renderWithServices([notionConnectedSvc]));
+  expect(await screen.findByText('Công cụ Notion cá nhân chỉ khả dụng ở Không gian cá nhân.')).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  expect(screen.queryByRole('link', { name: /Chọn lại database Notion/ })).toBeNull();
+  orgNotionView.unmount();
 });
 
