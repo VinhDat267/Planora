@@ -160,6 +160,7 @@ export interface RefusalResourceBlock {
   serviceId: string;
   resourceId?: string;
   issue: 'out_of_scope' | 'read_only' | 'missing_write_scope';
+  requiredAccess?: 'read' | 'write';
 }
 
 export interface RefusalResponse {

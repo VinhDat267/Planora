@@ -330,6 +330,9 @@ export function handleSSEEvent(
                 ...(typeof rawBlock.resourceId === 'string' && rawBlock.resourceId.trim()
                   ? { resourceId: rawBlock.resourceId }
                   : {}),
+                ...(rawBlock.requiredAccess === 'read' || rawBlock.requiredAccess === 'write'
+                  ? { requiredAccess: rawBlock.requiredAccess }
+                  : {}),
                 issue: rawBlock.issue,
               }
             : undefined;

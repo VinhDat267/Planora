@@ -107,12 +107,25 @@ describe('R7-01: structured refusalCause and blockedResource classification acro
       kind: 'plan',
       thinking: 'read',
       summary: 'Đọc bảng tính',
-      steps: [{ id: 's1', tool: 'mysheets.read_sheet', description: 'Đọc', args: { spreadsheetId: 'sheet-foreign', range: 'A1:B2' }, dependsOn: [] }],
+      steps: [{ id: 's1', tool: 'mysheets.read_range', description: 'Đọc', args: { spreadsheetId: 'sheet-foreign', range: 'A1:B2' }, dependsOn: [] }],
     });
     expect(sheetsOos).toMatchObject({
       kind: 'refusal',
       refusalCause: 'resource_permission',
-      blockedResource: { serviceId: 'mysheets', resourceId: 'sheet-foreign', issue: 'out_of_scope' },
+      blockedResource: { serviceId: 'mysheets', resourceId: 'sheet-foreign', issue: 'out_of_scope', requiredAccess: 'read' },
+    });
+
+    const mixedSheets = await bind(service, {
+      kind: 'plan',
+      thinking: 'read then append',
+      summary: 'Đọc rồi thêm dòng',
+      steps: [
+        { id: 's1', tool: 'mysheets.read_range', description: 'Đọc', args: { spreadsheetId: 'sheet-foreign', range: 'A1:B2' }, dependsOn: [] },
+        { id: 's2', tool: 'mysheets.append_rows', description: 'Ghi', args: { spreadsheetId: 'sheet-foreign', sheet: 'Sheet1', rows: [['x']] }, dependsOn: ['s1'] },
+      ],
+    });
+    expect(mixedSheets.blockedResource).toEqual({
+      serviceId: 'mysheets', resourceId: 'sheet-foreign', issue: 'out_of_scope', requiredAccess: 'write',
     });
 
     // 3. Calendar out-of-scope -> resource_permission + out_of_scope

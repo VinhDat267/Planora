@@ -1409,7 +1409,7 @@ it('R7-01: preserves resource permission and policy refusals on connected Sheets
         suggestion: 'Hãy chọn thêm bảng tính này bằng Google Picker.',
         unavailableServices: [{ id: 'mysheets', name: 'Google Sheets của bạn' }],
         refusalCause: 'resource_permission',
-        blockedResource: { serviceId: 'mysheets', resourceId: 'sheet-foreign', issue: 'out_of_scope' },
+        blockedResource: { serviceId: 'mysheets', resourceId: 'sheet-foreign', issue: 'out_of_scope', requiredAccess: 'read' },
       }),
       undefined,
       'R7SO',
@@ -1430,6 +1430,43 @@ it('R7-01: preserves resource permission and policy refusals on connected Sheets
   );
   expect(await screen.findByRole('button', { name: 'Gửi lại yêu cầu' })).toBeEnabled();
   sheetsOosView.unmount();
+
+  // A write requires edit permission on the target, even after the Picker adds it.
+  useChatStore.getState().reset();
+  useChatStore.getState().setConversationId('R8SW');
+  useChatStore.getState().addMessage({ id: 'u-r8sw', role: 'user', content: 'Thêm dòng vào sheet-foreign' });
+  const writeBlock = {
+    serviceId: 'mysheets', resourceId: 'sheet-foreign', issue: 'out_of_scope', requiredAccess: 'write',
+  };
+  act(() => handleSSEEvent('refusal', JSON.stringify({
+    reason: 'Bảng tính "sheet-foreign" không nằm trong danh sách bảng tính được phép.',
+    unavailableServices: [{ id: 'mysheets', name: 'Google Sheets của bạn' }],
+    refusalCause: 'resource_permission',
+    blockedResource: writeBlock,
+  }), undefined, 'R8SW'));
+  const writeView = render(renderWithServices([sheetsRoSvc]));
+  expect(await screen.findByText(/Bảng tính "sheet-foreign"/)).toBeInTheDocument();
+  const picked = {
+    ...sheetsRoSvc,
+    allowedScope: ['sheet-ro', 'sheet-foreign'],
+    selectedSpreadsheets: [
+      { id: 'sheet-ro', title: 'Khác', canEdit: true },
+      { id: 'sheet-foreign', title: 'Báo cáo', canEdit: false },
+    ],
+  };
+  writeView.rerender(renderWithServices([picked]));
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  expect(screen.queryByText(/đã sẵn sàng cho yêu cầu này/)).toBeNull();
+  expect(screen.getByText(/Chỉ có quyền xem/)).toBeInTheDocument();
+  expect(useChatStore.getState().messages.at(-1)?.metadata?.blockedResource).toEqual(writeBlock);
+  writeView.rerender(renderWithServices([{ ...picked, selectedSpreadsheets: undefined }]));
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  writeView.rerender(renderWithServices([{
+    ...picked, selectedSpreadsheets: [{ id: 'sheet-foreign', title: 'Báo cáo', canEdit: true }],
+  }]));
+  expect(screen.getByRole('button', { name: 'Gửi lại yêu cầu' })).toBeEnabled();
+  expect(onSendMessage).not.toHaveBeenCalled();
+  writeView.unmount();
 
   // 9. Legacy persisted Jira DB refusals (without refusalCause) fail closed safely when myjira is connected
   for (const legacyCase of [

@@ -170,21 +170,24 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
       : /chỉ cho xem|chỉ có quyền (?:xem|đọc)|chưa có quyền ghi|không nằm trong (?:danh sách|phạm vi)|chưa được cấp quyền truy cập Jira site|chưa được chọn trong workspace|không tồn tại trong workspace|đã bị vô hiệu hóa|đã bị chuyển sang project|thiếu siteId hợp lệ/i.test(reason)
       ? 'resource_permission'
       : 'service_unavailable';
+  const blockedSheet = blockedResource?.serviceId === 'mysheets' && blockedResource.resourceId
+    ? current('mysheets')?.selectedSpreadsheets?.find(item => item.id === blockedResource.resourceId)
+    : undefined;
+  const sheetInScope = Boolean(
+    blockedResource?.serviceId === 'mysheets' && blockedResource.resourceId &&
+    current('mysheets')?.allowedScope?.includes(blockedResource.resourceId),
+  );
+  // Older refusals lack the requested access level. Require edit permission when it is unknown.
+  const sheetNeedsEdit = blockedResource?.serviceId === 'mysheets' &&
+    (blockedResource.issue === 'read_only' || blockedResource.requiredAccess !== 'read');
   const isRefusalCauseResolved = (): boolean => {
     if (effectiveCause === 'service_unavailable') return true;
     if (effectiveCause === 'policy_restricted') return false;
     if (!blockedResource?.resourceId || !usable(blockedResource.serviceId)) return false;
     const svc = current(blockedResource.serviceId);
     if (!svc) return false;
-    if (blockedResource.issue === 'read_only') {
-      if (blockedResource.serviceId === 'mysheets') {
-        return Boolean(
-          svc.selectedSpreadsheets?.some(
-            item => item.id === blockedResource.resourceId && item.canEdit === true,
-          ),
-        );
-      }
-      return false;
+    if (blockedResource.serviceId === 'mysheets' && blockedResource.issue !== 'missing_write_scope') {
+      return sheetInScope && (!sheetNeedsEdit || blockedSheet?.canEdit === true);
     }
     if (blockedResource.issue === 'out_of_scope') {
       if (!Array.isArray(svc.allowedScope)) return false;
@@ -262,6 +265,14 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
       };
     }
     if (missing.length === 0 && !causeResolved) {
+      if (sheetInScope && sheetNeedsEdit && blockedResource?.issue === 'out_of_scope') {
+        return {
+          displayReason: blockedSheet?.canEdit === false
+            ? 'Bảng tính đã chọn chỉ có quyền xem.'
+            : 'Chưa xác minh được quyền chỉnh sửa bảng tính đã chọn.',
+          displaySuggestion: 'Hãy kiểm tra quyền chỉnh sửa rồi chọn lại bảng tính.',
+        };
+      }
       return { displayReason: reason, displaySuggestion: suggestion };
     }
 
@@ -571,8 +582,11 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
                   (!blockedResource && /chưa có quyền ghi|JIRA_WRITE_SCOPE_REQUIRED/i.test(reason))
                 ? `Đã kết nối · Thiếu quyền ghi${blockedAccountSuffix}`
                 : blockedResource?.issue === 'read_only' ||
+                  (sheetInScope && sheetNeedsEdit && blockedSheet?.canEdit === false) ||
                   (!blockedResource && /chỉ cho xem|chỉ có quyền (?:xem|đọc)/i.test(reason))
                 ? `Đã kết nối · Chỉ có quyền xem${blockedAccountSuffix}`
+                : sheetInScope && sheetNeedsEdit
+                ? `Đã kết nối · Chưa xác minh quyền chỉnh sửa${blockedAccountSuffix}`
                 : `Đã kết nối · Ngoài phạm vi đã chọn${blockedAccountSuffix}`;
             const good = !blockedByCause && (gmailConnected || mycalConnected || mysheetsConnected || trelloConnected || githubConnected || notionConnected || telegramConnected || myjiraConnected || status === 'healthy');
             return <div key={service.id} className="flex items-center justify-between px-2.5 py-1.5 sm:p-3 rounded-xl bg-white border border-[#E8E0D6] shadow-sm gap-2 flex-wrap">

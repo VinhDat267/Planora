@@ -33,6 +33,7 @@ import {
   JIRA_WRITE_SCOPE_REQUIRED,
   MYJIRA_TOOLS,
   MYJIRA_SERVICE,
+  MYSHEETS_TOOLS,
   NOTION_OAUTH_TOOLS,
   type CalendarDigestCandidate,
   type DeferredExternalReportTarget,
@@ -905,13 +906,23 @@ export class ChatService {
         });
         if (forbiddenStep) {
           const sId = String(forbiddenStep.args.spreadsheetId);
+          // A later write to the same spreadsheet takes precedence over an initial read.
+          const requiresWrite = bound.steps.some((step) =>
+            step.args?.spreadsheetId === sId &&
+            MYSHEETS_TOOLS.some((tool) => tool.name === step.tool && tool.sideEffect === 'write'),
+          );
           return {
             kind: 'refusal',
             reason: `Bảng tính "${sId}" không nằm trong danh sách bảng tính Google Sheets bạn đã cho phép Planora sử dụng.`,
             suggestion: 'Hãy chọn thêm bảng tính này bằng Google Picker hoặc chọn một trong các bảng tính đã được cấp quyền.',
             unavailableServices: [{ id: 'mysheets', name: 'Google Sheets của bạn' }],
             refusalCause: 'resource_permission',
-            blockedResource: { serviceId: 'mysheets', resourceId: sId, issue: 'out_of_scope' },
+            blockedResource: {
+              serviceId: 'mysheets',
+              resourceId: sId,
+              issue: 'out_of_scope',
+              requiredAccess: requiresWrite ? 'write' : 'read',
+            },
           };
         }
 

@@ -221,6 +221,7 @@ describe('GET /api/services, AdapterFactory, ChatService, and health check for M
       const result = await (chatService as any).bindConnections(plan, alice.id);
       expect(result).toEqual({
         kind: 'refusal',
+        refusalCause: 'service_unavailable',
         reason: 'Google Calendar của bạn chưa được kết nối hoặc chưa chọn lịch.',
         suggestion: 'Hãy kết nối dịch vụ ở mục "Của riêng bạn" trong trang Kết nối dịch vụ, rồi gửi lại yêu cầu.',
         unavailableServices: [{ id: 'mycalendar', name: 'Google Calendar của bạn' }],
@@ -245,6 +246,7 @@ describe('GET /api/services, AdapterFactory, ChatService, and health check for M
       const result = await (chatService as any).bindConnections(plan, alice.id);
       expect(result).toEqual({
         kind: 'refusal',
+        refusalCause: 'service_unavailable',
         reason: 'Gmail chưa được kết nối hoặc cần kết nối lại.',
         suggestion: 'Hãy kết nối Gmail ở mục "Của riêng bạn" trong trang Kết nối dịch vụ, rồi gửi lại yêu cầu.',
         unavailableServices: [{ id: 'gmail', name: 'Gmail' }],
