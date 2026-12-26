@@ -107,18 +107,21 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
   /** Reads the services again: the list loaded with the page may be older than this refusal. */
   onRefreshServices?: () => void;
 }) {
-  const refresh = useRef(onRefreshServices);
-  refresh.current = onRefreshServices;
-  useLayoutEffect(() => {
-    if (connectFromChat || (message.metadata?.unavailableServices ?? []).some(row => row.id === 'trello' || row.id === 'github' || row.id === 'notion' || row.id === 'telegram' || row.id === 'myjira')) {
-      refresh.current?.();
-    }
-  }, [message.id, connectFromChat]);
   const metadata = message.metadata;
   const legacy = message.content.replace(/^Từ chối yêu cầu:\s*/, '').split(/\nGợi ý:\s*/);
   const reason = metadata?.reason || legacy[0];
   const suggestion = metadata?.suggestion || legacy.slice(1).join('\n');
   const unavailable = metadata?.unavailableServices ?? [];
+  const hasPersonalRecoveryService = unavailable.some(
+    row => row.id === 'trello' || row.id === 'github' || row.id === 'notion' || row.id === 'telegram' || row.id === 'myjira',
+  );
+  const refresh = useRef(onRefreshServices);
+  refresh.current = onRefreshServices;
+  useLayoutEffect(() => {
+    if (connectFromChat || hasPersonalRecoveryService) {
+      refresh.current?.();
+    }
+  }, [message.id, connectFromChat, hasPersonalRecoveryService]);
   const ids = new Set(unavailable.map(row => row.id));
   const rawRelevant = services.filter(service => ids.has(service.id) || new RegExp(`(^|[^\\p{L}\\p{N}])${service.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^\\p{L}\\p{N}]|$)`, 'iu').test(request));
   const mergedRows = [...rawRelevant, ...unavailable.filter(row => !rawRelevant.some(service => service.id === row.id)).map(row => ({ ...row, connected: false, configured: false, connectionStatus: 'unconfigured' as const }))];
@@ -127,19 +130,17 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
   const current = (id: string) => services.find(service => service.id === id);
   const githubCheckFailed = Boolean(servicesError);
   const githubChecking = Boolean(servicesLoading);
+  const canRecoverShared = connectFromChat || hasPersonalRecoveryService;
   const usable = (id: string) => {
     if (servicesError) return false;
     if (id === 'github') return !servicesLoading && current('github')?.personalStatus === 'connected';
     return id === 'trello' || id === 'telegram' || id === 'myjira'
       ? current(id)?.personalStatus === 'connected'
       : id === 'notion'
-      ? current('notion')?.personalStatus === 'connected' || Boolean(connectFromChat && current('notion')?.configured === true)
-      : Boolean(
-          connectFromChat &&
-            (id === 'gmail' || id === 'mycalendar' || id === 'mysheets'
-              ? current(id)?.personalStatus === 'connected'
-              : current(id)?.configured === true)
-        );
+      ? current('notion')?.personalStatus === 'connected' || Boolean(canRecoverShared && current('notion')?.configured === true)
+      : id === 'gmail' || id === 'mycalendar' || id === 'mysheets'
+      ? Boolean(connectFromChat && current(id)?.personalStatus === 'connected')
+      : Boolean(canRecoverShared && current(id)?.configured === true);
   };
   const reconnect = connectFromChat && current('gmail')?.personalStatus === 'reconnect_required';
   const mycalStatus = current('mycalendar')?.personalStatus;
@@ -152,7 +153,8 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
   const telegramStatus = current('telegram')?.personalStatus;
   const myjiraStatus = current('myjira')?.personalStatus;
   const missing = unavailable.filter(row => !usable(row.id));
-  const resend = unavailable.length > 0 && missing.length === 0 && !servicesLoading && !servicesError && onResend;
+  const allRecovered = unavailable.length > 0 && missing.length === 0 && !servicesLoading && !servicesError;
+  const resend = allRecovered && onResend;
   const hasGmail = missing.some(row => row.id === 'gmail');
   const hasMyCalendar = missing.some(row => row.id === 'mycalendar');
   const hasMySheets = missing.some(row => row.id === 'mysheets');
@@ -164,18 +166,20 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
     reason === 'Dịch vụ được yêu cầu chưa khả dụng hoặc chưa được cấp quyền trong kết nối này.';
   const isGenericPlannerConnectSuggestion =
     suggestion === 'Hãy kết nối dịch vụ và cấp phạm vi tài nguyên được phép trước khi lập kế hoạch.';
-  const displayReason =
-    onlyGitHubMissing && githubRetryable && isGenericPlannerConnectReason
-      ? githubChecking
-        ? 'Đang kiểm tra trạng thái kết nối GitHub.'
-        : githubCheckFailed
-        ? 'Tạm thời chưa kiểm tra được trạng thái kết nối GitHub.'
-        : 'GitHub tạm thời không phản hồi.'
-      : reason;
-  const displaySuggestion =
-    onlyGitHubMissing && githubRetryable && isGenericPlannerConnectSuggestion
-      ? 'Kết nối GitHub của bạn có thể vẫn còn hiệu lực. Hãy thử kiểm tra lại GitHub sau ít phút.'
-      : suggestion;
+  const displayReason = allRecovered
+    ? `${listOf(unavailable.map(row => row.name))} đã sẵn sàng cho yêu cầu này.`
+    : onlyGitHubMissing && githubRetryable && isGenericPlannerConnectReason
+    ? githubChecking
+      ? 'Đang kiểm tra trạng thái kết nối GitHub.'
+      : githubCheckFailed
+      ? 'Tạm thời chưa kiểm tra được trạng thái kết nối GitHub.'
+      : 'GitHub tạm thời không phản hồi.'
+    : reason;
+  const displaySuggestion = allRecovered
+    ? ''
+    : onlyGitHubMissing && githubRetryable && isGenericPlannerConnectSuggestion
+    ? 'Kết nối GitHub của bạn có thể vẫn còn hiệu lực. Hãy thử kiểm tra lại GitHub sau ít phút.'
+    : suggestion;
   const notionSvc = current('notion');
   const isNotionPersonal = notionSvc ? Boolean(notionSvc.personalStatus) : Boolean(conversationId);
   const hasNotion = isNotionPersonal && missing.some(row => row.id === 'notion');

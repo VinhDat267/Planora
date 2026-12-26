@@ -696,3 +696,172 @@ it('R4-01 & R4-03: GitHub transient refusal over SSE & history preserves retry a
   reauthView.unmount();
 });
 
+it('R5-P3: recovered GitHub refusal clears contradictory connect banner and mixed GitHub+Slack recovery enables resend even when Google personal flags are off', async () => {
+  const navigate = vi.fn();
+  const onSendMessage = vi.fn();
+  const onRefreshServices = vi.fn();
+  const tempGithubSvc = {
+    id: 'github',
+    name: 'GitHub',
+    configured: true,
+    connected: false,
+    connectionStatus: 'unhealthy' as const,
+    personalStatus: 'temporarily_unavailable' as const,
+    allowedScope: [],
+    login: 'octocat',
+  };
+  const healthyGithubSvc = {
+    id: 'github',
+    name: 'GitHub',
+    configured: true,
+    connected: true,
+    connectionStatus: 'healthy' as const,
+    personalStatus: 'connected' as const,
+    allowedScope: ['nhom/ati'],
+    login: 'octocat',
+  };
+  const healthySlackSvc = {
+    id: 'slack',
+    name: 'Slack',
+    configured: true,
+    connected: true,
+    connectionStatus: 'healthy' as const,
+  };
+  const unconfiguredSlackSvc = {
+    id: 'slack',
+    name: 'Slack',
+    configured: false,
+    connected: false,
+    connectionStatus: 'unconfigured' as const,
+  };
+
+  // 1. P3-1: Generic planner refusal for GitHub -> after recovery, MUST NOT keep contradictory "chưa được kết nối" reason/suggestion
+  useChatStore.getState().setConversationId('P3A');
+  useChatStore.getState().addMessage({ id: 'u-p3a', role: 'user', content: 'Liệt kê PR mở trên nhom/ati' });
+  act(() => {
+    handleSSEEvent(
+      'refusal',
+      JSON.stringify({
+        reason: 'GitHub chưa được kết nối hoặc chưa có tài nguyên được phép.',
+        suggestion: 'Hãy kết nối dịch vụ và cấp phạm vi tài nguyên được phép trước khi lập kế hoạch.',
+        unavailableServices: [{ id: 'github', name: 'GitHub' }],
+      }),
+      undefined,
+      'P3A',
+    );
+  });
+  const viewA = render(
+    <Cockpit
+      user={user('admin')}
+      navigate={navigate}
+      services={[healthySlackSvc, tempGithubSvc]}
+      servicesLoading={false}
+      servicesError={null}
+      onRefreshServices={onRefreshServices}
+      onSendMessage={onSendMessage}
+      onNewConversation={() => {}}
+      onSelectConversation={() => {}}
+      onSettings={() => {}}
+      onApprove={() => {}}
+      onCancel={() => {}}
+      recovery={null}
+    />,
+  );
+  expect(await screen.findByRole('button', { name: 'Kiểm tra lại GitHub' })).toBeEnabled();
+
+  viewA.rerender(
+    <Cockpit
+      user={user('admin')}
+      navigate={navigate}
+      services={[healthySlackSvc, healthyGithubSvc]}
+      servicesLoading={false}
+      servicesError={null}
+      onRefreshServices={onRefreshServices}
+      onSendMessage={onSendMessage}
+      onNewConversation={() => {}}
+      onSelectConversation={() => {}}
+      onSettings={() => {}}
+      onApprove={() => {}}
+      onCancel={() => {}}
+      recovery={null}
+    />,
+  );
+  expect(screen.getByText('GitHub đã được kết nối. Bạn có thể gửi lại yêu cầu.')).toBeInTheDocument();
+  expect(screen.queryByText(/GitHub chưa được kết nối hoặc chưa có tài nguyên được phép/)).toBeNull();
+  expect(screen.queryByText(/Hãy kết nối dịch vụ và cấp phạm vi tài nguyên được phép/)).toBeNull();
+  const resendA = screen.getByRole('button', { name: 'Gửi lại yêu cầu' });
+  expect(onSendMessage).not.toHaveBeenCalled();
+  fireEvent.click(resendA);
+  expect(onSendMessage).toHaveBeenCalledTimes(1);
+  expect(onSendMessage).toHaveBeenCalledWith('Liệt kê PR mở trên nhom/ati');
+  viewA.unmount();
+
+  // 2. P3-2: With Google personal flags OFF (connectFromChat=false), mixed [GitHub, Slack] refusal stays gated while Slack is unconfigured and enables resend once both GitHub and Slack are healthy
+  onSendMessage.mockClear();
+  useChatStore.getState().reset();
+  useChatStore.getState().setConversationId('P3B');
+  useChatStore.getState().addMessage({ id: 'u-p3b', role: 'user', content: 'Đọc PR nhom/ati và gửi lên Slack' });
+  act(() => {
+    handleSSEEvent(
+      'refusal',
+      JSON.stringify({
+        reason: 'GitHub và Slack chưa được kết nối hoặc chưa có tài nguyên được phép.',
+        suggestion: 'Hãy kết nối dịch vụ và cấp phạm vi tài nguyên được phép trước khi lập kế hoạch.',
+        unavailableServices: [
+          { id: 'github', name: 'GitHub' },
+          { id: 'slack', name: 'Slack' },
+        ],
+      }),
+      undefined,
+      'P3B',
+    );
+  });
+  const viewB = render(
+    <Cockpit
+      user={user('admin')}
+      navigate={navigate}
+      services={[unconfiguredSlackSvc, healthyGithubSvc]}
+      servicesLoading={false}
+      servicesError={null}
+      onRefreshServices={onRefreshServices}
+      onSendMessage={onSendMessage}
+      onNewConversation={() => {}}
+      onSelectConversation={() => {}}
+      onSettings={() => {}}
+      onApprove={() => {}}
+      onCancel={() => {}}
+      recovery={null}
+    />,
+  );
+  // Slack still missing -> no resend yet, keeps Slack connect link
+  expect(await screen.findByRole('link', { name: /Kết nối Slack/ })).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+
+  // Both GitHub and Slack healthy even though getRuntime returns no Google flags (connectFromChat=false)
+  viewB.rerender(
+    <Cockpit
+      user={user('admin')}
+      navigate={navigate}
+      services={[healthySlackSvc, healthyGithubSvc]}
+      servicesLoading={false}
+      servicesError={null}
+      onRefreshServices={onRefreshServices}
+      onSendMessage={onSendMessage}
+      onNewConversation={() => {}}
+      onSelectConversation={() => {}}
+      onSettings={() => {}}
+      onApprove={() => {}}
+      onCancel={() => {}}
+      recovery={null}
+    />,
+  );
+  expect(screen.queryByRole('link', { name: /Kết nối Slack/ })).toBeNull();
+  expect(screen.queryByText(/GitHub và Slack chưa được kết nối/)).toBeNull();
+  expect(screen.getByText('GitHub và Slack đã được kết nối. Bạn có thể gửi lại yêu cầu.')).toBeInTheDocument();
+  const resendB = screen.getByRole('button', { name: 'Gửi lại yêu cầu' });
+  fireEvent.click(resendB);
+  expect(onSendMessage).toHaveBeenCalledTimes(1);
+  expect(onSendMessage).toHaveBeenCalledWith('Đọc PR nhom/ati và gửi lên Slack');
+  viewB.unmount();
+});
+
