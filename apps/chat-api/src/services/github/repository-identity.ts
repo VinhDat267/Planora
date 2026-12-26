@@ -1,15 +1,22 @@
 import type { GitHubTeamRepoItem } from '../../db/repositories/github-team-repo.js';
-import type { GitHubRepoSummary } from './oauth-client.js';
+
+export type LiveRepoIdentity = {
+  id?: string | number | null;
+  fullName?: string | null;
+  member?: boolean;
+};
 
 /**
  * Matches scoped GitHub repositories against live accessible repositories by requiring
  * both repository ID (stringified) and case-insensitive fullName on the SAME live record
  * with active membership (`member !== false`). Records missing either identifier are excluded.
  */
-export function filterGitHubMemberRepos(
-  scope: readonly GitHubTeamRepoItem[],
-  live: readonly (GitHubRepoSummary & { member?: boolean })[],
-): GitHubTeamRepoItem[] {
+export function filterGitHubMemberRepos<
+  T extends Pick<GitHubTeamRepoItem, 'repoId' | 'fullName'>,
+>(
+  scope: readonly T[],
+  live: readonly LiveRepoIdentity[],
+): T[] {
   const verifiedPairs = new Set<string>();
   for (const repo of live) {
     if (!repo || repo.member === false) continue;

@@ -381,4 +381,112 @@ describe('GitHub connection routes', () => {
       .send({ state: state2, code: 'valid-code' });
     expect(res403.status).toBe(403);
   });
+
+  it('P2-02: GitHub status matches runtime repository identity across drift, case-only, partial, and multi-workspace scopes', async () => {
+    const app = build();
+    await credentials.saveCredentials(
+      'github',
+      encryptCredentials({ accessToken: 'gho_alice', login: 'alice_octo', githubUserId: '1' }, key),
+      alice.id,
+    );
+    await teamRepo.replace({
+      scopeId: workspaceId,
+      chosenBy: alice.id,
+      repos: [{ repoId: '101', fullName: 'nhom/ati', name: 'ati' }],
+    });
+
+    const driftCases: Array<{ label: string; live: any[] }> = [
+      { label: 'swapped ID', live: [{ id: 999, name: 'ati', full_name: 'nhom/ati', private: true }] },
+      { label: 'renamed slug', live: [{ id: 101, name: 'new', full_name: 'nhom/new', private: true }] },
+      {
+        label: 'split across two rows',
+        live: [
+          { id: 999, name: 'ati', full_name: 'nhom/ati', private: true },
+          { id: 101, name: 'new', full_name: 'nhom/new', private: true },
+        ],
+      },
+      { label: 'missing ID', live: [{ name: 'ati', full_name: 'nhom/ati', private: true }] },
+    ];
+
+    for (const drift of driftCases) {
+      fakeReposResponse = { status: 200, body: drift.live };
+      const connection = await request(app)
+        .get('/api/connections/github')
+        .set('Authorization', bearer(alice))
+        .set('x-workspace-id', workspaceId);
+      expect(connection.status, drift.label).toBe(200);
+      expect(connection.body.status, drift.label).toBe('needs_membership');
+      expect(connection.body.repos[0]?.accessible, drift.label).toBe(false);
+    }
+
+    // Case-only name change with matching ID stays connected
+    fakeReposResponse = {
+      status: 200,
+      body: [{ id: 101, name: 'ATI', full_name: 'NHOM/ATI', private: true }],
+    };
+    const caseRes = await request(app)
+      .get('/api/connections/github')
+      .set('Authorization', bearer(alice))
+      .set('x-workspace-id', workspaceId);
+    expect(caseRes.status).toBe(200);
+    expect(caseRes.body.status).toBe('connected');
+    expect(caseRes.body.repos[0]?.accessible).toBe(true);
+
+    // Two scoped repos where one has swapped ID: keeps only the valid repo accessible
+    await teamRepo.replace({
+      scopeId: workspaceId,
+      chosenBy: alice.id,
+      repos: [
+        { repoId: '101', fullName: 'nhom/ati', name: 'ati' },
+        { repoId: '102', fullName: 'nhom/valid', name: 'valid' },
+      ],
+    });
+    fakeReposResponse = {
+      status: 200,
+      body: [
+        { id: 999, name: 'ati', full_name: 'nhom/ati', private: true },
+        { id: 102, name: 'valid', full_name: 'nhom/valid', private: true },
+      ],
+    };
+    const partialRes = await request(app)
+      .get('/api/connections/github')
+      .set('Authorization', bearer(alice))
+      .set('x-workspace-id', workspaceId);
+    expect(partialRes.status).toBe(200);
+    expect(partialRes.body.status).toBe('connected');
+    expect(partialRes.body.repos).toEqual([
+      { repoId: '101', fullName: 'nhom/ati', name: 'ati', accessible: false },
+      { repoId: '102', fullName: 'nhom/valid', name: 'valid', accessible: true },
+    ]);
+
+    // Same slug across two workspaces with different repoIds: only matching workspace is connected
+    const wsOther = await workspaceRepo.create(alice.id, 'Other GitHub WS');
+    await teamRepo.replace({
+      scopeId: workspaceId,
+      chosenBy: alice.id,
+      repos: [{ repoId: '101', fullName: 'nhom/ati', name: 'ati' }],
+    });
+    await teamRepo.replace({
+      scopeId: wsOther.id,
+      chosenBy: alice.id,
+      repos: [{ repoId: '202', fullName: 'nhom/ati', name: 'ati' }],
+    });
+    fakeReposResponse = {
+      status: 200,
+      body: [{ id: 101, name: 'ati', full_name: 'nhom/ati', private: true }],
+    };
+    const wsMatch = await request(app)
+      .get('/api/connections/github')
+      .set('Authorization', bearer(alice))
+      .set('x-workspace-id', workspaceId);
+    expect(wsMatch.body.status).toBe('connected');
+    expect(wsMatch.body.repos[0]?.accessible).toBe(true);
+
+    const wsMismatch = await request(app)
+      .get('/api/connections/github')
+      .set('Authorization', bearer(alice))
+      .set('x-workspace-id', wsOther.id);
+    expect(wsMismatch.body.status).toBe('needs_membership');
+    expect(wsMismatch.body.repos[0]?.accessible).toBe(false);
+  });
 });

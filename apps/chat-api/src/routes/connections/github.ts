@@ -18,6 +18,7 @@ import {
   GitHubOAuthError,
   type GitHubRepoSummary,
 } from '../../services/github/oauth-client.js';
+import { filterGitHubMemberRepos } from '../../services/github/repository-identity.js';
 import type { GitHubTokenManager } from '../../services/github/token-manager.js';
 
 const COOKIE = 'ati_github_browser';
@@ -594,12 +595,12 @@ export function createGitHubConnectionRoutes(options: GitHubConnectionsOptions):
         }
       }
 
-      const accessibleSet = new Set(callerRepos.map((r) => r.fullName.toLowerCase()));
+      const accessibleRepos = new Set(filterGitHubMemberRepos(scope.repos, callerRepos));
       const repos = scope.repos.map((r) => ({
         repoId: r.repoId,
         fullName: r.fullName,
         name: r.name,
-        accessible: accessibleSet.has(r.fullName.toLowerCase()),
+        accessible: accessibleRepos.has(r),
       }));
 
       const anyAccessible = repos.some((r) => r.accessible);

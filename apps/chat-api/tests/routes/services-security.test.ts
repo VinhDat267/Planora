@@ -433,7 +433,7 @@ describe('service credential and health boundary', () => {
 
   it('verifies live GitHub repo membership when githubOAuthClient and githubTokens are provided (2e)', async () => {
     const githubConfig = encryptCredentials({ accessToken: 'gho-live', login: 'octocat' }, key);
-    let callerRepos: Array<{ fullName: string; member?: boolean }> = [];
+    let callerRepos: Array<{ id?: string; fullName: string; member?: boolean }> = [];
     let tokenError: Error | null = null;
     const seenTokenSignals: Array<AbortSignal | undefined> = [];
     const seenRepoSignals: Array<AbortSignal | undefined> = [];
@@ -480,7 +480,7 @@ describe('service credential and health boundary', () => {
     });
 
     // Accessible repo -> connected: true, connectionStatus: 'healthy'
-    callerRepos = [{ fullName: 'org/private-repo', member: true }];
+    callerRepos = [{ id: 'r-1', fullName: 'org/private-repo', member: true }];
     const resAccess = await request(app).get('/api/services').set('Authorization', `Bearer ${token}`);
     const ghAccess = resAccess.body.services.find((s: any) => s.id === 'github');
     expect(ghAccess).toMatchObject({
@@ -504,6 +504,108 @@ describe('service credential and health boundary', () => {
       personalStatus: 'reconnect_required',
       allowedScope: [],
     });
+  });
+
+  it('P2-02: GitHub status matches runtime repository identity on /api/services (rejects swapped ID, rename, split rows, missing ID, member:false)', async () => {
+    const githubConfig = encryptCredentials({ accessToken: 'gho-live', login: 'octocat' }, key);
+    let scopedRepos: Array<{ repoId: string; fullName: string }> = [
+      { repoId: '101', fullName: 'nhom/ati' },
+    ];
+    let liveRepos: Array<Record<string, unknown>> = [];
+
+    const app = createApp({
+      jwtSecret: secret,
+      credentialRepo: {
+        getCredentials: async () => null,
+        getPersonalCredentials: async () => null,
+        getPersonalConnectionStatus: async (service: string) =>
+          service === 'github'
+            ? { id: 'c-gh-p202', status: 'active', config: githubConfig, updated_at: new Date() }
+            : null,
+      } as any,
+      encryptionKey: key,
+      githubTeamRepo: {
+        get: async () => ({ repos: scopedRepos }),
+      } as any,
+      githubTokens: {
+        forConnection: () => ({
+          getAccessToken: async () => 'gho-live',
+        }),
+      } as any,
+      githubOAuthClient: {
+        repos: async () => liveRepos,
+      } as any,
+    });
+
+    const driftCases: Array<{ label: string; live: Array<Record<string, unknown>> }> = [
+      { label: 'swapped ID', live: [{ id: '999', fullName: 'nhom/ati', member: true }] },
+      { label: 'renamed slug', live: [{ id: '101', fullName: 'nhom/new', member: true }] },
+      {
+        label: 'split across two rows',
+        live: [
+          { id: '999', fullName: 'nhom/ati', member: true },
+          { id: '101', fullName: 'nhom/new', member: true },
+        ],
+      },
+      { label: 'missing ID', live: [{ fullName: 'nhom/ati', member: true }] },
+      { label: 'member false', live: [{ id: '101', fullName: 'nhom/ati', member: false }] },
+    ];
+
+    for (const drift of driftCases) {
+      liveRepos = drift.live;
+      const res = await request(app).get('/api/services').set('Authorization', `Bearer ${token}`);
+      expect(res.status, drift.label).toBe(200);
+      const service = res.body.services.find((s: any) => s.id === 'github');
+      expect(service, drift.label).toMatchObject({
+        connected: false,
+        personalStatus: 'needs_membership',
+        connectionStatus: 'needs_scope',
+        allowedScope: [],
+      });
+    }
+
+    // Matching ID with case-only fullName difference + repoId/full_name alias -> connected
+    liveRepos = [{ repoId: 101, full_name: 'NHOM/ATI', member: true }];
+    const caseRes = await request(app).get('/api/services').set('Authorization', `Bearer ${token}`);
+    const caseService = caseRes.body.services.find((s: any) => s.id === 'github');
+    expect(caseService).toMatchObject({
+      connected: true,
+      personalStatus: 'connected',
+      connectionStatus: 'healthy',
+      allowedScope: ['nhom/ati'],
+    });
+
+    // Two scoped repos where one has swapped ID -> only valid repo remains in allowedScope
+    scopedRepos = [
+      { repoId: '101', fullName: 'nhom/ati' },
+      { repoId: '102', fullName: 'nhom/valid' },
+    ];
+    liveRepos = [
+      { id: '999', fullName: 'nhom/ati', member: true },
+      { id: '102', fullName: 'nhom/valid', member: true },
+    ];
+    const partialRes = await request(app).get('/api/services').set('Authorization', `Bearer ${token}`);
+    const partialService = partialRes.body.services.find((s: any) => s.id === 'github');
+    expect(partialService).toMatchObject({
+      connected: true,
+      personalStatus: 'connected',
+      connectionStatus: 'healthy',
+      allowedScope: ['nhom/valid'],
+    });
+
+    // Helper directly rejects member: false and preserves original scoped item references
+    const { filterGitHubMemberRepos } = await import('../../src/services/github/repository-identity.js');
+    const itemA = { repoId: '101', fullName: 'nhom/ati', name: 'ati' };
+    const itemB = { repoId: '102', fullName: 'nhom/valid', name: 'valid' };
+    const helperFiltered = filterGitHubMemberRepos(
+      [itemA, itemB],
+      [
+        { id: '101', fullName: 'nhom/ati', member: false },
+        { id: 102, fullName: 'NHOM/VALID', member: true },
+      ],
+    );
+    expect(helperFiltered).toHaveLength(1);
+    expect(helperFiltered[0]).toBe(itemB);
   });
 
   it('keeps notion shared (without personalStatus) when notion.repo is passed without notion.oauth', async () => {

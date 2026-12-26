@@ -37,6 +37,7 @@ import type { ServiceTransport } from '../services/transports/types.js';
 import { isAdmin } from '../auth/jwt.js';
 import type { NotionConnectionRepo } from '../db/repositories/notion-connection-repo.js';
 import { createNotionConnectionLookup } from '../services/notion/connection-reference.js';
+import { filterGitHubMemberRepos } from '../services/github/repository-identity.js';
 import { createTrelloTransport } from '../services/transports/trello.js';
 
 export interface ServicesRoutesOptions {
@@ -718,18 +719,17 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
                           AbortSignal.timeout(10_000),
                         );
                         if (Array.isArray(callerRepos)) {
-                          const accessibleRepos = teamScope.repos.filter((tr) =>
-                            callerRepos.some(
-                              (cr: any) =>
-                                cr.member !== false &&
-                                ((typeof cr.fullName === 'string' &&
-                                  cr.fullName.toLowerCase() === tr.fullName.toLowerCase()) ||
-                                  (typeof cr.full_name === 'string' &&
-                                    cr.full_name.toLowerCase() === tr.fullName.toLowerCase()) ||
-                                  (cr.id !== undefined && String(cr.id) === String(tr.repoId)) ||
-                                  (cr.repoId !== undefined && String(cr.repoId) === String(tr.repoId))),
-                            ),
-                          );
+                          const normalizedLive = callerRepos.map((cr: any) => ({
+                            id: cr?.id ?? cr?.repoId ?? null,
+                            fullName:
+                              typeof cr?.fullName === 'string'
+                                ? cr.fullName
+                                : typeof cr?.full_name === 'string'
+                                  ? cr.full_name
+                                  : null,
+                            member: cr?.member,
+                          }));
+                          const accessibleRepos = filterGitHubMemberRepos(teamScope.repos, normalizedLive);
                           if (accessibleRepos.length === 0) {
                             personalStatus = 'needs_membership';
                             personalAllowedScope = [];
