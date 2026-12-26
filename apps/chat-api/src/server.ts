@@ -584,6 +584,7 @@ async function bootstrap() {
               clientSecret: env.GITHUB_OAUTH.clientSecret,
               tokenEndpointAuthMethod: 'client_secret_post',
               rotatingRefreshTokens: true,
+              requireReplacementRefreshToken: true,
             };
           }
           if (service === 'trello' && env.TRELLO_OAUTH) {

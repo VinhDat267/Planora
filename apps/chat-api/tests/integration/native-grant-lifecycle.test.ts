@@ -262,6 +262,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
             clientSecret: oauth.clientSecret,
             tokenEndpointAuthMethod: 'client_secret_post',
             rotatingRefreshTokens: true,
+            requireReplacementRefreshToken: true,
           };
         },
       });
@@ -1023,6 +1024,230 @@ describe.skipIf(!process.env.DATABASE_URL)(
         spyB.mockRestore();
       }
     });
+
+    it('P2-01: github rotating grant rejects a missing replacement across workers', async () => {
+      const stackA = buildOAuthStack(poolA);
+      const stackB = buildOAuthStack(poolB);
+
+      // 1. Missing refresh_token in 200 response across worker A then worker B
+      const userMissing = await createSyntheticUser(ctx.pool, 'P2-01 GitHub Missing RT', 'p201miss');
+      const savedMissing = await stackA.credRepo.saveCredentials(
+        'github',
+        encryptCredentials(
+          {
+            accessToken: 'ghu_old_missing',
+            refreshToken: 'ghr_old_missing',
+            githubUserId: '6101',
+            login: 'p201-miss',
+            connectedAt: new Date().toISOString(),
+          },
+          ENCRYPTION_KEY,
+        ),
+        userMissing,
+      );
+
+      nextTokenPayload = () => ({
+        access_token: 'ghu_new',
+        token_type: 'bearer',
+        expires_in: 3600,
+      });
+
+      const results: Array<PromiseSettledResult<string>> = [];
+      const [resA] = await Promise.allSettled([
+        stackA.githubTokens
+          .forConnection(userMissing, savedMissing.id, {
+            accessToken: 'ghu_old_missing',
+            refreshToken: 'ghr_old_missing',
+          })
+          .getAccessToken({ signal: AbortSignal.timeout(5_000) }),
+      ]);
+      results.push(resA!);
+
+      const rowForB = await stackB.credRepo.getPersonalConnectionStatus('github', userMissing);
+      const decForB = rowForB ? decryptCredentials(rowForB.config, ENCRYPTION_KEY) : {};
+      const [resB] = await Promise.allSettled([
+        stackB.githubTokens
+          .forConnection(userMissing, rowForB?.id ?? savedMissing.id, {
+            accessToken: typeof decForB.accessToken === 'string' ? decForB.accessToken : 'ghu_old_missing',
+            refreshToken: typeof decForB.refreshToken === 'string' ? decForB.refreshToken : 'ghr_old_missing',
+          })
+          .getAccessToken({ forceRefresh: true, signal: AbortSignal.timeout(5_000) }),
+      ]);
+      results.push(resB!);
+
+      const row = await stackA.credRepo.getPersonalConnectionStatus('github', userMissing);
+      expect(results.map((r) => r.status)).toEqual(['rejected', 'rejected']);
+      expect(refreshCalls).toBe(1);
+      expect(row?.status).toBe('reconnect_required');
+      expect(decryptCredentials(row!.config, ENCRYPTION_KEY).accessToken).not.toBe('ghu_new');
+
+      // 2. Whitespace-only refresh_token is also rejected without committing new access token
+      refreshCalls = 0;
+      const userBlank = await createSyntheticUser(ctx.pool, 'P2-01 GitHub Blank RT', 'p201blank');
+      const savedBlank = await stackA.credRepo.saveCredentials(
+        'github',
+        encryptCredentials(
+          {
+            accessToken: 'ghu_old_blank',
+            refreshToken: 'ghr_old_blank',
+            githubUserId: '6102',
+            login: 'p201-blank',
+            connectedAt: new Date().toISOString(),
+          },
+          ENCRYPTION_KEY,
+        ),
+        userBlank,
+      );
+      nextTokenPayload = () => ({
+        access_token: 'ghu_new_blank',
+        refresh_token: '   ',
+        token_type: 'bearer',
+        expires_in: 3600,
+      });
+      await expect(
+        stackA.githubTokens
+          .forConnection(userBlank, savedBlank.id, {
+            accessToken: 'ghu_old_blank',
+            refreshToken: 'ghr_old_blank',
+          })
+          .getAccessToken({ signal: AbortSignal.timeout(5_000) }),
+      ).rejects.toMatchObject({ category: 'AUTH_ERROR' });
+      expect(refreshCalls).toBe(1);
+      const blankRow = await stackA.credRepo.getPersonalConnectionStatus('github', userBlank);
+      expect(blankRow?.status).toBe('reconnect_required');
+      expect(decryptCredentials(blankRow!.config, ENCRYPTION_KEY).accessToken).not.toBe('ghu_new_blank');
+
+      // 3. Reconnect mid-HTTP race: late incomplete response must NOT revoke the new credential
+      refreshCalls = 0;
+      const userRace = await createSyntheticUser(ctx.pool, 'P2-01 GitHub Race', 'p201race');
+      const oldRace = await stackA.credRepo.saveCredentials(
+        'github',
+        encryptCredentials(
+          {
+            accessToken: 'ghu_old_race',
+            refreshToken: 'ghr_old_race',
+            githubUserId: '6103',
+            login: 'p201-race',
+            connectedAt: new Date().toISOString(),
+          },
+          ENCRYPTION_KEY,
+        ),
+        userRace,
+      );
+      let releaseRace!: () => void;
+      const raceHold = new Promise<void>((resolve) => {
+        releaseRace = resolve;
+      });
+      let enteredRace!: () => void;
+      const enteredRacePromise = new Promise<void>((resolve) => {
+        enteredRace = resolve;
+      });
+      nextTokenPayload = () => ({
+        access_token: 'ghu_stale_race',
+        token_type: 'bearer',
+        expires_in: 3600,
+      });
+      onTokenRequest = async () => {
+        enteredRace();
+        await raceHold;
+      };
+      try {
+        const stalePromise = stackA.githubTokens
+          .forConnection(userRace, oldRace.id, {
+            accessToken: 'ghu_old_race',
+            refreshToken: 'ghr_old_race',
+          })
+          .getAccessToken({ signal: AbortSignal.timeout(5_000) });
+
+        await withTimeout(enteredRacePromise, 5_000, 'P2-01 GitHub stale refresh entering HTTP');
+
+        const newCredential = await stackB.credRepo.saveCredentials(
+          'github',
+          encryptCredentials(
+            {
+              accessToken: 'ghu_reconnected_fresh',
+              refreshToken: 'ghr_reconnected_fresh',
+              tokenExpiresAt: new Date(Date.now() + 3600_000).toISOString(),
+              githubUserId: '6103',
+              login: 'p201-race',
+              connectedAt: new Date().toISOString(),
+            },
+            ENCRYPTION_KEY,
+          ),
+          userRace,
+        );
+
+        releaseRace();
+        await expect(stalePromise).rejects.toMatchObject({ category: 'AUTH_ERROR' });
+
+        const after = await stackB.credRepo.getPersonalConnectionStatus('github', userRace);
+        expect(after?.id).toBe(newCredential.id);
+        expect(after?.status).toBe('active');
+        const decAfter = decryptCredentials(after!.config, ENCRYPTION_KEY);
+        expect(decAfter.accessToken).toBe('ghu_reconnected_fresh');
+        expect(decAfter.refreshToken).toBe('ghr_reconnected_fresh');
+      } finally {
+        onTokenRequest = undefined;
+        releaseRace();
+      }
+
+      // 4. Valid rotation with replacement refresh_token still commits cleanly
+      refreshCalls = 0;
+      const userOk = await createSyntheticUser(ctx.pool, 'P2-01 GitHub Valid', 'p201ok');
+      const savedOk = await stackA.credRepo.saveCredentials(
+        'github',
+        encryptCredentials(
+          {
+            accessToken: 'ghu_old_ok',
+            refreshToken: 'ghr_old_ok',
+            githubUserId: '6104',
+            login: 'p201-ok',
+            connectedAt: new Date().toISOString(),
+          },
+          ENCRYPTION_KEY,
+        ),
+        userOk,
+      );
+      nextTokenPayload = () => ({
+        access_token: 'ghu_rotated_ok',
+        refresh_token: 'ghr_rotated_ok',
+        token_type: 'bearer',
+        expires_in: 3600,
+      });
+      const okToken = await stackA.githubTokens
+        .forConnection(userOk, savedOk.id, {
+          accessToken: 'ghu_old_ok',
+          refreshToken: 'ghr_old_ok',
+        })
+        .getAccessToken({ signal: AbortSignal.timeout(5_000) });
+      expect(okToken).toBe('ghu_rotated_ok');
+      expect(refreshCalls).toBe(1);
+      const okRow = await stackA.credRepo.getPersonalConnectionStatus('github', userOk);
+      expect(okRow?.status).toBe('active');
+      expect(decryptCredentials(okRow!.config, ENCRYPTION_KEY).refreshToken).toBe('ghr_rotated_ok');
+
+      // 5. Access-only gho_ grant triggers 0 refreshes
+      refreshCalls = 0;
+      const userGho = await createSyntheticUser(ctx.pool, 'P2-01 GitHub GHO', 'p201gho');
+      const savedGho = await stackA.credRepo.saveCredentials(
+        'github',
+        encryptCredentials(
+          {
+            accessToken: 'gho_permanent_p201',
+            githubUserId: '6105',
+            login: 'p201-gho',
+            connectedAt: new Date().toISOString(),
+          },
+          ENCRYPTION_KEY,
+        ),
+        userGho,
+      );
+      const ghoToken = await stackA.githubTokens
+        .forConnection(userGho, savedGho.id, { accessToken: 'gho_permanent_p201' })
+        .getAccessToken({ signal: AbortSignal.timeout(5_000) });
+      expect(ghoToken).toBe('gho_permanent_p201');
+      expect(refreshCalls).toBe(0);
+    });
   },
 );
 
@@ -1187,6 +1412,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
               clientSecret: 'gh-form-secret',
               tokenEndpointAuthMethod: 'client_secret_post',
               rotatingRefreshTokens: true,
+              requireReplacementRefreshToken: true,
             };
           }
           return null;
