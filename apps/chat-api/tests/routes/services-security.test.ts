@@ -637,7 +637,12 @@ describe('service credential and health boundary', () => {
         getPersonalCredentials: async () => null,
         getPersonalConnectionStatus: async (service: string) =>
           service === 'github'
-            ? { id: 'c-gh-p3', status: 'active', config: githubConfig, updated_at: new Date() }
+            ? {
+                id: 'c-gh-p3',
+                status: 'active',
+                config: githubConfig,
+                updated_at: new Date('2026-12-26T00:00:00.503Z'),
+              }
             : null,
         markReconnectRequired,
       } as any,
@@ -699,7 +704,15 @@ describe('service credential and health boundary', () => {
       connectionStatus: 'unhealthy',
       allowedScope: [],
     });
-    expect(JSON.stringify(outage503.github)).not.toContain('503');
+    expect(outage503.github.connectedAt).toBe('2026-12-26T00:00:00.503Z');
+    expect(outage503.github).not.toHaveProperty('error');
+    expect(outage503.github).not.toHaveProperty('errorMessage');
+    expect(outage503.github).not.toHaveProperty('statusReason');
+    expect(outage503.github).not.toHaveProperty('details');
+    expect(JSON.stringify(outage503.github)).not.toContain('GitHub OAuth request failed: server (503)');
+    expect(JSON.stringify(outage503.github)).not.toContain('GitHubOAuthError');
+    const { connectedAt: _outageConnectedAt, ...githubWithoutTimestamp } = outage503.github;
+    expect(JSON.stringify(githubWithoutTimestamp)).not.toContain('503');
     expect(outage503.slack?.configured).toBe(true);
     expect([tokenCalls, repoCalls]).toEqual([1, 1]);
 
