@@ -92,7 +92,7 @@ function ResponseCard({ request, title, children, moment }: { request: string; t
 /** "A", "A và B", "A, B và C". */
 const listOf = (names: string[]) => names.length > 1 ? `${names.slice(0, -1).join(', ')} và ${names[names.length - 1]}` : names[0] ?? '';
 
-export function RefusalMoment({ message, request, services, canConfigure, navigate, onEdit, connectFromChat = false, conversationId, onResend, servicesLoading, onRefreshServices }: {
+export function RefusalMoment({ message, request, services, canConfigure, navigate, onEdit, connectFromChat = false, conversationId, onResend, servicesLoading, servicesError, onRefreshServices }: {
   message: ChatMessage; request: string; services: ServiceInfo[]; canConfigure: boolean;
   navigate: (path: string) => void; onEdit: (text: string) => void;
   /** OAUTH-01, only while GMAIL_ENABLED is on. Off, the screen stays as before: no reading again, no "Gửi lại yêu cầu". */
@@ -102,6 +102,8 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
   /** Sends the request again as a new message, once every missing service can be used. */
   onResend?: (text: string) => void;
   servicesLoading?: boolean;
+  /** Error message when the latest /api/services refresh failed; prevents treating an empty or stale list as disconnected. */
+  servicesError?: string | null;
   /** Reads the services again: the list loaded with the page may be older than this refusal. */
   onRefreshServices?: () => void;
 }) {
@@ -123,8 +125,12 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
   const rows = mergedRows.filter((row, idx) => idx === mergedRows.findIndex(other => other.name.trim().toLocaleLowerCase() === row.name.trim().toLocaleLowerCase()));
   // What the refusal named may be usable by now: Gmail/MyCalendar/MySheets once this person connected it, a shared service once configured.
   const current = (id: string) => services.find(service => service.id === id);
-  const usable = (id: string) =>
-    id === 'trello' || id === 'github' || id === 'telegram' || id === 'myjira'
+  const githubCheckFailed = Boolean(servicesError);
+  const githubChecking = Boolean(servicesLoading);
+  const usable = (id: string) => {
+    if (servicesError) return false;
+    if (id === 'github') return !servicesLoading && current('github')?.personalStatus === 'connected';
+    return id === 'trello' || id === 'telegram' || id === 'myjira'
       ? current(id)?.personalStatus === 'connected'
       : id === 'notion'
       ? current('notion')?.personalStatus === 'connected' || Boolean(connectFromChat && current('notion')?.configured === true)
@@ -134,21 +140,42 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
               ? current(id)?.personalStatus === 'connected'
               : current(id)?.configured === true)
         );
+  };
   const reconnect = connectFromChat && current('gmail')?.personalStatus === 'reconnect_required';
   const mycalStatus = current('mycalendar')?.personalStatus;
   const mysheetsStatus = current('mysheets')?.personalStatus;
   const trelloStatus = current('trello')?.personalStatus;
   const githubStatus = current('github')?.personalStatus;
+  const githubRetryable =
+    githubCheckFailed || githubChecking || githubStatus === 'temporarily_unavailable';
   const notionStatus = current('notion')?.personalStatus;
   const telegramStatus = current('telegram')?.personalStatus;
   const myjiraStatus = current('myjira')?.personalStatus;
   const missing = unavailable.filter(row => !usable(row.id));
-  const resend = unavailable.length > 0 && missing.length === 0 && !servicesLoading && onResend;
+  const resend = unavailable.length > 0 && missing.length === 0 && !servicesLoading && !servicesError && onResend;
   const hasGmail = missing.some(row => row.id === 'gmail');
   const hasMyCalendar = missing.some(row => row.id === 'mycalendar');
   const hasMySheets = missing.some(row => row.id === 'mysheets');
   const hasTrello = missing.some(row => row.id === 'trello');
   const hasGitHub = missing.some(row => row.id === 'github');
+  const onlyGitHubMissing = missing.length > 0 && missing.every(row => row.id === 'github');
+  const isGenericPlannerConnectReason =
+    reason === 'GitHub chưa được kết nối hoặc chưa có tài nguyên được phép.' ||
+    reason === 'Dịch vụ được yêu cầu chưa khả dụng hoặc chưa được cấp quyền trong kết nối này.';
+  const isGenericPlannerConnectSuggestion =
+    suggestion === 'Hãy kết nối dịch vụ và cấp phạm vi tài nguyên được phép trước khi lập kế hoạch.';
+  const displayReason =
+    onlyGitHubMissing && githubRetryable && isGenericPlannerConnectReason
+      ? githubChecking
+        ? 'Đang kiểm tra trạng thái kết nối GitHub.'
+        : githubCheckFailed
+        ? 'Tạm thời chưa kiểm tra được trạng thái kết nối GitHub.'
+        : 'GitHub tạm thời không phản hồi.'
+      : reason;
+  const displaySuggestion =
+    onlyGitHubMissing && githubRetryable && isGenericPlannerConnectSuggestion
+      ? 'Kết nối GitHub của bạn có thể vẫn còn hiệu lực. Hãy thử kiểm tra lại GitHub sau ít phút.'
+      : suggestion;
   const notionSvc = current('notion');
   const isNotionPersonal = notionSvc ? Boolean(notionSvc.personalStatus) : Boolean(conversationId);
   const hasNotion = isNotionPersonal && missing.some(row => row.id === 'notion');
@@ -304,7 +331,7 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
     <div id={`scenario-content-${unavailable.length ? 1 : 2}`} className="scenario-panel v3-space-y-2.5 sm:v3-space-y-4">
       <div className="p-2.5 sm:p-4 rounded-xl bg-[#F8F4EE] border border-[#E8E0D6] text-sm text-[#1a0e08] font-medium flex items-start gap-2.5 sm:gap-3">
         <svg aria-hidden="true" className="w-5 h-5 text-[#FF5701] flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" /></svg>
-        <div className="v3-space-y-1 min-w-0"><p className="text-xs sm:text-sm font-semibold text-[#1a0e08] whitespace-pre-wrap break-words">{reason}</p>{suggestion && <p className="text-xs sm:text-sm text-[#51463E] leading-relaxed whitespace-pre-wrap break-words">{suggestion}</p>}</div>
+        <div className="v3-space-y-1 min-w-0"><p className="text-xs sm:text-sm font-semibold text-[#1a0e08] whitespace-pre-wrap break-words">{displayReason}</p>{displaySuggestion && <p className="text-xs sm:text-sm text-[#51463E] leading-relaxed whitespace-pre-wrap break-words">{displaySuggestion}</p>}</div>
       </div>
       {unavailable.length > 0 && <div>
         <p className="text-xs font-semibold text-[#6A5F56] uppercase tracking-wider mb-1.5 sm:mb-2">Trạng thái các dịch vụ trong yêu cầu này</p>
@@ -351,14 +378,16 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
                   ? 'Cần kết nối lại'
                   : githubConnected
                   ? `Đã kết nối${githubHandle ? ` · @${githubHandle}` : ''}`
+                  : service.id === 'github' && githubChecking
+                  ? 'Đang kiểm tra trạng thái GitHub…'
+                  : service.id === 'github' && (githubCheckFailed || githubStatus === 'temporarily_unavailable')
+                  ? 'Tạm thời chưa kiểm tra được quyền GitHub'
                   : service.id === 'github' && githubStatus === 'scope_required'
                   ? `Đã kết nối · Chưa chọn kho${githubHandle ? ` · @${githubHandle}` : ''}`
                   : service.id === 'github' && githubStatus === 'needs_scope'
                   ? `Đã kết nối · Chưa chọn repo${githubHandle ? ` · @${githubHandle}` : ''}`
                   : service.id === 'github' && githubStatus === 'needs_membership'
                   ? `Đã kết nối · Cần cấp quyền repo${githubHandle ? ` · @${githubHandle}` : ''}`
-                  : service.id === 'github' && githubStatus === 'temporarily_unavailable'
-                  ? 'Tạm thời chưa kiểm tra được quyền GitHub'
                   : service.id === 'github' && githubStatus === 'reconnect_required'
                   ? 'Cần kết nối lại'
                   : notionConnected
@@ -490,7 +519,7 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
             <span aria-hidden="true">→</span>
           </a>
         )}
-        {hasGitHub && (githubStatus === 'temporarily_unavailable' ? (
+        {hasGitHub && (githubRetryable ? (
           onRefreshServices ? (
             <button
               id="github-connect"

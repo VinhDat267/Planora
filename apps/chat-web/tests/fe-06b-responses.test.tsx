@@ -440,3 +440,259 @@ it('P3-03: GitHub temporarily_unavailable refusal shows temporary status, rechec
   expect(onResend).toHaveBeenCalledWith(githubRequest);
 });
 
+it('R4-01 & R4-03: GitHub transient refusal over SSE & history preserves retry across refresh failures without OAuth, gates resend on missing Slack, and preserves real reconnect_required', async () => {
+  const repoOnlyRequest = 'Liệt kê PR mở trên nhom/ati';
+  const navigate = vi.fn();
+  const onSendMessage = vi.fn();
+  const onRefreshServices = vi.fn();
+
+  const tempGithubSvc = {
+    id: 'github',
+    name: 'GitHub',
+    configured: true,
+    connected: false,
+    connectionStatus: 'unhealthy' as const,
+    personalStatus: 'temporarily_unavailable' as const,
+    allowedScope: [],
+    login: 'octocat',
+  };
+  const healthyGithubSvc = {
+    id: 'github',
+    name: 'GitHub',
+    configured: true,
+    connected: true,
+    connectionStatus: 'healthy' as const,
+    personalStatus: 'connected' as const,
+    allowedScope: ['nhom/ati'],
+    login: 'octocat',
+  };
+
+  // 1. SSE refusal carrying server refusalOf payload (without "GitHub" word in user prompt)
+  const store = useChatStore.getState();
+  store.setConversationId('A');
+  store.addMessage({ id: 'u-gh', role: 'user', content: repoOnlyRequest });
+  act(() => {
+    handleSSEEvent(
+      'refusal',
+      JSON.stringify({
+        reason: 'GitHub tạm thời không phản hồi.',
+        suggestion: 'Kết nối GitHub của bạn vẫn còn hiệu lực. Hãy thử lại sau ít phút.',
+        unavailableServices: [{ id: 'github', name: 'GitHub' }],
+      }),
+      undefined,
+      'A',
+    );
+  });
+
+  const renderCockpit = (opts: {
+    svcs: any[];
+    loading: boolean;
+    error: string | null;
+  }) => (
+    <Cockpit
+      user={user('admin')}
+      navigate={navigate}
+      services={opts.svcs}
+      servicesLoading={opts.loading}
+      servicesError={opts.error}
+      onRefreshServices={onRefreshServices}
+      onSendMessage={onSendMessage}
+      onNewConversation={() => {}}
+      onSelectConversation={() => {}}
+      onSettings={() => {}}
+      onApprove={() => {}}
+      onCancel={() => {}}
+      recovery={null}
+    />
+  );
+
+  const { rerender, unmount } = render(
+    renderCockpit({ svcs: [...services, tempGithubSvc], loading: false, error: null }),
+  );
+
+  const callsAfterMount = onRefreshServices.mock.calls.length;
+  const recheckBtn = await screen.findByRole('button', { name: 'Kiểm tra lại GitHub' });
+  expect(screen.queryByRole('link', { name: /Kết nối GitHub/ })).toBeNull();
+  fireEvent.click(recheckBtn);
+  expect(onRefreshServices).toHaveBeenCalledTimes(callsAfterMount + 1);
+
+  // Loading state locks button and does NOT show OAuth link
+  rerender(renderCockpit({ svcs: [...services, tempGithubSvc], loading: true, error: null }));
+  expect(screen.getByRole('button', { name: 'Kiểm tra lại GitHub' })).toBeDisabled();
+  expect(screen.queryByRole('link', { name: /Kết nối GitHub/ })).toBeNull();
+
+  // Refresh failure with services=[] and servicesError MUST keep retry button, NEVER fall back to OAuth link
+  rerender(renderCockpit({ svcs: [], loading: false, error: 'Không tải được danh mục dịch vụ.' }));
+  const retryAfterErr = screen.getByRole('button', { name: 'Kiểm tra lại GitHub' });
+  expect(retryAfterErr).toBeEnabled();
+  expect(screen.queryByRole('link', { name: /Kết nối GitHub/ })).toBeNull();
+  expect(screen.queryByText('Chưa kết nối')).toBeNull();
+  fireEvent.click(retryAfterErr);
+  expect(onRefreshServices).toHaveBeenCalledTimes(callsAfterMount + 2);
+  expect(apiClient.startNativeOAuth).not.toHaveBeenCalled();
+  expect(apiClient.startGitHubConnection).not.toHaveBeenCalled();
+  expect(onSendMessage).not.toHaveBeenCalled();
+
+  // Recovery -> no auto-resend; user explicitly clicks "Gửi lại yêu cầu" once
+  rerender(renderCockpit({ svcs: [...services, healthyGithubSvc], loading: false, error: null }));
+  expect(onSendMessage).not.toHaveBeenCalled();
+  const resendBtn = screen.getByRole('button', { name: 'Gửi lại yêu cầu' });
+  fireEvent.click(resendBtn);
+  expect(onSendMessage).toHaveBeenCalledTimes(1);
+  expect(onSendMessage).toHaveBeenCalledWith(repoOnlyRequest);
+  expect(apiClient.startNativeOAuth).not.toHaveBeenCalled();
+  expect(apiClient.startGitHubConnection).not.toHaveBeenCalled();
+  unmount();
+
+  // 2. Reopening from durable conversation history preserves the exact same retry UI
+  useChatStore.getState().reset();
+  useChatStore.getState().setConversationId('H');
+  vi.mocked(apiClient.getConversation).mockResolvedValue({
+    conversation: { id: 'H' },
+    messages: [
+      { id: 'u-h', role: 'user', content: repoOnlyRequest },
+      {
+        id: 'r-h',
+        role: 'assistant',
+        content: 'Từ chối yêu cầu: GitHub tạm thời không phản hồi.',
+        metadata: {
+          type: 'refusal',
+          reason: 'GitHub tạm thời không phản hồi.',
+          unavailableServices: [{ id: 'github', name: 'GitHub' }],
+        },
+      },
+    ],
+  } as never);
+  await loadConversationHistory('H', () => true);
+  const histView = render(
+    renderCockpit({ svcs: [...services, tempGithubSvc], loading: false, error: null }),
+  );
+  expect(await screen.findByRole('button', { name: 'Kiểm tra lại GitHub' })).toBeEnabled();
+  expect(screen.queryByRole('link', { name: /Kết nối GitHub/ })).toBeNull();
+  histView.unmount();
+
+  // 3. Control: GitHub recovered, but Slack is still unconfigured -> MUST NOT show "Gửi lại yêu cầu", keeps Slack CTA
+  useChatStore.getState().reset();
+  useChatStore.getState().setConversationId('M');
+  useChatStore.getState().addMessage({ id: 'u-m', role: 'user', content: 'Đọc PR nhom/ati và gửi Slack' });
+  act(() => {
+    handleSSEEvent(
+      'refusal',
+      JSON.stringify({
+        reason: 'Dịch vụ được yêu cầu chưa khả dụng hoặc chưa được cấp quyền trong kết nối này.',
+        suggestion: 'Hãy kết nối dịch vụ và cấp phạm vi tài nguyên được phép trước khi lập kế hoạch.',
+        unavailableServices: [
+          { id: 'github', name: 'GitHub' },
+          { id: 'slack', name: 'Slack' },
+        ],
+      }),
+      undefined,
+      'M',
+    );
+  });
+  const unconfiguredSlack = {
+    id: 'slack',
+    name: 'Slack',
+    configured: false,
+    connected: false,
+    connectionStatus: 'unconfigured' as const,
+  };
+  const mixedView = render(
+    renderCockpit({ svcs: [unconfiguredSlack, tempGithubSvc], loading: false, error: null }),
+  );
+  // While GitHub is temporarily unavailable and Slack is missing: GitHub gets recheck button, Slack gets connect link, no resend, and Slack guidance is preserved
+  expect(await screen.findByRole('button', { name: 'Kiểm tra lại GitHub' })).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: /Kết nối Slack/ })).toBeInTheDocument();
+  expect(screen.getByText(/Hãy kết nối dịch vụ và cấp phạm vi tài nguyên được phép/)).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  // Once GitHub recovers while Slack is STILL missing: still NO resend!
+  mixedView.rerender(
+    renderCockpit({ svcs: [unconfiguredSlack, healthyGithubSvc], loading: false, error: null }),
+  );
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  expect(screen.getByRole('link', { name: /Kết nối Slack/ })).toBeInTheDocument();
+  mixedView.unmount();
+
+  // 4. Generic planner unroutable refusal with ONLY GitHub temporarily unavailable avoids contradictory connect copy
+  useChatStore.getState().reset();
+  useChatStore.getState().setConversationId('U');
+  useChatStore.getState().addMessage({ id: 'u-u', role: 'user', content: repoOnlyRequest });
+  act(() => {
+    handleSSEEvent(
+      'refusal',
+      JSON.stringify({
+        reason: 'GitHub chưa được kết nối hoặc chưa có tài nguyên được phép.',
+        suggestion: 'Hãy kết nối dịch vụ và cấp phạm vi tài nguyên được phép trước khi lập kế hoạch.',
+        unavailableServices: [{ id: 'github', name: 'GitHub' }],
+      }),
+      undefined,
+      'U',
+    );
+  });
+  const unroutableView = render(
+    renderCockpit({ svcs: [...services, tempGithubSvc], loading: false, error: null }),
+  );
+  expect(await screen.findByRole('button', { name: 'Kiểm tra lại GitHub' })).toBeEnabled();
+  expect(screen.queryByText(/Hãy kết nối dịch vụ và cấp phạm vi tài nguyên được phép/)).toBeNull();
+  expect(screen.queryByText(/GitHub chưa được kết nối hoặc chưa có tài nguyên được phép/)).toBeNull();
+  expect(screen.queryByRole('link', { name: /Kết nối GitHub/ })).toBeNull();
+  // Switching/reloading with stale disconnected service list while loading=true MUST NOT flash OAuth link
+  unroutableView.rerender(
+    renderCockpit({
+      svcs: [
+        ...services,
+        {
+          id: 'github',
+          name: 'GitHub',
+          configured: false,
+          connected: false,
+          connectionStatus: 'unconfigured' as const,
+          personalStatus: 'not_connected' as const,
+          allowedScope: [],
+        },
+      ],
+      loading: true,
+      error: null,
+    }),
+  );
+  expect(screen.getByRole('button', { name: 'Kiểm tra lại GitHub' })).toBeDisabled();
+  expect(screen.queryByRole('link', { name: /Kết nối GitHub/ })).toBeNull();
+  unroutableView.unmount();
+
+  // 5. Control: Genuine reconnect_required with loaded services (no servicesError) still shows "Kết nối lại GitHub" OAuth link
+  useChatStore.getState().reset();
+  useChatStore.getState().setConversationId('R');
+  useChatStore.getState().addMessage({ id: 'u-r', role: 'user', content: repoOnlyRequest });
+  act(() => {
+    handleSSEEvent(
+      'refusal',
+      JSON.stringify({
+        reason: 'Tài khoản của bạn chưa Kết nối GitHub hoặc cần kết nối lại.',
+        unavailableServices: [{ id: 'github', name: 'GitHub' }],
+      }),
+      undefined,
+      'R',
+    );
+  });
+  const reauthView = render(
+    renderCockpit({
+      svcs: [
+        ...services,
+        {
+          id: 'github',
+          name: 'GitHub',
+          configured: false,
+          connected: false,
+          connectionStatus: 'unconfigured' as const,
+          personalStatus: 'reconnect_required' as const,
+          allowedScope: [],
+        },
+      ],
+      loading: false,
+      error: null,
+    }),
+  );
+  expect(await screen.findByRole('link', { name: /Kết nối lại GitHub/ })).toBeInTheDocument();
+  reauthView.unmount();
+});
+

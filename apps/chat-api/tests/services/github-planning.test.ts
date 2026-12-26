@@ -875,5 +875,110 @@ describe('Task 6: GitHub personal OAuth planning, catalog, refusal, and executio
         repo: 'nhom/ati',
       });
     });
+
+    it('R4-01: bindConnections preserves GitHub in unavailableServices on transient unavailable lookup and emits/persists it via refusalOf', async () => {
+      const emitted: Array<{ event: string; payload: any }> = [];
+      const savedMessages: Array<{ role: string; content: string; metadata: any }> = [];
+      const plan: PlanResponse = {
+        kind: 'plan',
+        thinking: 'Create GitHub issue',
+        summary: 'Tạo issue trên nhom/ati',
+        steps: [
+          {
+            id: 's1',
+            tool: 'github.create_issue',
+            description: 'Tạo issue trên nhom/ati',
+            args: { repo: 'nhom/ati', title: 'Lỗi kiểm thử' },
+            dependsOn: [],
+          },
+        ],
+        warnings: [],
+      };
+
+      const chatService = new ChatService({
+        msgRepo: {
+          createMessage: async (_convId: string, role: string, content: string, metadata?: any) => {
+            savedMessages.push({ role, content, metadata });
+            return { id: 'm-refusal-1', role, content, metadata };
+          },
+          listMessages: async () => [],
+        } as any,
+        convRepo: {
+          getConversation: async () => ({
+            id: 'conv-gh-r401',
+            user_id: userId,
+            workspace_id: null,
+            workspace_mode: 'personal',
+          }),
+        } as any,
+        planner: {
+          processMessage: async () => plan,
+        } as any,
+        eventEmitter: {
+          emit: (event: string, payload: any) => {
+            emitted.push({ event, payload });
+          },
+        },
+        githubConnection: async () => ({
+          status: 'unavailable',
+          teamRepos: [{ repoId: '101', fullName: 'nhom/ati', name: 'ati' }],
+          memberRepos: [],
+        }),
+      });
+
+      const directBound = await (chatService as any).bindConnections(plan, userId);
+      expect(directBound.kind).toBe('refusal');
+      expect(directBound.reason).toBe('GitHub tạm thời không phản hồi.');
+      expect(directBound.unavailableServices).toEqual([{ id: 'github', name: 'GitHub' }]);
+
+      // Also verify preservation of previously recorded unavailable services (e.g. gmail) without duplicate IDs
+      const mixedPlan: PlanResponse = {
+        ...plan,
+        steps: [
+          {
+            id: 's0',
+            tool: 'gmail.send_email',
+            description: 'Gửi email',
+            args: { to: 'a@example.test', subject: 'Hi', body: 'Test' },
+            dependsOn: [],
+          },
+          ...plan.steps,
+        ],
+      };
+      const chatServiceMixed = new ChatService({
+        msgRepo: {} as any,
+        planner: {} as any,
+        eventEmitter: { emit: () => {} },
+        gmailConnection: async () => null,
+        githubConnection: async () => ({
+          status: 'unavailable',
+          teamRepos: [],
+          memberRepos: [],
+        }),
+      });
+      const mixedBound = await (chatServiceMixed as any).bindConnections(mixedPlan, userId);
+      expect(mixedBound.kind).toBe('refusal');
+      expect(mixedBound.unavailableServices).toEqual([
+        { id: 'gmail', name: 'Gmail' },
+        { id: 'github', name: 'GitHub' },
+      ]);
+
+      // Verify end-to-end SSE payload and persisted history metadata share refusalOf contract
+      await chatService.handleUserMessage({
+        conversationId: 'conv-gh-r401',
+        userId,
+        content: 'Tạo issue trên nhom/ati',
+      });
+      await vi.waitFor(() => {
+        expect(emitted.some((e) => e.event === 'refusal')).toBe(true);
+      });
+      const refusalEvent = emitted.find((e) => e.event === 'refusal')!;
+      expect(refusalEvent.payload.unavailableServices).toEqual([{ id: 'github', name: 'GitHub' }]);
+      expect(refusalEvent.payload.reason).toBe('GitHub tạm thời không phản hồi.');
+
+      const persistedRefusal = savedMessages.find((m) => m.metadata?.type === 'refusal');
+      expect(persistedRefusal?.metadata?.unavailableServices).toEqual([{ id: 'github', name: 'GitHub' }]);
+      expect(persistedRefusal?.metadata?.reason).toBe('GitHub tạm thời không phản hồi.');
+    });
   });
 });

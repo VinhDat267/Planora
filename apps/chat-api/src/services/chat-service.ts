@@ -1299,10 +1299,14 @@ export class ChatService {
         unavailableServices.push({ id: 'github', name: 'GitHub' });
         reasons.push('Tài khoản của bạn chưa Kết nối GitHub hoặc cần kết nối lại.');
       } else if (github.status === 'unavailable') {
+        const mergedUnavailable = unavailableServices.some((item) => item.id === 'github')
+          ? unavailableServices
+          : [...unavailableServices, { id: 'github', name: 'GitHub' }];
         return {
           kind: 'refusal',
           reason: 'GitHub tạm thời không phản hồi.',
           suggestion: 'Kết nối GitHub của bạn vẫn còn hiệu lực. Hãy thử lại sau ít phút.',
+          unavailableServices: mergedUnavailable,
         };
       } else if (github.status === 'needs_scope') {
         return {
