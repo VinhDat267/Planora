@@ -27,7 +27,10 @@ import {
 import type { AdapterContext, ServiceAdapterDelegate } from '../../adapter-factory.js';
 import type { TrelloConnectionLookupResult } from '../../trello/connection-reference.js';
 import { isTrelloAuthFailure, toTrelloStepError, trelloSignal } from '../../trello/failure.js';
+import { effectiveTrelloScopeMode, trelloLookupScopeId } from '../../trello/scope-mode.js';
 import type { TrelloTokenManager } from '../../trello/token-manager.js';
+
+export { effectiveTrelloScopeMode };
 import { createTrelloDigestSource } from '../../schedules/trello-digest-source.js';
 
 const SERVICE_ID = TRELLO_SERVICE.id;
@@ -86,21 +89,6 @@ function extractLegacyTrelloConnection(
   if (!connections || typeof connections !== 'object') return undefined;
   const conn = (connections as Record<string, any>)[SERVICE_ID];
   return conn && typeof conn === 'object' ? conn : undefined;
-}
-
-export function effectiveTrelloScopeMode(
-  ctx: Pick<PluginRuntimeContext, 'workspaceMode' | 'rawWorkspaceMode'>,
-): WorkspaceMode {
-  if (ctx.workspaceMode === 'organization') {
-    return 'organization';
-  }
-  if (ctx.workspaceMode === 'legacy') {
-    return 'legacy';
-  }
-  if (ctx.workspaceMode === 'personal' && ctx.rawWorkspaceMode === 'legacy') {
-    return 'legacy';
-  }
-  return 'personal';
 }
 
 async function loadTeamScope(
@@ -341,17 +329,9 @@ async function resolveTrelloIdentity(
 
   if (deps.trelloConnection) {
     try {
+      const lookupScopeId = trelloLookupScopeId(ctx, ctx.userId);
+      if (!lookupScopeId) return null;
       const teamScope = await loadTeamScope(deps.trelloTeamRepo, scopeMode, ctx.userId, ctx.workspaceId);
-      const personalScope =
-        scopeMode === 'legacy' && deps.trelloTeamRepo
-          ? await deps.trelloTeamRepo.get(`personal:${ctx.userId}`)
-          : null;
-      const lookupScopeId =
-        scopeMode === 'legacy'
-          ? personalScope && Array.isArray(personalScope.boards) && personalScope.boards.length > 0
-            ? `personal:${ctx.userId}`
-            : 'default'
-          : scopeId;
       const trello = await deps.trelloConnection(ctx.userId, lookupScopeId);
       if (
         trello?.status === 'connected' &&

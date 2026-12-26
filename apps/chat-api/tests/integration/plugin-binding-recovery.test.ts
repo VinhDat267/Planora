@@ -2681,4 +2681,335 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       await pool.query('DELETE FROM service_credentials WHERE id = $1', [trCredId]);
     }
   });
+
+  it('P2-03: legacy chat creates and approves a new Trello preview with WorkspaceRepo present and enforces scope isolation & drift guards', async () => {
+    const encKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const trelloCredRepo = new CredentialRepo(pool, encKey);
+    const { TrelloTeamRepo } = await import('../../src/db/repositories/trello-team-repo.js');
+    const { createTrelloConnectionLookup } = await import('../../src/services/trello/connection-reference.js');
+    const teamRepo = new TrelloTeamRepo(pool);
+    const orgWsId = (await workspaceRepo.create(ownerId, 'P2-03 Org Isolation WS')).id;
+    let currentCredId = randomUUID();
+
+    await pool.query('DELETE FROM trello_team_boards WHERE scope_id IN ($1, $2)', ['default', `personal:${ownerId}`]);
+    await pool.query('DELETE FROM trello_team_scope WHERE id IN ($1, $2)', ['default', `personal:${ownerId}`]);
+    await pool.query('DELETE FROM service_credentials WHERE service = $1 AND user_id = $2', ['trello', ownerId]);
+
+    await pool.query(
+      `INSERT INTO service_credentials (id, service, user_id, workspace_id, config, status)
+       VALUES ($1, 'trello', $2, NULL, $3, 'active')`,
+      [
+        currentCredId,
+        ownerId,
+        encryptCredentials(
+          {
+            refreshToken: 'trello_refresh_p203',
+            memberId: 'tm-p203-1',
+            username: 'p203_trello',
+            connectedAt: new Date().toISOString(),
+          },
+          encKey,
+        ),
+      ],
+    );
+    await teamRepo.replace({
+      scopeId: 'default',
+      workspaceId: 'tw-default-p203',
+      workspaceName: 'Default P203 WS',
+      chosenBy: ownerId,
+      boards: [{ boardId: 'board-default-f8', boardName: 'Default Legacy Board' }],
+    });
+
+    let liveBoards: Array<{ id: string; name: string; workspaceId: string; member: boolean }> = [
+      { id: 'board-default-f8', name: 'Default Legacy Board', workspaceId: 'tw-default-p203', member: true },
+    ];
+    const posts: Array<{ tool: string; args: any; allowedBoardIds: string[] }> = [];
+    const tokens = {
+      forConnection: () => ({
+        getAccessToken: async () => 'trello_access_p203',
+      }),
+    };
+    const client = {
+      boards: async () => liveBoards,
+    };
+    const trelloConnection = createTrelloConnectionLookup({
+      credentialRepo: trelloCredRepo,
+      teamRepo,
+      encryptionKey: encKey,
+      tokens: tokens as any,
+      client: client as any,
+    });
+    const registry = createPluginRegistry({
+      nativePluginDeps: {
+        trello: {
+          credentialRepo: trelloCredRepo,
+          encryptionKey: encKey,
+          trelloTeamRepo: teamRepo,
+          trelloTokens: tokens as any,
+          trelloOAuthClient: client as any,
+          trelloConnection,
+          createTrelloAdapter: ({ allowedBoardIds }) => ({
+            execute: async (tool, args) => {
+              posts.push({ tool, args, allowedBoardIds });
+              return {
+                id: `card-p203-${posts.length}`,
+                name: args.title,
+                listId: args.listId,
+                url: `https://trello.com/c/card-p203-${posts.length}`,
+              };
+            },
+          }),
+        },
+      },
+    });
+    const exec = makeExecService(registry);
+
+    const runChatTurn = async (
+      convId: string,
+      opts: {
+        boardId: string;
+        listId: string;
+        workflowContext?: Record<string, unknown>;
+      },
+    ) => {
+      const events: Array<{ event: string; payload: any }> = [];
+      let observedWorkflowDefaults: unknown = undefined;
+      const chat = new ChatService({
+        pluginRegistry: registry,
+        trelloConnection,
+        msgRepo: {
+          createMessage: async (_c: string, role: string, content: string, metadata?: any) => ({
+            id: randomUUID(),
+            role,
+            content,
+            metadata,
+          }),
+          listMessages: async () => [],
+        } as any,
+        convRepo,
+        planRepo,
+        workspaceRepo,
+        planner: {
+          processMessage: async ({ memory }: any): Promise<PlanResponse> => {
+            observedWorkflowDefaults = memory?.getEntity?.('workflow_resource_defaults');
+            memory?.setEntity?.(
+              'list',
+              { id: opts.listId, name: 'To Do', boardId: opts.boardId, idBoard: opts.boardId },
+              ['native'],
+            );
+            return {
+              kind: 'plan',
+              thinking: 'Create Trello card from legacy chat',
+              summary: 'Create Trello card',
+              warnings: [],
+              steps: [
+                {
+                  id: 's1',
+                  tool: 'trello.create_card',
+                  description: 'Create card',
+                  args: { listId: opts.listId, title: 'New Preview Card' },
+                  dependsOn: [],
+                },
+              ],
+            };
+          },
+        } as any,
+        eventEmitter: {
+          emit: (event: string, payload: any) => {
+            events.push({ event, payload });
+          },
+        },
+        enforceJiraG2AContainment: false,
+      });
+
+      await chat.handleUserMessage({
+        conversationId: convId,
+        userId: ownerId,
+        content: 'Tạo thẻ mới trên Trello',
+        ...(opts.workflowContext ? { workflowContext: opts.workflowContext as any } : {}),
+      });
+
+      await vi.waitFor(
+        () => {
+          expect(events.some((e) => e.event === 'plan_preview' || e.event === 'refusal' || e.event === 'error')).toBe(true);
+        },
+        { timeout: 5_000 },
+      );
+
+      const planEvent = events.find((e) => e.event === 'plan_preview');
+      const refusalEvent = events.find((e) => e.event === 'refusal');
+      return { planEvent, refusalEvent, events, observedWorkflowDefaults };
+    };
+
+    try {
+      const legacyConvId = (
+        await pool.query(
+          `INSERT INTO conversations (user_id, workspace_id, workspace_mode)
+           VALUES ($1, NULL, 'legacy') RETURNING id`,
+          [ownerId],
+        )
+      ).rows[0].id as string;
+
+      // 1. Legacy chat creates a brand-new Trello preview via ChatService.handleUserMessage and approves it via ExecutionService
+      posts.length = 0;
+      const turn1 = await runChatTurn(legacyConvId, {
+        boardId: 'board-default-f8',
+        listId: 'list-default-f8',
+        workflowContext: {
+          resourceDefaults: {
+            trello: { boardId: 'board-default-f8', listId: 'list-default-f8' },
+          },
+        },
+      });
+      expect(turn1.refusalEvent).toBeUndefined();
+      expect(turn1.planEvent?.payload?.planId).toBeTruthy();
+      expect(turn1.observedWorkflowDefaults).toEqual({
+        trello: { boardId: 'board-default-f8', listId: 'list-default-f8' },
+      });
+
+      const saved = await planRepo.getPlan(turn1.planEvent!.payload.planId);
+      const previewHash = turn1.planEvent!.payload.planHash as string;
+      expect(saved?.plan_json?.connections?.trello?.boardIds).toEqual(['board-default-f8']);
+      expect(posts).toHaveLength(0);
+      expect((await exec.approveAndStart(saved!.id, ownerId, { planHash: previewHash })).success).toBe(true);
+      await vi.waitFor(async () => expect((await planRepo.getPlan(saved!.id))?.status).toBe('completed'));
+      expect(posts).toHaveLength(1);
+      expect(posts[0]!.allowedBoardIds).toEqual(['board-default-f8']);
+
+      // 2. True personal conversation with ONLY default seeded must NOT see default (refused, 0 workflow defaults, 0 posts)
+      posts.length = 0;
+      const personalConvId = (
+        await pool.query(
+          `INSERT INTO conversations (user_id, workspace_id, workspace_mode)
+           VALUES ($1, NULL, 'personal') RETURNING id`,
+          [ownerId],
+        )
+      ).rows[0].id as string;
+      const personalTurn = await runChatTurn(personalConvId, {
+        boardId: 'board-default-f8',
+        listId: 'list-default-f8',
+        workflowContext: {
+          resourceDefaults: {
+            trello: { boardId: 'board-default-f8', listId: 'list-default-f8' },
+          },
+        },
+      });
+      expect(personalTurn.planEvent).toBeUndefined();
+      expect(personalTurn.refusalEvent).toBeDefined();
+      expect(personalTurn.observedWorkflowDefaults).toBeUndefined();
+      expect(posts).toHaveLength(0);
+
+      // 3. Organization conversation with ONLY default seeded must NOT see default
+      posts.length = 0;
+      const orgConvId = (
+        await pool.query(
+          `INSERT INTO conversations (user_id, workspace_id, workspace_mode)
+           VALUES ($1, $2, 'organization') RETURNING id`,
+          [ownerId, orgWsId],
+        )
+      ).rows[0].id as string;
+      const orgTurn = await runChatTurn(orgConvId, {
+        boardId: 'board-default-f8',
+        listId: 'list-default-f8',
+        workflowContext: {
+          resourceDefaults: {
+            trello: { boardId: 'board-default-f8', listId: 'list-default-f8' },
+          },
+        },
+      });
+      expect(orgTurn.planEvent).toBeUndefined();
+      expect(orgTurn.refusalEvent).toBeDefined();
+      expect(orgTurn.observedWorkflowDefaults).toBeUndefined();
+      expect(posts).toHaveLength(0);
+
+      // 4. Revoking board membership between preview and approve blocks execution with 409 and 0 POSTs
+      posts.length = 0;
+      const driftTurn = await runChatTurn(legacyConvId, {
+        boardId: 'board-default-f8',
+        listId: 'list-default-f8',
+      });
+      expect(driftTurn.planEvent?.payload?.planId).toBeTruthy();
+      liveBoards = [
+        { id: 'board-default-f8', name: 'Default Legacy Board', workspaceId: 'tw-default-p203', member: false },
+      ];
+      const revokedApprove = await exec.approveAndStart(driftTurn.planEvent!.payload.planId, ownerId, {
+        planHash: driftTurn.planEvent!.payload.planHash,
+      });
+      expect(revokedApprove.status).toBe(409);
+      expect(posts).toHaveLength(0);
+
+      // 5. Swapping credential between preview and approve blocks execution with 409 and 0 POSTs
+      liveBoards = [
+        { id: 'board-default-f8', name: 'Default Legacy Board', workspaceId: 'tw-default-p203', member: true },
+      ];
+      const credDriftTurn = await runChatTurn(legacyConvId, {
+        boardId: 'board-default-f8',
+        listId: 'list-default-f8',
+      });
+      expect(credDriftTurn.planEvent?.payload?.planId).toBeTruthy();
+      const swappedCredId = randomUUID();
+      await pool.query('DELETE FROM service_credentials WHERE id = $1', [currentCredId]);
+      currentCredId = swappedCredId;
+      await pool.query(
+        `INSERT INTO service_credentials (id, service, user_id, workspace_id, config, status)
+         VALUES ($1, 'trello', $2, NULL, $3, 'active')`,
+        [
+          currentCredId,
+          ownerId,
+          encryptCredentials(
+            {
+              refreshToken: 'trello_refresh_p203_new',
+              memberId: 'tm-p203-1',
+              username: 'p203_trello',
+              connectedAt: new Date().toISOString(),
+            },
+            encKey,
+          ),
+        ],
+      );
+      const credDriftApprove = await exec.approveAndStart(credDriftTurn.planEvent!.payload.planId, ownerId, {
+        planHash: credDriftTurn.planEvent!.payload.planHash,
+      });
+      expect(credDriftApprove.status).toBe(409);
+      expect(posts).toHaveLength(0);
+
+      // 6. Legacy conversation with BOTH personal:<ownerId> and default uses ONLY personal (never merges default or allows default workflow defaults)
+      liveBoards = [
+        { id: 'board-default-f8', name: 'Default Legacy Board', workspaceId: 'tw-default-p203', member: true },
+        { id: 'board-personal-p203', name: 'Personal P203 Board', workspaceId: 'tw-personal-p203', member: true },
+      ];
+      await teamRepo.replace({
+        scopeId: `personal:${ownerId}`,
+        workspaceId: 'tw-personal-p203',
+        workspaceName: 'Personal P203 WS',
+        chosenBy: ownerId,
+        boards: [{ boardId: 'board-personal-p203', boardName: 'Personal P203 Board' }],
+      });
+      posts.length = 0;
+      const bothScopesTurn = await runChatTurn(legacyConvId, {
+        boardId: 'board-personal-p203',
+        listId: 'list-personal-p203',
+        workflowContext: {
+          resourceDefaults: {
+            trello: { boardId: 'board-default-f8', listId: 'list-default-f8' },
+          },
+        },
+      });
+      expect(bothScopesTurn.planEvent?.payload?.planId).toBeTruthy();
+      expect(bothScopesTurn.observedWorkflowDefaults).toBeUndefined();
+      const savedBoth = await planRepo.getPlan(bothScopesTurn.planEvent!.payload.planId);
+      expect(savedBoth?.plan_json?.connections?.trello?.boardIds).toEqual(['board-personal-p203']);
+      expect(
+        (await exec.approveAndStart(savedBoth!.id, ownerId, { planHash: bothScopesTurn.planEvent!.payload.planHash }))
+          .success,
+      ).toBe(true);
+      await vi.waitFor(async () => expect((await planRepo.getPlan(savedBoth!.id))?.status).toBe('completed'));
+      expect(posts).toHaveLength(1);
+      expect(posts[0]!.allowedBoardIds).toEqual(['board-personal-p203']);
+    } finally {
+      await pool.query('DELETE FROM trello_team_boards WHERE scope_id IN ($1, $2)', ['default', `personal:${ownerId}`]);
+      await pool.query('DELETE FROM trello_team_scope WHERE id IN ($1, $2)', ['default', `personal:${ownerId}`]);
+      await pool.query('DELETE FROM service_credentials WHERE service = $1 AND user_id = $2', ['trello', ownerId]);
+    }
+  });
 });

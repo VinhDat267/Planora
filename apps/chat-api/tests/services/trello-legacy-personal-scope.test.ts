@@ -5,7 +5,9 @@ import { AdapterFactory } from '../../src/services/adapter-factory.js';
 import {
   createTrelloPlugin,
   createTrelloServiceAdapterDelegate,
+  effectiveTrelloScopeMode,
 } from '../../src/services/plugins/native/trello.js';
+import { trelloLookupScopeId } from '../../src/services/trello/scope-mode.js';
 
 const key = '0123456789abcdef0123456789abcdef';
 const userId = 'user-demo-1';
@@ -199,5 +201,52 @@ describe('Trello legacy/personal scope alignment', () => {
         phase: 'execution',
       }),
     ).toBeNull();
+  });
+
+  it('P2-03: trelloLookupScopeId & effectiveTrelloScopeMode enforce organization, legacy, and strict personal rules', () => {
+    // Organization with valid ID takes precedence over rawWorkspaceMode
+    expect(
+      effectiveTrelloScopeMode({ workspaceMode: 'organization', rawWorkspaceMode: 'legacy' }),
+    ).toBe('organization');
+    expect(
+      trelloLookupScopeId(
+        { workspaceMode: 'organization', rawWorkspaceMode: 'legacy', workspaceId: 'ws-org-1' },
+        userId,
+      ),
+    ).toBe('ws-org-1');
+
+    // Organization missing ID or 'default' -> null (blocks lookup before provider)
+    expect(
+      trelloLookupScopeId({ workspaceMode: 'organization', workspaceId: null }, userId),
+    ).toBeNull();
+    expect(
+      trelloLookupScopeId({ workspaceMode: 'organization', workspaceId: '   ' }, userId),
+    ).toBeNull();
+    expect(
+      trelloLookupScopeId({ workspaceMode: 'organization', workspaceId: 'default' }, userId),
+    ).toBeNull();
+    expect(
+      trelloLookupScopeId({ workspaceMode: 'organization', workspaceId: 'DEFAULT' }, userId),
+    ).toBeNull();
+
+    // Explicit legacy or personal normalized from raw legacy -> 'default'
+    expect(trelloLookupScopeId({ workspaceMode: 'legacy', workspaceId: null }, userId)).toBe('default');
+    expect(
+      trelloLookupScopeId(
+        { workspaceMode: 'personal', rawWorkspaceMode: 'legacy', workspaceId: null },
+        userId,
+      ),
+    ).toBe('default');
+
+    // True personal or personal without rawWorkspaceMode -> personal:<userId>, no fallback
+    expect(
+      trelloLookupScopeId(
+        { workspaceMode: 'personal', rawWorkspaceMode: 'personal', workspaceId: null },
+        userId,
+      ),
+    ).toBe(`personal:${userId}`);
+    expect(
+      trelloLookupScopeId({ workspaceMode: 'personal', workspaceId: null }, userId),
+    ).toBe(`personal:${userId}`);
   });
 });

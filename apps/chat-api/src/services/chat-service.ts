@@ -53,6 +53,7 @@ import {
   type WorkspaceMode,
 } from '@wap/tool-schemas';
 import { filterPermittedWorkflowDefaults } from './workflow-context-guard.js';
+import { effectiveTrelloScopeMode, trelloLookupScopeId } from './trello/scope-mode.js';
 import {
   extractLiveExternalReportAuthority,
   validateReportEvidenceBinding,
@@ -985,7 +986,12 @@ export class ChatService {
     }
 
     if (usesTrello && this.trelloConnection) {
-      const trello = await this.trelloConnection(userId, scopeId);
+      const convForTrello = await getConversationRow();
+      const trelloActor = convForTrello ? this.actorForConversation(convForTrello, userId) : null;
+      const trelloScopeId = trelloActor ? trelloLookupScopeId(trelloActor, userId) : scopeId;
+      const trello = trelloScopeId
+        ? await this.trelloConnection(userId, trelloScopeId)
+        : { status: 'needs_scope' as const };
       if (!trello || trello.status === 'not_connected' || trello.status === 'reconnect_required') {
         unavailableServices.push({ id: 'trello', name: 'Trello' });
         reasons.push('Tài khoản của bạn chưa Kết nối Trello hoặc cần kết nối lại.');
@@ -1136,10 +1142,19 @@ export class ChatService {
                 );
               } else if (this.getAdapter) {
                 const convForTrello = await getConversationRow();
-                const trelloWorkspaceMode =
-                  convForTrello?.workspace_mode ?? (scopeId !== 'default' ? 'organization' : 'legacy');
+                const precheckActor = convForTrello ? this.actorForConversation(convForTrello, userId) : null;
+                const trelloWorkspaceMode: WorkspaceMode = precheckActor
+                  ? effectiveTrelloScopeMode(precheckActor)
+                  : scopeId === 'default'
+                    ? 'legacy'
+                    : scopeId.startsWith('personal:')
+                      ? 'personal'
+                      : 'organization';
                 const trelloWorkspaceId =
-                  convForTrello?.workspace_id ?? (scopeId !== 'default' ? scopeId : null);
+                  trelloWorkspaceMode === 'organization'
+                    ? (precheckActor?.workspaceId ??
+                        (scopeId !== 'default' && !scopeId.startsWith('personal:') ? scopeId : null))
+                    : null;
                 const adapter = await this.getAdapter('trello', {
                   userId,
                   phase: 'planning',
@@ -3021,12 +3036,13 @@ export class ChatService {
         : actor?.workspaceMode === 'personal'
           ? `personal:${userId}`
           : 'default';
+    const trelloScopeId = actor ? trelloLookupScopeId(actor, userId) : scopeId;
     const githubScopeId = scopeId !== 'default' ? scopeId : `personal:${userId}`;
     const [gmail, mycalendar, mysheets, trello, github, telegram, notion, myjiraCaps] = await Promise.all([
       this.gmailConnection?.(userId).catch(() => null),
       this.mycalendarConnection?.(userId).catch(() => null),
       this.mysheetsConnection?.(userId).catch(() => null),
-      this.trelloConnection?.(userId, scopeId).catch(() => null),
+      trelloScopeId ? this.trelloConnection?.(userId, trelloScopeId).catch(() => null) : Promise.resolve(null),
       this.githubConnection?.(userId, githubScopeId).catch(() => null),
       this.telegramConnection?.(userId).catch(() => null),
       this.notionConnection?.(userId).catch(() => null),
