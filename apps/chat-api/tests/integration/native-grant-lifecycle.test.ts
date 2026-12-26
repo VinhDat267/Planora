@@ -1179,6 +1179,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
 
         releaseRace();
         await expect(stalePromise).rejects.toMatchObject({ category: 'AUTH_ERROR' });
+        expect(refreshCalls).toBe(1);
 
         const after = await stackB.credRepo.getPersonalConnectionStatus('github', userRace);
         expect(after?.id).toBe(newCredential.id);

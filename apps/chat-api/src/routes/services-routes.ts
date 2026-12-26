@@ -720,9 +720,12 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
                         );
                         if (Array.isArray(callerRepos)) {
                           const normalizedLive = callerRepos.map((cr: any) => ({
-                            id: cr?.id ?? cr?.repoId ?? null,
+                            id:
+                              cr?.id !== undefined && cr?.id !== null && String(cr.id).trim() !== ''
+                                ? cr.id
+                                : cr?.repoId ?? null,
                             fullName:
-                              typeof cr?.fullName === 'string'
+                              typeof cr?.fullName === 'string' && cr.fullName.trim() !== ''
                                 ? cr.fullName
                                 : typeof cr?.full_name === 'string'
                                   ? cr.full_name

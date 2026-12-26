@@ -988,7 +988,18 @@ export class ChatService {
     if (usesTrello && this.trelloConnection) {
       const convForTrello = await getConversationRow();
       const trelloActor = convForTrello ? this.actorForConversation(convForTrello, userId) : null;
-      const trelloScopeId = trelloActor ? trelloLookupScopeId(trelloActor, userId) : scopeId;
+      const trelloScopeId = trelloActor
+        ? trelloLookupScopeId(
+            {
+              workspaceMode: trelloActor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
+              ...(trelloActor.rawWorkspaceMode !== undefined
+                ? { rawWorkspaceMode: trelloActor.rawWorkspaceMode }
+                : {}),
+              workspaceId: trelloActor.workspaceId ?? null,
+            },
+            userId,
+          )
+        : scopeId;
       const trello = trelloScopeId
         ? await this.trelloConnection(userId, trelloScopeId)
         : { status: 'needs_scope' as const };
@@ -1144,7 +1155,12 @@ export class ChatService {
                 const convForTrello = await getConversationRow();
                 const precheckActor = convForTrello ? this.actorForConversation(convForTrello, userId) : null;
                 const trelloWorkspaceMode: WorkspaceMode = precheckActor
-                  ? effectiveTrelloScopeMode(precheckActor)
+                  ? effectiveTrelloScopeMode({
+                      workspaceMode: precheckActor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
+                      ...(precheckActor.rawWorkspaceMode !== undefined
+                        ? { rawWorkspaceMode: precheckActor.rawWorkspaceMode }
+                        : {}),
+                    })
                   : scopeId === 'default'
                     ? 'legacy'
                     : scopeId.startsWith('personal:')
@@ -3036,7 +3052,16 @@ export class ChatService {
         : actor?.workspaceMode === 'personal'
           ? `personal:${userId}`
           : 'default';
-    const trelloScopeId = actor ? trelloLookupScopeId(actor, userId) : scopeId;
+    const trelloScopeId = actor
+      ? trelloLookupScopeId(
+          {
+            workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
+            ...(actor.rawWorkspaceMode !== undefined ? { rawWorkspaceMode: actor.rawWorkspaceMode } : {}),
+            workspaceId: actor.workspaceId ?? null,
+          },
+          userId,
+        )
+      : scopeId;
     const githubScopeId = scopeId !== 'default' ? scopeId : `personal:${userId}`;
     const [gmail, mycalendar, mysheets, trello, github, telegram, notion, myjiraCaps] = await Promise.all([
       this.gmailConnection?.(userId).catch(() => null),
