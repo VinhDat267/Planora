@@ -11,7 +11,7 @@ import { notionSessionOwner, redirectToNotion } from '../../services/notion-conn
 import { telegramSessionOwner, buildTelegramCallbackPath } from '../../services/telegram-connection';
 import { jiraApi } from '../../services/jira-api';
 import { jiraSessionOwner, redirectToJira } from '../../services/jira-connection';
-import type { ChatMessage, ClarificationState, ServiceInfo } from '../../types';
+import type { ChatMessage, ClarificationState, RefusalCause, RefusalResourceBlock, ServiceInfo } from '../../types';
 import { RequestEcho, useScheduledOrigin } from '../Cockpit/RequestEcho';
 import { serviceName as formatCockpitServiceName } from '../Cockpit/presentation';
 
@@ -159,8 +159,58 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
   const telegramStatus = current('telegram')?.personalStatus;
   const myjiraStatus = current('myjira')?.personalStatus;
   const missing = unavailable.filter(row => !usable(row.id));
-  const recovered = unavailable.filter(row => usable(row.id));
-  const allRecovered = unavailable.length > 0 && missing.length === 0 && !servicesLoading && !servicesError;
+  const blockedResource = metadata?.blockedResource;
+  const effectiveCause: RefusalCause =
+    metadata?.refusalCause === 'service_unavailable' ||
+    metadata?.refusalCause === 'resource_permission' ||
+    metadata?.refusalCause === 'policy_restricted'
+      ? metadata.refusalCause
+      : /JIRA_LLM_EGRESS_DISABLED|JIRA_LEGACY_SHARED_DISABLED|chỉ khả dụng (?:ở|trong)/i.test(reason)
+      ? 'policy_restricted'
+      : /chỉ cho xem|chỉ có quyền (?:xem|đọc)|không nằm trong (?:danh sách|phạm vi)/i.test(reason)
+      ? 'resource_permission'
+      : 'service_unavailable';
+  const isRefusalCauseResolved = (): boolean => {
+    if (effectiveCause === 'service_unavailable') return true;
+    if (effectiveCause === 'policy_restricted') return false;
+    if (!blockedResource?.resourceId || !usable(blockedResource.serviceId)) return false;
+    const svc = current(blockedResource.serviceId);
+    if (!svc) return false;
+    if (blockedResource.issue === 'read_only') {
+      if (blockedResource.serviceId === 'mysheets') {
+        return Boolean(
+          svc.selectedSpreadsheets?.some(
+            item => item.id === blockedResource.resourceId && item.canEdit === true,
+          ),
+        );
+      }
+      return false;
+    }
+    if (blockedResource.issue === 'out_of_scope') {
+      if (!Array.isArray(svc.allowedScope)) return false;
+      if (blockedResource.serviceId === 'notion') {
+        const target = blockedResource.resourceId.toLowerCase();
+        return svc.allowedScope.some(entry => entry.toLowerCase() === target);
+      }
+      return svc.allowedScope.includes(blockedResource.resourceId);
+    }
+    return false;
+  };
+  const causeResolved = isRefusalCauseResolved();
+  const isServiceBlockedByCause = (serviceId: string): boolean =>
+    !causeResolved &&
+    ids.has(serviceId) &&
+    usable(serviceId) &&
+    (effectiveCause === 'policy_restricted' ||
+      (effectiveCause === 'resource_permission' &&
+        (!blockedResource || blockedResource.serviceId === serviceId)));
+  const recovered = unavailable.filter(row => usable(row.id) && !isServiceBlockedByCause(row.id));
+  const allRecovered =
+    unavailable.length > 0 &&
+    missing.length === 0 &&
+    causeResolved &&
+    !servicesLoading &&
+    !servicesError;
   const resend = allRecovered && onResend;
   const hasGmail = missing.some(row => row.id === 'gmail');
   const hasMyCalendar = missing.some(row => row.id === 'mycalendar');
@@ -210,6 +260,9 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
         displayReason: `${listOf(unavailable.map(row => row.name))} đã sẵn sàng cho yêu cầu này.`,
         displaySuggestion: '',
       };
+    }
+    if (missing.length === 0 && !causeResolved) {
+      return { displayReason: reason, displaySuggestion: suggestion };
     }
 
     type MissingBucket = 'transient' | 'unhealthy' | 'reconnect' | 'needsScope' | 'needsConnect';
@@ -500,11 +553,33 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
             const notionWorkspace = current('notion')?.workspaceName;
             const telegramConnected = service.id === 'telegram' && usable('telegram');
             const myjiraConnected = service.id === 'myjira' && usable('myjira');
-            const good = gmailConnected || mycalConnected || mysheetsConnected || trelloConnected || githubConnected || notionConnected || telegramConnected || myjiraConnected || status === 'healthy';
+            const blockedByCause = isServiceBlockedByCause(service.id);
+            const blockedAccountSuffix =
+              service.id === 'mysheets' && current('mysheets')?.email
+                ? ` · ${current('mysheets')!.email}`
+                : service.id === 'mycalendar' && current('mycalendar')?.email
+                ? ` · ${current('mycalendar')!.email}`
+                : service.id === 'notion' && notionWorkspace
+                ? ` · ${notionWorkspace}`
+                : service.id === 'telegram' && current('telegram')?.username
+                ? ` · @${current('telegram')!.username}`
+                : '';
+            const blockedLabel =
+              effectiveCause === 'policy_restricted'
+                ? 'Bị giới hạn theo chính sách'
+                : blockedResource?.issue === 'read_only' ||
+                  (!blockedResource && /chỉ cho xem|chỉ có quyền (?:xem|đọc)/i.test(reason))
+                ? `Đã kết nối · Chỉ có quyền xem${blockedAccountSuffix}`
+                : blockedResource?.issue === 'missing_write_scope'
+                ? `Đã kết nối · Thiếu quyền ghi${blockedAccountSuffix}`
+                : `Đã kết nối · Ngoài phạm vi đã chọn${blockedAccountSuffix}`;
+            const good = !blockedByCause && (gmailConnected || mycalConnected || mysheetsConnected || trelloConnected || githubConnected || notionConnected || telegramConnected || myjiraConnected || status === 'healthy');
             return <div key={service.id} className="flex items-center justify-between px-2.5 py-1.5 sm:p-3 rounded-xl bg-white border border-[#E8E0D6] shadow-sm gap-2 flex-wrap">
               <div className="flex items-center gap-3 min-w-0"><div className="w-8 h-8 rounded-lg bg-neutral-50 border border-neutral-100 flex items-center justify-center flex-shrink-0"><ServiceLogo service={service.id} className="w-5 h-5 flex-shrink-0" /></div><span className="text-xs sm:text-sm font-semibold text-[#1a0e08] break-words">{service.name}</span></div>
               <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium min-w-0 break-all ${good ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-neutral-100 text-neutral-600 border border-neutral-200'}`}><span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${good ? 'bg-emerald-500' : 'bg-neutral-400'}`} /><span>
-                {gmailConnected
+                {blockedByCause
+                  ? blockedLabel
+                  : gmailConnected
                   ? `Đã kết nối${current('gmail')?.email ? ` · ${current('gmail')!.email}` : ''}`
                   : service.id === 'gmail' && reconnect
                   ? 'Cần kết nối lại'
@@ -601,7 +676,22 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
             event.preventDefault();
             const selectPath = back ? `/connections/mysheets/callback?mode=select&returnTo=${encodeURIComponent(back)}` : '/connections/mysheets/callback?mode=select';
             navigate(selectPath);
-          }} className={`${secondary} flex items-center gap-1.5`}>Chọn lại bảng tính<span aria-hidden="true">→</span></a>
+          }} className={`${effectiveCause === 'resource_permission' && !causeResolved ? primary : secondary} flex items-center gap-1.5`}>Chọn lại bảng tính<span aria-hidden="true">→</span></a>
+        )}
+        {effectiveCause === 'resource_permission' && !causeResolved && ids.has('mycalendar') && mycalStatus === 'connected' && (
+          <a href="/settings#mycalendar" aria-disabled={starting || undefined} onClick={event => {
+            if (connectFromChat && (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0)) return;
+            event.preventDefault();
+            const selectPath = back ? `/connections/mycalendar/callback?mode=select&returnTo=${encodeURIComponent(back)}` : '/connections/mycalendar/callback?mode=select';
+            navigate(selectPath);
+          }} className={`${primary} flex items-center gap-1.5`}>Chọn lại lịch Google Calendar<span aria-hidden="true">→</span></a>
+        )}
+        {effectiveCause === 'resource_permission' && !causeResolved && ids.has('telegram') && telegramStatus === 'connected' && (
+          <a href="/settings#telegram" aria-disabled={starting || undefined} onClick={event => {
+            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+            event.preventDefault();
+            navigate('/settings#telegram');
+          }} className={`${primary} flex items-center gap-1.5`}>Chọn lại chat Telegram<span aria-hidden="true">→</span></a>
         )}
         {ids.has('notion') && notionStatus === 'connected' && (
           <a href="/settings#notion" aria-disabled={starting || undefined} onClick={event => {
@@ -609,7 +699,14 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
             event.preventDefault();
             const selectPath = back ? `/settings?returnTo=${encodeURIComponent(back)}#notion-scope` : '/settings#notion-scope';
             navigate(selectPath);
-          }} className={`${secondary} flex items-center gap-1.5`}>Chọn lại database Notion<span aria-hidden="true">→</span></a>
+          }} className={`${effectiveCause === 'resource_permission' && !causeResolved ? primary : secondary} flex items-center gap-1.5`}>Chọn lại database Notion<span aria-hidden="true">→</span></a>
+        )}
+        {effectiveCause === 'resource_permission' && !causeResolved && ids.has('myjira') && myjiraStatus === 'connected' && (
+          <a href={JIRA_SETTINGS_PATH} aria-disabled={starting || undefined} onClick={event => {
+            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+            event.preventDefault();
+            navigate(JIRA_SETTINGS_PATH);
+          }} className={`${primary} flex items-center gap-1.5`}>Kiểm tra quyền Atlassian Jira<span aria-hidden="true">→</span></a>
         )}
         {/* A plain link keeps opening the settings page in a new tab; a normal click goes straight to Google and back here. */}
         {hasGmail && <a href="/settings#gmail" aria-disabled={starting || undefined} onClick={event => {
@@ -819,6 +916,8 @@ export function ResponseMoment(props: {
   conversationId?: string | null;
   unavailableServices?: Array<{ id: string; name: string }>;
   reason?: string;
+  refusalCause?: RefusalCause;
+  blockedResource?: RefusalResourceBlock;
   services?: ServiceInfo[];
   connectFromChat?: boolean;
   navigate?: (path: string) => void;
@@ -834,6 +933,8 @@ export function ResponseMoment(props: {
       type: 'refusal',
       reason: props.reason,
       unavailableServices: props.unavailableServices,
+      ...(props.refusalCause ? { refusalCause: props.refusalCause } : {}),
+      ...(props.blockedResource ? { blockedResource: props.blockedResource } : {}),
     },
   };
   return (

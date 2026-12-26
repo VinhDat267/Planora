@@ -1104,3 +1104,270 @@ it('R6-01 & R6-02: gates unhealthy shared services while keeping unchecked polic
   transitionView.unmount();
 });
 
+it('R7-01: preserves resource permission and policy refusals on connected Sheets, Calendar, Telegram, Notion, Jira, and legacy history until verified resolved', async () => {
+  const navigate = vi.fn();
+  const onSendMessage = vi.fn();
+  const onRefreshServices = vi.fn();
+
+  const renderWithServices = (svcs: any[]) => (
+    <Cockpit
+      user={user('admin')}
+      navigate={navigate}
+      services={svcs}
+      servicesLoading={false}
+      servicesError={null}
+      onRefreshServices={onRefreshServices}
+      onSendMessage={onSendMessage}
+      onNewConversation={() => {}}
+      onSelectConversation={() => {}}
+      onSettings={() => {}}
+      onApprove={() => {}}
+      onCancel={() => {}}
+      recovery={null}
+    />
+  );
+
+  // 1. Google Sheets read-only (exact R7-01 reproduction over SSE) with mysheets connected/healthy
+  vi.spyOn(apiClient, 'getRuntime').mockResolvedValue({ runtimeMode: 'sandbox', mysheetsEnabled: true, mycalendarEnabled: true } as any);
+  useChatStore.getState().setConversationId('R7S');
+  useChatStore.getState().addMessage({ id: 'u-r7s', role: 'user', content: 'Thêm dòng vào Bảng Điểm Danh' });
+  act(() => {
+    handleSSEEvent(
+      'refusal',
+      JSON.stringify({
+        reason: 'Bảng tính "Bảng Điểm Danh (Chỉ xem)" chỉ cho xem, Planora không thêm dòng được.',
+        suggestion: 'Hãy chọn bảng tính bạn có quyền chỉnh sửa, hoặc cấp quyền chỉnh sửa cho tài khoản Google của bạn rồi chọn lại.',
+        unavailableServices: [{ id: 'mysheets', name: 'Google Sheets của bạn' }],
+        refusalCause: 'resource_permission',
+        blockedResource: { serviceId: 'mysheets', resourceId: 'sheet-ro', issue: 'read_only' },
+      }),
+      undefined,
+      'R7S',
+    );
+  });
+
+  const sheetsRoSvc = {
+    id: 'mysheets',
+    name: 'Google Sheets của bạn',
+    connection: 'personal' as const,
+    configured: true,
+    connected: true,
+    connectionStatus: 'healthy' as const,
+    personalStatus: 'connected' as const,
+    email: 'alice@gmail.test',
+    allowedScope: ['sheet-ro'],
+    selectedSpreadsheets: [{ id: 'sheet-ro', title: 'Bảng Điểm Danh (Chỉ xem)', canEdit: false }],
+  };
+  const sheetsView = render(renderWithServices([sheetsRoSvc]));
+  await waitFor(() => expect(apiClient.getRuntime).toHaveBeenCalled());
+
+  expect(screen.getByText('Bảng tính "Bảng Điểm Danh (Chỉ xem)" chỉ cho xem, Planora không thêm dòng được.')).toBeInTheDocument();
+  expect(screen.getByText(/Hãy chọn bảng tính bạn có quyền chỉnh sửa/)).toBeInTheDocument();
+  expect(screen.queryByText(/đã sẵn sàng cho yêu cầu này/)).toBeNull();
+  expect(screen.queryByText(/đã được kết nối\. Bạn có thể gửi lại yêu cầu/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  expect(screen.getByRole('link', { name: /Chọn lại bảng tính/ })).toBeInTheDocument();
+  const sheetsList = screen.getByLabelText('Trạng thái các dịch vụ trong yêu cầu này');
+  expect(within(sheetsList).getByText(/Đã kết nối · Chỉ có quyền xem/)).toBeInTheDocument();
+  expect(within(sheetsList).getByText(/Đã kết nối · Chỉ có quyền xem/).parentElement?.className).not.toMatch(/bg-emerald-50/);
+
+  // Once the user grants edit access and re-picks sheet-ro so selectedSpreadsheets has canEdit: true -> verified resolved, unlocks resend
+  sheetsView.rerender(
+    renderWithServices([
+      {
+        ...sheetsRoSvc,
+        selectedSpreadsheets: [{ id: 'sheet-ro', title: 'Bảng Điểm Danh (Chỉ xem)', canEdit: true }],
+      },
+    ]),
+  );
+  expect(await screen.findByRole('button', { name: 'Gửi lại yêu cầu' })).toBeEnabled();
+  expect(screen.getByText('Google Sheets của bạn đã sẵn sàng cho yêu cầu này.')).toBeInTheDocument();
+  sheetsView.unmount();
+
+  // 2. Google Calendar out-of-scope when mycalendar is connected/healthy
+  useChatStore.getState().reset();
+  useChatStore.getState().setConversationId('R7C');
+  useChatStore.getState().addMessage({ id: 'u-r7c', role: 'user', content: 'Tạo lịch họp trên lịch nhóm' });
+  act(() => {
+    handleSSEEvent(
+      'refusal',
+      JSON.stringify({
+        reason: 'Lịch "cal-team" không nằm trong danh sách lịch Google Calendar bạn đã cho phép Planora sử dụng.',
+        suggestion: 'Hãy chọn thêm lịch này trong phần Cài đặt hoặc chọn một trong các lịch đã được cấp quyền.',
+        unavailableServices: [{ id: 'mycalendar', name: 'Google Calendar của bạn' }],
+        refusalCause: 'resource_permission',
+        blockedResource: { serviceId: 'mycalendar', resourceId: 'cal-team', issue: 'out_of_scope' },
+      }),
+      undefined,
+      'R7C',
+    );
+  });
+  const calConnectedSvc = {
+    id: 'mycalendar',
+    name: 'Google Calendar của bạn',
+    connection: 'personal' as const,
+    configured: true,
+    connected: true,
+    connectionStatus: 'healthy' as const,
+    personalStatus: 'connected' as const,
+    email: 'alice@gmail.test',
+    allowedScope: ['primary'],
+  };
+  const calView = render(renderWithServices([calConnectedSvc]));
+  expect(await screen.findByText(/Lịch "cal-team" không nằm trong danh sách lịch/)).toBeInTheDocument();
+  expect(screen.queryByText(/đã sẵn sàng cho yêu cầu này/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  const reselectCal = screen.getByRole('link', { name: /Chọn lại lịch Google Calendar/ });
+  fireEvent.click(reselectCal);
+  expect(navigate).toHaveBeenCalledWith(expect.stringContaining('/connections/mycalendar/callback?mode=select'));
+
+  // After adding cal-team to allowedScope -> verified resolved, unlocks resend
+  calView.rerender(renderWithServices([{ ...calConnectedSvc, allowedScope: ['primary', 'cal-team'] }]));
+  expect(await screen.findByRole('button', { name: 'Gửi lại yêu cầu' })).toBeEnabled();
+  calView.unmount();
+
+  // 3. Telegram out-of-scope when telegram is connected/healthy
+  useChatStore.getState().reset();
+  useChatStore.getState().setConversationId('R7T');
+  useChatStore.getState().addMessage({ id: 'u-r7t', role: 'user', content: 'Gửi báo cáo lên nhóm Telegram khác' });
+  act(() => {
+    handleSSEEvent(
+      'refusal',
+      JSON.stringify({
+        reason: 'Cuộc trò chuyện Telegram (-100999) không nằm trong phạm vi bạn đã chọn.',
+        suggestion: 'Hãy chọn thêm cuộc trò chuyện hoặc nhóm này trong trang Kết nối dịch vụ, rồi thử lại.',
+        unavailableServices: [{ id: 'telegram', name: 'Telegram' }],
+        refusalCause: 'resource_permission',
+        blockedResource: { serviceId: 'telegram', resourceId: '-100999', issue: 'out_of_scope' },
+      }),
+      undefined,
+      'R7T',
+    );
+  });
+  const tgConnectedSvc = {
+    id: 'telegram',
+    name: 'Telegram',
+    connection: 'personal' as const,
+    configured: true,
+    connected: true,
+    connectionStatus: 'healthy' as const,
+    personalStatus: 'connected' as const,
+    username: 'alice_tg',
+    allowedScope: ['111'],
+  };
+  const tgView = render(renderWithServices([tgConnectedSvc]));
+  expect(await screen.findByText('Cuộc trò chuyện Telegram (-100999) không nằm trong phạm vi bạn đã chọn.')).toBeInTheDocument();
+  expect(screen.queryByText(/đã sẵn sàng cho yêu cầu này/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  const reselectTg = screen.getByRole('link', { name: /Chọn lại chat Telegram/ });
+  fireEvent.click(reselectTg);
+  expect(navigate).toHaveBeenCalledWith('/settings#telegram');
+
+  // After adding -100999 to allowedScope -> verified resolved, unlocks resend
+  tgView.rerender(renderWithServices([{ ...tgConnectedSvc, allowedScope: ['111', '-100999'] }]));
+  expect(await screen.findByRole('button', { name: 'Gửi lại yêu cầu' })).toBeEnabled();
+  tgView.unmount();
+
+  // 4. Notion out-of-scope when personal Notion is connected/healthy (case-insensitive databaseId match on resolve)
+  useChatStore.getState().reset();
+  useChatStore.getState().setConversationId('R7N');
+  useChatStore.getState().addMessage({ id: 'u-r7n', role: 'user', content: 'Ghi vào database Notion bí mật' });
+  act(() => {
+    handleSSEEvent(
+      'refusal',
+      JSON.stringify({
+        reason: 'Database Notion (22222222-2222-2222-2222-222222222222) không nằm trong phạm vi bạn đã chọn.',
+        suggestion: 'Hãy chọn thêm database này trong trang Kết nối dịch vụ, rồi thử lại.',
+        unavailableServices: [{ id: 'notion', name: 'Notion' }],
+        refusalCause: 'resource_permission',
+        blockedResource: { serviceId: 'notion', resourceId: '22222222-2222-2222-2222-222222222222', issue: 'out_of_scope' },
+      }),
+      undefined,
+      'R7N',
+    );
+  });
+  const notionConnectedSvc = {
+    id: 'notion',
+    name: 'Notion',
+    connection: 'personal' as const,
+    configured: true,
+    connected: true,
+    connectionStatus: 'healthy' as const,
+    personalStatus: 'connected' as const,
+    workspaceName: 'Alice Notion',
+    allowedScope: ['11111111-1111-1111-1111-111111111111'],
+  };
+  const notionView = render(renderWithServices([notionConnectedSvc]));
+  expect(await screen.findByText('Database Notion (22222222-2222-2222-2222-222222222222) không nằm trong phạm vi bạn đã chọn.')).toBeInTheDocument();
+  expect(screen.queryByText(/đã sẵn sàng cho yêu cầu này/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  expect(screen.getByRole('link', { name: /Chọn lại database Notion/ })).toBeInTheDocument();
+
+  notionView.rerender(
+    renderWithServices([
+      { ...notionConnectedSvc, allowedScope: ['11111111-1111-1111-1111-111111111111', '22222222-2222-2222-2222-222222222222'.toUpperCase()] },
+    ]),
+  );
+  expect(await screen.findByRole('button', { name: 'Gửi lại yêu cầu' })).toBeEnabled();
+  notionView.unmount();
+
+  // 5. Legacy persisted DB message (without refusalCause) for Sheets read-only still fails closed safely
+  useChatStore.getState().reset();
+  useChatStore.getState().setConversationId('R7L');
+  vi.mocked(apiClient.getConversation).mockResolvedValue({
+    conversation: { id: 'R7L' },
+    messages: [
+      { id: 'u-l', role: 'user', content: 'Thêm dòng vào bảng cũ' },
+      {
+        id: 'r-l',
+        role: 'assistant',
+        content: 'Từ chối yêu cầu: Bảng tính "Legacy RO" chỉ cho xem, Planora không thêm dòng được.',
+        metadata: {
+          type: 'refusal',
+          reason: 'Bảng tính "Legacy RO" chỉ cho xem, Planora không thêm dòng được.',
+          suggestion: 'Hãy chọn bảng tính bạn có quyền chỉnh sửa.',
+          unavailableServices: [{ id: 'mysheets', name: 'Google Sheets của bạn' }],
+        },
+      },
+    ],
+  } as never);
+  await loadConversationHistory('R7L', () => true);
+  const legacyView = render(renderWithServices([sheetsRoSvc]));
+  expect(await screen.findByText('Bảng tính "Legacy RO" chỉ cho xem, Planora không thêm dòng được.')).toBeInTheDocument();
+  expect(screen.queryByText(/đã sẵn sàng cho yêu cầu này/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  legacyView.unmount();
+
+  // 6. Policy-restricted refusal (Jira G2A LLM egress off) stays fail-closed even if myjira is connected
+  useChatStore.getState().reset();
+  useChatStore.getState().setConversationId('R7J');
+  useChatStore.getState().addMessage({ id: 'u-r7j', role: 'user', content: 'Tìm issue Jira' });
+  act(() => {
+    handleSSEEvent(
+      'refusal',
+      JSON.stringify({
+        reason: 'JIRA_LLM_EGRESS_DISABLED_IN_G2A: Trợ lý AI hội thoại cho Jira đang tạm tắt.',
+        suggestion: 'Bạn vẫn có thể tra cứu tại Cài đặt.',
+        unavailableServices: [{ id: 'myjira', name: 'Jira' }],
+        refusalCause: 'policy_restricted',
+      }),
+      undefined,
+      'R7J',
+    );
+  });
+  const jiraConnectedSvc = {
+    id: 'myjira',
+    name: 'Jira',
+    connection: 'personal' as const,
+    configured: true,
+    connected: true,
+    connectionStatus: 'healthy' as const,
+    personalStatus: 'connected' as const,
+  };
+  const jiraView = render(renderWithServices([jiraConnectedSvc]));
+  expect(await screen.findByText('JIRA_LLM_EGRESS_DISABLED_IN_G2A: Trợ lý AI hội thoại cho Jira đang tạm tắt.')).toBeInTheDocument();
+  expect(screen.queryByText(/đã sẵn sàng cho yêu cầu này/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  jiraView.unmount();
+});
+
