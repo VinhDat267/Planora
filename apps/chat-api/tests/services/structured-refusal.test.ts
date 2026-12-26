@@ -1,6 +1,8 @@
 import { EventEmitter } from 'node:events';
-import { expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
+import { JIRA_WRITE_SCOPE_REQUIRED } from '@wap/tool-schemas';
 import { ChatService } from '../../src/services/chat-service.js';
+import { JiraBindingError } from '../../src/services/jira/jira-plan-binding.js';
 import { createMemoryConversationRepositories } from '../../src/db/repositories/memory-conversations.js';
 
 it.each([true, false])('persists and emits structured refusal while keeping text and correlation (router=%s)', async routed => {
@@ -10,7 +12,10 @@ it.each([true, false])('persists and emits structured refusal while keeping text
   const refusal = {
     kind: 'refusal', reason: 'Notion, Trello chưa được kết nối hoặc chưa được cấp quyền.',
     suggestion: 'Hãy kết nối dịch vụ.',
-    ...(routed ? { unavailableServices: [{ id: 'notion', name: 'Notion' }, { id: 'trello', name: 'Trello' }] } : {}),
+    ...(routed ? {
+      unavailableServices: [{ id: 'notion', name: 'Notion' }, { id: 'trello', name: 'Trello' }],
+      refusalCause: 'service_unavailable' as const,
+    } : {}),
   };
   const service = new ChatService({ msgRepo: msgRepo as any,
     planner: { processMessage: async () => refusal } as any,
@@ -25,7 +30,227 @@ it.each([true, false])('persists and emits structured refusal while keeping text
   expect(message.metadata).toMatchObject({ type: 'refusal', ...fields });
   expect(payload).toMatchObject({ conversationId: conversation.id, ...fields });
   for (const value of [message.metadata, payload]) {
-    if (routed) expect(value.unavailableServices).toEqual([{ id: 'notion', name: 'Notion' }, { id: 'trello', name: 'Trello' }]);
-    else expect(Object.hasOwn(value, 'unavailableServices')).toBe(false);
+    if (routed) {
+      expect(value.unavailableServices).toEqual([{ id: 'notion', name: 'Notion' }, { id: 'trello', name: 'Trello' }]);
+      expect(value.refusalCause).toBe('service_unavailable');
+    } else {
+      expect(Object.hasOwn(value, 'unavailableServices')).toBe(false);
+      expect(Object.hasOwn(value, 'refusalCause')).toBe(false);
+    }
   }
+});
+
+describe('R7-01: structured refusalCause and blockedResource classification across services', () => {
+  it('classifies Sheets read-only & out-of-scope, Calendar, Telegram, Notion, and Jira refusals distinctly and forwards them over SSE + DB metadata', async () => {
+    const { convRepo, msgRepo } = createMemoryConversationRepositories();
+    const conv = await convRepo.createConversation('u1');
+    const emitted: Array<{ event: string; payload: any }> = [];
+
+    const noopPlanner = { processMessage: async () => ({ kind: 'refusal', reason: 'unused' }) } as any;
+    const noopEmitter = { emit: () => {} };
+
+    const service = new ChatService({
+      convRepo: convRepo as any,
+      msgRepo: msgRepo as any,
+      planner: noopPlanner,
+      eventEmitter: { emit: (event, payload) => { emitted.push({ event, payload }); } },
+      mysheetsConnection: async () => ({
+        credentialId: 'cred-ms',
+        email: 'u1@gmail.test',
+        allowedSpreadsheets: ['sheet-ro'],
+        selectedSpreadsheets: [{ id: 'sheet-ro', title: 'Bảng chỉ xem', canEdit: false }],
+      }),
+      mycalendarConnection: async () => ({
+        credentialId: 'cred-mc',
+        email: 'u1@gmail.test',
+        allowedCalendars: ['primary'],
+      }),
+      telegramConnection: async () => ({
+        status: 'connected',
+        selectedChats: [{ chatId: '111', title: 'Chat cá nhân', type: 'private' }],
+        connection: { credentialId: 'cred-tg', telegramUserId: '111', username: 'u1tg', chatIds: ['111'] },
+      }),
+      notionConnection: async () => ({
+        status: 'connected',
+        selectedDatabases: [{ id: '11111111-1111-1111-1111-111111111111', title: 'Public DB' }],
+        connection: {
+          credentialId: 'cred-nt',
+          workspaceId: 'ws-nt',
+          workspaceName: 'Personal Notion',
+          botId: 'bot-1',
+          identityVersion: 1,
+          databaseIds: ['11111111-1111-1111-1111-111111111111'],
+        },
+      }),
+      githubConnection: async () => ({ status: 'unavailable' }),
+    });
+
+    const bind = (svc: ChatService, plan: any) =>
+      (svc as any).bindConnections(plan, 'u1', undefined, undefined, undefined, 'default', undefined, undefined, undefined, conv.id);
+
+    // 1. Sheets read-only -> resource_permission + read_only
+    const sheetsRo = await bind(service, {
+      kind: 'plan',
+      thinking: 'append',
+      summary: 'Thêm dòng',
+      steps: [{ id: 's1', tool: 'mysheets.append_rows', description: 'Thêm dòng', args: { spreadsheetId: 'sheet-ro', range: 'Sheet1!A:B', values: [['x']] }, dependsOn: [] }],
+    });
+    expect(sheetsRo).toMatchObject({
+      kind: 'refusal',
+      refusalCause: 'resource_permission',
+      blockedResource: { serviceId: 'mysheets', resourceId: 'sheet-ro', issue: 'read_only' },
+      unavailableServices: [{ id: 'mysheets', name: 'Google Sheets của bạn' }],
+    });
+
+    // 2. Sheets out-of-scope -> resource_permission + out_of_scope
+    const sheetsOos = await bind(service, {
+      kind: 'plan',
+      thinking: 'read',
+      summary: 'Đọc bảng tính',
+      steps: [{ id: 's1', tool: 'mysheets.read_sheet', description: 'Đọc', args: { spreadsheetId: 'sheet-foreign', range: 'A1:B2' }, dependsOn: [] }],
+    });
+    expect(sheetsOos).toMatchObject({
+      kind: 'refusal',
+      refusalCause: 'resource_permission',
+      blockedResource: { serviceId: 'mysheets', resourceId: 'sheet-foreign', issue: 'out_of_scope' },
+    });
+
+    // 3. Calendar out-of-scope -> resource_permission + out_of_scope
+    const calOos = await bind(service, {
+      kind: 'plan',
+      thinking: 'create event',
+      summary: 'Tạo lịch',
+      steps: [{ id: 's1', tool: 'mycalendar.create_event', description: 'Tạo', args: { calendarId: 'cal-team', summary: 'Họp' }, dependsOn: [] }],
+    });
+    expect(calOos).toMatchObject({
+      kind: 'refusal',
+      refusalCause: 'resource_permission',
+      blockedResource: { serviceId: 'mycalendar', resourceId: 'cal-team', issue: 'out_of_scope' },
+    });
+
+    // 4. Telegram out-of-scope -> resource_permission + out_of_scope
+    const tgOos = await bind(service, {
+      kind: 'plan',
+      thinking: 'send tg',
+      summary: 'Gửi Telegram',
+      steps: [{ id: 's1', tool: 'telegram.send_message', description: 'Gửi', args: { chatId: '-100999', text: 'hi' }, dependsOn: [] }],
+    });
+    expect(tgOos).toMatchObject({
+      kind: 'refusal',
+      refusalCause: 'resource_permission',
+      blockedResource: { serviceId: 'telegram', resourceId: '-100999', issue: 'out_of_scope' },
+    });
+
+    // 5. Notion out-of-scope -> resource_permission + out_of_scope
+    const ntOos = await bind(service, {
+      kind: 'plan',
+      thinking: 'create page',
+      summary: 'Tạo trang Notion',
+      steps: [{ id: 's1', tool: 'notion.create_page', description: 'Tạo', args: { databaseId: '22222222-2222-2222-2222-222222222222', title: 'Note' }, dependsOn: [] }],
+    });
+    expect(ntOos).toMatchObject({
+      kind: 'refusal',
+      refusalCause: 'resource_permission',
+      blockedResource: { serviceId: 'notion', resourceId: '22222222-2222-2222-2222-222222222222', issue: 'out_of_scope' },
+    });
+
+    // 6. GitHub transient unavailable -> service_unavailable (no blockedResource)
+    const ghTemp = await bind(service, {
+      kind: 'plan',
+      thinking: 'issue',
+      summary: 'Tạo issue',
+      steps: [{ id: 's1', tool: 'github.create_issue', description: 'Tạo', args: { repo: 'nhom/ati', title: 'Bug' }, dependsOn: [] }],
+    });
+    expect(ghTemp).toMatchObject({
+      kind: 'refusal',
+      refusalCause: 'service_unavailable',
+      unavailableServices: [{ id: 'github', name: 'GitHub' }],
+    });
+    expect(ghTemp.blockedResource).toBeUndefined();
+
+    // 7. End-to-end handleUserMessage emits & persists refusalCause + blockedResource via refusalOf
+    const e2eService = new ChatService({
+      convRepo: convRepo as any,
+      msgRepo: msgRepo as any,
+      planner: {
+        processMessage: async () => ({
+          kind: 'plan',
+          thinking: 'append',
+          summary: 'Thêm dòng',
+          steps: [{ id: 's1', tool: 'mysheets.append_rows', description: 'Thêm dòng', args: { spreadsheetId: 'sheet-ro', range: 'Sheet1!A:B', values: [['x']] }, dependsOn: [] }],
+        }),
+      } as any,
+      eventEmitter: { emit: (event, payload) => emitted.push({ event, payload }) },
+      mysheetsConnection: async () => ({
+        credentialId: 'cred-ms',
+        email: 'u1@gmail.test',
+        allowedSpreadsheets: ['sheet-ro'],
+        selectedSpreadsheets: [{ id: 'sheet-ro', title: 'Bảng chỉ xem', canEdit: false }],
+      }),
+    });
+    await e2eService.handleUserMessage({
+      conversationId: conv.id,
+      userId: 'u1',
+      content: 'Thêm dòng vào Bảng chỉ xem',
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const sseRefusal = emitted.find((e) => e.event === 'refusal');
+    expect(sseRefusal?.payload).toMatchObject({
+      refusalCause: 'resource_permission',
+      blockedResource: { serviceId: 'mysheets', resourceId: 'sheet-ro', issue: 'read_only' },
+    });
+    const persisted = (await msgRepo.listMessages(conv.id)).find((m) => m.metadata?.type === 'refusal');
+    expect(persisted?.metadata).toMatchObject({
+      type: 'refusal',
+      refusalCause: 'resource_permission',
+      blockedResource: { serviceId: 'mysheets', resourceId: 'sheet-ro', issue: 'read_only' },
+    });
+
+    // 8. MyJira write-scope missing -> resource_permission + missing_write_scope; disconnected -> service_unavailable
+    const jiraWriteSvc = new ChatService({
+      convRepo: convRepo as any,
+      msgRepo: msgRepo as any,
+      planner: noopPlanner,
+      eventEmitter: noopEmitter,
+      jiraBinder: {
+        bindPlan: async () => {
+          throw new JiraBindingError('Chỉ có quyền đọc', JIRA_WRITE_SCOPE_REQUIRED);
+        },
+      } as any,
+    });
+    const jiraWriteRefusal = await bind(jiraWriteSvc, {
+      kind: 'plan',
+      thinking: 'jira',
+      summary: 'Tạo Jira',
+      steps: [{ id: 's1', tool: 'myjira.create_issue', description: 'Tạo', args: { siteId: 'site-1', projectKey: 'ATI', summary: 'x' }, dependsOn: [] }],
+    });
+    expect(jiraWriteRefusal).toMatchObject({
+      kind: 'refusal',
+      refusalCause: 'resource_permission',
+      blockedResource: { serviceId: 'myjira', issue: 'missing_write_scope' },
+    });
+
+    const jiraDisconnSvc = new ChatService({
+      convRepo: convRepo as any,
+      msgRepo: msgRepo as any,
+      planner: noopPlanner,
+      eventEmitter: noopEmitter,
+      jiraBinder: {
+        bindPlan: async () => {
+          throw new JiraBindingError('Chưa kết nối', 'ACCOUNT_DISCONNECTED');
+        },
+      } as any,
+    });
+    const jiraDisconnRefusal = await bind(jiraDisconnSvc, {
+      kind: 'plan',
+      thinking: 'jira',
+      summary: 'Tạo Jira',
+      steps: [{ id: 's1', tool: 'myjira.create_issue', description: 'Tạo', args: { siteId: 'site-1', projectKey: 'ATI', summary: 'x' }, dependsOn: [] }],
+    });
+    expect(jiraDisconnRefusal).toMatchObject({
+      kind: 'refusal',
+      refusalCause: 'service_unavailable',
+    });
+    expect(jiraDisconnRefusal.blockedResource).toBeUndefined();
+  });
 });

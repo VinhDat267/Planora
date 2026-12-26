@@ -30,6 +30,7 @@ import {
 import {
   JIRA_LEGACY_SHARED_DISABLED,
   JIRA_LLM_EGRESS_DISABLED_IN_G2A,
+  JIRA_WRITE_SCOPE_REQUIRED,
   MYJIRA_TOOLS,
   MYJIRA_SERVICE,
   NOTION_OAUTH_TOOLS,
@@ -43,6 +44,8 @@ import {
   type PlanResponse,
   type PlanStep,
   type PluginKind,
+  type RefusalCause,
+  type RefusalResourceBlock,
   type ScheduleProposalMetadata,
   type ScheduleResponse,
   type ScheduleView,
@@ -562,6 +565,7 @@ export class ChatService {
         kind: 'refusal',
         reason: `${JIRA_LEGACY_SHARED_DISABLED}: Dịch vụ Jira dùng chung (jira) đã ngừng hoạt động; hãy dùng kết nối Jira OAuth cá nhân (myjira).`,
         unavailableServices: [{ id: 'myjira', name: 'Jira' }],
+        refusalCause: 'policy_restricted',
       };
     }
 
@@ -569,6 +573,7 @@ export class ChatService {
 
     const unavailableServices: Array<{ id: string; name: string }> = [];
     const reasons: string[] = [];
+    let hasPolicyRestriction = false;
     let gmailConn: NonNullable<PlanConnections['gmail']> | undefined;
     let mycalConn: NonNullable<PlanConnections['mycalendar']> | undefined;
     let mysheetsConn: NonNullable<PlanConnections['mysheets']> | undefined;
@@ -640,6 +645,8 @@ export class ChatService {
             reason: `Lịch "${calId}" không nằm trong danh sách lịch Google Calendar bạn đã cho phép Planora sử dụng.`,
             suggestion: 'Hãy chọn thêm lịch này trong phần Cài đặt hoặc chọn một trong các lịch đã được cấp quyền.',
             unavailableServices: [{ id: 'mycalendar', name: 'Google Calendar của bạn' }],
+            refusalCause: 'resource_permission',
+            blockedResource: { serviceId: 'mycalendar', resourceId: calId, issue: 'out_of_scope' },
           };
         }
         mycalConn = {
@@ -904,6 +911,8 @@ export class ChatService {
             reason: `Bảng tính "${sId}" không nằm trong danh sách bảng tính Google Sheets bạn đã cho phép Planora sử dụng.`,
             suggestion: 'Hãy chọn thêm bảng tính này bằng Google Picker hoặc chọn một trong các bảng tính đã được cấp quyền.',
             unavailableServices: [{ id: 'mysheets', name: 'Google Sheets của bạn' }],
+            refusalCause: 'resource_permission',
+            blockedResource: { serviceId: 'mysheets', resourceId: sId, issue: 'out_of_scope' },
           };
         }
 
@@ -974,6 +983,8 @@ export class ChatService {
             reason: `Bảng tính "${title}" chỉ cho xem, Planora không thêm dòng được.`,
             suggestion: 'Hãy chọn bảng tính bạn có quyền chỉnh sửa, hoặc cấp quyền chỉnh sửa cho tài khoản Google của bạn rồi chọn lại.',
             unavailableServices: [{ id: 'mysheets', name: 'Google Sheets của bạn' }],
+            refusalCause: 'resource_permission',
+            blockedResource: { serviceId: 'mysheets', resourceId: readOnlyAppendInfo.sheet.id, issue: 'read_only' },
           };
         }
 
@@ -1307,6 +1318,7 @@ export class ChatService {
           reason: 'GitHub tạm thời không phản hồi.',
           suggestion: 'Kết nối GitHub của bạn vẫn còn hiệu lực. Hãy thử lại sau ít phút.',
           unavailableServices: mergedUnavailable,
+          refusalCause: 'service_unavailable',
         };
       } else if (github.status === 'needs_scope') {
         return {
@@ -1455,6 +1467,7 @@ export class ChatService {
           reason: 'Bạn chưa chọn cuộc trò chuyện hoặc nhóm Telegram nào được phép sử dụng.',
           suggestion: 'Hãy chọn ít nhất một cuộc trò chuyện hoặc nhóm Telegram trong trang Kết nối dịch vụ.',
           unavailableServices: [{ id: 'telegram', name: 'Telegram' }],
+          refusalCause: 'service_unavailable',
         };
       } else {
         if (telegram.selectedChats) {
@@ -1575,6 +1588,8 @@ export class ChatService {
             reason: `Cuộc trò chuyện Telegram (${forbiddenChatId}) không nằm trong phạm vi bạn đã chọn.`,
             suggestion: 'Hãy chọn thêm cuộc trò chuyện hoặc nhóm này trong trang Kết nối dịch vụ, rồi thử lại.',
             unavailableServices: [{ id: 'telegram', name: 'Telegram' }],
+            refusalCause: 'resource_permission',
+            blockedResource: { serviceId: 'telegram', resourceId: forbiddenChatId, issue: 'out_of_scope' },
           };
         }
         telegramConn = {
@@ -1592,6 +1607,7 @@ export class ChatService {
       const usesPersonalOnlyNotion = bound.steps.some((step) => PERSONAL_NOTION_TOOL_NAMES.has(step.tool));
       if (isOrgConv) {
         if (usesPersonalOnlyNotion) {
+          hasPolicyRestriction = true;
           unavailableServices.push({ id: 'notion', name: 'Notion' });
           reasons.push('Công cụ Notion cá nhân chỉ khả dụng ở Không gian cá nhân.');
         }
@@ -1611,6 +1627,7 @@ export class ChatService {
             reason: 'Bạn chưa chọn database Notion nào được phép sử dụng.',
             suggestion: 'Hãy chọn ít nhất một database Notion trong trang Kết nối dịch vụ.',
             unavailableServices: [{ id: 'notion', name: 'Notion' }],
+            refusalCause: 'service_unavailable',
           };
         } else {
           const selectedDbs: Array<{ id: string; title: string; url?: string }> = Array.isArray(notion.selectedDatabases)
@@ -1741,6 +1758,8 @@ export class ChatService {
               reason: `Database Notion (${forbiddenDbId}) không nằm trong phạm vi bạn đã chọn.`,
               suggestion: 'Hãy chọn thêm database này trong trang Kết nối dịch vụ, rồi thử lại.',
               unavailableServices: [{ id: 'notion', name: 'Notion' }],
+              refusalCause: 'resource_permission',
+              blockedResource: { serviceId: 'notion', resourceId: forbiddenDbId, issue: 'out_of_scope' },
             };
           }
 
@@ -1759,11 +1778,13 @@ export class ChatService {
 
     if (usesMyJira) {
       if (!this.jiraBinder) {
+        hasPolicyRestriction = true;
         unavailableServices.push({ id: 'myjira', name: 'Jira' });
         reasons.push('Tính năng Jira chưa được kích hoạt trên hệ thống.');
       } else {
         const conv = await getConversationRow();
         if (!conv) {
+          hasPolicyRestriction = true;
           unavailableServices.push({ id: 'myjira', name: 'Jira' });
           reasons.push('Hội thoại không tồn tại.');
         } else {
@@ -1776,11 +1797,14 @@ export class ChatService {
             );
           } catch (err: any) {
             if (err instanceof JiraBindingError) {
+              const jiraClassification = classifyJiraBindingError(err.code);
               return {
                 kind: 'refusal',
                 reason: err.message,
                 suggestion: err.suggestion ?? 'Hãy kiểm tra lại quyền truy cập Jira của bạn và gửi lại yêu cầu.',
                 unavailableServices: [{ id: 'myjira', name: 'Jira' }],
+                refusalCause: jiraClassification.refusalCause,
+                ...(jiraClassification.blockedResource ? { blockedResource: jiraClassification.blockedResource } : {}),
               };
             }
             throw err;
@@ -1796,6 +1820,7 @@ export class ChatService {
         // Gmail alone keeps the sentence it had before MyCalendar.
         suggestion: `Hãy kết nối ${unavailableServices.length === 1 && unavailableServices[0]!.id === 'gmail' ? 'Gmail' : 'dịch vụ'} ở mục "Của riêng bạn" trong trang Kết nối dịch vụ, rồi gửi lại yêu cầu.`,
         unavailableServices,
+        refusalCause: hasPolicyRestriction ? 'policy_restricted' : 'service_unavailable',
       };
     }
 
@@ -3142,6 +3167,7 @@ export class ChatService {
         suggestion:
           'Bạn vẫn có thể kết nối Jira OAuth 3LO và quản lý/tra cứu danh sách site & project trực tiếp tại trang Cài đặt > Kết nối dịch vụ > Jira.',
         unavailableServices: [{ id: 'myjira', name: 'Jira' }],
+        refusalCause: 'policy_restricted',
       };
       const prepared = await this.prepareResponse(
         { conversationId, userId, correlation },
@@ -3454,10 +3480,41 @@ export class ChatService {
   }
 }
 
+function classifyJiraBindingError(code: string): {
+  refusalCause: RefusalCause;
+  blockedResource?: RefusalResourceBlock;
+} {
+  if (code === 'ACCOUNT_DISCONNECTED' || code === 'GRANT_REVOKED') {
+    return { refusalCause: 'service_unavailable' };
+  }
+  if (code === JIRA_WRITE_SCOPE_REQUIRED) {
+    return {
+      refusalCause: 'resource_permission',
+      blockedResource: { serviceId: 'myjira', issue: 'missing_write_scope' },
+    };
+  }
+  if (
+    code === 'SITE_GRANT_MISSING' ||
+    code === 'PROJECT_NOT_SELECTED' ||
+    code === 'SITE_NOT_FOUND' ||
+    code === 'SITE_DEACTIVATED' ||
+    code === 'ISSUE_MOVED' ||
+    code === 'INVALID_SITE_ID'
+  ) {
+    return {
+      refusalCause: 'resource_permission',
+      blockedResource: { serviceId: 'myjira', issue: 'out_of_scope' },
+    };
+  }
+  return { refusalCause: 'policy_restricted' };
+}
+
 function refusalOf(response: Extract<PlannerResponse, { kind: 'refusal' }>) {
   return {
     reason: response.reason,
     suggestion: response.suggestion,
     ...(response.unavailableServices ? { unavailableServices: response.unavailableServices } : {}),
+    ...(response.refusalCause ? { refusalCause: response.refusalCause } : {}),
+    ...(response.blockedResource ? { blockedResource: response.blockedResource } : {}),
   };
 }

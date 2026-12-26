@@ -151,11 +151,24 @@ export interface ClarificationResponse {
   reason?: 'read_only' | 'destination';
 }
 
+export type RefusalCause =
+  | 'service_unavailable'
+  | 'resource_permission'
+  | 'policy_restricted';
+
+export interface RefusalResourceBlock {
+  serviceId: string;
+  resourceId?: string;
+  issue: 'out_of_scope' | 'read_only' | 'missing_write_scope';
+}
+
 export interface RefusalResponse {
   kind: 'refusal';
   reason: string;
   suggestion?: string;
   unavailableServices?: Array<{ id: string; name: string }>;
+  refusalCause?: RefusalCause;
+  blockedResource?: RefusalResourceBlock;
 }
 
 export interface AnswerLookup { tool: string; query?: string; resultCount: number; links: string[] }
