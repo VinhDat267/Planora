@@ -822,7 +822,7 @@ describe('createScheduleRuntime', () => {
     }
   });
 
-  it('F3: blocks 307 redirects to remote hosts with 0 external calls and never retries lost-ACK Telegram writes', async () => {
+  it('F3: blocks 307 redirects without hitting a loopback receiver and never retries lost-ACK Telegram writes', async () => {
     const owner = await db.person();
     const credentialRepo = new CredentialRepo(db.pool, TEST_ENC_KEY);
     const tgCred = await credentialRepo.upsertPersonalCredentials({
@@ -838,6 +838,18 @@ describe('createScheduleRuntime', () => {
       ),
     });
 
+    let sinkHits = 0;
+    const sinkServer = http.createServer(async (req, res) => {
+      for await (const _chunk of req) {
+        // drain request body
+      }
+      sinkHits += 1;
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, description: 'redirect sink reached' }));
+    });
+    await new Promise<void>((resolve) => sinkServer.listen(0, '127.0.0.1', resolve));
+    const sinkBaseUrl = `http://127.0.0.1:${(sinkServer.address() as any).port}`;
+
     let mode: 'redirect' | 'drop_ack' | 'ok' = 'redirect';
     let postCount = 0;
     const tgServer = http.createServer(async (req, res) => {
@@ -846,7 +858,7 @@ describe('createScheduleRuntime', () => {
       if (req.url?.includes('/sendMessage')) {
         postCount += 1;
         if (mode === 'redirect') {
-          res.writeHead(307, { Location: 'https://api.telegram.org/bot123456:direct_test_token/sendMessage' });
+          res.writeHead(307, { Location: `${sinkBaseUrl}/bot123456:direct_test_token/sendMessage` });
           res.end();
           return;
         }
@@ -904,13 +916,18 @@ describe('createScheduleRuntime', () => {
           },
         },
       });
-      // Tool send: 307 redirect must fail without calling remote host
+
+      // Tool send: 307 redirect must fail without hitting loopback sink or remote host
+      mode = 'redirect';
+      postCount = 0;
+      sinkHits = 0;
+      remoteCalls = 0;
       await expect(
         adapter.execute('telegram.send_message', { chatId: '555111223', text: 'F3 redirect tool' }),
       ).rejects.toThrow();
-      expect(remoteCalls).toBe(0);
+      expect({ postCount, sinkHits, remoteCalls }).toEqual({ postCount: 1, sinkHits: 0, remoteCalls: 0 });
 
-      // Digest send: 307 redirect must fail without calling remote host
+      // Digest send: 307 redirect must fail without hitting loopback sink or remote host
       const { digestDestinations } = wireServerGenericDigestRuntime({
         pool: db.pool,
         credentialRepo,
@@ -944,26 +961,32 @@ describe('createScheduleRuntime', () => {
         assertDispatchAuthority: async () => undefined,
         signal: AbortSignal.timeout(5000),
       });
+      postCount = 0;
+      sinkHits = 0;
+      remoteCalls = 0;
       await expect(tgCap.deliver(makeDigestInput('f3-redir') as any)).rejects.toThrow();
-      expect(remoteCalls).toBe(0);
+      expect({ postCount, sinkHits, remoteCalls }).toEqual({ postCount: 1, sinkHits: 0, remoteCalls: 0 });
 
       // Lost ACK: must not issue a second POST
       mode = 'drop_ack';
       postCount = 0;
+      sinkHits = 0;
+      remoteCalls = 0;
       await expect(tgCap.deliver(makeDigestInput('f3-drop') as any)).rejects.toThrow();
-      expect(postCount).toBe(1);
-      expect(remoteCalls).toBe(0);
+      expect({ postCount, sinkHits, remoteCalls }).toEqual({ postCount: 1, sinkHits: 0, remoteCalls: 0 });
 
       // Valid loopback fixture: delivers exactly once
       mode = 'ok';
       postCount = 0;
+      sinkHits = 0;
+      remoteCalls = 0;
       const delivered = await tgCap.deliver(makeDigestInput('f3-ok') as any);
       expect(delivered.externalId).toBe('telegram:555111223:7777');
-      expect(postCount).toBe(1);
-      expect(remoteCalls).toBe(0);
+      expect({ postCount, sinkHits, remoteCalls }).toEqual({ postCount: 1, sinkHits: 0, remoteCalls: 0 });
     } finally {
       fetchSpy.mockRestore();
       await new Promise<void>((resolve) => tgServer.close(() => resolve()));
+      await new Promise<void>((resolve) => sinkServer.close(() => resolve()));
     }
   });
 });
