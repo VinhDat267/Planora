@@ -558,6 +558,7 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
             | 'reconnect_required'
             | 'not_connected'
             | 'needs_membership'
+            | 'temporarily_unavailable'
             | undefined = effectiveIsPersonalOAuth ? 'not_connected' : undefined;
           let personalAllowedScope: string[] | undefined;
           let username: string | undefined;
@@ -695,7 +696,6 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
                   if (!teamScope?.repos?.length) {
                     personalStatus = 'scope_required';
                   } else {
-                    personalAllowedScope = teamScope.repos.map((r) => r.fullName);
                     const fetchRepos = options.githubOAuthClient?.repos ?? options.githubOAuthClient?.repositories;
                     if (
                       options.githubOAuthClient &&
@@ -705,6 +705,8 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
                       personalRecord &&
                       dec?.accessToken
                     ) {
+                      personalStatus = 'temporarily_unavailable';
+                      personalAllowedScope = [];
                       try {
                         const tokenProvider = options.githubTokens.forConnection(userId, personalRecord.id, {
                           accessToken: dec.accessToken,
@@ -737,6 +739,7 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
                             personalStatus = 'needs_membership';
                             personalAllowedScope = [];
                           } else {
+                            personalStatus = 'connected';
                             personalAllowedScope = accessibleRepos.map((r) => r.fullName);
                           }
                         }
@@ -751,6 +754,8 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
                           personalAllowedScope = [];
                         }
                       }
+                    } else {
+                      personalAllowedScope = teamScope.repos.map((r) => r.fullName);
                     }
                   }
                 } else if (id === 'telegram' && dec) {
@@ -774,16 +779,22 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
           }
 
           const personalConnected = effectiveIsPersonalOAuth && personalStatus === 'connected';
-          const effectiveConfigured = effectiveIsPersonalOAuth ? personalConnected : configured;
+          const personalTemporarilyUnavailable =
+            effectiveIsPersonalOAuth && personalStatus === 'temporarily_unavailable';
+          const effectiveConfigured = effectiveIsPersonalOAuth
+            ? personalConnected || personalTemporarilyUnavailable
+            : configured;
           const effectiveConnected = effectiveIsPersonalOAuth
             ? personalConnected
             : configured && check?.connectionStatus === 'healthy';
           const effectiveConnectionStatus = effectiveIsPersonalOAuth
             ? personalConnected
               ? 'healthy'
-              : personalStatus === 'needs_membership'
-                ? 'needs_scope'
-                : 'unconfigured'
+              : personalTemporarilyUnavailable
+                ? 'unhealthy'
+                : personalStatus === 'needs_membership'
+                  ? 'needs_scope'
+                  : 'unconfigured'
             : configured
               ? check?.connectionStatus ?? 'unchecked'
               : 'unconfigured';

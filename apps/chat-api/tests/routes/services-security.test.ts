@@ -608,6 +608,217 @@ describe('service credential and health boundary', () => {
     expect(helperFiltered[0]).toBe(itemB);
   });
 
+  it('P3-03: GitHub transient lookup failures (503, 429, malformed, token network error, AbortSignal timeout) report temporarily_unavailable without stale scope or OAuth reauth, and recover cleanly', async () => {
+    const { GitHubOAuthError } = await import('../../src/services/github/oauth-client.js');
+    const githubConfig = encryptCredentials(
+      { accessToken: 'ghu_secret_do_not_leak', login: 'octocat' },
+      key,
+    );
+    const slackConfig = encryptCredentials(
+      { botToken: 'xoxb-control-slack', allowedScope: { channels: ['C123'] } },
+      key,
+    );
+    const markReconnectRequired = vi.fn().mockResolvedValue(true);
+
+    let tokenBehavior: (signal?: AbortSignal) => Promise<string> = async () => 'ghu_secret_do_not_leak';
+    let reposBehavior: (accessToken: string, signal?: AbortSignal) => Promise<any> = async () => [
+      { id: '101', fullName: 'nhom/ati', member: true },
+    ];
+    let tokenCalls = 0;
+    let repoCalls = 0;
+
+    const app = createApp({
+      jwtSecret: secret,
+      credentialRepo: {
+        getCredentials: async (service: string) =>
+          service === 'slack'
+            ? { id: 'c-slack-ctrl', service: 'slack', status: 'active', config: slackConfig, updated_at: new Date() }
+            : null,
+        getPersonalCredentials: async () => null,
+        getPersonalConnectionStatus: async (service: string) =>
+          service === 'github'
+            ? { id: 'c-gh-p3', status: 'active', config: githubConfig, updated_at: new Date() }
+            : null,
+        markReconnectRequired,
+      } as any,
+      encryptionKey: key,
+      githubTeamRepo: {
+        get: async () => ({ repos: [{ repoId: '101', fullName: 'nhom/ati' }] }),
+      } as any,
+      githubTokens: {
+        forConnection: () => ({
+          getAccessToken: async (opts?: { signal?: AbortSignal }) => {
+            tokenCalls += 1;
+            return tokenBehavior(opts?.signal);
+          },
+        }),
+      } as any,
+      githubOAuthClient: {
+        repos: async (accessToken: string, signal?: AbortSignal) => {
+          repoCalls += 1;
+          return reposBehavior(accessToken, signal);
+        },
+      } as any,
+    });
+
+    const getServices = async () => {
+      const res = await request(app).get('/api/services').set('Authorization', `Bearer ${token}`);
+      expect(res.status).toBe(200);
+      expect(JSON.stringify(res.body)).not.toContain('ghu_secret_do_not_leak');
+      return {
+        body: res.body,
+        github: res.body.services.find((s: any) => s.id === 'github'),
+        slack: res.body.services.find((s: any) => s.id === 'slack'),
+      };
+    };
+
+    // 1. Sequence: healthy -> 503 -> recovered healthy on same app (never keeps stale green/scope)
+    tokenCalls = 0;
+    repoCalls = 0;
+    const initial = await getServices();
+    expect(initial.github).toMatchObject({
+      configured: true,
+      connected: true,
+      personalStatus: 'connected',
+      connectionStatus: 'healthy',
+      allowedScope: ['nhom/ati'],
+    });
+    expect(initial.slack?.configured).toBe(true);
+    expect([tokenCalls, repoCalls]).toEqual([1, 1]);
+
+    tokenCalls = 0;
+    repoCalls = 0;
+    reposBehavior = async () => {
+      throw new GitHubOAuthError('server', 503);
+    };
+    const outage503 = await getServices();
+    expect(outage503.github).toMatchObject({
+      configured: true,
+      connected: false,
+      personalStatus: 'temporarily_unavailable',
+      connectionStatus: 'unhealthy',
+      allowedScope: [],
+    });
+    expect(JSON.stringify(outage503.github)).not.toContain('503');
+    expect(outage503.slack?.configured).toBe(true);
+    expect([tokenCalls, repoCalls]).toEqual([1, 1]);
+
+    tokenCalls = 0;
+    repoCalls = 0;
+    reposBehavior = async () => [{ id: '101', fullName: 'nhom/ati', member: true }];
+    const recovered = await getServices();
+    expect(recovered.github).toMatchObject({
+      configured: true,
+      connected: true,
+      personalStatus: 'connected',
+      connectionStatus: 'healthy',
+      allowedScope: ['nhom/ati'],
+    });
+    expect([tokenCalls, repoCalls]).toEqual([1, 1]);
+
+    // 2. HTTP 429 rate limit -> temporarily_unavailable, 0 retries
+    tokenCalls = 0;
+    repoCalls = 0;
+    reposBehavior = async () => {
+      throw new GitHubOAuthError('rejected', 429);
+    };
+    const rateLimited = await getServices();
+    expect(rateLimited.github).toMatchObject({
+      configured: true,
+      connected: false,
+      personalStatus: 'temporarily_unavailable',
+      connectionStatus: 'unhealthy',
+      allowedScope: [],
+    });
+    expect([tokenCalls, repoCalls]).toEqual([1, 1]);
+
+    // 3. Malformed non-array response -> temporarily_unavailable
+    tokenCalls = 0;
+    repoCalls = 0;
+    reposBehavior = async () => ({ unexpected: 'object' });
+    const malformed = await getServices();
+    expect(malformed.github).toMatchObject({
+      configured: true,
+      connected: false,
+      personalStatus: 'temporarily_unavailable',
+      connectionStatus: 'unhealthy',
+      allowedScope: [],
+    });
+    expect([tokenCalls, repoCalls]).toEqual([1, 1]);
+
+    // 4. Token manager network failure -> temporarily_unavailable, repos() NOT called
+    tokenCalls = 0;
+    repoCalls = 0;
+    tokenBehavior = async () => {
+      throw new StepError({ category: 'NETWORK', message: 'ECONNRESET upstream' });
+    };
+    const tokenNetErr = await getServices();
+    expect(tokenNetErr.github).toMatchObject({
+      configured: true,
+      connected: false,
+      personalStatus: 'temporarily_unavailable',
+      connectionStatus: 'unhealthy',
+      allowedScope: [],
+    });
+    expect([tokenCalls, repoCalls]).toEqual([1, 0]);
+
+    // 5. Real AbortSignal timeout (shortened deadline) -> temporarily_unavailable, 0 retries
+    tokenBehavior = async () => 'ghu_secret_do_not_leak';
+    tokenCalls = 0;
+    repoCalls = 0;
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => realTimeout(40));
+    try {
+      reposBehavior = async (_tok, signal) =>
+        new Promise((_resolve, reject) => {
+          expect(signal).toBeInstanceOf(AbortSignal);
+          if (signal?.aborted) {
+            reject(signal.reason);
+            return;
+          }
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      const timedOut = await getServices();
+      expect(timedOut.github).toMatchObject({
+        configured: true,
+        connected: false,
+        personalStatus: 'temporarily_unavailable',
+        connectionStatus: 'unhealthy',
+        allowedScope: [],
+      });
+      expect([tokenCalls, repoCalls]).toEqual([1, 1]);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+
+    // 6. Auth failure (invalid_grant / 401) -> reconnect_required (distinct from temporarily_unavailable)
+    reposBehavior = async () => {
+      throw new GitHubOAuthError('invalid_grant', 401);
+    };
+    const authLost = await getServices();
+    expect(authLost.github).toMatchObject({
+      configured: false,
+      connected: false,
+      personalStatus: 'reconnect_required',
+      connectionStatus: 'unconfigured',
+      allowedScope: [],
+    });
+
+    // 7. Empty array -> needs_membership (distinct from temporarily_unavailable)
+    reposBehavior = async () => [];
+    const emptyRepos = await getServices();
+    expect(emptyRepos.github).toMatchObject({
+      configured: false,
+      connected: false,
+      personalStatus: 'needs_membership',
+      connectionStatus: 'needs_scope',
+      allowedScope: [],
+    });
+
+    // Route must never mutate credentials
+    expect(markReconnectRequired).not.toHaveBeenCalled();
+  });
+
   it('keeps notion shared (without personalStatus) when notion.repo is passed without notion.oauth', async () => {
     const getActive = vi.fn().mockResolvedValue(null);
     const appWithoutOAuth = createApp({
