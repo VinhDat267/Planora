@@ -173,4 +173,74 @@ describe('Job Readiness Evaluation (FLOW-04)', () => {
     expect(off02Readiness.missingServices).toEqual(['mysheets', 'gmail']);
     expect(off02Readiness.ctaLabel).toBe('Kết nối Google Sheets, Gmail');
   });
+
+  it('P3-03: reports temporarily_unavailable for DEV-02 when GitHub lookup fails transiently, recovers when healthy, and prioritizes missing Slack', () => {
+    const dev02Job = CORE_JOBS.find((j) => j.id === 'DEV-02')!;
+    const tempGithub: ServiceInfo = {
+      id: 'github',
+      name: 'GitHub',
+      configured: true,
+      connected: false,
+      connectionStatus: 'unhealthy',
+      personalStatus: 'temporarily_unavailable',
+      allowedScope: [],
+    };
+    const healthySlack: ServiceInfo = {
+      id: 'slack',
+      name: 'Slack',
+      configured: true,
+      connected: true,
+      connectionStatus: 'healthy',
+      allowedScope: ['C123'],
+    };
+
+    const outageReadiness = evaluateJobReadiness(dev02Job.requiredServices, [healthySlack, tempGithub]);
+    expect(outageReadiness).toMatchObject({
+      status: 'temporarily_unavailable',
+      isReady: false,
+      missingServices: [],
+      unhealthyServices: [],
+      missingResourceServices: [],
+      ctaLabel: 'Kiểm tra GitHub',
+      ctaPath: '/settings#github',
+    });
+
+    // When GitHub recovers -> ready
+    const recoveredReadiness = evaluateJobReadiness(dev02Job.requiredServices, [
+      healthySlack,
+      {
+        id: 'github',
+        name: 'GitHub',
+        configured: true,
+        connected: true,
+        connectionStatus: 'healthy',
+        personalStatus: 'connected',
+        allowedScope: ['nhom/ati'],
+      },
+    ]);
+    expect(recoveredReadiness.status).toBe('ready');
+    expect(recoveredReadiness.isReady).toBe(true);
+
+    // Regular unhealthy without temporarily_unavailable still yields needs_reauth
+    const regularUnhealthy = evaluateJobReadiness(dev02Job.requiredServices, [
+      healthySlack,
+      {
+        id: 'github',
+        name: 'GitHub',
+        configured: true,
+        connected: false,
+        connectionStatus: 'unhealthy',
+      },
+    ]);
+    expect(regularUnhealthy.status).toBe('needs_reauth');
+
+    // When Slack is unconnected while GitHub is temporarily_unavailable -> prioritizes missing Slack without putting GitHub in missingServices
+    const slackMissing = evaluateJobReadiness(dev02Job.requiredServices, [
+      { id: 'slack', name: 'Slack', configured: false, connected: false, connectionStatus: 'unconfigured' },
+      tempGithub,
+    ]);
+    expect(slackMissing.status).toBe('needs_connection');
+    expect(slackMissing.missingServices).toEqual(['slack']);
+    expect(slackMissing.ctaLabel).toBe('Kết nối Slack');
+  });
 });

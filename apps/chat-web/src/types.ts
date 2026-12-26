@@ -11,6 +11,8 @@ import type {
   JiraPlanConnection,
   PinnedStepPolicy,
   PluginUiManifest,
+  RefusalCause,
+  RefusalResourceBlock,
   RefreshedDigestPreview,
   ReportEvidence,
   ScheduleResponse,
@@ -25,6 +27,8 @@ export type {
   GenericDigestConfigV1,
   GenericDigestDelivery,
   GenericDigestSourceEntry,
+  RefusalCause,
+  RefusalResourceBlock,
   RefreshedDigestPreview,
 };
 export type MessageRole = 'user' | 'assistant' | 'system';
@@ -62,6 +66,7 @@ export interface ChatMessage {
   created_at?: string;
   metadata?: { type?: string; planId?: string; planHash?: string; plan?: ActivePlan; resourceLabels?: Record<string, string>; requestId?: string; replyToMessageId?: string;
     reason?: string; suggestion?: string; unavailableServices?: Array<{ id: string; name: string }>;
+    refusalCause?: RefusalCause; blockedResource?: RefusalResourceBlock;
     options?: string[]; context?: string; lookups?: AnswerLookup[]; usedDirectory?: string[];
     proposal?: ScheduleResponse; schedule?: ScheduleView; previous?: ScheduleProposalMetadata['previous']; services?: string[]; nextRuns?: string[]; timeZone?: string;
     digestCandidate?: ScheduleProposalMetadata['digestCandidate']; delivery?: CalendarDigestDelivery;
@@ -83,7 +88,7 @@ export interface PlanStep {
   dependsOn?: string[];
 }
 
-export type PersonalStatus = 'not_connected' | 'disconnected' | 'identity_connected' | 'needs_workspace' | 'scope_required' | 'needs_scope' | 'needs_membership' | 'connected' | 'reconnect_required';
+export type PersonalStatus = 'not_connected' | 'disconnected' | 'identity_connected' | 'needs_workspace' | 'scope_required' | 'needs_scope' | 'needs_membership' | 'connected' | 'reconnect_required' | 'temporarily_unavailable';
 
 export interface PersonalCalendarSummary {
   id: string;

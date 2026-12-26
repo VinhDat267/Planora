@@ -2,7 +2,32 @@ import { test, expect, type Page } from '@playwright/test';
 import pg from 'pg';
 import { createHash, randomUUID } from 'node:crypto';
 import { hashPassword } from '../../../chat-api/src/db/repositories/user-repo.js';
-import { fixtureConversation, fixtureMessage, certifyFixturePlan } from './persisted-artifacts.fixture.js';
+import { computeTrelloDigestConfigHash } from '../../../chat-api/src/services/schedules/trello-digest-candidate.js';
+import { fixtureConversation, fixtureMessage, certifyFixturePlan, certifyFixtureSchedule } from './persisted-artifacts.fixture.js';
+import {
+  canonicalizeJsonValue,
+  normalizeDigestRecurrence,
+  validateGenericDigestInput,
+} from '@wap/tool-schemas';
+
+function computeGenericDigestHashForTest(config: Record<string, unknown>, recurrence: any): string {
+  const withoutHash = Object.fromEntries(
+    Object.entries(config).filter(([key]) => key !== 'configHash'),
+  );
+  const normalizedConfig = validateGenericDigestInput(withoutHash);
+  if (!normalizedConfig.ok) {
+    throw new Error(`Invalid generic digest config: ${normalizedConfig.error}`);
+  }
+  const normalizedRecurrence = normalizeDigestRecurrence(recurrence);
+  if (!normalizedRecurrence.ok) {
+    throw new Error(`Invalid generic digest recurrence: ${normalizedRecurrence.error}`);
+  }
+  const payload = canonicalizeJsonValue({
+    config: normalizedConfig.value,
+    recurrence: normalizedRecurrence.value,
+  });
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
 
 async function loginUser(page: Page, email: string, password: string) {
   await page.goto('/login');
@@ -343,7 +368,7 @@ test('TRELLO-E2E: extended Trello tools plan, guardrail warnings callout, Kanban
         trello: {
           credentialId: 'sandbox-trello',
           memberId: 'sandbox-member',
-          username: 'admin_trello',
+          username: 'sandbox',
           boardIds: ['b1', 'b2'],
         },
       },
@@ -457,7 +482,7 @@ test('TRELLO-E2E: extended Trello tools plan, guardrail warnings callout, Kanban
     await expect(planMoment).toBeVisible();
 
     // Verify Trello account label, board destination, and Vietnamese operation badges
-    await expect(planMoment).toContainText('Tài khoản: @admin_trello (Trello của bạn)');
+    await expect(planMoment).toContainText('Tài khoản: @sandbox (Trello của bạn)');
     await expect(planMoment.getByText(/Sprint Board · Đang làm/).first()).toBeVisible();
     await expect(planMoment.getByText(/Sprint Board · Thẻ OAuth/).first()).toBeVisible();
     await expect(planMoment.getByText(/chưa có tên trong dữ liệu/)).toHaveCount(0);
@@ -555,7 +580,7 @@ test('TRELLO-E2E: extended Trello tools plan, guardrail warnings callout, Kanban
     expect(stepRows[4].output_json.text).toBe('Đã hoàn tất kiểm thử unit test và UI/UX.');
     expect(stepRows[5].output_json.dueComplete).toBe(true);
 
-    // 2. Verify trello_digest proposal with Telegram destination on ScheduleMoment
+    // 2. Verify V1 digest proposal (when GENERIC_DIGEST_CREATE_ENABLED=on) renders safe board name from metadata.boardEntries, NOT raw boardId
     if (process.env.SCHEDULES_ENABLED === 'on') {
       const tgConvId = await fixtureConversation(db, adminId);
       await fixtureMessage(
@@ -564,56 +589,201 @@ test('TRELLO-E2E: extended Trello tools plan, guardrail warnings callout, Kanban
         'user',
         'Mỗi sáng 8 giờ gửi bản tin Trello bảng Sprint Board vào nhóm Telegram Kỹ Thuật ATI',
       );
-      await fixtureMessage(
-        db,
-        tgConvId,
-        'assistant',
-        'Đề xuất lịch chạy tự động gửi bản tin Trello qua Telegram',
-        {
-          type: 'schedule_proposal',
-          services: ['trello', 'telegram'],
-          nextRuns: ['2026-11-03T01:00:00.000Z'],
-          proposal: {
-            kind: 'schedule',
-            action: 'create',
-            name: 'Bản tin Trello Telegram',
-            request: 'Mỗi sáng 8 giờ gửi bản tin Trello bảng Sprint Board vào nhóm Telegram Kỹ Thuật ATI',
-            recurrence: { type: 'daily', time: '08:00' },
-            summary: 'Mỗi sáng 8 giờ, gửi bản tin Trello vào nhóm Telegram Kỹ Thuật ATI.',
-          },
-          digestCandidate: {
-            canAutoDigest: true,
-            config: {
-              credentialId: 'sandbox-trello',
-              trelloMemberId: 'sandbox-member',
-              username: 'admin_trello',
-              boards: [{ id: 'b1', name: 'Sprint Board' }],
-              channelId: '',
-              channelName: '',
-              telegramChatId: '-100999888',
-              telegramChatTitle: 'Nhóm Kỹ Thuật ATI',
-              dueSoonHours: 24,
+      if (process.env.GENERIC_DIGEST_CREATE_ENABLED === 'on') {
+        const recurrence = { type: 'daily', time: '08:00' };
+        const baseConfig = {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [
+            {
+              pluginId: 'trello',
+              binding: {
+                pluginId: 'trello',
+                bindingKey: 'native:trello',
+                credentialId: '11111111-1111-4111-8111-111111111111',
+                identityVersion: 1,
+                metadata: {
+                  memberId: 'sandbox-member',
+                  username: 'admin_trello',
+                  trelloWorkspaceId: 'tw-1',
+                  boardIds: ['b1'],
+                  boardEntries: [
+                    { boardId: 'b1', boardName: 'Sprint Board' },
+                    { boardId: 'b2', boardName: 'Unselected Secret' },
+                  ],
+                },
+              },
+              params: { boardIds: ['b1'], dueSoonHours: 24 },
             },
-            configHash: 'hash-trello-e2e-1',
+          ],
+          destination: {
+            pluginId: 'telegram',
+            binding: {
+              pluginId: 'telegram',
+              bindingKey: 'native:telegram',
+              credentialId: '22222222-2222-4222-8222-222222222222',
+              identityVersion: 1,
+              metadata: { chatIds: ['-100999888'] },
+            },
+            target: { chatId: '-100999888', title: 'Nhóm Kỹ Thuật ATI' },
           },
-        },
-      );
-
-      await page.goto(`/c/${tgConvId}`);
-      await expect(page.locator('[data-moment="schedule"]')).toBeVisible();
-      const tgAutoRadio = page.locator('#schedule-mode-auto-digest');
-      await expect(tgAutoRadio).toBeVisible();
-      await tgAutoRadio.click();
-      await expect(
-        page.getByText(
-          /Bảng Trello: Sprint Board · Telegram: Nhóm Kỹ Thuật ATI · Nội dung: Thẻ quá hạn, sắp đến hạn trong 24 giờ, thẻ chưa gán người/
-        )
-      ).toBeVisible();
-      await page.screenshot({ path: testInfo.outputPath('trello-digest-telegram-proposal.png'), fullPage: true });
+          includeAiSummary: false,
+        };
+        const configHash = computeGenericDigestHashForTest(baseConfig, recurrence);
+        await fixtureMessage(
+          db,
+          tgConvId,
+          'assistant',
+          'Đề xuất lịch chạy tự động gửi bản tin Trello qua Telegram (V1)',
+          {
+            type: 'schedule_proposal',
+            services: ['trello', 'telegram'],
+            nextRuns: ['2026-11-03T01:00:00.000Z'],
+            proposal: {
+              kind: 'schedule',
+              action: 'create',
+              name: 'Bản tin Trello Telegram V1',
+              request: 'Mỗi sáng 8 giờ gửi bản tin Trello bảng Sprint Board vào nhóm Telegram Kỹ Thuật ATI',
+              recurrence,
+              summary: 'Mỗi sáng 8 giờ, gửi bản tin Trello vào nhóm Telegram Kỹ Thuật ATI.',
+            },
+            digestCandidate: {
+              kind: 'digest',
+              canAutoDigest: true,
+              config: { ...baseConfig, configHash },
+              configHash,
+            },
+          },
+        );
+        await page.goto(`/c/${tgConvId}`);
+        await expect(page.locator('[data-moment="schedule"]')).toBeVisible();
+        const tgAutoRadio = page.locator('#schedule-mode-auto-digest');
+        await expect(tgAutoRadio).toBeVisible();
+        await tgAutoRadio.click();
+        const v1Preview = page.getByTestId('generic-digest-v1-preview');
+        await expect(v1Preview).toBeVisible();
+        await expect(v1Preview).toContainText('Bảng: Sprint Board');
+        await expect(v1Preview).not.toContainText('Unselected Secret');
+        await expect(v1Preview).not.toContainText(/\bb1\b/);
+        await expect(v1Preview).toContainText('admin_trello');
+        await expect(v1Preview).toContainText('-100999888');
+        await page.screenshot({ path: testInfo.outputPath('trello-digest-v1-telegram-proposal.png'), fullPage: true });
+      } else {
+        await fixtureMessage(
+          db,
+          tgConvId,
+          'assistant',
+          'Đề xuất lịch chạy tự động gửi bản tin Trello qua Telegram',
+          {
+            type: 'schedule_proposal',
+            services: ['trello', 'telegram'],
+            nextRuns: ['2026-11-03T01:00:00.000Z'],
+            proposal: {
+              kind: 'schedule',
+              action: 'create',
+              name: 'Bản tin Trello Telegram',
+              request: 'Mỗi sáng 8 giờ gửi bản tin Trello bảng Sprint Board vào nhóm Telegram Kỹ Thuật ATI',
+              recurrence: { type: 'daily', time: '08:00' },
+              summary: 'Mỗi sáng 8 giờ, gửi bản tin Trello vào nhóm Telegram Kỹ Thuật ATI.',
+            },
+            digestCandidate: {
+              canAutoDigest: true,
+              config: {
+                credentialId: 'sandbox-trello',
+                trelloMemberId: 'sandbox-member',
+                username: 'admin_trello',
+                boards: [{ id: 'b1', name: 'Sprint Board' }],
+                channelId: '',
+                channelName: '',
+                telegramChatId: '-100999888',
+                telegramChatTitle: 'Nhóm Kỹ Thuật ATI',
+                dueSoonHours: 24,
+              },
+              configHash: 'hash-trello-e2e-1',
+            },
+          },
+        );
+        await page.goto(`/c/${tgConvId}`);
+        await expect(page.locator('[data-moment="schedule"]')).toBeVisible();
+        const tgAutoRadio = page.locator('#schedule-mode-auto-digest');
+        await expect(tgAutoRadio).toBeVisible();
+        await tgAutoRadio.click();
+        await expect(
+          page.getByText(
+            /Bảng Trello: Sprint Board · Telegram: Nhóm Kỹ Thuật ATI · Nội dung: Thẻ quá hạn, sắp đến hạn trong 24 giờ, thẻ chưa gán người/
+          )
+        ).toBeVisible();
+        await page.screenshot({ path: testInfo.outputPath('trello-digest-telegram-proposal.png'), fullPage: true });
+      }
     }
 
     expect(externalRequests).toEqual([]);
   } finally {
+    await db.end();
+  }
+});
+
+test('TRELLO-E2E: saved legacy trello_digest renders on /inbox and fails closed on non-UUID sandbox pin', async ({ page }) => {
+  test.skip(process.env.SCHEDULES_ENABLED !== 'on', 'requires SCHEDULES_ENABLED=on');
+
+  const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+  let scheduleId: string | undefined;
+  let convId: string | undefined;
+  try {
+    await loginUser(page, process.env.CHAT_ADMIN_EMAIL!, process.env.CHAT_ADMIN_PASSWORD!);
+    const adminId = (await db.query('SELECT id FROM users WHERE email = $1', [process.env.CHAT_ADMIN_EMAIL!])).rows[0].id as string;
+    convId = await fixtureConversation(db, adminId);
+    const legacyConfig = {
+      credentialId: 'sandbox-trello',
+      trelloMemberId: 'sandbox-member',
+      username: 'sandbox',
+      boards: [{ id: 'b1', name: 'Sprint Board' }],
+      channelId: '',
+      channelName: '',
+      destination: 'telegram' as const,
+      telegramChatId: '-1001234567890',
+      telegramChatTitle: 'ATI Test',
+      telegramCredentialId: 'sandbox-telegram',
+      dueSoonHours: 24,
+    };
+    const recurrence = { type: 'daily' as const, time: '08:00' };
+    const cfgHash = computeTrelloDigestConfigHash({ userId: adminId, recurrence, config: legacyConfig });
+    scheduleId = (
+      await db.query(
+        `INSERT INTO schedules(user_id, conv_id, name, request, recurrence, services, status, next_run_at, workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at)
+         VALUES($1, $2, 'Legacy Trello Digest Saved', 'Gửi bản tin Trello Sprint Board qua Telegram', $3::jsonb, ARRAY['trello','telegram'], 'active', now() + interval '1 day', 'personal', NULL, 'trello_digest', $4::jsonb, $5, now())
+         RETURNING id`,
+        [adminId, convId, JSON.stringify(recurrence), JSON.stringify(legacyConfig), cfgHash],
+      )
+    ).rows[0].id as string;
+    await certifyFixtureSchedule(db, scheduleId);
+
+    await page.goto('/inbox');
+    await expect(page.getByText('Legacy Trello Digest Saved', { exact: true })).toBeVisible();
+    await expect(page.getByText('Tự gửi', { exact: true }).first()).toBeVisible();
+
+    const token = await page.evaluate(() => localStorage.getItem('wap_access_token'));
+    expect(token).toBeTruthy();
+    const runRes = await page.request.post(`/api/schedules/${scheduleId}/run-now`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(runRes.status()).toBe(201);
+    await expect
+      .poll(async () => (await db.query('SELECT status, error FROM schedule_runs WHERE schedule_id = $1 ORDER BY created_at DESC LIMIT 1', [scheduleId])).rows[0])
+      .toMatchObject({
+        status: 'blocked',
+        error: expect.stringContaining('Kết nối Trello được ghim trong lịch không hợp lệ'),
+      });
+  } finally {
+    if (scheduleId) {
+      await db.query('DELETE FROM schedule_runs WHERE schedule_id = $1', [scheduleId]);
+      await db.query('DELETE FROM schedules WHERE id = $1', [scheduleId]);
+    }
+    if (convId) {
+      await db.query('DELETE FROM messages WHERE conv_id = $1', [convId]);
+      await db.query('DELETE FROM conversations WHERE id = $1', [convId]);
+    }
     await db.end();
   }
 });

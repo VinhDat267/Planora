@@ -1,0 +1,1008 @@
+import http from 'node:http';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type pg from 'pg';
+import {
+  GITHUB_SERVICE,
+  TRELLO_SERVICE,
+  type GenericDigestConfigV1,
+  type ServicePlugin,
+} from '@wap/tool-schemas';
+import { encryptCredentials } from '@wap/tool-adapters';
+import {
+  createIsolatedTestSchema,
+  createSyntheticUser,
+  type IsolatedTestContext,
+} from '../helpers/jira-test-db.js';
+import { CredentialRepo } from '../../src/db/repositories/credential-repo.js';
+import { GitHubTeamRepo } from '../../src/db/repositories/github-team-repo.js';
+import { TrelloTeamRepo } from '../../src/db/repositories/trello-team-repo.js';
+import { WorkspaceRepo } from '../../src/db/repositories/workspace-repo.js';
+import { AdapterFactory } from '../../src/services/adapter-factory.js';
+import { PluginRegistry } from '../../src/services/plugins/registry.js';
+import { createGitHubConnectionLookup } from '../../src/services/github/connection-reference.js';
+import {
+  computeGitHubIdentityHash,
+  computeGitHubScopeHash,
+  createGitHubPlugin,
+} from '../../src/services/plugins/native/github.js';
+import {
+  computeTrelloIdentityHash,
+  computeTrelloScopeHash,
+  createTrelloPlugin,
+} from '../../src/services/plugins/native/trello.js';
+import { createGitHubSourceParamsResolver } from '../../src/services/schedules/github-digest-source.js';
+import { createTrelloSourceParamsResolver } from '../../src/services/schedules/trello-digest-source.js';
+import { createVerifyNativeDigestScopeInTx } from '../../src/services/schedules/native-digest-scope.js';
+import { createGenericDigestBindingResolver } from '../../src/services/schedules/generic-digest-binding-resolver.js';
+import { createTelegramDigestTargetResolver } from '../../src/services/schedules/telegram-digest-candidate.js';
+import { createTelegramDigestDestinationCapability } from '../../src/services/schedules/telegram-digest-runner.js';
+import { DIGEST_DELIVERY_UNKNOWN } from '../../src/services/schedules/delivery-recovery.js';
+import {
+  digestHash,
+  GENERIC_DIGEST_DISABLED_ON_SERVER,
+  resolveGenericDigestCandidate,
+} from '../../src/services/schedules/generic-digest-candidate.js';
+import { createGenericDigestRunner } from '../../src/services/schedules/generic-digest-runner.js';
+import { classifyLegacyDigestScheduleKind } from '../../src/services/schedules/legacy-digest-policy.js';
+import { reconcileScheduleRuns, ScheduleRunner } from '../../src/services/schedules/schedule-runner.js';
+import { ScheduleService } from '../../src/services/schedules/schedule-service.js';
+import { certifyScheduleFixture } from '../../src/services/slack/slack-schedule-origin.js';
+
+const ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+const DUE_AT = new Date('2026-12-25T08:00:00.000Z');
+const RECURRENCE = { type: 'daily' as const, time: '08:00' };
+
+function makeTelegramDestPlugin(
+  tgCredId: string,
+  allowedChatIds: readonly string[],
+  deliverImpl: (input: any) => Promise<{ externalId: string }>,
+): ServicePlugin {
+  return {
+    id: 'telegram',
+    kind: 'native',
+    displayName: 'Telegram',
+    description: 'Telegram test destination',
+    ui: { category: 'messaging', iconKey: 'telegram', connectMode: 'manual' },
+    routing: { keywords: ['telegram'], fallbackKeywords: [], intentPatterns: [], scopeKey: 'telegram' },
+    auth: { mode: 'pairing' },
+    resolveRuntime: async (ctx) => {
+      if (!ctx.userId) return null;
+      const binding = {
+        pluginId: 'telegram',
+        bindingKey: 'native:telegram',
+        credentialId: tgCredId,
+        identityVersion: 1,
+        metadata: { chatIds: [...allowedChatIds] },
+      };
+      return {
+        pluginId: 'telegram',
+        tools: [],
+        bindings: { 'native:telegram': binding },
+        toolBindings: {},
+        createAdapter: async () => ({ execute: async () => ({}) }),
+      };
+    },
+    digestDestination: {
+      supportedWorkspaceModes: ['personal', 'organization'],
+      normalizeTarget: (t) => ({
+        chatId: String(t.chatId ?? '').trim(),
+        ...(t.title ? { title: String(t.title).trim() } : {}),
+      }),
+      validateTarget: (t) => {
+        const id = String(t.chatId ?? '').trim();
+        if (!/^-?\d{5,20}$/.test(id)) return 'Invalid Telegram chatId';
+        return null;
+      },
+      deliver: deliverImpl,
+    },
+  };
+}
+
+describe.skipIf(!process.env.DATABASE_URL)(
+  'Phase 5.4c E3.2: real GitHub + Trello multi-source generic digest (PG16)',
+  () => {
+    let ctx: IsolatedTestContext;
+    let pool: pg.Pool;
+    let credRepo: CredentialRepo;
+    let ghTeamRepo: GitHubTeamRepo;
+    let trTeamRepo: TrelloTeamRepo;
+    let workspaceRepo: WorkspaceRepo;
+
+    beforeAll(async () => {
+      ctx = await createIsolatedTestSchema({ maxConnections: 8 });
+      await ctx.runAllMigrations();
+      pool = ctx.createWorkerPool({ max: 6, applicationName: 'e32-multi-digest' });
+      credRepo = new CredentialRepo(pool, ENCRYPTION_KEY);
+      ghTeamRepo = new GitHubTeamRepo(pool);
+      trTeamRepo = new TrelloTeamRepo(pool);
+      workspaceRepo = new WorkspaceRepo(pool);
+    });
+
+    afterAll(async () => {
+      await ctx?.cleanup();
+    });
+
+    async function seedPersonalUser(prefix: string) {
+      const userId = await createSyntheticUser(ctx.pool, `E3.2 ${prefix}`, prefix);
+      const scopeId = `personal:${userId}`;
+      const ghCred = await credRepo.saveCredentials(
+        'github',
+        encryptCredentials(
+          { accessToken: 'ghu_e32', githubUserId: '9001', login: 'octo-e32' },
+          ENCRYPTION_KEY,
+        ),
+        userId,
+      );
+      const trCred = await credRepo.saveCredentials(
+        'trello',
+        encryptCredentials(
+          { refreshToken: 'rt_e32', memberId: 'tr-e32', username: 'trello-e32' },
+          ENCRYPTION_KEY,
+        ),
+        userId,
+      );
+      const tgCred = await credRepo.saveCredentials(
+        'telegram',
+        encryptCredentials(
+          {
+            botToken: '123456:e32_bot_token',
+            telegramUserId: '555001',
+            username: 'tg-e32',
+            selectedChats: [{ chatId: '-100999888', title: 'ATI Team', type: 'supergroup' }],
+          },
+          ENCRYPTION_KEY,
+        ),
+        userId,
+      );
+      await ghTeamRepo.replace({
+        scopeId,
+        chosenBy: userId,
+        repos: [{ repoId: '101', fullName: 'acme/ati', name: 'ati' }],
+      });
+      await trTeamRepo.replace({
+        scopeId,
+        chosenBy: userId,
+        workspaceId: 'tw-1',
+        workspaceName: 'TW One',
+        boards: [{ boardId: 'b1', boardName: 'Sprint Board' }],
+      });
+      return { userId, scopeId, ghCred, trCred, tgCred };
+    }
+
+    function buildStack(
+      fx: Awaited<ReturnType<typeof seedPersonalUser>>,
+      hooks: {
+        onAfterGitHubRead?: () => Promise<void>;
+        onBeforeDeliver?: () => Promise<void>;
+        deliverImpl?: (input: any) => Promise<{ externalId: string }>;
+        summarizeWithAi?: (input: { renderedText: string; focus?: string; signal: AbortSignal }) => Promise<string>;
+      } = {},
+    ) {
+      const ghConn = async () => ({
+        status: 'connected',
+        connection: {
+          credentialId: fx.ghCred.id,
+          githubUserId: '9001',
+          login: 'octo-e32',
+          repos: ['acme/ati'],
+        },
+        memberRepos: [{ repoId: '101', fullName: 'acme/ati', name: 'ati' }],
+      });
+      const trConn = async () => {
+        const scope = await trTeamRepo.get(fx.scopeId);
+        const boards = scope?.boards ?? [];
+        return {
+          status: boards.length ? 'connected' : 'needs_scope',
+          connection: boards.length
+            ? {
+                credentialId: fx.trCred.id,
+                memberId: 'tr-e32',
+                username: 'trello-e32',
+                boardIds: boards.map((b) => b.boardId),
+              }
+            : undefined,
+          memberBoards: boards,
+        };
+      };
+
+      const ghPlugin = createGitHubPlugin({
+        credentialRepo: credRepo,
+        encryptionKey: ENCRYPTION_KEY,
+        githubTeamRepo: ghTeamRepo,
+        githubConnection: ghConn,
+        getDigestAdapter: async () => ({
+          execute: async () => {
+            await hooks.onAfterGitHubRead?.();
+            return [{ number: 42, title: 'Fix OAuth race', html_url: 'https://github.com/acme/ati/pull/42' }];
+          },
+        }),
+      });
+      const trPlugin = createTrelloPlugin({
+        credentialRepo: credRepo,
+        encryptionKey: ENCRYPTION_KEY,
+        trelloTeamRepo: trTeamRepo,
+        trelloConnection: trConn,
+        getDigestAdapter: async () => ({
+          execute: async (tool: string) => {
+            if (tool === 'trello.search_lists') {
+              return [{ id: 'l-todo', name: 'To Do', boardId: 'b1' }];
+            }
+            return [
+              {
+                id: 'c-1',
+                name: 'Ship native digest',
+                url: 'https://trello.com/c/1',
+                listId: 'l-todo',
+                due: new Date(DUE_AT.getTime() + 6 * 3600_000).toISOString(),
+                dueComplete: false,
+                idMembers: [],
+              },
+            ];
+          },
+        }),
+      });
+
+      const deliver = vi.fn(
+        hooks.deliverImpl ??
+          (async () => {
+            await hooks.onBeforeDeliver?.();
+            return { externalId: '7001' };
+          }),
+      );
+      const tgPlugin = makeTelegramDestPlugin(fx.tgCred.id, ['-100999888'], deliver);
+
+      const registry = new PluginRegistry();
+      registry.register(ghPlugin);
+      registry.register(trPlugin);
+      registry.register(tgPlugin);
+
+      const sourceParamsResolvers = new Map([
+        [GITHUB_SERVICE.id, createGitHubSourceParamsResolver({ githubConnection: ghConn })],
+        [TRELLO_SERVICE.id, createTrelloSourceParamsResolver({ trelloConnection: trConn })],
+      ]);
+
+      const telegramConnection = async (uid: string) => {
+        if (uid !== fx.userId) return { status: 'not_connected' as const };
+        return {
+          status: 'connected' as const,
+          connection: {
+            credentialId: fx.tgCred.id,
+            telegramUserId: '555001',
+            username: 'tg-e32',
+            chatIds: ['-100999888'],
+          },
+          selectedChats: [{ chatId: '-100999888', title: 'ATI Team', type: 'supergroup' as const }],
+        };
+      };
+
+      const destinationTargetResolvers = new Map([
+        [
+          'telegram',
+          createTelegramDigestTargetResolver({
+            pool,
+            telegramConnection: telegramConnection as any,
+          }),
+        ],
+      ]);
+
+      const bindingResolver = createGenericDigestBindingResolver({
+        sourceParamsResolvers,
+        destinationTargetResolvers,
+        requiredSourceResolverPluginIds: new Set([GITHUB_SERVICE.id, TRELLO_SERVICE.id]),
+      });
+
+      const runner = createGenericDigestRunner({
+        pool,
+        pluginRegistry: registry,
+        verifyLocalInTx: createVerifyNativeDigestScopeInTx(),
+        ...(hooks.summarizeWithAi ? { summarizeWithAi: hooks.summarizeWithAi } : {}),
+      });
+
+      return { registry, bindingResolver, runner, deliver };
+    }
+
+    async function seedScheduleAndRun(
+      fx: Awaited<ReturnType<typeof seedPersonalUser>>,
+      includeAiSummary: boolean,
+    ) {
+      const ghScopeHash = computeGitHubScopeHash(fx.scopeId, [{ repoId: '101', fullName: 'acme/ati' }]);
+      const trScopeHash = computeTrelloScopeHash(fx.scopeId, 'tw-1', ['b1']);
+      const withoutHash = {
+        version: 1 as const,
+        workspaceMode: 'personal' as const,
+        workspaceId: null,
+        sources: [
+          {
+            pluginId: 'github' as const,
+            binding: {
+              pluginId: 'github' as const,
+              bindingKey: 'native:github',
+              credentialId: fx.ghCred.id,
+              scopeHash: ghScopeHash,
+              authConfigHash: computeGitHubIdentityHash('9001'),
+              identityVersion: 1,
+              metadata: {
+                githubUserId: '9001',
+                login: 'octo-e32',
+                scopeId: fx.scopeId,
+                workspaceMode: 'personal',
+                workspaceId: null,
+                repos: ['acme/ati'],
+                repoEntries: [{ repoId: '101', fullName: 'acme/ati' }],
+              },
+            },
+            params: { repos: ['acme/ati'], staleDays: 7 },
+          },
+          {
+            pluginId: 'trello' as const,
+            binding: {
+              pluginId: 'trello' as const,
+              bindingKey: 'native:trello',
+              credentialId: fx.trCred.id,
+              scopeHash: trScopeHash,
+              authConfigHash: computeTrelloIdentityHash('tr-e32'),
+              identityVersion: 1,
+              metadata: {
+                memberId: 'tr-e32',
+                username: 'trello-e32',
+                scopeId: fx.scopeId,
+                workspaceMode: 'personal',
+                workspaceId: null,
+                trelloWorkspaceId: 'tw-1',
+                trelloWorkspaceName: 'TW One',
+                boardIds: ['b1'],
+                boardEntries: [{ boardId: 'b1', boardName: 'Sprint Board' }],
+              },
+            },
+            params: { boardIds: ['b1'], dueSoonHours: 48 },
+          },
+        ],
+        destination: {
+          pluginId: 'telegram' as const,
+          binding: {
+            pluginId: 'telegram' as const,
+            bindingKey: 'native:telegram',
+            credentialId: fx.tgCred.id,
+            identityVersion: 1,
+            metadata: { chatIds: ['-100999888'] },
+          },
+          target: { chatId: '-100999888', title: 'ATI Team' },
+        },
+        includeAiSummary,
+      };
+      const hash = digestHash(withoutHash, RECURRENCE);
+      const config: GenericDigestConfigV1 = { ...withoutHash, configHash: hash };
+
+      const convId = (
+        await pool.query("INSERT INTO conversations(user_id, workspace_mode) VALUES($1, 'personal') RETURNING id", [
+          fx.userId,
+        ])
+      ).rows[0].id as string;
+      const scheduleId = (
+        await pool.query(
+          `INSERT INTO schedules(user_id, conv_id, name, request, recurrence, services, status, next_run_at, workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at)
+           VALUES($1, $2, 'E3.2 Multi', 'lấy PR quá 7 ngày và thẻ đến hạn trong 48 giờ gửi Telegram', $3::jsonb, ARRAY['github','trello','telegram'], 'active', $4, 'personal', NULL, 'digest', $5::jsonb, $6, now())
+           RETURNING id`,
+          [fx.userId, convId, JSON.stringify(RECURRENCE), DUE_AT.toISOString(), JSON.stringify(config), hash],
+        )
+      ).rows[0].id as string;
+      await certifyScheduleFixture(pool, scheduleId);
+      const runId = (
+        await pool.query(
+          `INSERT INTO schedule_runs(schedule_id, schedule_version, conv_id, due_at, status, trigger)
+           VALUES($1, 1, $2, $3, 'planning', 'scheduled')
+           RETURNING id`,
+          [scheduleId, convId, DUE_AT.toISOString()],
+        )
+      ).rows[0].id as string;
+      return { convId, scheduleId, runId, config, hash };
+    }
+
+    it('parses "lấy PR quá 7 ngày và thẻ đến hạn trong 48 giờ gửi Telegram" and chat_id/chatId/chat id variants without confusing 7/48 for chat IDs', async () => {
+      const fx = await seedPersonalUser('parse');
+      const { registry, bindingResolver } = buildStack(fx);
+
+      for (const suffix of [
+        '',
+        ' chat_id -100999888',
+        ' chatId: -100999888',
+        ' chat id -100999888',
+      ]) {
+        const res = await resolveGenericDigestCandidate({
+          userId: fx.userId,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sourcePluginIds: ['github', 'trello'],
+          destinationPluginId: 'telegram',
+          request: `lấy PR quá 7 ngày trên repo acme/ati và thẻ trên bảng Sprint Board đến hạn trong 48 giờ gửi Telegram${suffix}`,
+          services: ['github', 'trello', 'telegram'],
+          recurrence: RECURRENCE,
+          plugins: registry.list(),
+          bindingResolver,
+          includeAiSummary: false,
+          timeZone: 'Asia/Ho_Chi_Minh',
+        });
+        expect(res.canAutoDigest, JSON.stringify(res)).toBe(true);
+        if (res.canAutoDigest) {
+          expect(res.config.sources.map((s) => s.pluginId)).toEqual(['github', 'trello']);
+          expect(res.config.sources[0]!.params).toEqual({ repos: ['acme/ati'], staleDays: 7 });
+          expect(res.config.sources[1]!.params).toEqual({ boardIds: ['b1'], dueSoonHours: 48 });
+          expect(res.config.destination.target.chatId).toBe('-100999888');
+        }
+      }
+
+      // Explicit invalid chat_id must fail closed (never fall back to default chat).
+      const bad = await resolveGenericDigestCandidate({
+        userId: fx.userId,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['github', 'trello'],
+        destinationPluginId: 'telegram',
+        request: 'lấy PR quá 7 ngày trên repo acme/ati và thẻ trên bảng Sprint Board đến hạn trong 48 giờ gửi Telegram chat_id 99',
+        services: ['github', 'trello', 'telegram'],
+        recurrence: RECURRENCE,
+        plugins: registry.list(),
+        bindingResolver,
+        includeAiSummary: false,
+        timeZone: 'Asia/Ho_Chi_Minh',
+      });
+      expect(bad.canAutoDigest).toBe(false);
+    });
+
+    it('enforces AI consent: includeAiSummary=false makes 0 AI calls; true makes 1 AI call covering both sources', async () => {
+      const fxOff = await seedPersonalUser('ai-off');
+      const aiOff = vi.fn(async () => 'should not be called');
+      const stackOff = buildStack(fxOff, { summarizeWithAi: aiOff });
+      const runOff = await seedScheduleAndRun(fxOff, false);
+      const receiptOff = await stackOff.runner.runGenericDigest(
+        runOff.runId,
+        AbortSignal.timeout(5000),
+      );
+      expect(receiptOff.externalId).toBe('7001');
+      expect(aiOff).toHaveBeenCalledTimes(0);
+      expect(stackOff.deliver).toHaveBeenCalledTimes(1);
+
+      const fxOn = await seedPersonalUser('ai-on');
+      const aiOn = vi.fn(async () => 'Tóm tắt cả GitHub và Trello.');
+      const stackOn = buildStack(fxOn, { summarizeWithAi: aiOn });
+      const runOn = await seedScheduleAndRun(fxOn, true);
+      const receiptOn = await stackOn.runner.runGenericDigest(
+        runOn.runId,
+        AbortSignal.timeout(5000),
+      );
+      expect(receiptOn.externalId).toBe('7001');
+      expect(aiOn).toHaveBeenCalledTimes(1);
+      expect(stackOn.deliver).toHaveBeenCalledTimes(1);
+    });
+
+    it('blocks partial-source delivery on mid-run Trello revocation barriers (after GitHub read & during AI summary)', async () => {
+      // Barrier A: revoke Trello scope right after GitHub read
+      const fxA = await seedPersonalUser('bar-a');
+      const aiA = vi.fn(async () => 'must not run');
+      const stackA = buildStack(fxA, {
+        summarizeWithAi: aiA,
+        onAfterGitHubRead: async () => {
+          await pool.query('DELETE FROM trello_team_boards WHERE scope_id = $1', [fxA.scopeId]);
+        },
+      });
+      const runA = await seedScheduleAndRun(fxA, true);
+      await expect(
+        stackA.runner.runGenericDigest(runA.runId, AbortSignal.timeout(5000)),
+      ).rejects.toThrow();
+      expect(aiA).toHaveBeenCalledTimes(0);
+      expect(stackA.deliver).toHaveBeenCalledTimes(0);
+
+      // Barrier B: revoke Trello scope during AI summary -> 0 deliveries
+      const fxB = await seedPersonalUser('bar-b');
+      const aiB = vi.fn(async () => {
+        await pool.query('DELETE FROM trello_team_boards WHERE scope_id = $1', [fxB.scopeId]);
+        return 'summary';
+      });
+      const stackB = buildStack(fxB, { summarizeWithAi: aiB });
+      const runB = await seedScheduleAndRun(fxB, true);
+      await expect(
+        stackB.runner.runGenericDigest(runB.runId, AbortSignal.timeout(5000)),
+      ).rejects.toThrow();
+      expect(aiB).toHaveBeenCalledTimes(1);
+      expect(stackB.deliver).toHaveBeenCalledTimes(0);
+    });
+
+    it('blocks auto creation when mixing migrated pilots with unmigrated or external plugins (0 legacy fallback)', async () => {
+      const fx = await seedPersonalUser('mixed');
+      const { registry, bindingResolver } = buildStack(fx);
+
+      // External plugin injected alongside github + trello
+      const extRegistry = new PluginRegistry();
+      for (const p of registry.list()) extRegistry.register(p);
+      extRegistry.register({
+        id: 'ext-custom',
+        kind: 'external',
+        displayName: 'External',
+        description: 'ext',
+        ui: { category: 'other', iconKey: 'ext', connectMode: 'api_key' },
+        routing: { keywords: ['ext'], fallbackKeywords: [], intentPatterns: [], scopeKey: 'ext' },
+        auth: { mode: 'external' },
+        resolveRuntime: async () => null,
+      });
+
+      const extAttempt = await resolveGenericDigestCandidate({
+        userId: fx.userId,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['github', 'trello', 'ext-custom'],
+        destinationPluginId: 'telegram',
+        request: 'lấy PR trên repo acme/ati và thẻ bảng Sprint Board và ext-custom gửi Telegram',
+        services: ['github', 'trello', 'ext-custom', 'telegram'],
+        recurrence: RECURRENCE,
+        plugins: extRegistry.list(),
+        bindingResolver,
+        includeAiSummary: false,
+        timeZone: 'Asia/Ho_Chi_Minh',
+      });
+      expect(extAttempt.canAutoDigest).toBe(false);
+
+      // Unmigrated native service (no digestSource)
+      const unmigratedAttempt = await resolveGenericDigestCandidate({
+        userId: fx.userId,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['github', 'calendar'],
+        destinationPluginId: 'telegram',
+        request: 'lấy PR trên repo acme/ati và lịch họp gửi Telegram',
+        services: ['github', 'calendar', 'telegram'],
+        recurrence: RECURRENCE,
+        plugins: registry.list(),
+        bindingResolver,
+        includeAiSummary: false,
+        timeZone: 'Asia/Ho_Chi_Minh',
+      });
+      expect(unmigratedAttempt.canAutoDigest).toBe(false);
+    });
+
+    it('blocks delivery at Barrier C (post-claim, pre-HTTP revoke) with 0 outbound HTTP requests', async () => {
+      const fxC = await seedPersonalUser('bar-c');
+      let httpHits = 0;
+      const tgServer = http.createServer((_req, res) => {
+        httpHits += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { message_id: 9001, chat: { id: -100999888, type: 'supergroup' } } }));
+      });
+      await new Promise<void>((resolve) => tgServer.listen(0, '127.0.0.1', resolve));
+      const tgBaseUrl = `http://127.0.0.1:${(tgServer.address() as any).port}`;
+
+      try {
+        const stackC = buildStack(fxC, {
+          deliverImpl: async (input) => {
+            // Barrier C: claim has already committed; revoke Trello board BEFORE assertDispatchAuthority & HTTP
+            await pool.query('DELETE FROM trello_team_boards WHERE scope_id = $1', [fxC.scopeId]);
+            await input.assertDispatchAuthority();
+            const resp = await fetch(`${tgBaseUrl}/bot123456:e32_bot_token/sendMessage`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ chat_id: '-100999888', text: input.renderedText }),
+            });
+            const body = (await resp.json()) as any;
+            return { externalId: String(body.result.message_id) };
+          },
+        });
+        const runC = await seedScheduleAndRun(fxC, false);
+        await expect(
+          stackC.runner.runGenericDigest(runC.runId, AbortSignal.timeout(5000)),
+        ).rejects.toThrow();
+        expect(httpHits).toBe(0);
+        const runRow = (await pool.query('SELECT status FROM schedule_runs WHERE id = $1', [runC.runId])).rows[0];
+        expect(runRow.status).not.toBe('digest_sent');
+      } finally {
+        await new Promise<void>((resolve) => tgServer.close(() => resolve()));
+      }
+    });
+
+    it('handles Telegram 429 (0 retries per #373) and lost-ACK + worker restart with initial snapshot preserved and 0 duplicate POSTs', async () => {
+      const fx = await seedPersonalUser('http-rec');
+      const botToken = '123456:e32_bot_token';
+      let mode: '429' | 'lost_ack' = '429';
+      let sendCount = 0;
+
+      const tgServer = http.createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        if (req.url === `/bot${botToken}/getChatMember` || req.url === `/bot${botToken}/getChat`) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              result: req.url.includes('getChatMember')
+                ? { status: 'member', user: { id: 555001, is_bot: false, first_name: 'TG' } }
+                : { id: -100999888, type: 'supergroup', title: 'ATI Team' },
+            }),
+          );
+          return;
+        }
+        if (req.url === `/bot${botToken}/sendMessage`) {
+          sendCount += 1;
+          if (mode === '429') {
+            res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '1' });
+            res.end(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 1 } }));
+            return;
+          }
+          // lost_ack: server received the message, then forcibly drops socket before responding
+          res.socket?.destroy();
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise<void>((resolve) => tgServer.listen(0, '127.0.0.1', resolve));
+      const tgBaseUrl = `http://127.0.0.1:${(tgServer.address() as any).port}`;
+
+      try {
+        const adapterFactory = new AdapterFactory({
+          credentialRepo: credRepo,
+          encryptionKey: ENCRYPTION_KEY,
+          telegramBot: { botToken, botUsername: 'e32_bot', apiBaseUrl: tgBaseUrl },
+          telegramBotClient: { getChatMember: async () => true },
+        });
+        const tgCap = createTelegramDigestDestinationCapability({
+          pool,
+          credentialRepo: credRepo,
+          encryptionKey: ENCRYPTION_KEY,
+          adapterFactory,
+          botClient: { getChatMember: async () => true },
+          botToken,
+          baseUrl: tgBaseUrl,
+        });
+
+        const baseStack = buildStack(fx);
+        const tgPluginReal: ServicePlugin = {
+          ...baseStack.registry.get('telegram')!,
+          digestDestination: tgCap,
+        };
+        const registry = new PluginRegistry();
+        registry.register(baseStack.registry.get('github')!);
+        registry.register(baseStack.registry.get('trello')!);
+        registry.register(tgPluginReal);
+
+        const runner = createGenericDigestRunner({
+          pool,
+          pluginRegistry: registry,
+          verifyLocalInTx: createVerifyNativeDigestScopeInTx(),
+        });
+
+        // 1. HTTP 429 once -> strictly 1 sendMessage POST (0 retries per #373) and needs_attention
+        const run429 = await seedScheduleAndRun(fx, false);
+        await expect(
+          runner.runGenericDigest(run429.runId, AbortSignal.timeout(5000)),
+        ).rejects.toThrow();
+        expect(sendCount).toBe(1);
+        const row429 = (
+          await pool.query('SELECT status, error FROM schedule_runs WHERE id = $1', [run429.runId])
+        ).rows[0];
+        expect(row429.status).toBe('needs_attention');
+
+        // 2. Lost-ACK -> needs_attention (DIGEST_DELIVERY_UNKNOWN), worker restart -> snapshot preserved & 0 second POST
+        mode = 'lost_ack';
+        sendCount = 0;
+        const runLost = await seedScheduleAndRun(fx, false);
+        await expect(
+          runner.runGenericDigest(runLost.runId, AbortSignal.timeout(5000)),
+        ).rejects.toThrow();
+        expect(sendCount).toBe(1);
+
+        const rowLost = (
+          await pool.query(
+            'SELECT status, error, dispatched_config FROM schedule_runs WHERE id = $1',
+            [runLost.runId],
+          )
+        ).rows[0];
+        expect(rowLost.status).toBe('needs_attention');
+        expect(rowLost.error).toContain(DIGEST_DELIVERY_UNKNOWN);
+        expect(rowLost.dispatched_config?.destination?.target?.chatId).toBe('-100999888');
+
+        // Simulate worker restart: reconcile + tick fresh ScheduleRunner
+        await reconcileScheduleRuns(pool);
+        const freshScheduleRunner = new ScheduleRunner({
+          pool,
+          timeZone: 'Asia/Ho_Chi_Minh',
+          recordState: async () => ({} as any),
+          planRun: async () => {
+            throw new Error('Planner must not run for uncertain dispatched digest');
+          },
+          runGenericDigest: (runId, signal) => runner.runGenericDigest(runId, signal),
+          now: () => new Date(DUE_AT.getTime() + 60_000),
+        });
+        await freshScheduleRunner.tick();
+        await freshScheduleRunner.stop();
+
+        expect(sendCount).toBe(1);
+        const afterRestart = (
+          await pool.query(
+            'SELECT status, dispatched_config FROM schedule_runs WHERE id = $1',
+            [runLost.runId],
+          )
+        ).rows[0];
+        expect(afterRestart.status).toBe('needs_attention');
+        expect(afterRestart.dispatched_config?.destination?.target?.chatId).toBe('-100999888');
+      } finally {
+        await new Promise<void>((resolve) => tgServer.close(() => resolve()));
+      }
+    });
+
+    it('pins pilot flag transitions ([oldKind, newKind], preview-on -> confirm-off, and legacy multi-source coexistence)', async () => {
+      const fx = await seedPersonalUser('flags');
+      const { registry, bindingResolver } = buildStack(fx);
+
+      // 1. Legacy classification stays accurate for existing multi-source schedules
+      expect(
+        classifyLegacyDigestScheduleKind({
+          isGenericDigestSchedule: false,
+          reauthorize: false,
+          services: ['github', 'slack'],
+          existingKind: 'slack_digest',
+          candidateConfig: { destination: 'slack', sources: [{ service: 'github' }] },
+        }),
+      ).toBe('slack_digest');
+      expect(
+        classifyLegacyDigestScheduleKind({
+          isGenericDigestSchedule: false,
+          reauthorize: false,
+          services: ['trello', 'telegram'],
+          existingKind: 'telegram_digest',
+          candidateConfig: { sources: [{ service: 'trello' }] },
+        }),
+      ).toBe('telegram_digest');
+
+      // 2. [oldKind, newKind] for both pilots when flag toggles off -> on
+      const ghOld = classifyLegacyDigestScheduleKind({
+        isGenericDigestSchedule: false,
+        reauthorize: false,
+        services: ['github', 'telegram'],
+        candidateConfig: { repos: ['acme/ati'], staleDays: 7 },
+      });
+      const trOld = classifyLegacyDigestScheduleKind({
+        isGenericDigestSchedule: false,
+        reauthorize: false,
+        services: ['trello', 'telegram'],
+        candidateConfig: { boards: [{ id: 'b1', name: 'Sprint Board' }] },
+      });
+      expect([ghOld, 'digest']).toEqual(['github_digest', 'digest']);
+      expect([trOld, 'digest']).toEqual(['trello_digest', 'digest']);
+
+      // 3. Preview with flag ON, confirm with flag OFF -> GENERIC_DIGEST_DISABLED_ON_SERVER for BOTH pilots
+      const ghV1 = await resolveGenericDigestCandidate({
+        userId: fx.userId,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['github'],
+        destinationPluginId: 'telegram',
+        request: 'lấy PR quá 7 ngày trên repo acme/ati gửi Telegram',
+        services: ['github', 'telegram'],
+        recurrence: RECURRENCE,
+        plugins: registry.list(),
+        bindingResolver,
+        includeAiSummary: false,
+        timeZone: 'Asia/Ho_Chi_Minh',
+      });
+      const trV1 = await resolveGenericDigestCandidate({
+        userId: fx.userId,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['trello'],
+        destinationPluginId: 'telegram',
+        request: 'lấy thẻ trên bảng Sprint Board đến hạn trong 48 giờ gửi Telegram',
+        services: ['trello', 'telegram'],
+        recurrence: RECURRENCE,
+        plugins: registry.list(),
+        bindingResolver,
+        includeAiSummary: false,
+        timeZone: 'Asia/Ho_Chi_Minh',
+      });
+      expect(ghV1.canAutoDigest).toBe(true);
+      expect(trV1.canAutoDigest).toBe(true);
+
+      const convId = (
+        await pool.query("INSERT INTO conversations(user_id, workspace_mode) VALUES($1, 'personal') RETURNING id", [
+          fx.userId,
+        ])
+      ).rows[0].id as string;
+
+      const scheduleServiceOff = new ScheduleService({
+        pool,
+        timeZone: 'Asia/Ho_Chi_Minh',
+        genericDigestCreateEnabled: false,
+        getPluginRegistry: () => registry,
+        getGenericDigestBindingResolver: () => bindingResolver,
+      });
+
+      if (!ghV1.canAutoDigest || !trV1.canAutoDigest) {
+        throw new Error('Expected both V1 pilot candidates to be eligible');
+      }
+
+      for (const [label, candidate, services] of [
+        ['GitHub V1', ghV1, ['github', 'telegram']],
+        ['Trello V1', trV1, ['trello', 'telegram']],
+      ] as const) {
+        const msgId = (
+          await pool.query(
+            `INSERT INTO messages(conv_id, role, content, metadata)
+             VALUES($1, 'assistant', 'preview', $2::jsonb)
+             RETURNING id`,
+            [
+              convId,
+              JSON.stringify({
+                type: 'schedule_proposal',
+                services,
+                proposal: {
+                  kind: 'schedule',
+                  action: 'create',
+                  name: label,
+                  request: `Test ${label}`,
+                  recurrence: RECURRENCE,
+                  summary: `Summary ${label}`,
+                },
+                digestCandidate: candidate,
+              }),
+            ],
+          )
+        ).rows[0].id as string;
+
+        await expect(
+          scheduleServiceOff.confirmProposal({
+            userId: fx.userId,
+            convId,
+            messageId: msgId,
+            now: DUE_AT,
+            approvalMode: 'auto_digest',
+            expectedConfigHash: candidate.configHash,
+          }),
+        ).rejects.toMatchObject({
+          code: 'DIGEST_NOT_ELIGIBLE',
+          message: GENERIC_DIGEST_DISABLED_ON_SERVER,
+        });
+      }
+    });
+
+    it('F1: blocks V1 digest delivery with 0 sends when live GitHub repo id/fullName pair drifts before read or before delivery', async () => {
+      const fx = await seedPersonalUser('f1_repo_pair_drift');
+      let liveRepos: Array<{ id: string; name: string; fullName: string; private: boolean; member?: boolean }> = [
+        { id: '101', name: 'ati', fullName: 'acme/ati', private: true },
+      ];
+      const fakeTokens = {
+        forConnection: () => ({ getAccessToken: async () => 'ghu_e32' }),
+      } as any;
+      const fakeClient = {
+        repos: async () => liveRepos,
+      } as any;
+      const liveGhConn = createGitHubConnectionLookup({
+        credentialRepo: credRepo,
+        teamRepo: ghTeamRepo,
+        encryptionKey: ENCRYPTION_KEY,
+        tokens: fakeTokens,
+        client: fakeClient,
+      });
+
+      const runCase = async (phase: 'before_read' | 'before_deliver', driftedRepos: typeof liveRepos) => {
+        liveRepos = [{ id: '101', name: 'ati', fullName: 'acme/ati', private: true }];
+        let sendCalls = 0;
+        const ghPlugin = createGitHubPlugin({
+          credentialRepo: credRepo,
+          encryptionKey: ENCRYPTION_KEY,
+          githubTeamRepo: ghTeamRepo,
+          githubConnection: liveGhConn,
+          getDigestAdapter: async () => ({
+            execute: async () => {
+              if (phase === 'before_deliver') {
+                liveRepos = driftedRepos;
+              }
+              return [{ number: 42, title: 'PR', html_url: 'https://github.com/acme/ati/pull/42' }];
+            },
+          }),
+        });
+        const deliver = vi.fn(async () => {
+          sendCalls += 1;
+          return { externalId: '7001' };
+        });
+        const tgPlugin = makeTelegramDestPlugin(fx.tgCred.id, ['-100999888'], deliver);
+        const registry = new PluginRegistry();
+        registry.register(ghPlugin);
+        registry.register(tgPlugin);
+
+        const bindingResolver = createGenericDigestBindingResolver({
+          sourceParamsResolvers: new Map([
+            [GITHUB_SERVICE.id, createGitHubSourceParamsResolver({ githubConnection: liveGhConn })],
+          ]),
+          destinationTargetResolvers: new Map([
+            [
+              'telegram',
+              createTelegramDigestTargetResolver({
+                pool,
+                telegramConnection: async () => ({
+                  status: 'connected',
+                  connection: {
+                    credentialId: fx.tgCred.id,
+                    telegramUserId: '555001',
+                    username: 'tg-e32',
+                    chatIds: ['-100999888'],
+                  },
+                  selectedChats: [{ chatId: '-100999888', title: 'ATI Team', type: 'supergroup' }],
+                }),
+              } as any),
+            ],
+          ]),
+          requiredSourceResolverPluginIds: new Set([GITHUB_SERVICE.id]),
+        });
+
+        const candidate = await resolveGenericDigestCandidate({
+          userId: fx.userId,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sourcePluginIds: ['github'],
+          destinationPluginId: 'telegram',
+          request: 'Mỗi sáng 8 giờ lấy PR quá 2 ngày trên repo acme/ati gửi Telegram',
+          services: ['github', 'telegram'],
+          recurrence: RECURRENCE,
+          plugins: registry.list(),
+          bindingResolver,
+          includeAiSummary: false,
+          timeZone: 'Asia/Ho_Chi_Minh',
+        });
+        expect(candidate.canAutoDigest).toBe(true);
+        if (!candidate.canAutoDigest) throw new Error('Expected eligible candidate');
+
+        const convId = (
+          await pool.query("INSERT INTO conversations(user_id, workspace_mode) VALUES($1, 'personal') RETURNING id", [
+            fx.userId,
+          ])
+        ).rows[0].id as string;
+        const scheduleId = (
+          await pool.query(
+            `INSERT INTO schedules(user_id, conv_id, name, request, recurrence, services, status, next_run_at, workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at)
+             VALUES($1, $2, $3, 'F1 drift digest', $4::jsonb, ARRAY['github','telegram'], 'active', $5, 'personal', NULL, 'digest', $6::jsonb, $7, now())
+             RETURNING id`,
+            [
+              fx.userId,
+              convId,
+              `F1 ${phase}`,
+              JSON.stringify(RECURRENCE),
+              DUE_AT,
+              JSON.stringify(candidate.config),
+              candidate.configHash,
+            ],
+          )
+        ).rows[0].id as string;
+        await certifyScheduleFixture(pool, scheduleId);
+
+        const runId = (
+          await pool.query(
+            `INSERT INTO schedule_runs(schedule_id, schedule_version, conv_id, due_at, status, trigger)
+             VALUES($1, 1, $2, $3, 'planning', 'manual') RETURNING id`,
+            [scheduleId, convId, DUE_AT.toISOString()],
+          )
+        ).rows[0].id as string;
+
+        if (phase === 'before_read') {
+          liveRepos = driftedRepos;
+        }
+
+        const runner = createGenericDigestRunner({
+          pool,
+          pluginRegistry: registry,
+          verifyLocalInTx: createVerifyNativeDigestScopeInTx(),
+        });
+        await expect(
+          runner.runGenericDigest(runId, AbortSignal.timeout(5000)),
+        ).rejects.toThrow();
+        expect(sendCalls).toBe(0);
+      };
+
+      // Split ID and fullName into two separate live rows before read and before deliver
+      await runCase('before_read', [
+        { id: '101', name: 'renamed', fullName: 'acme/renamed', private: true },
+        { id: '999', name: 'ati', fullName: 'acme/ati', private: true },
+      ]);
+      await runCase('before_deliver', [
+        { id: '101', name: 'renamed', fullName: 'acme/renamed', private: true },
+        { id: '999', name: 'ati', fullName: 'acme/ati', private: true },
+      ]);
+    });
+  },
+);

@@ -309,18 +309,48 @@ export function handleSSEEvent(
         prev ? { ...prev, isGathering: false } : null
       );
       store.setPlanStatus('rejected');
-      store.addMessage({
-        id: `refusal_${Date.now()}`,
-        role: 'assistant',
-        metadata: { type: 'refusal',
-          reason: typeof data.reason === 'string' ? data.reason : undefined,
-          suggestion: typeof data.suggestion === 'string' ? data.suggestion : undefined,
-          unavailableServices: Array.isArray(data.unavailableServices) ? data.unavailableServices.filter((row: any) => row && typeof row.id === 'string' && row.id.trim() && typeof row.name === 'string' && row.name.trim()) : undefined,
-          requestId: data.requestId, replyToMessageId: data.replyToMessageId },
-        content: `Từ chối yêu cầu: ${data.reason || 'Yêu cầu không được hỗ trợ'}${
-          data.suggestion ? `\nGợi ý: ${data.suggestion}` : ''
-        }`,
-      });
+      {
+        const refusalCause =
+          data.refusalCause === 'service_unavailable' ||
+          data.refusalCause === 'resource_permission' ||
+          data.refusalCause === 'policy_restricted'
+            ? data.refusalCause
+            : undefined;
+        const rawBlock = data.blockedResource;
+        const blockedResource =
+          rawBlock &&
+          typeof rawBlock === 'object' &&
+          typeof rawBlock.serviceId === 'string' &&
+          rawBlock.serviceId.trim() &&
+          (rawBlock.issue === 'out_of_scope' ||
+            rawBlock.issue === 'read_only' ||
+            rawBlock.issue === 'missing_write_scope')
+            ? {
+                serviceId: rawBlock.serviceId,
+                ...(typeof rawBlock.resourceId === 'string' && rawBlock.resourceId.trim()
+                  ? { resourceId: rawBlock.resourceId }
+                  : {}),
+                ...(rawBlock.requiredAccess === 'read' || rawBlock.requiredAccess === 'write'
+                  ? { requiredAccess: rawBlock.requiredAccess }
+                  : {}),
+                issue: rawBlock.issue,
+              }
+            : undefined;
+        store.addMessage({
+          id: `refusal_${Date.now()}`,
+          role: 'assistant',
+          metadata: { type: 'refusal',
+            reason: typeof data.reason === 'string' ? data.reason : undefined,
+            suggestion: typeof data.suggestion === 'string' ? data.suggestion : undefined,
+            unavailableServices: Array.isArray(data.unavailableServices) ? data.unavailableServices.filter((row: any) => row && typeof row.id === 'string' && row.id.trim() && typeof row.name === 'string' && row.name.trim()) : undefined,
+            ...(refusalCause ? { refusalCause } : {}),
+            ...(blockedResource ? { blockedResource } : {}),
+            requestId: data.requestId, replyToMessageId: data.replyToMessageId },
+          content: `Từ chối yêu cầu: ${data.reason || 'Yêu cầu không được hỗ trợ'}${
+            data.suggestion ? `\nGợi ý: ${data.suggestion}` : ''
+          }`,
+        });
+      }
       break;
 
     case 'error':

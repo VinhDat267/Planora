@@ -131,6 +131,7 @@ export interface TrelloAppOptions {
   onConnectionChanged?: (userId: string) => void;
   tokens?: Pick<TrelloTokenManager, 'forConnection'>;
   teamRepo?: TrelloTeamRepo;
+  cookiePath?: string;
 }
 
 /** GitHub as each member's own OAuth connection and team repositories. */
@@ -188,6 +189,7 @@ export interface ExternalConnectorsAppOptions {
   repo?: ExternalConnectorRepo;
   vault?: ExternalCredentialVault;
   oauthEngine?: PluginOAuthEngine;
+  nativeOAuthEngine?: PluginOAuthEngine;
   tokenManager?: LeaseTokenManager;
   nativeOAuthHandlers?: ReadonlyMap<string, NativePluginOAuthHandler>;
   httpClient?: SafeHttpClient;
@@ -318,19 +320,32 @@ export function createApp(options: AppOptions): Express {
     onConnectionChanged: options.trello?.onConnectionChanged,
     conversationOwner: options.convRepo ? async (id: string) => (await options.convRepo!.getConversation(id))?.user_id ?? null : undefined,
     tokens: trelloTokens, adminUserIds: options.serviceAdminUserIds,
+    cookiePath: options.trello?.cookiePath,
     workspaceRepo: options.workspaceRepo,
   };
   const githubTeamRepo = options.githubTeamRepo ?? options.github?.teamRepo ?? (options.credentialRepo ? new GitHubTeamRepo((options.credentialRepo as any).pool) : undefined);
   const githubTokens = options.githubTokens ?? options.github?.tokens;
+  const conversationOwner = options.convRepo
+    ? async (id: string) => (await options.convRepo!.getConversation(id))?.user_id ?? null
+    : undefined;
   const githubRoutes: GitHubConnectionsOptions = {
     jwtSecret: options.jwtSecret, sessionRepo, states, credentialRepo: options.credentialRepo,
     teamRepo: githubTeamRepo, oauth: options.github?.oauth, encryptionKey: options.encryptionKey, fetchFn: options.github?.fetchFn,
     clock: options.authClock, githubTimeoutMs: options.github?.githubTimeoutMs,
     onConnectionChanged: options.github?.onConnectionChanged,
-    conversationOwner: options.convRepo ? async (id: string) => (await options.convRepo!.getConversation(id))?.user_id ?? null : undefined,
+    conversationOwner,
     tokens: githubTokens, adminUserIds: options.serviceAdminUserIds,
     workspaceRepo: options.workspaceRepo,
   };
+  const sharedTrelloRouter = createTrelloConnectionRoutes(trelloRoutes);
+  const sharedGitHubRouter = createGitHubConnectionRoutes(githubRoutes);
+  const sharedPluginRouters = new Map<string, ReturnType<typeof createGitHubConnectionRoutes>>();
+  if (options.trello?.oauth) {
+    sharedPluginRouters.set('trello', sharedTrelloRouter);
+  }
+  if (options.github?.oauth) {
+    sharedPluginRouters.set('github', sharedGitHubRouter);
+  }
   const telegramTeamRepo = options.telegramTeamRepo ?? options.telegram?.teamRepo ?? (options.credentialRepo ? new TelegramTeamRepo((options.credentialRepo as any).pool) : undefined);
   const telegramRoutes: TelegramConnectionsOptions = {
     jwtSecret: options.jwtSecret, sessionRepo, states, credentialRepo: options.credentialRepo,
@@ -593,8 +608,8 @@ export function createApp(options: AppOptions): Express {
   }));
   if (mycalendarRoutes) app.use('/api/connections/mycalendar', createMyCalendarConnectionRoutes(mycalendarRoutes));
   if (mysheetsRoutes) app.use('/api/connections/mysheets', createMySheetsConnectionRoutes(mysheetsRoutes));
-  app.use('/api/connections/trello', createTrelloConnectionRoutes(trelloRoutes));
-  app.use('/api/connections/github', createGitHubConnectionRoutes(githubRoutes));
+  app.use('/api/connections/trello', sharedTrelloRouter);
+  app.use('/api/connections/github', sharedGitHubRouter);
   app.use('/api/connections/telegram', createTelegramConnectionRoutes(telegramRoutes));
   app.use('/api/connections/notion', createNotionConnectionRoutes(notionRoutes));
   if (notionCfg?.enabled !== false) {
@@ -619,6 +634,7 @@ export function createApp(options: AppOptions): Express {
       appBaseUrl: options.appBaseUrl,
       isExternalOAuthEnabled,
       oauthEngine: options.externalConnectors?.oauthEngine,
+      nativeOAuthEngine: options.externalConnectors?.nativeOAuthEngine,
       connectorRepo: options.externalConnectors?.repo,
       vault: options.externalConnectors?.vault,
       sessionManager: options.externalConnectors?.sessionManager,
@@ -635,10 +651,15 @@ export function createApp(options: AppOptions): Express {
   // Validates plugin.id strictly so path traversal or core-route shadowing is impossible.
   if (options.pluginRegistry) {
     const pluginRouteDeps: PluginRouteDeps = {
+      jwtSecret: options.jwtSecret,
       sessionRepo,
+      states,
       credentialRepo: options.credentialRepo,
       encryptionKey: options.encryptionKey,
       fetchFn: options.serviceFetchFn,
+      authClock: options.authClock,
+      serviceAdminUserIds: options.serviceAdminUserIds,
+      conversationOwner,
       appBaseUrl: options.appBaseUrl,
       workspaceRepo: options.workspaceRepo,
       pool: dbPool,
@@ -656,7 +677,7 @@ export function createApp(options: AppOptions): Express {
       if (pluginKind === 'external') {
         throw new Error(`External plugin '${plugin.id}' cannot mount Express routes`);
       }
-      const pluginRouter = plugin.routes(pluginRouteDeps);
+      const pluginRouter = sharedPluginRouters.get(plugin.id) ?? plugin.routes(pluginRouteDeps);
       if (typeof pluginRouter !== 'function') {
         throw new Error(`Plugin '${plugin.id}' routes() must return an Express Router`);
       }

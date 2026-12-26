@@ -26,6 +26,16 @@ import {
   formatAssigneeForSlack,
   type SlackMentionIndex,
 } from '../slack/slack-mention-resolver.js';
+import {
+  isTrelloDoneListName,
+  readTrelloDigestSnapshot,
+  trelloCompletedWindowHours,
+  TRELLO_DIGEST_DONE_LIST_LOOKUP_LIMIT,
+  TRELLO_DIGEST_PER_BOARD_FETCH_LIMIT,
+  TRELLO_DIGEST_PER_CATEGORY_DISPLAY_LIMIT,
+} from './trello-digest-source.js';
+
+export { isTrelloDoneListName, trelloCompletedWindowHours };
 
 export const TRELLO_DELIVERY_UNKNOWN =
   'TRELLO_DELIVERY_UNKNOWN: Chưa xác định bản tin Trello đã gửi hay chưa. Hãy kiểm tra kênh nhận trước khi gửi thêm; lượt này không tự gửi lại.';
@@ -33,14 +43,13 @@ export const TRELLO_DELIVERY_UNKNOWN =
 export const TRELLO_READ_UNAVAILABLE = 'TRELLO_READ_UNAVAILABLE';
 export const TRELLO_READ_UNAVAILABLE_PREFIX = `${TRELLO_READ_UNAVAILABLE}: `;
 
-const PER_BOARD_FETCH_LIMIT = 50;
+const PER_BOARD_FETCH_LIMIT = TRELLO_DIGEST_PER_BOARD_FETCH_LIMIT;
 const TRELLO_READ_TIMEOUT_MS = 10_000;
 const TRELLO_TEMPORARILY_UNAVAILABLE =
   'Trello tạm thời không khả dụng. Lượt này chưa gửi. Lịch đang hoạt động sẽ thử lại ở lượt sau.';
-const PER_CATEGORY_DISPLAY_LIMIT = 15;
+const PER_CATEGORY_DISPLAY_LIMIT = TRELLO_DIGEST_PER_CATEGORY_DISPLAY_LIMIT;
 const MAX_DIGEST_CHARS = 3500;
-/** trello.search_lists caps results at 10 lists per board. */
-const DONE_LIST_LOOKUP_LIMIT = 10;
+const DONE_LIST_LOOKUP_LIMIT = TRELLO_DIGEST_DONE_LIST_LOOKUP_LIMIT;
 
 export interface TrelloDigestRunInput extends RunToPlan {
   recurrence: ScheduleRecurrence;
@@ -105,31 +114,6 @@ export interface TrelloDigestRunnerOptions {
 
 /** Coverage persisted on the delivery receipt, plus the completed-section window. */
 type TrelloDigestCoverageWithWindow = TrelloDigestCoverage & { completedWindowHours: number };
-
-/**
- * Accept a clear completion label with cosmetic prefixes or a sprint qualifier.
- * Strip prefixes in separate passes so punctuation and bracketed tags are unambiguous.
- */
-const DONE_LIST_NAME_REGEX =
-  /^(?:done|completed?|xong|hoàn\s+thành|đã\s+xong)(?:[\s\p{P}\p{S}\p{M}]+(?:(?:this|last)\s+sprint|sprint\s+\d+))?[\s\p{P}\p{S}\p{M}]*$/iu;
-const BRACKETED_LIST_PREFIX_REGEX = /^(?:[\s\p{S}\p{M}]*\[[^\]\r\n]*\])+/u;
-/** Negated names ("Not done", "Chưa xong", "Không hoàn thành", "Not yet done") are open work. */
-const NEGATED_DONE_LIST_NAME_REGEX =
-  /(?:^|[^\p{L}\p{N}])(?:not|un|in|chưa|không|ko|never)(?:[\s\-_]+(?:yet|được|có|đã))?[\s\-_]*(?:done|completed?|xong|hoàn\s*thành)(?:$|[^\p{L}\p{N}])/iu;
-
-export function isTrelloDoneListName(name: unknown): boolean {
-  const normalized = String(name ?? '').normalize('NFC');
-  if (NEGATED_DONE_LIST_NAME_REGEX.test(normalized)) return false;
-  const matchesStatus = (label: string) => DONE_LIST_NAME_REGEX.test(
-    label.replace(/^[\s\p{P}\p{S}\p{M}]+/u, '').replace(/^\p{N}+[\s\p{P}\p{S}\p{M}]+/u, ''),
-  );
-  return matchesStatus(normalized) || matchesStatus(normalized.replace(BRACKETED_LIST_PREFIX_REGEX, ''));
-}
-
-/** Window for the "completed recently" section: weekly schedules look back 7 days, others 24h. */
-export function trelloCompletedWindowHours(recurrence: ScheduleRecurrence | null | undefined): number {
-  return recurrence?.type === 'weekly' ? 168 : 24;
-}
 
 function formatWindowLabel(hours: number): string {
   return hours % 24 === 0 && hours >= 48 ? `${hours / 24} ngày qua` : `${hours}h qua`;
@@ -804,165 +788,18 @@ export function createTrelloDigestRunner(options: TrelloDigestRunnerOptions): Ru
       }
     }
 
-    // 2. Scan Trello boards for Overdue, Due-Soon, Unassigned, No-due and recently Completed cards
+    // 2. Scan Trello boards using the shared pure reader/classifier
     const timeZone = options.timeZone?.trim() || 'Asia/Ho_Chi_Minh';
-    const nowMs = run.dueAt.getTime();
-    const dueSoonHours = Math.min(168, Math.max(1, config.dueSoonHours || 24));
-    const dueSoonLimitMs = nowMs + dueSoonHours * 3600_000;
-    const completedWindowHours = trelloCompletedWindowHours(run.recurrence);
-    const completedSinceMs = nowMs - completedWindowHours * 3600_000;
-
-    const overdueCards: TrelloCardDigestItem[] = [];
-    const dueSoonCards: TrelloCardDigestItem[] = [];
-    const unassignedCards: TrelloCardDigestItem[] = [];
-    const completedCards: TrelloCardDigestItem[] = [];
-
-    const seenCardIds = new Set<string>();
-    let scannedCount = 0;
-    let uniqueScannedCount = 0;
-    let duplicateCountDropped = 0;
-    let truncatedByFetchLimit = false;
-    let matchedOverdueCount = 0;
-    let matchedDueSoonCount = 0;
-    let matchedUnassignedCount = 0;
-    let matchedNoDueCount = 0;
-    let matchedCompletedCount = 0;
-    let completedUnknownTimeCount = 0;
-    let doneListLookupFailedBoards = 0;
-    let doneListLookupCappedBoards = 0;
-    let everyBoardFullyListed = true;
-
+    let snap;
     try {
-      for (const board of config.boards) {
-        signal.throwIfAborted();
-        const cards = await trelloAdapter.execute(
-          'trello.search_cards',
-          { query: '', boardId: board.id, limit: PER_BOARD_FETCH_LIMIT },
-          { signal: trelloSignal(TRELLO_READ_TIMEOUT_MS, signal), boardId: board.id }
-        );
-        if (!Array.isArray(cards)) {
-          return { state: 'digest_failed', error: 'Trello trả về danh sách thẻ không hợp lệ. Lượt này chưa gửi.' };
-        }
-
-        // A lookup outage or denial blocks delivery. Other lookup failures narrow the
-        // completed rule to dueComplete=true and are disclosed in the footer.
-        const doneListIds = new Set<string>();
-        try {
-          const lists = await trelloAdapter.execute(
-            'trello.search_lists',
-            { boardId: board.id, query: '', limit: DONE_LIST_LOOKUP_LIMIT },
-            { signal: trelloSignal(TRELLO_READ_TIMEOUT_MS, signal), boardId: board.id }
-          );
-          if (Array.isArray(lists)) {
-            if (lists.length >= DONE_LIST_LOOKUP_LIMIT) doneListLookupCappedBoards++;
-            for (const l of lists) {
-              if (l && typeof l === 'object' && l.id && isTrelloDoneListName(l.name)) {
-                doneListIds.add(String(l.id));
-              }
-            }
-          } else {
-            doneListLookupFailedBoards++;
-          }
-        } catch (listErr) {
-          if (signal.aborted || isRetryableTrelloReadError(listErr) || isTrelloReadAuthError(listErr)) {
-            throw listErr;
-          }
-          doneListLookupFailedBoards++;
-        }
-
-        const scanMeta = (cards as any)?.scanMetadata;
-        const hasScanMeta = Boolean(scanMeta && typeof scanMeta === 'object');
-        // A board counts as fully listed only when the adapter reports scan metadata
-        // and nothing was capped; otherwise the total stays UNKNOWN.
-        if (scanMeta?.prefixCapReached !== false || scanMeta?.truncatedByLimit !== false) {
-          everyBoardFullyListed = false;
-        }
-        if (hasScanMeta) {
-          scannedCount +=
-            typeof scanMeta.scannedCount === 'number' ? scanMeta.scannedCount : cards.length;
-          if (typeof scanMeta.duplicateCountDropped === 'number') {
-            duplicateCountDropped += scanMeta.duplicateCountDropped;
-          }
-          if (
-            scanMeta.prefixCapReached === true ||
-            scanMeta.truncatedByLimit === true
-          ) {
-            truncatedByFetchLimit = true;
-          }
-        } else {
-          scannedCount += cards.length;
-          if (cards.length >= PER_BOARD_FETCH_LIMIT) {
-            truncatedByFetchLimit = true;
-          }
-        }
-
-        for (const c of cards) {
-          const cardId = String(c?.id ?? '');
-          if (!cardId) continue;
-          if (seenCardIds.has(cardId)) {
-            if (!hasScanMeta) {
-              duplicateCountDropped++;
-            }
-            continue;
-          }
-          seenCardIds.add(cardId);
-          uniqueScannedCount++;
-
-          const assigneeIds = Array.isArray(c.idMembers)
-            ? c.idMembers.map((id: any) => String(id ?? '').trim()).filter(Boolean)
-            : [];
-          const item: TrelloCardDigestItem = {
-            boardId: board.id,
-            boardName: board.name,
-            id: cardId,
-            name: String(c.name ?? ''),
-            url: String(c.url ?? ''),
-            due: typeof c.due === 'string' ? c.due : null,
-            ...(assigneeIds.length > 0 ? { assigneeIds } : {}),
-          };
-
-          const inDoneList = doneListIds.has(String(c?.listId ?? c?.idList ?? ''));
-          if (c?.dueComplete === true || inDoneList) {
-            // Completed rule: marked complete OR sitting in a Done-style list, with the card's
-            // last activity inside the window. Done cards never count as open work below.
-            const activityMs =
-              typeof c.dateLastActivity === 'string' ? Date.parse(c.dateLastActivity) : Number.NaN;
-            if (Number.isNaN(activityMs)) {
-              completedUnknownTimeCount++;
-            } else if (activityMs >= completedSinceMs && activityMs <= nowMs) {
-              matchedCompletedCount++;
-              if (completedCards.length < PER_CATEGORY_DISPLAY_LIMIT) {
-                completedCards.push({ ...item, due: null });
-              }
-            }
-            continue;
-          }
-
-          let hasValidDue = false;
-          if (typeof c.due === 'string' && c.due) {
-            const dueMs = Date.parse(c.due);
-            if (!Number.isNaN(dueMs)) {
-              hasValidDue = true;
-              if (dueMs < nowMs) {
-                matchedOverdueCount++;
-                if (overdueCards.length < PER_CATEGORY_DISPLAY_LIMIT) overdueCards.push(item);
-              } else if (dueMs <= dueSoonLimitMs) {
-                matchedDueSoonCount++;
-                if (dueSoonCards.length < PER_CATEGORY_DISPLAY_LIMIT) dueSoonCards.push(item);
-              }
-            }
-          }
-          if (!hasValidDue) {
-            matchedNoDueCount++;
-          }
-
-          const members = Array.isArray(c.idMembers) ? c.idMembers : [];
-          if (members.length === 0) {
-            matchedUnassignedCount++;
-            if (unassignedCards.length < PER_CATEGORY_DISPLAY_LIMIT) unassignedCards.push(item);
-          }
-        }
-      }
+      snap = await readTrelloDigestSnapshot({
+        adapter: trelloAdapter,
+        boards: config.boards,
+        dueAt: run.dueAt,
+        recurrence: run.recurrence,
+        dueSoonHours: config.dueSoonHours,
+        signal,
+      });
     } catch (error) {
       signal.throwIfAborted();
       if (isRetryableTrelloReadError(error)) return trelloReadUnavailable();
@@ -976,7 +813,51 @@ export function createTrelloDigestRunner(options: TrelloDigestRunnerOptions): Ru
       };
     }
 
-    const scanComplete = everyBoardFullyListed && !truncatedByFetchLimit;
+    if ('invalidCardsResponse' in snap) {
+      return { state: 'digest_failed', error: 'Trello trả về danh sách thẻ không hợp lệ. Lượt này chưa gửi.' };
+    }
+
+    const {
+      dueSoonHours,
+      completedWindowHours,
+      overdueCards,
+      dueSoonCards,
+      unassignedCards,
+      completedCards,
+      scannedCount,
+      uniqueScannedCount,
+      duplicateCountDropped,
+      truncatedByFetchLimit,
+      scanComplete,
+      matchedOverdueCount,
+      matchedDueSoonCount,
+      matchedUnassignedCount,
+      matchedNoDueCount,
+      matchedCompletedCount,
+      completedUnknownTimeCount,
+      doneListLookupFailedBoards,
+      doneListLookupCappedBoards,
+    } = snap as {
+      dueSoonHours: number;
+      completedWindowHours: number;
+      overdueCards: TrelloCardDigestItem[];
+      dueSoonCards: TrelloCardDigestItem[];
+      unassignedCards: TrelloCardDigestItem[];
+      completedCards: TrelloCardDigestItem[];
+      scannedCount: number;
+      uniqueScannedCount: number;
+      duplicateCountDropped: number;
+      truncatedByFetchLimit: boolean;
+      scanComplete: boolean;
+      matchedOverdueCount: number;
+      matchedDueSoonCount: number;
+      matchedUnassignedCount: number;
+      matchedNoDueCount: number;
+      matchedCompletedCount: number;
+      completedUnknownTimeCount: number;
+      doneListLookupFailedBoards: number;
+      doneListLookupCappedBoards: number;
+    };
 
     // Best-effort Trello board member -> Slack <@U...> mention resolution (Slack delivery only)
     let mentionIndex: SlackMentionIndex | null | undefined;

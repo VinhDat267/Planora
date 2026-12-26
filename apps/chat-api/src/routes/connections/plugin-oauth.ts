@@ -15,6 +15,7 @@ import {
   type McpSessionManager,
 } from '@wap/tool-adapters';
 import { createAuthMiddleware } from '../../auth/jwt.js';
+import { NativeGrantSchemaError } from '../../db/repositories/credential-repo.js';
 import {
   ExternalConnectorRepoError,
   type ExternalConnectorRepo,
@@ -182,6 +183,7 @@ export interface NativePluginOAuthHandler {
     issuerVerificationMode: IssuerVerificationMode;
     redirectUri: string;
     setCookieHeader: string;
+    hosts?: { authorizeHost: string; tokenHost: string; apiHost: string };
   }>;
   handleCallback(ctx: NativePluginOAuthCallbackContext): Promise<Record<string, unknown>>;
 }
@@ -194,6 +196,7 @@ export interface PluginOAuthRouterOptions {
   appBaseUrl?: string;
   isExternalOAuthEnabled: () => boolean;
   oauthEngine?: PluginOAuthEngine;
+  nativeOAuthEngine?: PluginOAuthEngine;
   connectorRepo?: Pick<ExternalConnectorRepo, 'getConnectorForOAuth'>;
   vault?: Pick<
     ExternalCredentialVault,
@@ -494,6 +497,7 @@ function sendPluginOAuthError(res: Response, err: unknown): void {
   }
 
   if (
+    err instanceof NativeGrantSchemaError ||
     err instanceof ExternalConnectorWorkspaceError ||
     err instanceof ExternalConnectorRepoError ||
     err instanceof ConnectorPolicyError ||
@@ -617,7 +621,12 @@ export function createPluginOAuthRouter(options: PluginOAuthRouterOptions): Rout
       });
     }
     const trimmed = rawReturnTo.trim();
-    if (trimmed === '/settings' || trimmed === '/settings#external-connectors') {
+    if (
+      trimmed === '/settings' ||
+      trimmed === '/settings#external-connectors' ||
+      trimmed === '/settings#github' ||
+      trimmed === '/settings#trello'
+    ) {
       return trimmed;
     }
     const convMatch = CONVERSATION_RETURN_TO_REGEX.exec(trimmed);
@@ -649,6 +658,10 @@ export function createPluginOAuthRouter(options: PluginOAuthRouterOptions): Rout
     const abortHandle = createAbortLinkedToResponse(res);
     try {
       const isExternalRoute = callbackRoute.kind === 'external_dedicated';
+      const isNativeRoute = callbackRoute.kind === 'native_dedicated';
+      const activeOAuthEngine = isNativeRoute
+        ? (options.nativeOAuthEngine ?? options.oauthEngine)
+        : options.oauthEngine;
       const hasNativeHandlers = Boolean(options.nativeHandlers && options.nativeHandlers.size > 0);
       if (isExternalRoute && (!options.isExternalOAuthEnabled() || !options.oauthEngine)) {
         res.status(503).json({
@@ -658,7 +671,7 @@ export function createPluginOAuthRouter(options: PluginOAuthRouterOptions): Rout
         });
         return;
       }
-      if (!options.oauthEngine || (!options.isExternalOAuthEnabled() && !hasNativeHandlers)) {
+      if (!activeOAuthEngine || (!isNativeRoute && !options.isExternalOAuthEnabled() && !hasNativeHandlers)) {
         res.status(503).json({
           code: 'EXTERNAL_OAUTH_DISABLED',
           error: 'EXTERNAL_OAUTH_DISABLED',
@@ -671,7 +684,7 @@ export function createPluginOAuthRouter(options: PluginOAuthRouterOptions): Rout
       const { code, state, issValues } = parseCallbackParams(body);
       const browserCookieToken = readPluginOAuthBrowserCookie(req.headers.cookie);
 
-      const verified = await options.oauthEngine.consumeCallback({
+      const verified = await activeOAuthEngine.consumeCallback({
         userId: req.user!.id,
         sessionId: req.user!.sid!,
         code,
@@ -819,7 +832,7 @@ export function createPluginOAuthRouter(options: PluginOAuthRouterOptions): Rout
           clientSecret = rawSecret;
         }
 
-        const tokenRes = await options.oauthEngine.exchangeAuthorizationCode({
+        const tokenRes = await options.oauthEngine!.exchangeAuthorizationCode({
           verifiedState: stateRow,
           code,
           tokenUrl: oauthConfig.tokenUrl,
@@ -875,7 +888,7 @@ export function createPluginOAuthRouter(options: PluginOAuthRouterOptions): Rout
         userId: req.user!.id,
         sessionId: req.user!.sid!,
         signal: abortHandle.signal,
-        oauthEngine: options.oauthEngine,
+        oauthEngine: activeOAuthEngine,
       });
       res.status(200).json(nativeResult);
     } catch (err) {
@@ -1113,7 +1126,8 @@ export function createPluginOAuthRouter(options: PluginOAuthRouterOptions): Rout
           });
         }
         const handler = options.nativeHandlers?.get(pluginId);
-        if (!handler || typeof handler.start !== 'function' || !options.oauthEngine) {
+        const nativeEngine = options.nativeOAuthEngine ?? options.oauthEngine;
+        if (!handler || typeof handler.start !== 'function' || !nativeEngine) {
           res.status(404).json({
             code: 'PLUGIN_OAUTH_NOT_SUPPORTED',
             error: 'PLUGIN_OAUTH_NOT_SUPPORTED',
@@ -1130,7 +1144,7 @@ export function createPluginOAuthRouter(options: PluginOAuthRouterOptions): Rout
           workspaceId: req.workspace?.workspaceId ?? null,
           existingBrowserCookie: readPluginOAuthBrowserCookie(req.headers.cookie),
           body,
-          oauthEngine: options.oauthEngine,
+          oauthEngine: nativeEngine,
         });
         res.setHeader('Set-Cookie', started.setCookieHeader);
         res.status(200).json({
@@ -1138,6 +1152,7 @@ export function createPluginOAuthRouter(options: PluginOAuthRouterOptions): Rout
           stateExpiresAt: started.stateExpiresAt,
           issuerVerificationMode: started.issuerVerificationMode,
           redirectUri: started.redirectUri,
+          ...(started.hosts ? { hosts: started.hosts } : {}),
         });
       } catch (err) {
         sendPluginOAuthError(res, err);

@@ -19,7 +19,7 @@ test('real browser and PostgreSQL: login, chat, approval and execution recovery 
     const convId = await fixtureConversation(pool,owner);
     const title = `Đối soát E2E ${Date.now()}`;
     await fixtureMessage(pool,convId,'user',title);
-    const plan = { kind: 'plan', summary: 'Khôi phục sau restart', steps: [
+    const plan = { kind: 'plan', summary: 'Khôi phục sau restart', connections: { trello: { credentialId: 'sandbox-trello', memberId: 'sandbox-member', username: 'sandbox', boardIds: ['b1', 'b2', 'board_frontend'] } }, steps: [
       { id: 'step_1', tool: 'trello.create_card', description: 'Tạo thẻ trước restart', args: { listId: 'list_1', title: 'Task đã tạo' }, dependsOn: [] },
       { id: 'step_2', tool: 'trello.add_member', description: 'Gán Minh vào thẻ đã tạo', args: { cardId: { $ref: 'step_1.output.id' }, memberId: 'minh' }, dependsOn: ['step_1'] },
       { id: 'step_3', tool: 'slack.send_message', description: 'Thông báo sau đối soát', args: { channel: '#general', text: { $template: 'Task đã đối soát: ${step_1.output.url}' } }, dependsOn: ['step_1'] },
@@ -90,7 +90,7 @@ test('real browser and PostgreSQL: login, chat, approval and execution Continue 
     const convId = await fixtureConversation(pool,owner);
     const title=`Continue E2E ${Date.now()}`;
     await fixtureMessage(pool,convId,'user',title);
-    const plan = { kind: 'plan', summary: 'Chạy tiếp sau restart', steps: [
+    const plan = { kind: 'plan', summary: 'Chạy tiếp sau restart', connections: { trello: { credentialId: 'sandbox-trello', memberId: 'sandbox-member', username: 'sandbox', boardIds: ['b1', 'b2', 'board_frontend'] } }, steps: [
       { id: 'step_1', tool: 'trello.create_card', description: 'Thẻ đã tạo', args: { listId: 'list_1', title: 'Saved task' }, dependsOn: [] },
       { id: 'step_2', tool: 'slack.send_message', description: 'Thông báo chưa gửi', args: { channel: '#general', text: { $template: 'Saved ${step_1.output.url}' } }, dependsOn: ['step_1'] },
       { id: 'step_3', tool: 'slack.send_message', description: 'Thông báo tiếp theo', args: { channel: '#general', text: 'Done' }, dependsOn: ['step_2'] },

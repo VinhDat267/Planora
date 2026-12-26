@@ -60,6 +60,7 @@ export type GenericDigestSourceParamsResolver = (
 export interface CreateGenericDigestBindingResolverDeps {
   destinationTargetResolvers?: ReadonlyMap<string, GenericDigestTargetResolver>;
   sourceParamsResolvers?: ReadonlyMap<string, GenericDigestSourceParamsResolver>;
+  requiredSourceResolverPluginIds?: ReadonlySet<string>;
 }
 
 function canonicalRecordEquals(
@@ -170,6 +171,7 @@ export function createGenericDigestBindingResolver(
 ): GenericDigestBindingResolver {
   const destinationTargetResolvers = deps.destinationTargetResolvers;
   const sourceParamsResolvers = deps.sourceParamsResolvers;
+  const requiredSourceResolverPluginIds = deps.requiredSourceResolverPluginIds;
 
   return {
     async resolveSource(
@@ -190,11 +192,38 @@ export function createGenericDigestBindingResolver(
       const purpose: GenericDigestBindingPurpose =
         ctx.purpose ?? (ctx.existingEntry ? 'verify' : 'select');
 
+      const sourceResolver = sourceParamsResolvers?.get(ctx.plugin.id);
       if (purpose === 'verify') {
         if (!ctx.existingEntry) {
           return {
             ok: false,
             reason: `Thiếu cấu hình nguồn đã duyệt cho '${ctx.plugin.id}'.`,
+          };
+        }
+        if (sourceResolver) {
+          const verified = await sourceResolver({
+            userId: ctx.userId,
+            workspaceMode: ctx.workspaceMode,
+            workspaceId: ctx.workspaceId,
+            plugin: ctx.plugin,
+            binding: bindingRes.binding,
+            purpose: 'verify',
+            request: ctx.request,
+            services: ctx.services,
+            existingEntry: ctx.existingEntry,
+            signal: ctx.signal,
+          });
+          if (!verified.ok) return verified;
+          if (!canonicalRecordEquals(verified.params, ctx.existingEntry.params)) {
+            return {
+              ok: false,
+              reason: `Tham số nguồn '${ctx.plugin.id}' đã thay đổi so với cấu hình đã duyệt.`,
+            };
+          }
+        } else if (requiredSourceResolverPluginIds?.has(ctx.plugin.id)) {
+          return {
+            ok: false,
+            reason: `Thiếu bộ kiểm tra phạm vi cho nguồn '${ctx.plugin.id}'.`,
           };
         }
         const checked = normalizeAndValidateSourceParams(
@@ -210,7 +239,6 @@ export function createGenericDigestBindingResolver(
         };
       }
 
-      const sourceResolver = sourceParamsResolvers?.get(ctx.plugin.id);
       let rawParams: Record<string, unknown>;
       if (sourceResolver) {
         const res = await sourceResolver({

@@ -240,21 +240,38 @@ export class PluginOAuthStateRepo {
         [validated.userId, `${input.pluginId}:${validated.connectorId ?? ''}`],
       );
 
-      await client.query(`DELETE FROM plugin_oauth_states WHERE expires_at <= $1`, [
-        validated.nowDate,
-      ]);
-
       await client.query(
-        `DELETE FROM plugin_oauth_states
-         WHERE state_hash IN (
+        `WITH victim AS (
            SELECT state_hash
            FROM plugin_oauth_states
-           WHERE user_id = $1
-             AND plugin_id = $2
-             AND COALESCE(connector_id::text, '') = $3
-           ORDER BY created_at DESC, state_hash DESC
-           OFFSET 4
-         )`,
+           WHERE expires_at <= $1
+           ORDER BY state_hash ASC
+           FOR UPDATE SKIP LOCKED
+         )
+         DELETE FROM plugin_oauth_states p
+         USING victim v
+         WHERE p.state_hash = v.state_hash`,
+        [validated.nowDate],
+      );
+
+      await client.query(
+        `WITH victim AS (
+           SELECT state_hash
+           FROM (
+             SELECT state_hash
+             FROM plugin_oauth_states
+             WHERE user_id = $1
+               AND plugin_id = $2
+               AND COALESCE(connector_id::text, '') = $3
+             ORDER BY created_at DESC, state_hash DESC
+             OFFSET 4
+           ) excess
+           ORDER BY state_hash ASC
+           FOR UPDATE
+         )
+         DELETE FROM plugin_oauth_states p
+         USING victim v
+         WHERE p.state_hash = v.state_hash`,
         [validated.userId, input.pluginId, validated.connectorId ?? ''],
       );
 

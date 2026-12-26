@@ -36,6 +36,148 @@ export interface NativeRefreshLeaseSnapshot {
   decryptedConfig: Record<string, unknown>;
 }
 
+const DURABLE_NATIVE_GRANT_EPOCH_SERVICES = new Set(['github', 'trello']);
+
+export class NativeGrantSchemaError extends Error {
+  readonly status = 503;
+  readonly code = 'NATIVE_GRANT_SCHEMA_UNAVAILABLE';
+
+  constructor(
+    message = 'Native grant epoch schema (0045_native_grant_epochs) is unavailable.',
+  ) {
+    super(message);
+    this.name = 'NativeGrantSchemaError';
+  }
+}
+
+function requiresDurableNativeGrantEpoch(service: string): boolean {
+  return DURABLE_NATIVE_GRANT_EPOCH_SERVICES.has(service);
+}
+
+async function ensureAndLockNativeGrantEpoch(
+  client: pg.PoolClient,
+  service: string,
+  userId: string,
+): Promise<number | null> {
+  await client.query('SAVEPOINT sp_native_epoch');
+  try {
+    await client.query(
+      `INSERT INTO native_grant_epochs (service, user_id, version, updated_at)
+       VALUES ($1, $2, 0, now())
+       ON CONFLICT (service, user_id) DO NOTHING`,
+      [service, userId],
+    );
+    const res = await client.query<{ version: number }>(
+      `SELECT version
+       FROM native_grant_epochs
+       WHERE service = $1 AND user_id = $2
+       FOR UPDATE`,
+      [service, userId],
+    );
+    await client.query('RELEASE SAVEPOINT sp_native_epoch');
+    return res.rows[0]?.version ?? 0;
+  } catch (err: any) {
+    if (err?.code === '42P01') {
+      await client.query('ROLLBACK TO SAVEPOINT sp_native_epoch');
+      await client.query('RELEASE SAVEPOINT sp_native_epoch');
+      if (requiresDurableNativeGrantEpoch(service)) {
+        throw new NativeGrantSchemaError();
+      }
+      return null;
+    }
+    throw err;
+  }
+}
+
+async function bumpNativeGrantEpochAndClearStates(
+  client: pg.PoolClient,
+  service: string,
+  userId: string,
+): Promise<number | null> {
+  await client.query('SAVEPOINT sp_native_epoch_bump');
+  try {
+    const res = await client.query<{ version: number }>(
+      `INSERT INTO native_grant_epochs (service, user_id, version, updated_at)
+       VALUES ($1, $2, 1, now())
+       ON CONFLICT (service, user_id) DO UPDATE
+       SET version = native_grant_epochs.version + 1,
+           updated_at = now()
+       RETURNING version`,
+      [service, userId],
+    );
+    await client.query('RELEASE SAVEPOINT sp_native_epoch_bump');
+    const nextVersion = res.rows[0]?.version ?? 1;
+    await client.query('SAVEPOINT sp_native_state_clear');
+    try {
+      await client.query(
+        `WITH victim AS (
+           SELECT state_hash
+           FROM plugin_oauth_states
+           WHERE plugin_id = $1
+             AND connector_id IS NULL
+             AND user_id = $2
+             AND (expected_grant_identity_version IS NULL OR expected_grant_identity_version < $3)
+           ORDER BY state_hash ASC
+           FOR UPDATE
+         )
+         DELETE FROM plugin_oauth_states p
+         USING victim v
+         WHERE p.state_hash = v.state_hash`,
+        [service, userId, nextVersion],
+      );
+      await client.query('RELEASE SAVEPOINT sp_native_state_clear');
+    } catch (err: any) {
+      if (err?.code === '42P01' || err?.code === '42703') {
+        await client.query('ROLLBACK TO SAVEPOINT sp_native_state_clear');
+        await client.query('RELEASE SAVEPOINT sp_native_state_clear');
+      } else {
+        throw err;
+      }
+    }
+    const legacyMode =
+      service === 'github' ? 'connect_github' : service === 'trello' ? 'connect_trello' : null;
+    if (legacyMode) {
+      await client.query('SAVEPOINT sp_legacy_oauth_state_clear');
+      try {
+        await client.query(
+          `WITH victim AS (
+             SELECT id
+             FROM oauth_states
+             WHERE user_id = $1
+               AND mode = $2
+               AND used_at IS NULL
+             ORDER BY id ASC
+             FOR UPDATE
+           )
+           DELETE FROM oauth_states o
+           USING victim v
+           WHERE o.id = v.id`,
+          [userId, legacyMode],
+        );
+        await client.query('RELEASE SAVEPOINT sp_legacy_oauth_state_clear');
+      } catch (err: any) {
+        if (err?.code === '42P01' || err?.code === '42703') {
+          await client.query('ROLLBACK TO SAVEPOINT sp_legacy_oauth_state_clear');
+          await client.query('RELEASE SAVEPOINT sp_legacy_oauth_state_clear');
+        } else {
+          throw err;
+        }
+      }
+    }
+    return nextVersion;
+  } catch (err: any) {
+    if (err?.code === '42P01') {
+      await client.query('ROLLBACK TO SAVEPOINT sp_native_epoch_bump');
+      await client.query('RELEASE SAVEPOINT sp_native_epoch_bump');
+      if (requiresDurableNativeGrantEpoch(service)) {
+        throw new NativeGrantSchemaError();
+      }
+      return null;
+    }
+    throw err;
+  }
+}
+
 async function deleteRefreshLeaseBestEffort(
   client: pg.PoolClient,
   credentialIds: readonly string[],
@@ -132,6 +274,119 @@ export class CredentialRepo {
     private encryptionKey: string = process.env.ENCRYPTION_KEY || '01234567890123456789012345678901'
   ) {}
 
+  async getNativeGrantEpoch(service: string, userId: string): Promise<number> {
+    const uid = requireUser(userId);
+    try {
+      const res = await this.pool.query<{ version: number }>(
+        'SELECT version FROM native_grant_epochs WHERE service = $1 AND user_id = $2',
+        [service, uid],
+      );
+      return res.rows[0]?.version ?? 0;
+    } catch (err: any) {
+      if (err?.code === '42P01') {
+        if (requiresDurableNativeGrantEpoch(service)) {
+          throw new NativeGrantSchemaError();
+        }
+        return 0;
+      }
+      throw err;
+    }
+  }
+
+  async saveNativeOAuthGrantAtomic(input: {
+    service: string;
+    userId: string;
+    sessionId: string;
+    workspaceMode: 'personal' | 'organization';
+    workspaceId: string | null;
+    config: string;
+    expectedEpoch: number;
+    now?: Date;
+  }): Promise<
+    | { ok: true; row: ServiceCredentialRow; epoch: number }
+    | { ok: false; code: 'OAUTH_GRANT_SUPERSEDED' | 'INVALID_SESSION' | 'WORKSPACE_ACCESS_DENIED' }
+  > {
+    const userId = requireUser(input.userId);
+    const nowDate = input.now ?? new Date();
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtext('service_cred_upsert:' || $1::text), hashtext($2::text))",
+        [input.service, userId],
+      );
+      const currentEpoch = await ensureAndLockNativeGrantEpoch(client, input.service, userId);
+      if (currentEpoch === null) {
+        if (requiresDurableNativeGrantEpoch(input.service)) {
+          throw new NativeGrantSchemaError();
+        }
+      } else if (currentEpoch !== input.expectedEpoch) {
+        await client.query('ROLLBACK');
+        return { ok: false, code: 'OAUTH_GRANT_SUPERSEDED' };
+      }
+
+      const sessionRes = await client.query<{ id: string }>(
+        `SELECT s.id
+         FROM auth_sessions s
+         JOIN users u ON u.id = s.user_id
+         WHERE s.id = $1
+           AND s.user_id = $2
+           AND s.revoked_at IS NULL
+           AND s.expires_at > $3
+           AND u.status = 'active'
+         FOR SHARE OF s, u`,
+        [input.sessionId, userId, nowDate],
+      );
+      if ((sessionRes.rowCount ?? 0) === 0) {
+        await client.query('ROLLBACK');
+        return { ok: false, code: 'INVALID_SESSION' };
+      }
+
+      if (input.workspaceMode === 'organization') {
+        if (!input.workspaceId) {
+          await client.query('ROLLBACK');
+          return { ok: false, code: 'WORKSPACE_ACCESS_DENIED' };
+        }
+        const memberRes = await client.query<{ status: string }>(
+          `SELECT status FROM workspace_members
+           WHERE workspace_id = $1 AND user_id = $2
+           FOR SHARE`,
+          [input.workspaceId, userId],
+        );
+        if (memberRes.rows[0]?.status !== 'active') {
+          await client.query('ROLLBACK');
+          return { ok: false, code: 'WORKSPACE_ACCESS_DENIED' };
+        }
+      }
+
+      await deleteLockedServiceCredentials(
+        client,
+        'service = $1 AND user_id = $2 AND workspace_id IS NULL',
+        [input.service, userId],
+      );
+      const inserted = await client.query<ServiceCredentialRow>(
+        `INSERT INTO service_credentials (service, user_id, workspace_id, config, status)
+         VALUES ($1, $2, NULL, $3, 'active')
+         RETURNING *`,
+        [input.service, userId, input.config],
+      );
+      const bumpedEpoch = await bumpNativeGrantEpochAndClearStates(client, input.service, userId);
+      if (bumpedEpoch === null && requiresDurableNativeGrantEpoch(input.service)) {
+        throw new NativeGrantSchemaError();
+      }
+      const nextEpoch = bumpedEpoch ?? input.expectedEpoch + 1;
+
+      await client.query('COMMIT');
+      const row = inserted.rows[0]!;
+      return { ok: true, row: { ...row, workspaceId: row.workspace_id ?? null }, epoch: nextEpoch };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
   async saveCredentials(
     service: string,
     config: string,
@@ -146,6 +401,7 @@ export class CredentialRepo {
         [service, userId ? userId : workspaceId],
       );
       if (userId) {
+        await ensureAndLockNativeGrantEpoch(client, service, userId);
         await client.query('SAVEPOINT sp_user');
         try {
           await deleteLockedServiceCredentials(
@@ -160,6 +416,7 @@ export class CredentialRepo {
             [service, userId, config]
           );
           await client.query('RELEASE SAVEPOINT sp_user');
+          await bumpNativeGrantEpochAndClearStates(client, service, userId);
           await client.query('COMMIT');
           const row = res.rows[0];
           return { ...row, workspaceId: row.workspace_id ?? null };
@@ -174,6 +431,7 @@ export class CredentialRepo {
                RETURNING *`,
               [service, userId, config]
             );
+            await bumpNativeGrantEpochAndClearStates(client, service, userId);
             await client.query('COMMIT');
             return res.rows[0];
           }
@@ -311,17 +569,32 @@ export class CredentialRepo {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      let isPersonalUser = false;
+      if (workspaceIdOrUserId && UUID_REGEX.test(workspaceIdOrUserId)) {
+        const userCheck = await client.query<{ id: string }>(
+          'SELECT id FROM users WHERE id = $1',
+          [workspaceIdOrUserId],
+        );
+        isPersonalUser = (userCheck.rowCount ?? 0) > 0;
+        if (isPersonalUser) {
+          await client.query(
+            "SELECT pg_advisory_xact_lock(hashtext('service_cred_upsert:' || $1::text), hashtext($2::text))",
+            [service, workspaceIdOrUserId],
+          );
+          await ensureAndLockNativeGrantEpoch(client, service, workspaceIdOrUserId);
+        }
+      }
       const existing = workspaceIdOrUserId
-        ? await client.query<{ id: string }>(
-            `SELECT id
+        ? await client.query<{ id: string; user_id: string | null }>(
+            `SELECT id, user_id
              FROM service_credentials
              WHERE service = $1 AND (user_id = $2 OR (user_id IS NULL AND workspace_id = $2))
              ORDER BY id
              FOR UPDATE`,
             [service, workspaceIdOrUserId],
           )
-        : await client.query<{ id: string }>(
-            `SELECT id
+        : await client.query<{ id: string; user_id: string | null }>(
+            `SELECT id, user_id
              FROM service_credentials
              WHERE service = $1 AND user_id IS NULL AND workspace_id IS NULL
              ORDER BY id
@@ -332,6 +605,13 @@ export class CredentialRepo {
         const ids = existing.rows.map((r) => r.id);
         await deleteRefreshLeaseBestEffort(client, ids);
         await client.query('DELETE FROM service_credentials WHERE id = ANY($1::uuid[])', [ids]);
+      }
+      // Always bump epoch for personal disconnects (including first-ever disconnect with no row yet).
+      if (isPersonalUser && workspaceIdOrUserId) {
+        const hasOrgSharedMatch = existing.rows.some((r) => r.user_id === null);
+        if (!hasOrgSharedMatch) {
+          await bumpNativeGrantEpochAndClearStates(client, service, workspaceIdOrUserId);
+        }
       }
       await client.query('COMMIT');
     } catch (err) {
@@ -387,6 +667,7 @@ export class CredentialRepo {
         "SELECT pg_advisory_xact_lock(hashtext('service_cred_upsert:' || $1::text), hashtext($2::text))",
         [input.service, userId],
       );
+      await ensureAndLockNativeGrantEpoch(client, input.service, userId);
       const existing = await client.query<{ id: string }>(
         `SELECT id
          FROM service_credentials
@@ -408,6 +689,7 @@ export class CredentialRepo {
          RETURNING *`,
         [input.service, userId, input.config, input.status ?? 'active'],
       );
+      await bumpNativeGrantEpochAndClearStates(client, input.service, userId);
       await client.query('COMMIT');
       const row = res.rows[0]!;
       return { ...row, workspaceId: row.workspace_id ?? null };
@@ -424,6 +706,11 @@ export class CredentialRepo {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtext('service_cred_upsert:' || $1::text), hashtext($2::text))",
+        [service, uid],
+      );
+      await ensureAndLockNativeGrantEpoch(client, service, uid);
       const existing = await client.query<{ id: string }>(
         `SELECT id
          FROM service_credentials
@@ -437,6 +724,7 @@ export class CredentialRepo {
         await deleteRefreshLeaseBestEffort(client, ids);
         await client.query('DELETE FROM service_credentials WHERE id = ANY($1::uuid[])', [ids]);
       }
+      await bumpNativeGrantEpochAndClearStates(client, service, uid);
       await client.query('COMMIT');
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});

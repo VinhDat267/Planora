@@ -202,10 +202,14 @@ describe('Task 10: Trello connection UI and chat moments', () => {
   });
 
   describe('2. Chat refusal with Trello', () => {
-    it('refusal with unavailableServices trello renders button #trello-connect calling start with returnTo', async () => {
-      const startSpy = vi.spyOn(apiClient, 'startTrelloConnection').mockResolvedValue({
-        url: 'https://auth.atlassian.com/authorize?state=xyz',
-      });
+    it('refusal with unavailableServices trello renders button #trello-connect calling startNativeOAuth with returnTo', async () => {
+      const nativeSpy = vi.spyOn(apiClient, 'startNativeOAuth').mockResolvedValue({
+        authorizationUrl: 'https://auth.atlassian.com/authorize?state=xyz',
+        state: 'xyz',
+        issuerVerificationMode: 'dedicated_redirect_uri',
+        redirectUri: 'http://127.0.0.1:5174/connections/native/trello/0123456789abcdef/callback',
+      } as any);
+      const startSpy = vi.spyOn(apiClient, 'startTrelloConnection');
       // Mock assign
       const assignMock = vi.fn();
       vi.stubGlobal('location', { ...window.location, assign: assignMock, protocol: 'http:', hostname: 'localhost' });
@@ -228,13 +232,15 @@ describe('Task 10: Trello connection UI and chat moments', () => {
 
       fireEvent.click(connectBtn);
       await waitFor(() => {
-        expect(startSpy).toHaveBeenCalledWith({
+        expect(nativeSpy).toHaveBeenCalledWith('trello', {
           returnTo: '/c/11111111-2222-3333-4444-555555555555',
         });
       });
+      expect(startSpy).not.toHaveBeenCalled();
     });
 
-    it('calls startTrelloConnection with returnTo even when connectFromChat is false (Google flags off), and enables "Gửi lại yêu cầu" once trello personalStatus is connected', async () => {
+    it('falls back to startTrelloConnection only on 404 even when connectFromChat is false (Google flags off), and enables "Gửi lại yêu cầu" once trello personalStatus is connected', async () => {
+      const nativeSpy = vi.spyOn(apiClient, 'startNativeOAuth').mockRejectedValue({ status: 404 });
       const startSpy = vi.spyOn(apiClient, 'startTrelloConnection').mockResolvedValue({
         url: 'https://auth.atlassian.com/authorize?state=xyz',
       });
@@ -261,6 +267,9 @@ describe('Task 10: Trello connection UI and chat moments', () => {
 
       fireEvent.click(connectBtn);
       await waitFor(() => {
+        expect(nativeSpy).toHaveBeenCalledWith('trello', {
+          returnTo: '/c/11111111-2222-3333-4444-555555555555',
+        });
         expect(startSpy).toHaveBeenCalledWith({
           returnTo: '/c/11111111-2222-3333-4444-555555555555',
         });

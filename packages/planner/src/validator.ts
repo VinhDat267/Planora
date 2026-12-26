@@ -643,8 +643,10 @@ export function validatePlan(rawOutput: string, catalog: ToolDefinition[], optio
         error: 'RefusalResponse requires a non-empty string reason',
       };
     }
-    // Only routing can identify unavailable services; model-supplied names are untrusted.
+    // Only routing / server binding can classify refusals; model-supplied metadata is untrusted.
     delete parsed.unavailableServices;
+    delete parsed.refusalCause;
+    delete parsed.blockedResource;
     return { valid: true, parsed: parsed as PlannerResponse };
   }
 

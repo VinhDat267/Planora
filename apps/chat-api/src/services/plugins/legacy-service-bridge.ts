@@ -1,12 +1,15 @@
 import type { LLMProvider } from '@wap/planner';
 import {
   GMAIL_SERVICE,
+  GMAIL_TOOLS,
   MYCALENDAR_SERVICE,
   MYJIRA_SERVICE,
   MYSHEETS_SERVICE,
   MYSLACK_CHAT_POST_MESSAGE_TOOL,
   MYSLACK_CORE_READ_TOOLS,
   MYSLACK_DECLARED_TOOLS,
+  NOTION_OAUTH_TOOLS,
+  getToolsForService,
   listPersonalOptInMetadata,
   listServiceRegistryMetadata,
   type AdapterExecutor,
@@ -31,7 +34,6 @@ import {
   type JiraGuardedProviderOptions,
 } from '../jira/jira-provider-guard.js';
 import {
-  resolveGitHubCatalogEntry,
   resolveGmailCatalogEntry,
   resolveMyCalendarCatalogEntry,
   resolveMyJiraCatalogEntry,
@@ -39,9 +41,13 @@ import {
   resolveNotionPersonalCatalogEntry,
   resolveSharedServiceCatalogEntry,
   resolveTelegramCatalogEntry,
-  resolveTrelloCatalogEntry,
   type CatalogEntryResolution,
 } from '../registered-services.js';
+import { sandboxKeepsSharedJira } from '../../config/gmail-tools-runtime.js';
+
+interface BridgeCatalogEntryResolution extends CatalogEntryResolution {
+  sandbox?: true;
+}
 
 export interface LegacyAdapterFactoryLike {
   getAdapterForService: (
@@ -115,7 +121,7 @@ function authSpecForMetadata(meta: ServiceRegistryMetadata): PluginAuthSpec {
 
 function buildResolvedPluginRuntime(
   pluginId: string,
-  resolution: CatalogEntryResolution | null,
+  resolution: BridgeCatalogEntryResolution | null,
   adapterResolver: {
     adapterFactory?: LegacyAdapterFactoryLike;
     createCustomAdapter?: (
@@ -137,7 +143,9 @@ function buildResolvedPluginRuntime(
     identityVersion: resolution.identityVersion ?? 1,
     ...(resolution.authConfigHash ? { authConfigHash: resolution.authConfigHash } : {}),
     ...(resolution.scopeHash ? { scopeHash: resolution.scopeHash } : {}),
-    metadata: { source: 'legacy_bridge' },
+    metadata: resolution.sandbox
+      ? { source: 'legacy_bridge', sandbox: true }
+      : { source: 'legacy_bridge' },
   };
   // Held strictly in server memory inside createAdapter's closure (NEVER serialized onto GenericConnectionBinding).
   const expectedCredential = resolution.expectedCredential;
@@ -199,38 +207,68 @@ function buildResolvedPluginRuntime(
   };
 }
 
+function isSandboxFallbackAllowed(
+  deps: LegacyServiceBridgeDeps,
+  ctx: PluginRuntimeContext,
+): boolean {
+  return deps.runtimeMode === 'sandbox' && ctx.runtimeMode !== 'live';
+}
+
+function sandboxFallbackForRegistryService(
+  meta: ServiceRegistryMetadata,
+  deps: LegacyServiceBridgeDeps,
+  ctx: PluginRuntimeContext,
+): BridgeCatalogEntryResolution | null {
+  if (!isSandboxFallbackAllowed(deps, ctx)) {
+    return null;
+  }
+  if (meta.retiredInProduction) {
+    if (!sandboxKeepsSharedJira(process.env.SANDBOX_SCENARIO, 'sandbox')) {
+      return null;
+    }
+    const tools = getToolsForService(meta.id, { includeExtended: true });
+    if (tools.length === 0) return null;
+    return {
+      tools,
+      credentialId: `sandbox:${meta.id}`,
+      identityVersion: 1,
+      sandbox: true,
+    };
+  }
+  if (
+    meta.authKind !== 'shared_credentials' &&
+    meta.authKind !== 'service_account' &&
+    meta.authKind !== 'hybrid_shared_and_personal_oauth'
+  ) {
+    return null;
+  }
+  const baseTools = getToolsForService(meta.id, { includeExtended: true });
+  const oauthExtras =
+    meta.authKind === 'hybrid_shared_and_personal_oauth'
+      ? NOTION_OAUTH_TOOLS.filter((tool) => tool.service === meta.id)
+      : [];
+  const tools = Array.from(
+    new Map([...baseTools, ...oauthExtras].map((tool) => [tool.name, tool])).values(),
+  );
+  if (tools.length === 0) return null;
+  return {
+    tools,
+    credentialId: `sandbox:${meta.id}`,
+    identityVersion: 1,
+    sandbox: true,
+  };
+}
+
 async function resolveRegistryServiceEntry(
   meta: ServiceRegistryMetadata,
   deps: LegacyServiceBridgeDeps,
   ctx: PluginRuntimeContext,
-): Promise<CatalogEntryResolution | null> {
+): Promise<BridgeCatalogEntryResolution | null> {
   if (meta.retiredInProduction) {
-    return null;
+    return sandboxFallbackForRegistryService(meta, deps, ctx);
   }
 
   if (meta.authKind === 'personal_oauth' || meta.authKind === 'personal_pairing') {
-    if (meta.personalStrategy === 'boards') {
-      return resolveTrelloCatalogEntry(deps.credentialRepo, deps.encryptionKey, {
-        userId: ctx.userId,
-        workspaceMode: ctx.workspaceMode,
-        workspaceId: ctx.workspaceId,
-        trelloTeamRepo: deps.trelloTeamRepo,
-        trelloOAuthClient: deps.trelloOAuthClient,
-        trelloTokens: deps.trelloTokens,
-        trelloConnection: deps.trelloConnection,
-      });
-    }
-    if (meta.personalStrategy === 'repos') {
-      return resolveGitHubCatalogEntry(deps.credentialRepo, deps.encryptionKey, {
-        userId: ctx.userId,
-        workspaceMode: ctx.workspaceMode,
-        workspaceId: ctx.workspaceId,
-        githubTeamRepo: deps.githubTeamRepo,
-        githubOAuthClient: deps.githubOAuthClient,
-        githubTokens: deps.githubTokens,
-        githubConnection: deps.githubConnection,
-      });
-    }
     if (meta.personalStrategy === 'chats') {
       return resolveTelegramCatalogEntry(deps.credentialRepo, deps.encryptionKey, {
         userId: ctx.userId,
@@ -256,20 +294,22 @@ async function resolveRegistryServiceEntry(
         return personal;
       }
     }
-    return resolveSharedServiceCatalogEntry(meta.definition, deps.credentialRepo, deps.encryptionKey, {
+    const shared = await resolveSharedServiceCatalogEntry(meta.definition, deps.credentialRepo, deps.encryptionKey, {
       workspaceMode: ctx.workspaceMode,
       workspaceId: ctx.workspaceId,
       userId: ctx.userId,
       includeExtended,
     });
+    return shared ?? sandboxFallbackForRegistryService(meta, deps, ctx);
   }
 
-  return resolveSharedServiceCatalogEntry(meta.definition, deps.credentialRepo, deps.encryptionKey, {
+  const shared = await resolveSharedServiceCatalogEntry(meta.definition, deps.credentialRepo, deps.encryptionKey, {
     workspaceMode: ctx.workspaceMode,
     workspaceId: ctx.workspaceId,
     userId: ctx.userId,
     includeExtended,
   });
+  return shared ?? sandboxFallbackForRegistryService(meta, deps, ctx);
 }
 
 function isOptInFlagEnabled(
@@ -286,13 +326,28 @@ async function resolveOptInServiceEntry(
   meta: ServiceRegistryMetadata,
   deps: LegacyServiceBridgeDeps,
   ctx: PluginRuntimeContext,
-): Promise<CatalogEntryResolution | null> {
+): Promise<BridgeCatalogEntryResolution | null> {
   if (meta.id === GMAIL_SERVICE.id) {
-    return resolveGmailCatalogEntry(deps.credentialRepo, deps.encryptionKey, {
+    const gmailEnabled = isOptInFlagEnabled(deps.gmailEnabled, GMAIL_SERVICE.id, ctx);
+    const resolved = await resolveGmailCatalogEntry(deps.credentialRepo, deps.encryptionKey, {
       userId: ctx.userId,
-      gmailEnabled: isOptInFlagEnabled(deps.gmailEnabled, GMAIL_SERVICE.id, ctx),
+      gmailEnabled,
       gmailOAuthClientId: deps.gmailOAuthClientId,
     });
+    if (
+      !resolved &&
+      gmailEnabled &&
+      isSandboxFallbackAllowed(deps, ctx) &&
+      process.env.SANDBOX_SCENARIO === 'nine_service'
+    ) {
+      return {
+        tools: [...GMAIL_TOOLS],
+        credentialId: `sandbox:${meta.id}`,
+        identityVersion: 1,
+        sandbox: true,
+      };
+    }
+    return resolved;
   }
 
   if (meta.id === MYCALENDAR_SERVICE.id) {
@@ -426,8 +481,12 @@ function createMySlackBridgePlugin(deps: LegacyServiceBridgeDeps): ServicePlugin
  */
 export function createLegacyServiceBridgePlugins(
   deps: LegacyServiceBridgeDeps = {},
+  options?: { excludeIds?: ReadonlySet<string> },
 ): ServicePlugin[] {
-  const registryPlugins: ServicePlugin[] = listServiceRegistryMetadata().map((meta) => {
+  const excludeIds = options?.excludeIds;
+  const registryPlugins: ServicePlugin[] = listServiceRegistryMetadata()
+    .filter((meta) => !excludeIds?.has(meta.id))
+    .map((meta) => {
     const digestDestination = deps.digestDestinations?.get(meta.id);
     return {
       id: meta.id,
@@ -453,7 +512,9 @@ export function createLegacyServiceBridgePlugins(
     };
   });
 
-  const optInPlugins: ServicePlugin[] = listPersonalOptInMetadata().map((meta) => {
+  const optInPlugins: ServicePlugin[] = listPersonalOptInMetadata()
+    .filter((meta) => !excludeIds?.has(meta.id))
+    .map((meta) => {
     const digestDestination = deps.digestDestinations?.get(meta.id);
     return {
       id: meta.id,
@@ -479,7 +540,11 @@ export function createLegacyServiceBridgePlugins(
     };
   });
 
-  return [...registryPlugins, ...optInPlugins, createMySlackBridgePlugin(deps)];
+  const plugins = [...registryPlugins, ...optInPlugins];
+  if (!excludeIds?.has(MYSLACK_PLUGIN_ID)) {
+    plugins.push(createMySlackBridgePlugin(deps));
+  }
+  return plugins;
 }
 
 /**

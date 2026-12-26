@@ -3,7 +3,7 @@ import {SlackDerivedExpiryFanout} from './services/slack/slack-derived-expiry.js
 import { EventEmitter } from 'node:events';
 import { createMemoryConversationRepositories } from './db/repositories/memory-conversations.js';
 import { ConversationDeleteConflictError, isRemovableConversationPlanStatus } from './db/repositories/conversation-history.js';
-import { validateEnv, JIRA_ENDPOINTS } from './config/env.js';
+import { validateEnv, isValidatedSandboxTelegramLoopback, JIRA_ENDPOINTS } from './config/env.js';
 import { getPool } from './db/pool.js';
 import {
   ConversationRepo,
@@ -48,7 +48,7 @@ import type { JiraConnectionLookupResult, JiraDigestProjectItem } from './servic
 import { NotionDigestSourceAuthority, NotionDigestSourceDenied } from './services/notion/digest-source-authority.js';
 import { createNotionDigestRunner, type RunNotionDigest } from './services/schedules/notion-digest-runner.js';
 import type { GenericDigestBindingResolver } from './services/schedules/generic-digest-candidate.js';
-import { AdapterFactory, PostgresSheetsAppendLeaseStore, type AdapterContext } from './services/adapter-factory.js';
+import { AdapterFactory, PostgresSheetsAppendLeaseStore, type AdapterContext, type ServiceAdapterDelegate } from './services/adapter-factory.js';
 import { GmailConnectionRepo } from './db/repositories/gmail-connection-repo.js';
 import { SlackConnectionRepo } from './db/repositories/slack-connection-repo.js';
 import { SlackSourceRepo } from './db/repositories/slack-source-repo.js';
@@ -112,6 +112,21 @@ import { JiraLeaseManager } from './services/jira/jira-lease-manager.js';
 import { JiraDispatchGuard } from './services/jira/jira-dispatch-guard.js';
 import { createPluginRegistry, extractPluginRoutingMetadata } from './services/plugins/register.js';
 import {
+  createGitHubServiceAdapterDelegate,
+  type GitHubPluginDeps,
+} from './services/plugins/native/github.js';
+import {
+  createTrelloServiceAdapterDelegate,
+  type TrelloPluginDeps,
+} from './services/plugins/native/trello.js';
+import { createGitHubOAuthHandler } from './services/plugins/native/github-oauth.js';
+import { createTrelloOAuthHandler } from './services/plugins/native/trello-oauth.js';
+import type { NativePluginOAuthHandler } from './routes/connections/plugin-oauth.js';
+import { createGitHubSourceParamsResolver } from './services/schedules/github-digest-source.js';
+import { createTrelloSourceParamsResolver } from './services/schedules/trello-digest-source.js';
+import { createVerifyNativeDigestScopeInTx } from './services/schedules/native-digest-scope.js';
+import type { GenericDigestSourceParamsResolver } from './services/schedules/generic-digest-binding-resolver.js';
+import {
   createDefaultExternalReadPolicy,
   createPluginAwareGatherSearch,
 } from './services/plugins/gather-dispatch.js';
@@ -127,7 +142,7 @@ import {
   ReportArtifactStore,
   createProviderFromEnv,
 } from '@wap/planner';
-import { ALL_TOOLS, type PluginKind } from '@wap/tool-schemas';
+import { ALL_TOOLS, GITHUB_SERVICE, TRELLO_SERVICE, type PluginKind } from '@wap/tool-schemas';
 import { createSandboxAdapter } from './sandbox/index.js';
 import { createSandboxProvider, createBackupSandboxProvider } from './sandbox/scenarios.js';
 import { selectDigestTextProvider } from './config/digest-ai.js';
@@ -399,6 +414,7 @@ async function bootstrap() {
     genericDigestCreateEnabled: env.GENERIC_DIGEST_CREATE_ENABLED,
     getPluginRegistry: () => pluginRegistry,
     getGenericDigestBindingResolver: () => genericDigestBindingResolver,
+    verifyGenericDigestLocalInTx: createVerifyNativeDigestScopeInTx(),
     summarizeGenericDigestWithAi: async ({ renderedText, focus, signal }) => {
       const textProvider = selectDigestTextProvider(provider, 'other');
       if (typeof textProvider?.generateText !== 'function') return '';
@@ -545,9 +561,51 @@ async function bootstrap() {
   const trelloAvailable = Boolean(env.TRELLO_OAUTH && pool);
   const trelloOAuthClient = trelloAvailable ? new TrelloOAuthClient(env.TRELLO_OAUTH!) : undefined;
   const trelloTeamRepo = pool ? new TrelloTeamRepo(pool) : undefined;
+
+  const githubAvailable = Boolean(env.GITHUB_OAUTH && pool);
+  const githubOAuthClient = githubAvailable ? new GitHubOAuthClient(env.GITHUB_OAUTH!) : undefined;
+  const githubTeamRepo = pool ? new GitHubTeamRepo(pool) : undefined;
+  // Separate native OAuth HTTP policy so external connectors never gain loopback access.
+  const nativeOAuthAddressPolicy =
+    env.RUNTIME_MODE === 'live'
+      ? parseAddressPolicyFromEnv({ ...process.env, RUNTIME_MODE: 'live' })
+      : { mode: 'sandbox' as const, allowedPorts: new Set<number>(), allowSandboxLoopback: true };
+  const nativeOAuthHttpClient = new SafeHttpClient({ policy: nativeOAuthAddressPolicy });
+  const nativeLeaseTokenManager = pool
+    ? new LeaseTokenManager({
+        credentialRepo: credRepo,
+        httpClient: nativeOAuthHttpClient,
+        addressPolicy: nativeOAuthAddressPolicy,
+        nativeOAuthConfig: async ({ service }) => {
+          if (service === 'github' && env.GITHUB_OAUTH) {
+            return {
+              tokenUrl: env.GITHUB_OAUTH.tokenUrl,
+              clientId: env.GITHUB_OAUTH.clientId,
+              clientSecret: env.GITHUB_OAUTH.clientSecret,
+              tokenEndpointAuthMethod: 'client_secret_post',
+              rotatingRefreshTokens: true,
+              requireReplacementRefreshToken: true,
+            };
+          }
+          if (service === 'trello' && env.TRELLO_OAUTH) {
+            return {
+              tokenUrl: env.TRELLO_OAUTH.tokenUrl,
+              clientId: env.TRELLO_OAUTH.clientId,
+              clientSecret: env.TRELLO_OAUTH.clientSecret,
+              tokenEndpointAuthMethod: 'client_secret_post',
+              tokenRequestEncoding: 'json',
+              rotatingRefreshTokens: true,
+              requireReplacementRefreshToken: true,
+            };
+          }
+          return null;
+        },
+      })
+    : undefined;
   const trelloTokens = trelloAvailable ? new TrelloTokenManager({
     client: trelloOAuthClient!,
     credentials: credRepo,
+    leaseTokenManager: nativeLeaseTokenManager,
     onReconnectRequired: (userId) => realAdapterFactory.clearPersonal(userId, 'trello'),
   }) : undefined;
   const trelloLookup = trelloAvailable && trelloTeamRepo && trelloTokens && trelloOAuthClient
@@ -584,13 +642,10 @@ async function bootstrap() {
       })
     : undefined;
   const trelloConnection = trelloLookup ?? sandboxTrelloConnection;
-
-  const githubAvailable = Boolean(env.GITHUB_OAUTH && pool);
-  const githubOAuthClient = githubAvailable ? new GitHubOAuthClient(env.GITHUB_OAUTH!) : undefined;
-  const githubTeamRepo = pool ? new GitHubTeamRepo(pool) : undefined;
   const githubTokens = githubAvailable ? new GitHubTokenManager({
     client: githubOAuthClient!,
     credentials: credRepo,
+    leaseTokenManager: nativeLeaseTokenManager,
     onReconnectRequired: (userId) => realAdapterFactory.clearPersonal(userId, 'github'),
   }) : undefined;
   const githubLookup = githubAvailable && githubTeamRepo && githubTokens && githubOAuthClient
@@ -882,6 +937,57 @@ async function bootstrap() {
         addressPolicy: externalAddressPolicy,
       })
     : undefined;
+  const nativeOAuthEngine = pluginOAuthStateRepo
+    ? new PluginOAuthEngine({
+        stateRepo: pluginOAuthStateRepo,
+        httpClient: nativeOAuthHttpClient,
+        appBaseUrl: env.NATIVE_OAUTH_BASE_URL,
+        addressPolicy: nativeOAuthAddressPolicy,
+      })
+    : undefined;
+  const nativeOAuthHandlers = new Map<string, NativePluginOAuthHandler>();
+  if (githubAvailable && env.GITHUB_OAUTH && pool && pluginOAuthStateRepo) {
+    nativeOAuthHandlers.set(
+      GITHUB_SERVICE.id,
+      createGitHubOAuthHandler({
+        oauth: env.GITHUB_OAUTH,
+        credentialRepo: credRepo,
+        workspaceRepo: workspaceRepo ?? undefined,
+        encryptionKey: env.ENCRYPTION_KEY,
+        githubTokens,
+        httpClient: nativeOAuthHttpClient,
+        addressPolicy: nativeOAuthAddressPolicy,
+        conversationOwner: convRepo
+          ? async (id: string) => (await convRepo.getConversation(id))?.user_id ?? null
+          : undefined,
+        onConnectionChanged: (userId: string) => {
+          realAdapterFactory.clearPersonal(userId, 'github');
+          githubTokens?.clear(userId);
+        },
+      }),
+    );
+  }
+  if (trelloAvailable && env.TRELLO_OAUTH && pool && pluginOAuthStateRepo) {
+    nativeOAuthHandlers.set(
+      TRELLO_SERVICE.id,
+      createTrelloOAuthHandler({
+        oauth: env.TRELLO_OAUTH,
+        credentialRepo: credRepo,
+        workspaceRepo: workspaceRepo ?? undefined,
+        encryptionKey: env.ENCRYPTION_KEY,
+        trelloTokens,
+        httpClient: nativeOAuthHttpClient,
+        addressPolicy: nativeOAuthAddressPolicy,
+        conversationOwner: convRepo
+          ? async (id: string) => (await convRepo.getConversation(id))?.user_id ?? null
+          : undefined,
+        onConnectionChanged: (userId: string) => {
+          realAdapterFactory.clearPersonal(userId, 'trello');
+          trelloTokens?.clear(userId);
+        },
+      }),
+    );
+  }
   const leaseTokenManager =
     pool && externalCredentialVault
       ? new LeaseTokenManager({
@@ -915,6 +1021,24 @@ async function bootstrap() {
     getAdapterForService: (serviceName: string, context?: AdapterContext) =>
       (gatherAdapterFactory ?? realAdapterFactory).getAdapterForService(serviceName, context),
   };
+  const sourceParamsResolvers = new Map<string, GenericDigestSourceParamsResolver>([
+    [
+      GITHUB_SERVICE.id,
+      createGitHubSourceParamsResolver({
+        githubConnection: (userId, scopeId) => githubConnection?.(userId, scopeId) ?? Promise.resolve(null),
+      }),
+    ],
+    [
+      TRELLO_SERVICE.id,
+      createTrelloSourceParamsResolver({
+        trelloConnection: (userId, scopeId) => trelloConnection?.(userId, scopeId) ?? Promise.resolve(null),
+      }),
+    ],
+  ]);
+  const telegramUsesLoopbackBaseUrl = isValidatedSandboxTelegramLoopback(
+    env.RUNTIME_MODE,
+    env.TELEGRAM_BOT,
+  );
   const { digestDestinations, bindingResolver } = wireServerGenericDigestRuntime({
     pool,
     credentialRepo: credRepo,
@@ -924,15 +1048,120 @@ async function bootstrap() {
     telegramBotClient,
     telegramBotToken: env.TELEGRAM_BOT?.botToken,
     telegramBaseUrl: env.TELEGRAM_BOT?.apiBaseUrl,
+    sourceParamsResolvers,
+    requiredSourceResolverPluginIds: new Set([GITHUB_SERVICE.id, TRELLO_SERVICE.id]),
+    ...(telegramUsesLoopbackBaseUrl
+      ? {
+          telegramFetchFn: globalThis.fetch,
+        }
+      : {}),
     ...(env.RUNTIME_MODE === 'live'
       ? { slackBaseUrl: 'https://slack.com/api', slackFetchFn: globalThis.fetch }
-      : {}),
+      : env.SLACK_SANDBOX_API_BASE_URL
+        ? {
+            slackBaseUrl: env.SLACK_SANDBOX_API_BASE_URL,
+            slackFetchFn: globalThis.fetch,
+          }
+        : {}),
   });
   genericDigestBindingResolver = bindingResolver;
+
+  const githubPluginDeps: GitHubPluginDeps = {
+    credentialRepo: credRepo,
+    encryptionKey: env.ENCRYPTION_KEY,
+    githubTeamRepo,
+    githubOAuthClient,
+    githubTokens,
+    githubConnection,
+    githubApiBaseUrl: env.GITHUB_OAUTH?.apiBaseUrl,
+    oauth: githubAvailable ? env.GITHUB_OAUTH : undefined,
+    getDigestAdapter: (serviceName, context) =>
+      lazyDigestAdapterFactory.getAdapterForService(serviceName, context),
+    ...(env.RUNTIME_MODE === 'sandbox' && !githubLookup
+      ? {
+          sandboxAdapterBuilder: (context?: AdapterContext) =>
+            wrapSandboxAdapterWithScope('github', createSandboxAdapter('github'), context),
+        }
+      : env.RUNTIME_MODE === 'sandbox'
+        ? {
+            createGitHubAdapter: ({ allowedRepos }) => {
+              const sandbox = createSandboxAdapter('github');
+              const allowedLower = new Set(allowedRepos.map((r) => r.toLowerCase()));
+              return {
+                execute: async (tool, args, ctx) => {
+                  const targetRepo = ctx?.repo ?? args?.repo;
+                  if (targetRepo && !allowedLower.has(String(targetRepo).toLowerCase())) {
+                    throw new StepError({
+                      category: 'AUTH_ERROR',
+                      message: 'Repository không nằm trong phạm vi được phép.',
+                      details: { requestSent: false },
+                    });
+                  }
+                  return sandbox.execute(tool, args, ctx);
+                },
+              };
+            },
+          }
+        : {}),
+    routeOptions: {
+      onConnectionChanged: (userId: string) => {
+        realAdapterFactory.clearPersonal(userId, GITHUB_SERVICE.id);
+        githubTokens?.clear(userId);
+      },
+    },
+  };
+
+  const trelloPluginDeps: TrelloPluginDeps = {
+    credentialRepo: credRepo,
+    encryptionKey: env.ENCRYPTION_KEY,
+    trelloTeamRepo,
+    trelloOAuthClient,
+    trelloTokens,
+    trelloConnection,
+    trelloApiBaseUrl: env.TRELLO_OAUTH?.apiBaseUrl,
+    oauth: trelloAvailable ? env.TRELLO_OAUTH : undefined,
+    getDigestAdapter: (serviceName, context) =>
+      lazyDigestAdapterFactory.getAdapterForService(serviceName, context),
+    ...(env.RUNTIME_MODE === 'sandbox' && !trelloLookup
+      ? {
+          sandboxAdapterBuilder: (context?: AdapterContext) =>
+            wrapSandboxAdapterWithScope('trello', createSandboxAdapter('trello'), context),
+        }
+      : env.RUNTIME_MODE === 'sandbox'
+        ? {
+            createTrelloAdapter: ({ allowedBoardIds }) => {
+              const sandbox = createSandboxAdapter('trello');
+              return {
+                execute: async (tool, args, ctx) => {
+                  const targetBoardId = ctx?.boardId ?? args?.boardId;
+                  if (targetBoardId && !allowedBoardIds.includes(String(targetBoardId))) {
+                    throw new StepError({
+                      category: 'AUTH_ERROR',
+                      message: 'Bảng không nằm trong phạm vi được phép.',
+                      details: { requestSent: false },
+                    });
+                  }
+                  return sandbox.execute(tool, args, ctx);
+                },
+              };
+            },
+          }
+        : {}),
+    routeOptions: {
+      onConnectionChanged: (userId: string) => {
+        realAdapterFactory.clearPersonal(userId, TRELLO_SERVICE.id);
+        trelloTokens?.clear(userId);
+      },
+    },
+  };
 
   pluginRegistry = createPluginRegistry({
     ...(externalConnectorHost ? { externalConnectorHost } : {}),
     digestDestinations,
+    nativePluginDeps: {
+      [GITHUB_SERVICE.id]: githubPluginDeps,
+      [TRELLO_SERVICE.id]: trelloPluginDeps,
+    },
     legacyBridgeDeps: {
       credentialRepo: credRepo,
       encryptionKey: env.ENCRYPTION_KEY,
@@ -948,16 +1177,6 @@ async function bootstrap() {
       mysheetsEnabled: mysheetsAvailable,
       mysheetsOAuthClientId,
       enableMySheetsDriveWriteTools: env.ENABLE_MYSHEETS_DRIVE_WRITE_TOOLS,
-      trelloEnabled: trelloAvailable,
-      trelloTeamRepo,
-      trelloOAuthClient,
-      trelloTokens,
-      trelloConnection,
-      githubEnabled: githubAvailable,
-      githubTeamRepo,
-      githubOAuthClient,
-      githubTokens,
-      githubConnection,
       telegramEnabled: telegramAvailable,
       telegramConnection,
       notionEnabled: notionAvailable,
@@ -1248,9 +1467,21 @@ async function bootstrap() {
     onReconnectRequired: (userId) => realAdapterFactory.clearPersonal(userId, 'mysheets'),
   }) : undefined;
 
+  const serviceAdapters = new Map<string, ServiceAdapterDelegate>([
+    [GITHUB_SERVICE.id, createGitHubServiceAdapterDelegate(githubPluginDeps)],
+    [TRELLO_SERVICE.id, createTrelloServiceAdapterDelegate(trelloPluginDeps)],
+  ]);
+
+  const sandboxServiceBaseUrls = new Map<string, string>();
+  if (env.RUNTIME_MODE === 'sandbox' && env.SLACK_SANDBOX_API_BASE_URL) {
+    sandboxServiceBaseUrls.set('slack', env.SLACK_SANDBOX_API_BASE_URL);
+  }
+
   realAdapterFactory = new AdapterFactory({
     credentialRepo: credRepo,
     encryptionKey: env.ENCRYPTION_KEY,
+    serviceAdapters,
+    ...(sandboxServiceBaseUrls.size > 0 ? { serviceBaseUrls: sandboxServiceBaseUrls } : {}),
     gmailTokens,
     createGmailAdapter: gmailAvailable ? ({ tokens }) => runtimeGmailAdapter(env.RUNTIME_MODE, tokens, env.GMAIL_OAUTH!.apiBaseUrl) : undefined,
     mycalendarTokens,
@@ -1260,10 +1491,6 @@ async function bootstrap() {
     mysheetsOAuthClientId,
     createMySheetsAdapter: mysheetsAvailable ? (input) => runtimeMySheetsAdapter(env.RUNTIME_MODE, input, env.MYSHEETS_OAUTH!.apiBaseUrl) : undefined,
     sheetsAppendLeaseStore: pool ? new PostgresSheetsAppendLeaseStore(pool) : undefined,
-    trelloTokens,
-    trelloTeamRepo,
-    trelloOAuthClient,
-    trelloApiBaseUrl: env.TRELLO_OAUTH?.apiBaseUrl,
     telegramBot: env.TELEGRAM_BOT,
     telegramBotClient,
     telegramMessageStore: telegramMessageRepo,
@@ -1275,36 +1502,7 @@ async function bootstrap() {
     jiraDispatchGuard,
     jiraNativeVerifier: jiraNativeVerifier ?? undefined,
     jiraApiBaseUrl: env.JIRA_OAUTH?.fixtureBaseUrl ?? JIRA_ENDPOINTS.apiBaseUrl,
-    createTrelloAdapter: env.RUNTIME_MODE === 'sandbox' ? ({ allowedBoardIds }) => {
-      const sandbox = createSandboxAdapter('trello');
-      return {
-        execute: async (tool, args, ctx) => {
-          const targetBoardId = ctx?.boardId ?? args?.boardId;
-          if (targetBoardId && !allowedBoardIds.includes(String(targetBoardId))) {
-            throw new StepError({ category: 'AUTH_ERROR', message: 'Bảng không nằm trong phạm vi được phép.', details: { requestSent: false } });
-          }
-          return sandbox.execute(tool, args, ctx);
-        },
-      };
-    } : undefined,
-    githubTokens,
-    githubTeamRepo,
-    githubOAuthClient,
-    githubApiBaseUrl: env.GITHUB_OAUTH?.apiBaseUrl,
-    createGitHubAdapter: env.RUNTIME_MODE === 'sandbox' ? ({ allowedRepos }) => {
-      const sandbox = createSandboxAdapter('github');
-      const allowedLower = new Set(allowedRepos.map((r) => r.toLowerCase()));
-      return {
-        execute: async (tool, args, ctx) => {
-          const targetRepo = ctx?.repo ?? args?.repo;
-          if (targetRepo && !allowedLower.has(String(targetRepo).toLowerCase())) {
-            throw new StepError({ category: 'AUTH_ERROR', message: 'Repository không nằm trong phạm vi được phép.', details: { requestSent: false } });
-          }
-          return sandbox.execute(tool, args, ctx);
-        },
-      };
-    } : undefined,
-    createTelegramAdapter: env.RUNTIME_MODE === 'sandbox' ? ({ allowedChats }) => {
+    createTelegramAdapter: env.RUNTIME_MODE === 'sandbox' && !telegramUsesLoopbackBaseUrl ? ({ allowedChats }) => {
       const sandbox = createSandboxAdapter('telegram');
       return {
         execute: async (tool, args, ctx) => {
@@ -1318,6 +1516,7 @@ async function bootstrap() {
     } : undefined,
   });
 
+  const loopbackServices = sandboxServiceBaseUrls.size > 0 ? new Set(sandboxServiceBaseUrls.keys()) : undefined;
   const adapterFactory = createToolRuntimeFactory(env.RUNTIME_MODE,
     (serviceName, context) => {
       if (sandboxTrelloConnection && serviceName === 'trello') {
@@ -1330,9 +1529,17 @@ async function bootstrap() {
         return Promise.resolve(wrapSandboxAdapterWithScope('telegram', createSandboxAdapter('telegram'), context));
       }
       if (sandboxGmailConnection && serviceName === 'gmail') return Promise.resolve(createSandboxAdapter('gmail'));
+      if (
+        loopbackServices?.has(serviceName) &&
+        !context?.expectedCredential &&
+        (!context?.binding || context.binding.metadata?.sandbox === true)
+      ) {
+        return Promise.resolve(createSandboxAdapter(serviceName));
+      }
       return realAdapterFactory.getAdapterForService(serviceName, context);
     },
-    (serviceName) => createSandboxAdapter(serviceName));
+    (serviceName) => createSandboxAdapter(serviceName),
+    loopbackServices);
   gatherAdapterFactory = adapterFactory;
   if (pool) {
     digestRunnerImpl = createGithubDigestRunner({
@@ -1703,6 +1910,8 @@ async function bootstrap() {
       repo: externalConnectorRepo,
       vault: externalCredentialVault,
       oauthEngine: pluginOAuthEngine,
+      nativeOAuthEngine,
+      nativeOAuthHandlers,
       tokenManager: leaseTokenManager,
       httpClient: externalHttpClient,
       sessionManager: mcpSessionManager,
@@ -1784,6 +1993,7 @@ async function bootstrap() {
       slackAssistant?.runner?.stop(),
       mcpSessionManager.closeAll(),
       externalHttpClient.close(),
+      nativeOAuthHttpClient.close(),
     ]);
     process.exit(0);
   };

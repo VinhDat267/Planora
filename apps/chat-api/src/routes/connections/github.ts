@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { decryptCredentials, encryptCredentials } from '@wap/tool-adapters';
 import { createAuthMiddleware, isAdmin, type AuthUser } from '../../auth/jwt.js';
 import type { GitHubOAuthConfig } from '../../config/env.js';
-import type { CredentialRepo } from '../../db/repositories/credential-repo.js';
+import { NativeGrantSchemaError, type CredentialRepo } from '../../db/repositories/credential-repo.js';
 import type { GoogleAuthRepo } from '../../db/repositories/google-auth-repo.js';
 import type { SessionRepo } from '../../db/repositories/session-repo.js';
 import {
@@ -18,6 +18,7 @@ import {
   GitHubOAuthError,
   type GitHubRepoSummary,
 } from '../../services/github/oauth-client.js';
+import { filterGitHubMemberRepos } from '../../services/github/repository-identity.js';
 import type { GitHubTokenManager } from '../../services/github/token-manager.js';
 
 const COOKIE = 'ati_github_browser';
@@ -38,6 +39,7 @@ const CONVERSATION_PATH = /^\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4
 
 export interface GitHubConnectionsOptions {
   jwtSecret: string;
+  cookiePath?: string;
   sessionRepo?: SessionRepo;
   states?: GoogleAuthRepo;
   credentialRepo?: CredentialRepo;
@@ -176,6 +178,9 @@ export function createGitHubConnectionRoutes(options: GitHubConnectionsOptions):
   router.post('/start', async (req, res) => {
     const user = (req as any).user as AuthUser;
     try {
+      if (typeof options.credentialRepo?.getNativeGrantEpoch === 'function') {
+        await options.credentialRepo.getNativeGrantEpoch('github', user.id);
+      }
       let returnTo: string | null = null;
       if (req.body?.returnTo !== undefined) {
         returnTo = await ownConversation(req.body.returnTo, user.id);
@@ -214,11 +219,15 @@ export function createGitHubConnectionRoutes(options: GitHubConnectionsOptions):
         sameSite: 'lax',
         secure: options.oauth?.redirectUri ? new URL(options.oauth.redirectUri).protocol === 'https:' : false,
         maxAge: 600_000,
-        path: COOKIE_PATH,
+        path: options.cookiePath ?? (req.baseUrl || COOKIE_PATH),
       });
       res.setHeader('Cache-Control', 'no-store');
       res.json({ url });
-    } catch {
+    } catch (err) {
+      if (err instanceof NativeGrantSchemaError) {
+        res.status(err.status).json({ code: err.code, error: err.code, message: err.message });
+        return;
+      }
       res.status(500).json({ error: 'Không bắt đầu được kết nối GitHub.' });
     }
   });
@@ -236,6 +245,12 @@ export function createGitHubConnectionRoutes(options: GitHubConnectionsOptions):
     }
 
     try {
+      const credRepo = options.credentialRepo!;
+      const preEpoch =
+        typeof credRepo.getNativeGrantEpoch === 'function'
+          ? await credRepo.getNativeGrantEpoch('github', user.id)
+          : null;
+
       const consumed = await options.states!.consumeState(
         state,
         browser,
@@ -266,10 +281,22 @@ export function createGitHubConnectionRoutes(options: GitHubConnectionsOptions):
       }
 
       const now = clock();
+      const accessTokenExpiresAt =
+        typeof tokens.expiresInSeconds === 'number' &&
+        Number.isFinite(tokens.expiresInSeconds) &&
+        tokens.expiresInSeconds > 0
+          ? now + Math.round(tokens.expiresInSeconds * 1000)
+          : undefined;
       const config = encryptCredentials(
         {
           accessToken: tokens.accessToken,
           ...(tokens.refreshToken ? { refreshToken: tokens.refreshToken } : {}),
+          ...(accessTokenExpiresAt !== undefined
+            ? {
+                accessTokenExpiresAt,
+                tokenExpiresAt: new Date(accessTokenExpiresAt).toISOString(),
+              }
+            : {}),
           login: ghUser.login,
           githubUserId: ghUser.id,
           connectedAt: new Date(now).toISOString(),
@@ -277,14 +304,56 @@ export function createGitHubConnectionRoutes(options: GitHubConnectionsOptions):
         options.encryptionKey!
       );
 
-      await options.credentialRepo!.saveCredentials('github', config, user.id);
+      if (
+        preEpoch !== null &&
+        typeof credRepo.saveNativeOAuthGrantAtomic === 'function' &&
+        user.sid
+      ) {
+        const wsMode = req.workspace?.mode === 'organization' ? 'organization' : 'personal';
+        const wsId = wsMode === 'organization' ? (req.workspace?.workspaceId ?? null) : null;
+        const saved = await credRepo.saveNativeOAuthGrantAtomic({
+          service: 'github',
+          userId: user.id,
+          sessionId: user.sid,
+          workspaceMode: wsMode,
+          workspaceId: wsId,
+          config,
+          expectedEpoch: preEpoch,
+          now: new Date(now),
+        });
+        if (!saved.ok) {
+          if (saved.code === 'OAUTH_GRANT_SUPERSEDED') {
+            res.status(409).json({
+              error: 'Phiên kết nối GitHub đã bị huỷ hoặc thay thế. Vui lòng kết nối lại.',
+              code: 'OAUTH_GRANT_SUPERSEDED',
+            });
+            return;
+          }
+          if (saved.code === 'INVALID_SESSION') {
+            res.status(401).json({ error: 'Phiên đăng nhập không còn hợp lệ.', code: 'INVALID_SESSION' });
+            return;
+          }
+          if (saved.code === 'WORKSPACE_ACCESS_DENIED') {
+            res.status(403).json({ error: 'Không có quyền trong không gian làm việc này.', code: 'WORKSPACE_ACCESS_DENIED' });
+            return;
+          }
+          fail(res, 'GITHUB_CONNECT_FAILED');
+          return;
+        }
+      } else {
+        await credRepo.saveCredentials('github', config, user.id);
+      }
 
       options.onConnectionChanged?.(user.id);
       res.json({
         login: ghUser.login,
         ...(consumed.return_to ? { returnTo: consumed.return_to } : {}),
       });
-    } catch {
+    } catch (err) {
+      if (err instanceof NativeGrantSchemaError) {
+        res.status(err.status).json({ code: err.code, error: err.code, message: err.message });
+        return;
+      }
       fail(res, 'GITHUB_CONNECT_FAILED');
     }
   });
@@ -292,10 +361,18 @@ export function createGitHubConnectionRoutes(options: GitHubConnectionsOptions):
   router.delete('/', async (req, res) => {
     const user = (req as any).user as AuthUser;
     try {
-      await options.credentialRepo!.deleteCredentials('github', user.id);
+      if (typeof options.credentialRepo!.deletePersonalCredentials === 'function') {
+        await options.credentialRepo!.deletePersonalCredentials('github', user.id);
+      } else {
+        await options.credentialRepo!.deleteCredentials('github', user.id);
+      }
       options.onConnectionChanged?.(user.id);
       res.json({ success: true });
-    } catch {
+    } catch (err) {
+      if (err instanceof NativeGrantSchemaError) {
+        res.status(err.status).json({ code: err.code, error: err.code, message: err.message });
+        return;
+      }
       res.status(500).json({ error: 'Không ngắt được kết nối GitHub. Vui lòng thử lại.' });
     }
   });
@@ -518,12 +595,12 @@ export function createGitHubConnectionRoutes(options: GitHubConnectionsOptions):
         }
       }
 
-      const accessibleSet = new Set(callerRepos.map((r) => r.fullName.toLowerCase()));
+      const accessibleRepos = new Set(filterGitHubMemberRepos(scope.repos, callerRepos));
       const repos = scope.repos.map((r) => ({
         repoId: r.repoId,
         fullName: r.fullName,
         name: r.name,
-        accessible: accessibleSet.has(r.fullName.toLowerCase()),
+        accessible: accessibleRepos.has(r),
       }));
 
       const anyAccessible = repos.some((r) => r.accessible);

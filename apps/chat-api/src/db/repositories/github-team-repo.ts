@@ -102,8 +102,7 @@ export class GitHubTeamRepo {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      await client.query('DELETE FROM github_team_repos WHERE scope_id = $1', [normalizedScopeId]);
-
+      // Parent-before-child lock order matches verifyNativeDigestScopeInTx to avoid deadlocks.
       const scopeRes = await client.query<{ chosen_by: string; updated_at: Date | string }>(
         `INSERT INTO github_team_scope (id, chosen_by, updated_at)
          VALUES ($1, $2, now())
@@ -113,6 +112,8 @@ export class GitHubTeamRepo {
          RETURNING chosen_by, updated_at`,
         [normalizedScopeId, input.chosenBy.trim()]
       );
+
+      await client.query('DELETE FROM github_team_repos WHERE scope_id = $1', [normalizedScopeId]);
 
       for (let i = 0; i < deduped.length; i++) {
         const repo = deduped[i]!;

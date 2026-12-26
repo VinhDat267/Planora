@@ -27,6 +27,7 @@ import { TelegramDigestRunner } from '../../src/services/schedules/telegram-dige
 import { TelegramBotClient } from '../../src/services/telegram/bot-client.js';
 import { createTelegramConnectionLookup } from '../../src/services/telegram/connection-reference.js';
 import { createTrelloConnectionLookup } from '../../src/services/trello/connection-reference.js';
+import { createTrelloServiceAdapterDelegate } from '../../src/services/plugins/native/trello.js';
 import { TrelloOAuthClient } from '../../src/services/trello/oauth-client.js';
 import { TrelloTokenManager } from '../../src/services/trello/token-manager.js';
 import { createPersonalSheetsAdapter } from '@wap/tool-adapters';
@@ -231,10 +232,19 @@ export function buildCombinedRuntimeStack(options: CombinedRuntimeOptions) {
     createMySheetsAdapter: (input) =>
       runtimeMySheetsAdapter('live', input, `${base}/sheets/v4/spreadsheets`),
     sheetsAppendLeaseStore,
-    trelloTokens,
-    trelloTeamRepo,
-    trelloOAuthClient,
-    trelloApiBaseUrl: `${base}/trello/1`,
+    serviceAdapters: new Map([
+      [
+        'trello',
+        createTrelloServiceAdapterDelegate({
+          credentialRepo,
+          encryptionKey,
+          trelloTokens,
+          trelloTeamRepo,
+          trelloOAuthClient,
+          trelloApiBaseUrl: `${base}/trello/1`,
+        }),
+      ],
+    ]),
     telegramBot: telegramBotConfig,
     telegramBotClient,
   });

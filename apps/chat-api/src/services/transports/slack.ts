@@ -9,6 +9,7 @@ export const SLACK_TRANSPORT: ServiceTransport = {
         credentials: config as unknown as SlackCredentials,
         allowedScope,
         ...(runtime?.fetchFn ? { fetchFn: runtime.fetchFn } : {}),
+        ...(runtime?.baseUrl ? { baseUrl: runtime.baseUrl } : {}),
       }),
     checkConnection: async (config, fetchFn, signal) => {
       const response = await fetchFn('https://slack.com/api/auth.test', {

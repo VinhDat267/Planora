@@ -54,6 +54,8 @@ export interface AcquireAccessTokenRequest {
   scope: AcquireAccessTokenScope;
   signal: AbortSignal;
   forceRefresh?: boolean;
+  /** When true, an active token with a refresh token but unknown (null) expiry is refreshed under lease. */
+  refreshIfExpiryUnknown?: boolean;
   failedAccessTokenHash?: string;
 }
 
@@ -70,7 +72,11 @@ export interface NativeOAuthRefreshConfig {
   clientId: string;
   clientSecret?: string | null;
   tokenEndpointAuthMethod: TokenEndpointAuthMethod;
+  /** Trusted internal config only (default 'form'). */
+  tokenRequestEncoding?: 'form' | 'json';
   rotatingRefreshTokens?: boolean;
+  /** When true, a 200 refresh response that omits a non-empty replacement refresh_token invalidates only the leased grant instead of reusing the consumed token. */
+  requireReplacementRefreshToken?: boolean;
 }
 
 export type NativeOAuthRefreshConfigResolver = (scope: {
@@ -104,7 +110,9 @@ export interface AcquiredRefreshLease {
   clientId: string;
   clientSecret?: string | null;
   tokenEndpointAuthMethod: TokenEndpointAuthMethod;
+  tokenRequestEncoding?: 'form' | 'json';
   rotatingRefreshTokens: boolean;
+  requireReplacementRefreshToken?: boolean;
   refreshToken: string;
   existingPayload: Record<string, unknown>;
   /** Authoritative access token read under row lock at lease acquisition (when available). */
@@ -311,6 +319,39 @@ async function withMappedStoreErrors<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+function mapNativeStoreErrorToStepError(err: unknown): StepError {
+  if (err instanceof StepError) {
+    return err;
+  }
+  if (err instanceof ConnectorPolicyError || err instanceof ConnectorCredentialError) {
+    const category = err.status === 400 ? 'VALIDATION' : 'AUTH_ERROR';
+    return new StepError({
+      message: err.message,
+      category,
+      code: err.code,
+      statusCode: err.status,
+      retryable: false,
+      details: { code: err.code, requestSent: false },
+    });
+  }
+  return new StepError({
+    message: err instanceof Error && err.message ? err.message : 'Native credential store operation failed.',
+    category: 'SERVER_ERROR',
+    code: 'CREDENTIAL_RESOLUTION_FAILED',
+    statusCode: 503,
+    retryable: true,
+    details: { requestSent: false },
+  });
+}
+
+async function withMappedNativeStoreErrors<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    throw mapNativeStoreErrorToStepError(err);
+  }
+}
+
 function isTerminalOAuthError(err: unknown): err is PluginOAuthError {
   if (!(err instanceof PluginOAuthError)) {
     return false;
@@ -497,6 +538,7 @@ function parseExternalOAuthConfig(authConfig: Record<string, unknown>): {
   tokenUrl: string;
   clientId: string;
   tokenEndpointAuthMethod: TokenEndpointAuthMethod;
+  tokenRequestEncoding?: 'form' | 'json';
   rotatingRefreshTokens: boolean;
 } {
   const tokenUrl = readTokenString(authConfig, ['tokenUrl']);
@@ -942,7 +984,7 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
     if (scope.kind !== 'native') {
       throw new Error('NativeServiceCredentialLeaseStore requires a native scope.');
     }
-    return withMappedStoreErrors(async () => {
+    return withMappedNativeStoreErrors(async () => {
       const snap = await this.credentialRepo.readNativeCredentialSnapshot(this.toLookup(scope));
       if (!snap) {
         return {
@@ -975,7 +1017,7 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
     if (scope.kind !== 'native') {
       throw new Error('NativeServiceCredentialLeaseStore requires a native scope.');
     }
-    return withMappedStoreErrors(async () => {
+    return withMappedNativeStoreErrors(async () => {
       const cfg = await this.resolveOAuthConfig(scope);
       const res = options?.shouldAcquireLease
         ? await this.credentialRepo.acquireNativeRefreshLease(this.toLookup(scope), leaseTtlMs, {
@@ -1027,7 +1069,11 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
           clientId: cfg.clientId,
           ...(cfg.clientSecret !== undefined ? { clientSecret: cfg.clientSecret } : {}),
           tokenEndpointAuthMethod: cfg.tokenEndpointAuthMethod,
+          ...(cfg.tokenRequestEncoding !== undefined
+            ? { tokenRequestEncoding: cfg.tokenRequestEncoding }
+            : {}),
           rotatingRefreshTokens: cfg.rotatingRefreshTokens !== false,
+          ...(cfg.requireReplacementRefreshToken ? { requireReplacementRefreshToken: true } : {}),
           refreshToken,
           existingPayload: res.snapshot.decryptedConfig,
           currentAccessToken: readTokenString(res.snapshot.decryptedConfig, ['accessToken', 'access_token']),
@@ -1046,7 +1092,7 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
   ): Promise<{ committed: boolean }> {
     const nativeSnapshot = lease.opaque as NativeRefreshLeaseSnapshot;
     const payloadWithExpiry = buildNextNativeConfigPayload(nextPayload, tokenExpiresAt);
-    return withMappedStoreErrors(() =>
+    return withMappedNativeStoreErrors(() =>
       this.credentialRepo.commitNativeConditionalRefresh(nativeSnapshot, payloadWithExpiry),
     );
   }
@@ -1055,7 +1101,7 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
     _scope: AcquireAccessTokenScope,
     lease: AcquiredRefreshLease,
   ): Promise<{ action: 'invalidated' | 'noop' }> {
-    return withMappedStoreErrors(async () => {
+    return withMappedNativeStoreErrors(async () => {
       const res = await this.credentialRepo.releaseOrInvalidateNativeRefreshLease({
         credentialId: lease.credentialId,
         refreshAttemptId: lease.refreshAttemptId,
@@ -1070,7 +1116,7 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
     lease: AcquiredRefreshLease,
     options: { rotatingRefreshTokens: boolean; reason: string },
   ): Promise<{ action: 'invalidated' | 'released' | 'noop' }> {
-    return withMappedStoreErrors(async () => {
+    return withMappedNativeStoreErrors(async () => {
       const res = await this.credentialRepo.releaseOrInvalidateNativeRefreshLease({
         credentialId: lease.credentialId,
         refreshAttemptId: lease.refreshAttemptId,
@@ -1089,7 +1135,7 @@ export class NativeServiceCredentialLeaseStore implements TokenLeaseStore {
     if (scope.kind !== 'native') {
       throw new Error('NativeServiceCredentialLeaseStore requires a native scope.');
     }
-    return withMappedStoreErrors(async () => {
+    return withMappedNativeStoreErrors(async () => {
       const cfg = await this.nativeOAuthConfig?.({
         service: scope.service,
         userId: scope.userId,
@@ -1123,6 +1169,7 @@ interface LeaderOutcome {
 
 interface LeaderContext {
   forceRefresh: boolean;
+  refreshIfExpiryUnknown: boolean;
   failedAccessTokenHash?: string;
   initialAccessHash: string | null;
   initialCredentialId: string;
@@ -1197,7 +1244,7 @@ export class LeaseTokenManager {
 
   private tryExtractUsableToken(
     snap: CurrentTokenSnapshot,
-    req: Pick<AcquireAccessTokenRequest, 'forceRefresh' | 'failedAccessTokenHash'>,
+    req: Pick<AcquireAccessTokenRequest, 'forceRefresh' | 'refreshIfExpiryUnknown' | 'failedAccessTokenHash'>,
     ignoreForceRefresh: boolean,
     strictSkew: boolean,
   ): ManagedAccessToken | null {
@@ -1212,7 +1259,12 @@ export class LeaseTokenManager {
       return null;
     }
 
-    if (req.forceRefresh && !ignoreForceRefresh) {
+    const needsUnknownExpiryRefresh =
+      Boolean(req.refreshIfExpiryUnknown) &&
+      snap.tokenExpiresAt === null &&
+      Boolean(snap.refreshToken);
+
+    if ((req.forceRefresh || needsUnknownExpiryRefresh) && !ignoreForceRefresh) {
       if (!req.failedAccessTokenHash || accessTokenHash === req.failedAccessTokenHash) {
         return null;
       }
@@ -1258,6 +1310,7 @@ export class LeaseTokenManager {
       current,
       {
         forceRefresh: ctx.forceRefresh && !tokenChanged,
+        refreshIfExpiryUnknown: ctx.refreshIfExpiryUnknown && !tokenChanged,
         failedAccessTokenHash: ctx.failedAccessTokenHash,
       },
       false,
@@ -1320,6 +1373,7 @@ export class LeaseTokenManager {
           store,
           {
             forceRefresh: Boolean(req.forceRefresh),
+            refreshIfExpiryUnknown: Boolean(req.refreshIfExpiryUnknown),
             failedAccessTokenHash: req.failedAccessTokenHash,
             initialAccessHash,
             initialCredentialId: currentCredentialId,
@@ -1710,6 +1764,9 @@ export class LeaseTokenManager {
           clientId: lease.clientId,
           clientSecret: lease.clientSecret,
           tokenEndpointAuthMethod: lease.tokenEndpointAuthMethod,
+          ...(lease.tokenRequestEncoding !== undefined
+            ? { tokenRequestEncoding: lease.tokenRequestEncoding }
+            : {}),
           refreshToken: lease.refreshToken,
           httpClient: this.httpClient,
           addressPolicy: this.addressPolicy,
@@ -1725,6 +1782,23 @@ export class LeaseTokenManager {
           'OAuth token refresh rejected; reconnection required.',
           err.oauthError,
         );
+      }
+
+      if (err instanceof PluginOAuthError && err.status === 429) {
+        await store
+          .releaseOrInvalidateOnFailure(scope, lease, {
+            rotatingRefreshTokens: false,
+            reason: 'refresh_rate_limited',
+          })
+          .catch(() => {});
+        throw new StepError({
+          category: 'RATE_LIMIT',
+          code: 'OAUTH_RATE_LIMITED',
+          statusCode: 429,
+          retryable: true,
+          message: 'OAuth token refresh was rate-limited.',
+          details: { requestSent: false },
+        });
       }
 
       if (isPreDispatchError(err)) {
@@ -1756,7 +1830,18 @@ export class LeaseTokenManager {
       leaderSignal.removeEventListener('abort', onAbort);
     }
 
-    const nextRefreshToken = tokenRes.refreshToken ?? lease.refreshToken;
+    const replacementRefreshToken =
+      typeof tokenRes.refreshToken === 'string' ? tokenRes.refreshToken.trim() : '';
+    if (lease.requireReplacementRefreshToken && !replacementRefreshToken) {
+      await store
+        .invalidateOnAuthError(scope, lease, 'oauth_refresh_missing_replacement_token')
+        .catch(() => {});
+      throw createReconnectRequiredError(
+        'OAuth token refresh response omitted required replacement refresh token; reconnection required.',
+      );
+    }
+
+    const nextRefreshToken = replacementRefreshToken || lease.refreshToken;
     const nextPayload = buildNextTokenPayload(
       lease.existingPayload,
       tokenRes.accessToken,

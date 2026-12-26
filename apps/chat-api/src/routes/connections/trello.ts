@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { decryptCredentials, encryptCredentials } from '@wap/tool-adapters';
 import { createAuthMiddleware, isAdmin, type AuthUser } from '../../auth/jwt.js';
 import type { TrelloOAuthConfig } from '../../config/env.js';
-import type { CredentialRepo } from '../../db/repositories/credential-repo.js';
+import { NativeGrantSchemaError, type CredentialRepo } from '../../db/repositories/credential-repo.js';
 import type { GoogleAuthRepo } from '../../db/repositories/google-auth-repo.js';
 import type { SessionRepo } from '../../db/repositories/session-repo.js';
 import type { TrelloTeamRepo } from '../../db/repositories/trello-team-repo.js';
@@ -45,6 +45,7 @@ export interface TrelloConnectionsOptions {
   tokens?: Pick<TrelloTokenManager, 'forConnection'>;
   adminUserIds?: string[];
   workspaceRepo?: WorkspaceRepo;
+  cookiePath?: string;
 }
 
 function trelloScopeId(req: Request): string {
@@ -149,6 +150,9 @@ export function createTrelloConnectionRoutes(options: TrelloConnectionsOptions):
   router.post('/start', async (req, res) => {
     const user = (req as any).user as AuthUser;
     try {
+      if (typeof options.credentialRepo?.getNativeGrantEpoch === 'function') {
+        await options.credentialRepo.getNativeGrantEpoch('trello', user.id);
+      }
       let returnTo: string | null = null;
       if (req.body?.returnTo !== undefined) {
         returnTo = await ownConversation(req.body.returnTo, user.id);
@@ -187,11 +191,15 @@ export function createTrelloConnectionRoutes(options: TrelloConnectionsOptions):
         sameSite: 'lax',
         secure: options.oauth?.redirectUri ? new URL(options.oauth.redirectUri).protocol === 'https:' : false,
         maxAge: 600_000,
-        path: COOKIE_PATH,
+        path: options.cookiePath ?? (req.baseUrl || COOKIE_PATH),
       });
       res.setHeader('Cache-Control', 'no-store');
       res.json({ url });
-    } catch {
+    } catch (err) {
+      if (err instanceof NativeGrantSchemaError) {
+        res.status(err.status).json({ code: err.code, error: err.code, message: err.message });
+        return;
+      }
       res.status(500).json({ error: 'Không bắt đầu được kết nối Trello.' });
     }
   });
@@ -209,6 +217,12 @@ export function createTrelloConnectionRoutes(options: TrelloConnectionsOptions):
     }
 
     try {
+      const credRepo = options.credentialRepo!;
+      const preEpoch =
+        typeof credRepo.getNativeGrantEpoch === 'function'
+          ? await credRepo.getNativeGrantEpoch('trello', user.id)
+          : null;
+
       const consumed = await options.states!.consumeState(
         state,
         browser,
@@ -254,14 +268,56 @@ export function createTrelloConnectionRoutes(options: TrelloConnectionsOptions):
         options.encryptionKey!
       );
 
-      await options.credentialRepo!.saveCredentials('trello', config, user.id);
+      if (
+        preEpoch !== null &&
+        typeof credRepo.saveNativeOAuthGrantAtomic === 'function' &&
+        user.sid
+      ) {
+        const wsMode = req.workspace?.mode === 'organization' ? 'organization' : 'personal';
+        const wsId = wsMode === 'organization' ? (req.workspace?.workspaceId ?? null) : null;
+        const saved = await credRepo.saveNativeOAuthGrantAtomic({
+          service: 'trello',
+          userId: user.id,
+          sessionId: user.sid,
+          workspaceMode: wsMode,
+          workspaceId: wsId,
+          config,
+          expectedEpoch: preEpoch,
+          now: new Date(now),
+        });
+        if (!saved.ok) {
+          if (saved.code === 'OAUTH_GRANT_SUPERSEDED') {
+            res.status(409).json({
+              error: 'Phiên kết nối Trello đã bị huỷ hoặc thay thế. Vui lòng kết nối lại.',
+              code: 'OAUTH_GRANT_SUPERSEDED',
+            });
+            return;
+          }
+          if (saved.code === 'INVALID_SESSION') {
+            res.status(401).json({ error: 'Phiên đăng nhập không còn hợp lệ.', code: 'INVALID_SESSION' });
+            return;
+          }
+          if (saved.code === 'WORKSPACE_ACCESS_DENIED') {
+            res.status(403).json({ error: 'Không có quyền trong không gian làm việc này.', code: 'WORKSPACE_ACCESS_DENIED' });
+            return;
+          }
+          fail(res, 'TRELLO_CONNECT_FAILED');
+          return;
+        }
+      } else {
+        await credRepo.saveCredentials('trello', config, user.id);
+      }
 
       options.onConnectionChanged?.(user.id);
       res.json({
         username: member.username,
         ...(consumed.return_to ? { returnTo: consumed.return_to } : {}),
       });
-    } catch {
+    } catch (err) {
+      if (err instanceof NativeGrantSchemaError) {
+        res.status(err.status).json({ code: err.code, error: err.code, message: err.message });
+        return;
+      }
       fail(res, 'TRELLO_CONNECT_FAILED');
     }
   });
@@ -276,7 +332,11 @@ export function createTrelloConnectionRoutes(options: TrelloConnectionsOptions):
       }
       options.onConnectionChanged?.(user.id);
       res.json({ success: true });
-    } catch {
+    } catch (err) {
+      if (err instanceof NativeGrantSchemaError) {
+        res.status(err.status).json({ code: err.code, error: err.code, message: err.message });
+        return;
+      }
       res.status(500).json({ error: 'Không ngắt được kết nối Trello. Vui lòng thử lại.' });
     }
   });

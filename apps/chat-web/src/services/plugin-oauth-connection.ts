@@ -46,8 +46,13 @@ export const pluginOAuthConnectionNotice = {
 
 export function safePluginOAuthReturnPath(returnTo?: unknown): string {
   if (typeof returnTo === 'string') {
-    if (returnTo === '/settings#external-connectors') {
-      return '/settings#external-connectors';
+    if (
+      returnTo === '/settings' ||
+      returnTo === '/settings#external-connectors' ||
+      returnTo === '/settings#github' ||
+      returnTo === '/settings#trello'
+    ) {
+      return returnTo;
     }
     if (CONVERSATION_RETURN_RE.test(returnTo)) {
       return returnTo;

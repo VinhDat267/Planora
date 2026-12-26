@@ -540,6 +540,23 @@ export class ApiClient {
       ...(options.returnTo ? { body: JSON.stringify({ returnTo: options.returnTo }) } : {}),
     });
   }
+  startNativeOAuth(
+    pluginId: string,
+    options: { returnTo?: string } = {},
+  ) {
+    return this.request<{
+      authorizationUrl: string;
+      stateExpiresAt: string;
+      issuerVerificationMode: 'rfc9207_iss' | 'dedicated_redirect_uri';
+      redirectUri: string;
+      hosts?: { authorizeHost: string; tokenHost: string; apiHost: string };
+    }>(`/api/connections/native/${encodeURIComponent(pluginId)}/oauth/start`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'X-Workspace-Id': getActiveWorkspaceId() },
+      body: JSON.stringify(options.returnTo ? { returnTo: options.returnTo } : {}),
+    });
+  }
   completeGitHubConnection(code: string, state: string) {
     return this.request<{ login: string; returnTo?: string }>('/api/connections/github/callback', {
       method: 'POST',

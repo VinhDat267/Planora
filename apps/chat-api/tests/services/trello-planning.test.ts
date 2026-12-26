@@ -7,7 +7,16 @@ import { runtimeToolCatalog } from '../../src/config/gmail-tools-runtime.js';
 import { ChatService } from '../../src/services/chat-service.js';
 import { resourceLabels } from '../../src/services/resource-labels.js';
 import { AdapterFactory } from '../../src/services/adapter-factory.js';
+import { createTrelloServiceAdapterDelegate } from '../../src/services/plugins/native/trello.js';
+import { createPluginRegistry } from '../../src/services/plugins/register.js';
 import { AIPlanner, MockLLMProvider, WorkingMemory } from '@wap/planner';
+
+const makeTrelloFactory = (options: any) =>
+  new AdapterFactory({
+    credentialRepo: options.credentialRepo,
+    encryptionKey: options.encryptionKey,
+    serviceAdapters: new Map([['trello', createTrelloServiceAdapterDelegate(options)]]),
+  });
 
 describe('Task 8: Trello planning, catalog, refusal, and execution guards', () => {
   const encryptionKey = '0123456789abcdef0123456789abcdef';
@@ -104,14 +113,18 @@ describe('Task 8: Trello planning, catalog, refusal, and execution guards', () =
 
     it('includes all 17 trello.* tools (TRELLO_TOOLS + TRELLO_OAUTH_TOOLS) when caller is connected and is a member of at least one board', async () => {
       const repo = mockCredRepo({ id: 'cred-1', status: 'active', config: 'dummy' });
+      const trelloConnection = async () => ({
+        status: 'connected' as const,
+        connection: { credentialId: 'cred-1', memberId: 'm1', username: 'alice', boardIds: ['b1'] },
+        teamBoards: [{ boardId: 'b1', boardName: 'Bugs' }],
+        memberBoards: [{ boardId: 'b1', boardName: 'Bugs' }],
+      });
       const catalog = await getToolCatalogFor(repo, encryptionKey, {
         userId,
         gmailEnabled: false,
-        trelloConnection: async () => ({
-          status: 'connected',
-          connection: { credentialId: 'cred-1', memberId: 'm1', username: 'alice', boardIds: ['b1'] },
-          teamBoards: [{ boardId: 'b1', boardName: 'Bugs' }],
-          memberBoards: [{ boardId: 'b1', boardName: 'Bugs' }],
+        trelloConnection,
+        pluginRegistry: createPluginRegistry({
+          nativePluginDeps: { trello: { trelloConnection } },
         }),
       });
       const trelloTools = catalog.filter((t) => t.service === 'trello');
@@ -123,22 +136,30 @@ describe('Task 8: Trello planning, catalog, refusal, and execution guards', () =
 
     it('runtimeToolCatalog in sandbox mode omits trello.* when caller is ineligible and includes them when eligible', async () => {
       const repoIneligible = mockCredRepo(null);
+      const ineligibleConnection = async () => ({ status: 'not_connected' as const, teamBoards: [], memberBoards: [] });
       const catalogIneligible = await runtimeToolCatalog('sandbox', repoIneligible, encryptionKey, {
         userId,
         gmailEnabled: false,
-        trelloConnection: async () => ({ status: 'not_connected', teamBoards: [], memberBoards: [] }),
+        trelloConnection: ineligibleConnection,
+        pluginRegistry: createPluginRegistry({
+          nativePluginDeps: { trello: { trelloConnection: ineligibleConnection } },
+        }),
       });
       expect(catalogIneligible.some((t) => t.service === 'trello')).toBe(false);
 
       const repoEligible = mockCredRepo({ id: 'cred-1', status: 'active' });
+      const eligibleConnection = async () => ({
+        status: 'connected' as const,
+        connection: { credentialId: 'cred-1', memberId: 'm1', username: 'alice', boardIds: ['b1'] },
+        teamBoards: [{ boardId: 'b1', boardName: 'Bugs' }],
+        memberBoards: [{ boardId: 'b1', boardName: 'Bugs' }],
+      });
       const catalogEligible = await runtimeToolCatalog('sandbox', repoEligible, encryptionKey, {
         userId,
         gmailEnabled: false,
-        trelloConnection: async () => ({
-          status: 'connected',
-          connection: { credentialId: 'cred-1', memberId: 'm1', username: 'alice', boardIds: ['b1'] },
-          teamBoards: [{ boardId: 'b1', boardName: 'Bugs' }],
-          memberBoards: [{ boardId: 'b1', boardName: 'Bugs' }],
+        trelloConnection: eligibleConnection,
+        pluginRegistry: createPluginRegistry({
+          nativePluginDeps: { trello: { trelloConnection: eligibleConnection } },
         }),
       });
       expect(catalogEligible.filter((t) => t.service === 'trello').length).toBe(17);
@@ -436,7 +457,7 @@ describe('Task 8: Trello planning, catalog, refusal, and execution guards', () =
         }),
       };
 
-      const factory = new AdapterFactory({
+      const factory = makeTrelloFactory({
         credentialRepo: mockCredRepo as any,
         encryptionKey,
         trelloTokens: mockTokens as any,
@@ -479,7 +500,7 @@ describe('Task 8: Trello planning, catalog, refusal, and execution guards', () =
         }),
       };
 
-      const factory = new AdapterFactory({
+      const factory = makeTrelloFactory({
         credentialRepo: mockCredRepo as any,
         encryptionKey,
         trelloTokens: mockTokens as any,
@@ -525,7 +546,7 @@ describe('Task 8: Trello planning, catalog, refusal, and execution guards', () =
         { id: 'b1', name: 'Frontend', member: false }, // No longer member!
       ]);
 
-      const factory = new AdapterFactory({
+      const factory = makeTrelloFactory({
         credentialRepo: mockCredRepo as any,
         encryptionKey,
         trelloTokens: mockTokens as any,
@@ -575,13 +596,13 @@ describe('Task 8: Trello planning, catalog, refusal, and execution guards', () =
       ]);
 
       let createdWith: any;
-      const factory = new AdapterFactory({
+      const factory = makeTrelloFactory({
         credentialRepo: mockCredRepo as any,
         encryptionKey,
         trelloTokens: mockTokens as any,
         trelloOAuthClient: mockOAuthClient as any,
         trelloTeamRepo: mockTeamRepo as any,
-        createTrelloAdapter: (input) => {
+        createTrelloAdapter: (input: any) => {
           createdWith = input;
           return { execute: vi.fn() } as any;
         },
@@ -629,13 +650,13 @@ describe('Task 8: Trello planning, catalog, refusal, and execution guards', () =
       ]);
 
       let createdWith: any;
-      const factory = new AdapterFactory({
+      const factory = makeTrelloFactory({
         credentialRepo: mockCredRepo as any,
         encryptionKey,
         trelloTokens: mockTokens as any,
         trelloOAuthClient: mockOAuthClient as any,
         trelloTeamRepo: mockTeamRepo as any,
-        createTrelloAdapter: (input) => {
+        createTrelloAdapter: (input: any) => {
           createdWith = input;
           return { execute: vi.fn() } as any;
         },
@@ -687,13 +708,13 @@ describe('Task 8: Trello planning, catalog, refusal, and execution guards', () =
       ]);
 
       let createdWith: any;
-      const factory = new AdapterFactory({
+      const factory = makeTrelloFactory({
         credentialRepo: mockCredRepo as any,
         encryptionKey,
         trelloTokens: mockTokens as any,
         trelloOAuthClient: mockOAuthClient as any,
         trelloTeamRepo: mockTeamRepo as any,
-        createTrelloAdapter: (input) => {
+        createTrelloAdapter: (input: any) => {
           createdWith = input;
           return { execute: vi.fn() } as any;
         },
@@ -740,7 +761,7 @@ describe('Task 8: Trello planning, catalog, refusal, and execution guards', () =
         { id: 'b1', name: 'Frontend', member: true },
       ]);
 
-      const factory = new AdapterFactory({
+      const factory = makeTrelloFactory({
         credentialRepo: mockCredRepo as any,
         encryptionKey,
         trelloTokens: mockTokens as any,

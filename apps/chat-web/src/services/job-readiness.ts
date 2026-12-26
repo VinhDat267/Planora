@@ -68,7 +68,8 @@ export type ReadinessStatus =
   | 'needs_connection'
   | 'needs_reauth'
   | 'needs_resource'
-  | 'needs_admin';
+  | 'needs_admin'
+  | 'temporarily_unavailable';
 
 export interface JobReadiness {
   status: ReadinessStatus;
@@ -140,12 +141,15 @@ export function evaluateJobReadiness(
   const unhealthyServices: string[] = [];
   const missingResourceServices: string[] = [];
   const adminServices: string[] = [];
+  const temporarilyUnavailableServices: string[] = [];
 
   const scopeOptional = new Set(scopeOptionalServices ?? []);
   for (const reqId of requiredServices) {
     const matched = matchService(reqId, services);
     if (matched && scopeOptional.has(reqId) && matched.personalStatus === 'scope_required') continue;
-    if (!matched || !matched.configured || matched.personalStatus === 'not_connected' || matched.personalStatus === 'disconnected') {
+    if (matched?.personalStatus === 'temporarily_unavailable') {
+      temporarilyUnavailableServices.push(matched.id);
+    } else if (!matched || !matched.configured || matched.personalStatus === 'not_connected' || matched.personalStatus === 'disconnected') {
       missingServices.push(reqId);
     } else if (
       matched.connectionStatus === 'unhealthy' ||
@@ -209,6 +213,20 @@ export function evaluateJobReadiness(
       missingResourceServices,
       ctaLabel: `Thiết lập nhóm ${formatServiceList(adminServices)}`,
       ctaPath: '/settings',
+    };
+  }
+
+  if (temporarilyUnavailableServices.length > 0) {
+    const singleService =
+      temporarilyUnavailableServices.length === 1 ? temporarilyUnavailableServices[0] : null;
+    return {
+      status: 'temporarily_unavailable',
+      isReady: false,
+      missingServices,
+      unhealthyServices,
+      missingResourceServices,
+      ctaLabel: `Kiểm tra ${formatServiceList(temporarilyUnavailableServices)}`,
+      ctaPath: singleService ? `/settings#${encodeURIComponent(singleService)}` : '/settings',
     };
   }
 

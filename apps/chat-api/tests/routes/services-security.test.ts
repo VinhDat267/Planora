@@ -433,7 +433,7 @@ describe('service credential and health boundary', () => {
 
   it('verifies live GitHub repo membership when githubOAuthClient and githubTokens are provided (2e)', async () => {
     const githubConfig = encryptCredentials({ accessToken: 'gho-live', login: 'octocat' }, key);
-    let callerRepos: Array<{ fullName: string; member?: boolean }> = [];
+    let callerRepos: Array<{ id?: string; fullName: string; member?: boolean }> = [];
     let tokenError: Error | null = null;
     const seenTokenSignals: Array<AbortSignal | undefined> = [];
     const seenRepoSignals: Array<AbortSignal | undefined> = [];
@@ -480,7 +480,7 @@ describe('service credential and health boundary', () => {
     });
 
     // Accessible repo -> connected: true, connectionStatus: 'healthy'
-    callerRepos = [{ fullName: 'org/private-repo', member: true }];
+    callerRepos = [{ id: 'r-1', fullName: 'org/private-repo', member: true }];
     const resAccess = await request(app).get('/api/services').set('Authorization', `Bearer ${token}`);
     const ghAccess = resAccess.body.services.find((s: any) => s.id === 'github');
     expect(ghAccess).toMatchObject({
@@ -504,6 +504,332 @@ describe('service credential and health boundary', () => {
       personalStatus: 'reconnect_required',
       allowedScope: [],
     });
+  });
+
+  it('P2-02: GitHub status matches runtime repository identity on /api/services (rejects swapped ID, rename, split rows, missing ID, member:false)', async () => {
+    const githubConfig = encryptCredentials({ accessToken: 'gho-live', login: 'octocat' }, key);
+    let scopedRepos: Array<{ repoId: string; fullName: string }> = [
+      { repoId: '101', fullName: 'nhom/ati' },
+    ];
+    let liveRepos: Array<Record<string, unknown>> = [];
+
+    const app = createApp({
+      jwtSecret: secret,
+      credentialRepo: {
+        getCredentials: async () => null,
+        getPersonalCredentials: async () => null,
+        getPersonalConnectionStatus: async (service: string) =>
+          service === 'github'
+            ? { id: 'c-gh-p202', status: 'active', config: githubConfig, updated_at: new Date() }
+            : null,
+      } as any,
+      encryptionKey: key,
+      githubTeamRepo: {
+        get: async () => ({ repos: scopedRepos }),
+      } as any,
+      githubTokens: {
+        forConnection: () => ({
+          getAccessToken: async () => 'gho-live',
+        }),
+      } as any,
+      githubOAuthClient: {
+        repos: async () => liveRepos,
+      } as any,
+    });
+
+    const driftCases: Array<{ label: string; live: Array<Record<string, unknown>> }> = [
+      { label: 'swapped ID', live: [{ id: '999', fullName: 'nhom/ati', member: true }] },
+      { label: 'renamed slug', live: [{ id: '101', fullName: 'nhom/new', member: true }] },
+      {
+        label: 'split across two rows',
+        live: [
+          { id: '999', fullName: 'nhom/ati', member: true },
+          { id: '101', fullName: 'nhom/new', member: true },
+        ],
+      },
+      { label: 'missing ID', live: [{ fullName: 'nhom/ati', member: true }] },
+      { label: 'member false', live: [{ id: '101', fullName: 'nhom/ati', member: false }] },
+    ];
+
+    for (const drift of driftCases) {
+      liveRepos = drift.live;
+      const res = await request(app).get('/api/services').set('Authorization', `Bearer ${token}`);
+      expect(res.status, drift.label).toBe(200);
+      const service = res.body.services.find((s: any) => s.id === 'github');
+      expect(service, drift.label).toMatchObject({
+        connected: false,
+        personalStatus: 'needs_membership',
+        connectionStatus: 'needs_scope',
+        allowedScope: [],
+      });
+    }
+
+    // Matching ID with case-only fullName difference + repoId/full_name alias -> connected
+    liveRepos = [{ repoId: 101, full_name: 'NHOM/ATI', member: true }];
+    const caseRes = await request(app).get('/api/services').set('Authorization', `Bearer ${token}`);
+    const caseService = caseRes.body.services.find((s: any) => s.id === 'github');
+    expect(caseService).toMatchObject({
+      connected: true,
+      personalStatus: 'connected',
+      connectionStatus: 'healthy',
+      allowedScope: ['nhom/ati'],
+    });
+
+    // Two scoped repos where one has swapped ID -> only valid repo remains in allowedScope
+    scopedRepos = [
+      { repoId: '101', fullName: 'nhom/ati' },
+      { repoId: '102', fullName: 'nhom/valid' },
+    ];
+    liveRepos = [
+      { id: '999', fullName: 'nhom/ati', member: true },
+      { id: '102', fullName: 'nhom/valid', member: true },
+    ];
+    const partialRes = await request(app).get('/api/services').set('Authorization', `Bearer ${token}`);
+    const partialService = partialRes.body.services.find((s: any) => s.id === 'github');
+    expect(partialService).toMatchObject({
+      connected: true,
+      personalStatus: 'connected',
+      connectionStatus: 'healthy',
+      allowedScope: ['nhom/valid'],
+    });
+
+    // Helper directly rejects member: false and preserves original scoped item references
+    const { filterGitHubMemberRepos } = await import('../../src/services/github/repository-identity.js');
+    const itemA = { repoId: '101', fullName: 'nhom/ati', name: 'ati' };
+    const itemB = { repoId: '102', fullName: 'nhom/valid', name: 'valid' };
+    const helperFiltered = filterGitHubMemberRepos(
+      [itemA, itemB],
+      [
+        { id: '101', fullName: 'nhom/ati', member: false },
+        { id: 102, fullName: 'NHOM/VALID', member: true },
+      ],
+    );
+    expect(helperFiltered).toHaveLength(1);
+    expect(helperFiltered[0]).toBe(itemB);
+  });
+
+  it('P3-03: GitHub transient lookup failures (503, 429, malformed, token network error, AbortSignal timeout) report temporarily_unavailable without stale scope or OAuth reauth, and recover cleanly', async () => {
+    const { GitHubOAuthError } = await import('../../src/services/github/oauth-client.js');
+    const githubConfig = encryptCredentials(
+      { accessToken: 'ghu_secret_do_not_leak', login: 'octocat' },
+      key,
+    );
+    const slackConfig = encryptCredentials(
+      { botToken: 'xoxb-control-slack', allowedScope: { channels: ['C123'] } },
+      key,
+    );
+    const markReconnectRequired = vi.fn().mockResolvedValue(true);
+
+    let tokenBehavior: (signal?: AbortSignal) => Promise<string> = async () => 'ghu_secret_do_not_leak';
+    let reposBehavior: (accessToken: string, signal?: AbortSignal) => Promise<any> = async () => [
+      { id: '101', fullName: 'nhom/ati', member: true },
+    ];
+    let tokenCalls = 0;
+    let repoCalls = 0;
+
+    const app = createApp({
+      jwtSecret: secret,
+      credentialRepo: {
+        getCredentials: async (service: string) =>
+          service === 'slack'
+            ? { id: 'c-slack-ctrl', service: 'slack', status: 'active', config: slackConfig, updated_at: new Date() }
+            : null,
+        getPersonalCredentials: async () => null,
+        getPersonalConnectionStatus: async (service: string) =>
+          service === 'github'
+            ? {
+                id: 'c-gh-p3',
+                status: 'active',
+                config: githubConfig,
+                updated_at: new Date('2026-12-26T00:00:00.503Z'),
+              }
+            : null,
+        markReconnectRequired,
+      } as any,
+      encryptionKey: key,
+      githubTeamRepo: {
+        get: async () => ({ repos: [{ repoId: '101', fullName: 'nhom/ati' }] }),
+      } as any,
+      githubTokens: {
+        forConnection: () => ({
+          getAccessToken: async (opts?: { signal?: AbortSignal }) => {
+            tokenCalls += 1;
+            return tokenBehavior(opts?.signal);
+          },
+        }),
+      } as any,
+      githubOAuthClient: {
+        repos: async (accessToken: string, signal?: AbortSignal) => {
+          repoCalls += 1;
+          return reposBehavior(accessToken, signal);
+        },
+      } as any,
+    });
+
+    const getServices = async () => {
+      const res = await request(app).get('/api/services').set('Authorization', `Bearer ${token}`);
+      expect(res.status).toBe(200);
+      expect(JSON.stringify(res.body)).not.toContain('ghu_secret_do_not_leak');
+      return {
+        body: res.body,
+        github: res.body.services.find((s: any) => s.id === 'github'),
+        slack: res.body.services.find((s: any) => s.id === 'slack'),
+      };
+    };
+
+    // 1. Sequence: healthy -> 503 -> recovered healthy on same app (never keeps stale green/scope)
+    tokenCalls = 0;
+    repoCalls = 0;
+    const initial = await getServices();
+    expect(initial.github).toMatchObject({
+      configured: true,
+      connected: true,
+      personalStatus: 'connected',
+      connectionStatus: 'healthy',
+      allowedScope: ['nhom/ati'],
+    });
+    expect(initial.slack?.configured).toBe(true);
+    expect([tokenCalls, repoCalls]).toEqual([1, 1]);
+
+    tokenCalls = 0;
+    repoCalls = 0;
+    reposBehavior = async () => {
+      throw new GitHubOAuthError('server', 503);
+    };
+    const outage503 = await getServices();
+    expect(outage503.github).toMatchObject({
+      configured: true,
+      connected: false,
+      personalStatus: 'temporarily_unavailable',
+      connectionStatus: 'unhealthy',
+      allowedScope: [],
+    });
+    expect(outage503.github.connectedAt).toBe('2026-12-26T00:00:00.503Z');
+    expect(outage503.github).not.toHaveProperty('error');
+    expect(outage503.github).not.toHaveProperty('errorMessage');
+    expect(outage503.github).not.toHaveProperty('statusReason');
+    expect(outage503.github).not.toHaveProperty('details');
+    expect(JSON.stringify(outage503.github)).not.toContain('GitHub OAuth request failed: server (503)');
+    expect(JSON.stringify(outage503.github)).not.toContain('GitHubOAuthError');
+    const { connectedAt: _outageConnectedAt, ...githubWithoutTimestamp } = outage503.github;
+    expect(JSON.stringify(githubWithoutTimestamp)).not.toContain('503');
+    expect(outage503.slack?.configured).toBe(true);
+    expect([tokenCalls, repoCalls]).toEqual([1, 1]);
+
+    tokenCalls = 0;
+    repoCalls = 0;
+    reposBehavior = async () => [{ id: '101', fullName: 'nhom/ati', member: true }];
+    const recovered = await getServices();
+    expect(recovered.github).toMatchObject({
+      configured: true,
+      connected: true,
+      personalStatus: 'connected',
+      connectionStatus: 'healthy',
+      allowedScope: ['nhom/ati'],
+    });
+    expect([tokenCalls, repoCalls]).toEqual([1, 1]);
+
+    // 2. HTTP 429 rate limit -> temporarily_unavailable, 0 retries
+    tokenCalls = 0;
+    repoCalls = 0;
+    reposBehavior = async () => {
+      throw new GitHubOAuthError('rejected', 429);
+    };
+    const rateLimited = await getServices();
+    expect(rateLimited.github).toMatchObject({
+      configured: true,
+      connected: false,
+      personalStatus: 'temporarily_unavailable',
+      connectionStatus: 'unhealthy',
+      allowedScope: [],
+    });
+    expect([tokenCalls, repoCalls]).toEqual([1, 1]);
+
+    // 3. Malformed non-array response -> temporarily_unavailable
+    tokenCalls = 0;
+    repoCalls = 0;
+    reposBehavior = async () => ({ unexpected: 'object' });
+    const malformed = await getServices();
+    expect(malformed.github).toMatchObject({
+      configured: true,
+      connected: false,
+      personalStatus: 'temporarily_unavailable',
+      connectionStatus: 'unhealthy',
+      allowedScope: [],
+    });
+    expect([tokenCalls, repoCalls]).toEqual([1, 1]);
+
+    // 4. Token manager network failure -> temporarily_unavailable, repos() NOT called
+    tokenCalls = 0;
+    repoCalls = 0;
+    tokenBehavior = async () => {
+      throw new StepError({ category: 'NETWORK', message: 'ECONNRESET upstream' });
+    };
+    const tokenNetErr = await getServices();
+    expect(tokenNetErr.github).toMatchObject({
+      configured: true,
+      connected: false,
+      personalStatus: 'temporarily_unavailable',
+      connectionStatus: 'unhealthy',
+      allowedScope: [],
+    });
+    expect([tokenCalls, repoCalls]).toEqual([1, 0]);
+
+    // 5. Real AbortSignal timeout (shortened deadline) -> temporarily_unavailable, 0 retries
+    tokenBehavior = async () => 'ghu_secret_do_not_leak';
+    tokenCalls = 0;
+    repoCalls = 0;
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => realTimeout(40));
+    try {
+      reposBehavior = async (_tok, signal) =>
+        new Promise((_resolve, reject) => {
+          expect(signal).toBeInstanceOf(AbortSignal);
+          if (signal?.aborted) {
+            reject(signal.reason);
+            return;
+          }
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      const timedOut = await getServices();
+      expect(timedOut.github).toMatchObject({
+        configured: true,
+        connected: false,
+        personalStatus: 'temporarily_unavailable',
+        connectionStatus: 'unhealthy',
+        allowedScope: [],
+      });
+      expect([tokenCalls, repoCalls]).toEqual([1, 1]);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+
+    // 6. Auth failure (invalid_grant / 401) -> reconnect_required (distinct from temporarily_unavailable)
+    reposBehavior = async () => {
+      throw new GitHubOAuthError('invalid_grant', 401);
+    };
+    const authLost = await getServices();
+    expect(authLost.github).toMatchObject({
+      configured: false,
+      connected: false,
+      personalStatus: 'reconnect_required',
+      connectionStatus: 'unconfigured',
+      allowedScope: [],
+    });
+
+    // 7. Empty array -> needs_membership (distinct from temporarily_unavailable)
+    reposBehavior = async () => [];
+    const emptyRepos = await getServices();
+    expect(emptyRepos.github).toMatchObject({
+      configured: false,
+      connected: false,
+      personalStatus: 'needs_membership',
+      connectionStatus: 'needs_scope',
+      allowedScope: [],
+    });
+
+    // Route must never mutate credentials
+    expect(markReconnectRequired).not.toHaveBeenCalled();
   });
 
   it('keeps notion shared (without personalStatus) when notion.repo is passed without notion.oauth', async () => {

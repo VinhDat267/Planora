@@ -67,7 +67,7 @@ describe('execution snapshot through the real database-offline sandbox server', 
       if (!response.ok) return false;
       plan = await response.json(); return true;
     });
-    expect((await call(`/plans/${plan.id}/approve`, {})).status).toBe(200);
+    expect((await call(`/plans/${plan.id}/approve`, { planHash: plan.planHash })).status).toBe(200);
     await waitUntil(async () => {
       const response = await call(`/executions/${plan.id}/status`);
       return response.ok && (await response.json()).status === (scenario === 'partial_failure' ? 'partial' : 'completed');

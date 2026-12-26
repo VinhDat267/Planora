@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { encryptCredentials } from '@wap/tool-adapters';
 import type { ServicePlugin } from '@wap/tool-schemas';
 import { validateEnv } from '../../src/config/env.js';
@@ -8,6 +8,7 @@ import {
   createScheduleRuntime,
   wireServerGenericDigestRuntime,
 } from '../../src/config/schedules-runtime.js';
+import { AdapterFactory } from '../../src/services/adapter-factory.js';
 import { CredentialRepo } from '../../src/db/repositories/credential-repo.js';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
 import {
@@ -649,6 +650,343 @@ describe('createScheduleRuntime', () => {
     } finally {
       await new Promise<void>((resolve) => slackServer.close(() => resolve()));
       await new Promise<void>((resolve) => tgServer.close(() => resolve()));
+    }
+  });
+
+  it('routes V1 Telegram and Slack loopback digest sends through AdapterFactory', async () => {
+    const owner = await db.person('tg-adapter-loopback');
+    const credentialRepo = new CredentialRepo(db.pool, TEST_ENC_KEY);
+    const tgCred = await credentialRepo.upsertPersonalCredentials({
+      service: 'telegram',
+      userId: owner.id,
+      config: encryptCredentials(
+        {
+          telegramUserId: '555111222',
+          username: 'tg_direct',
+          botToken: '123456:direct_test_token',
+          selectedChats: [{ chatId: '555111222', title: 'Direct DM', type: 'private' }],
+        },
+        TEST_ENC_KEY,
+      ),
+    });
+
+    const tgPosts: Array<Record<string, unknown>> = [];
+    const tgServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.from(c));
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url?.includes('/sendMessage')) {
+        tgPosts.push(body);
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: {
+              message_id: 4242,
+              date: Math.floor(Date.now() / 1000),
+              chat: { id: 555111222, title: 'Direct DM', type: 'private' },
+            },
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({ ok: true, result: { id: 555111222, title: 'Direct DM', type: 'private' } }));
+    });
+    const slackPosts: Array<Record<string, unknown>> = [];
+    const slackServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.from(c));
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url?.includes('/chat.postMessage')) {
+        slackPosts.push(body);
+        res.end(JSON.stringify({ ok: true, channel: 'C01LOOPBACK', ts: '1700000000.000200' }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true, channel: { id: 'C01LOOPBACK', name: 'loopback' } }));
+    });
+    await new Promise<void>((resolve) => tgServer.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => slackServer.listen(0, '127.0.0.1', resolve));
+    const tgBaseUrl = `http://127.0.0.1:${(tgServer.address() as any).port}`;
+    const slackBaseUrl = `http://127.0.0.1:${(slackServer.address() as any).port}`;
+
+    const slackCred = await credentialRepo.upsertPersonalCredentials({
+      service: 'slack',
+      userId: owner.id,
+      config: encryptCredentials(
+        { botToken: 'xoxb-loopback-test', allowedScope: { channels: ['C01LOOPBACK'] } },
+        TEST_ENC_KEY,
+      ),
+    });
+
+    const realAdapterFactory = new AdapterFactory({
+      credentialRepo,
+      encryptionKey: TEST_ENC_KEY,
+      serviceBaseUrls: new Map([['slack', slackBaseUrl]]),
+      telegramBot: {
+        botToken: '123456:direct_test_token',
+        botUsername: 'loopback_bot',
+        apiBaseUrl: tgBaseUrl,
+      },
+    });
+    const requestedServices: string[] = [];
+    const spyFactory = {
+      getAdapterForService: async (serviceName: string, context?: any) => {
+        requestedServices.push(serviceName);
+        return realAdapterFactory.getAdapterForService(serviceName, context);
+      },
+    };
+
+    try {
+      const { digestDestinations } = wireServerGenericDigestRuntime({
+        pool: db.pool,
+        credentialRepo,
+        encryptionKey: TEST_ENC_KEY,
+        telegramBaseUrl: tgBaseUrl,
+        telegramBotToken: '123456:direct_test_token',
+        slackBaseUrl,
+        adapterFactory: spyFactory,
+      });
+
+      const tgCap = digestDestinations.get('telegram')!;
+      const deliveredTg = await tgCap.deliver({
+        config: {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [],
+          destination: {
+            pluginId: 'telegram',
+            binding: {
+              pluginId: 'telegram',
+              bindingKey: 'native:telegram',
+              credentialId: tgCred.id,
+              identityVersion: 1,
+            },
+            target: { chatId: '555111222', title: 'Direct DM' },
+          },
+          includeAiSummary: false,
+          configHash: 'h',
+        },
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        scheduleId: '00000000-0000-4000-8000-000000000001',
+        runId: '00000000-0000-4000-8000-000000000002',
+        idempotencyKey: 'tg-loopback-1',
+        renderedText: 'Loopback Telegram digest',
+        assertDispatchAuthority: async () => undefined,
+        signal: AbortSignal.timeout(5000),
+      } as any);
+      expect(deliveredTg.externalId).toBe('telegram:555111222:4242');
+      expect(tgPosts).toHaveLength(1);
+      expect(String(tgPosts[0]!.chat_id)).toBe('555111222');
+
+      const slackCap = digestDestinations.get('slack')!;
+      const deliveredSlack = await slackCap.deliver({
+        config: {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [],
+          destination: {
+            pluginId: 'slack',
+            binding: {
+              pluginId: 'slack',
+              bindingKey: 'native:slack',
+              credentialId: slackCred.id,
+              identityVersion: 1,
+            },
+            target: { channelId: 'C01LOOPBACK', channelName: 'loopback' },
+          },
+          includeAiSummary: false,
+          configHash: 'h',
+        },
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        scheduleId: '00000000-0000-4000-8000-000000000003',
+        runId: '00000000-0000-4000-8000-000000000004',
+        idempotencyKey: 'slack-loopback-1',
+        renderedText: 'Loopback Slack digest',
+        assertDispatchAuthority: async () => undefined,
+        signal: AbortSignal.timeout(5000),
+      } as any);
+      expect(deliveredSlack.externalId).toContain('1700000000.000200');
+      expect(slackPosts).toHaveLength(1);
+      expect(slackPosts[0]!.channel).toBe('C01LOOPBACK');
+      expect(requestedServices).toEqual(['telegram', 'slack']);
+    } finally {
+      await new Promise<void>((resolve) => tgServer.close(() => resolve()));
+      await new Promise<void>((resolve) => slackServer.close(() => resolve()));
+    }
+  });
+
+  it('F3: blocks 307 redirects without hitting a loopback receiver and never retries lost-ACK Telegram writes', async () => {
+    const owner = await db.person();
+    const credentialRepo = new CredentialRepo(db.pool, TEST_ENC_KEY);
+    const tgCred = await credentialRepo.upsertPersonalCredentials({
+      service: 'telegram',
+      userId: owner.id,
+      config: encryptCredentials(
+        {
+          telegramUserId: '555111223',
+          username: 'tg_f3',
+          selectedChats: [{ chatId: '555111223', title: 'F3 DM', type: 'private' }],
+        },
+        TEST_ENC_KEY,
+      ),
+    });
+
+    let sinkHits = 0;
+    const sinkServer = http.createServer(async (req, res) => {
+      for await (const _chunk of req) {
+        // drain request body
+      }
+      sinkHits += 1;
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, description: 'redirect sink reached' }));
+    });
+    await new Promise<void>((resolve) => sinkServer.listen(0, '127.0.0.1', resolve));
+    const sinkBaseUrl = `http://127.0.0.1:${(sinkServer.address() as any).port}`;
+
+    let mode: 'redirect' | 'drop_ack' | 'ok' = 'redirect';
+    let postCount = 0;
+    const tgServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.from(c));
+      if (req.url?.includes('/sendMessage')) {
+        postCount += 1;
+        if (mode === 'redirect') {
+          res.writeHead(307, { Location: `${sinkBaseUrl}/bot123456:direct_test_token/sendMessage` });
+          res.end();
+          return;
+        }
+        if (mode === 'drop_ack') {
+          req.socket.destroy();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: { message_id: 7777, date: Math.floor(Date.now() / 1000), chat: { id: 555111223, type: 'private' } },
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, result: { id: 555111223, type: 'private' } }));
+    });
+    await new Promise<void>((resolve) => tgServer.listen(0, '127.0.0.1', resolve));
+    const tgBaseUrl = `http://127.0.0.1:${(tgServer.address() as any).port}`;
+
+    let remoteCalls = 0;
+    const realFetch = globalThis.fetch;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: any, init?: any) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const parsed = new URL(urlStr);
+      if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname)) {
+        remoteCalls += 1;
+        throw new Error(`Blocked remote call to ${parsed.hostname}`);
+      }
+      return realFetch(input, init);
+    });
+
+    try {
+      const factory = new AdapterFactory({
+        credentialRepo,
+        encryptionKey: TEST_ENC_KEY,
+        telegramBot: {
+          botToken: '123456:direct_test_token',
+          botUsername: 'f3_bot',
+          apiBaseUrl: tgBaseUrl,
+        },
+      });
+      const adapter = await factory.getAdapterForService('telegram', {
+        userId: owner.id,
+        phase: 'execution',
+        workspaceMode: 'personal',
+        connections: {
+          telegram: {
+            credentialId: tgCred.id,
+            telegramUserId: '555111223',
+            username: 'tg_f3',
+            chatIds: ['555111223'],
+          },
+        },
+      });
+
+      // Tool send: 307 redirect must fail without hitting loopback sink or remote host
+      mode = 'redirect';
+      postCount = 0;
+      sinkHits = 0;
+      remoteCalls = 0;
+      await expect(
+        adapter.execute('telegram.send_message', { chatId: '555111223', text: 'F3 redirect tool' }),
+      ).rejects.toThrow();
+      expect({ postCount, sinkHits, remoteCalls }).toEqual({ postCount: 1, sinkHits: 0, remoteCalls: 0 });
+
+      // Digest send: 307 redirect must fail without hitting loopback sink or remote host
+      const { digestDestinations } = wireServerGenericDigestRuntime({
+        pool: db.pool,
+        credentialRepo,
+        encryptionKey: TEST_ENC_KEY,
+        telegramBaseUrl: tgBaseUrl,
+        telegramBotToken: '123456:direct_test_token',
+        adapterFactory: factory,
+      });
+      const tgCap = digestDestinations.get('telegram')!;
+      const makeDigestInput = (key: string) => ({
+        config: {
+          version: 1,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          sources: [],
+          destination: {
+            pluginId: 'telegram',
+            binding: { pluginId: 'telegram', bindingKey: 'native:telegram', credentialId: tgCred.id, identityVersion: 1 },
+            target: { chatId: '555111223', title: 'F3 DM' },
+          },
+          includeAiSummary: false,
+          configHash: 'h',
+        },
+        userId: owner.id,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        scheduleId: '00000000-0000-4000-8000-000000000011',
+        runId: '00000000-0000-4000-8000-000000000012',
+        idempotencyKey: key,
+        renderedText: 'F3 digest',
+        assertDispatchAuthority: async () => undefined,
+        signal: AbortSignal.timeout(5000),
+      });
+      postCount = 0;
+      sinkHits = 0;
+      remoteCalls = 0;
+      await expect(tgCap.deliver(makeDigestInput('f3-redir') as any)).rejects.toThrow();
+      expect({ postCount, sinkHits, remoteCalls }).toEqual({ postCount: 1, sinkHits: 0, remoteCalls: 0 });
+
+      // Lost ACK: must not issue a second POST
+      mode = 'drop_ack';
+      postCount = 0;
+      sinkHits = 0;
+      remoteCalls = 0;
+      await expect(tgCap.deliver(makeDigestInput('f3-drop') as any)).rejects.toThrow();
+      expect({ postCount, sinkHits, remoteCalls }).toEqual({ postCount: 1, sinkHits: 0, remoteCalls: 0 });
+
+      // Valid loopback fixture: delivers exactly once
+      mode = 'ok';
+      postCount = 0;
+      sinkHits = 0;
+      remoteCalls = 0;
+      const delivered = await tgCap.deliver(makeDigestInput('f3-ok') as any);
+      expect(delivered.externalId).toBe('telegram:555111223:7777');
+      expect({ postCount, sinkHits, remoteCalls }).toEqual({ postCount: 1, sinkHits: 0, remoteCalls: 0 });
+    } finally {
+      fetchSpy.mockRestore();
+      await new Promise<void>((resolve) => tgServer.close(() => resolve()));
+      await new Promise<void>((resolve) => sinkServer.close(() => resolve()));
     }
   });
 });

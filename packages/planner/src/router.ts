@@ -190,9 +190,14 @@ function resolveDynamicPluginRouting(
     };
   }
 
-  const effectiveServices = [...baseServices];
+  const effectiveServices: ServiceDefinition[] = [];
   const indexById = new Map<string, number>();
-  effectiveServices.forEach((svc, idx) => indexById.set(svc.id, idx));
+  for (const svc of baseServices) {
+    if (!indexById.has(svc.id)) {
+      indexById.set(svc.id, effectiveServices.length);
+      effectiveServices.push(svc);
+    }
+  }
 
   const candidateMetaById = new Map<string, PluginRoutingMetadata>();
   const preferPersonalIds = new Set<string>();
@@ -217,6 +222,7 @@ function resolveDynamicPluginRouting(
       const existing = effectiveServices[existingIdx]!;
       effectiveServices[existingIdx] = {
         ...existing,
+        ...(existing.scopeKey ? {} : meta.scopeKey ? { scopeKey: meta.scopeKey } : {}),
         intentKeywords: mergeUniqueStrings(existing.intentKeywords, meta.keywords),
         fallbackIntentKeywords: mergeUniqueStrings(
           existing.fallbackIntentKeywords ?? [],
