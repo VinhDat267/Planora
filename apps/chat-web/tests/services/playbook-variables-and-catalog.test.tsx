@@ -724,4 +724,82 @@ describe('1-Click Parameterized Playbooks & Extended Slack/GitHub Catalog', () =
     expect(screen.getByLabelText('Biến số tên_cuộc_họp')).toBeDefined();
     expect(screen.getByLabelText('Biến số dự_án')).toBeDefined();
   });
+
+  it('P3-03: RequestMoment renders "GitHub tạm thời gián đoạn" on both DEV-02 and multi-service playbook badges, and switches to ready when GitHub recovers', () => {
+    const navigate = vi.fn();
+    const healthyBase: ServiceInfo[] = [
+      { id: 'slack', name: 'Slack', configured: true, connected: true, connectionStatus: 'healthy', allowedScope: ['C123'] },
+      { id: 'trello', name: 'Trello', configured: true, connected: true, connectionStatus: 'healthy', personalStatus: 'connected', allowedScope: ['B1'] },
+    ];
+    const tempGithub: ServiceInfo = {
+      id: 'github',
+      name: 'GitHub',
+      configured: true,
+      connected: false,
+      connectionStatus: 'unhealthy',
+      personalStatus: 'temporarily_unavailable',
+      allowedScope: [],
+    };
+    const healthyGithub: ServiceInfo = {
+      id: 'github',
+      name: 'GitHub',
+      configured: true,
+      connected: true,
+      connectionStatus: 'healthy',
+      personalStatus: 'connected',
+      allowedScope: ['nhom/ati'],
+    };
+
+    const { rerender } = render(
+      <RequestMoment
+        services={[...healthyBase, tempGithub]}
+        loading={false}
+        error={null}
+        draft=""
+        planning={false}
+        input={createRef<HTMLTextAreaElement>()}
+        onDraft={() => {}}
+        onSend={() => {}}
+        onKeyDown={() => {}}
+        onSettings={() => {}}
+        navigate={navigate}
+        servicePrompt={(s) => `Dùng ${s.name}`}
+      />,
+    );
+
+    const dev02Badge = screen.getByTestId('readiness-badge-DEV-02');
+    expect(dev02Badge.textContent).toBe('GitHub tạm thời gián đoạn');
+    expect(dev02Badge.textContent).not.toContain('Cần kết nối lại');
+    expect(dev02Badge.textContent).not.toContain('Thiếu');
+
+    const bugTriageBtn = screen.getByRole('button', { name: /Kịch bản liên dịch vụ: Đồng bộ lỗi liên công cụ/i });
+    expect(bugTriageBtn.textContent).toContain('GitHub tạm thời gián đoạn');
+    expect(bugTriageBtn.textContent).not.toContain('Cần kết nối lại');
+
+    const checkCta = screen.getAllByRole('button', { name: /Kiểm tra GitHub/ })[0]!;
+    fireEvent.click(checkCta);
+    expect(navigate).toHaveBeenCalledWith('/settings#github');
+
+    // Recover GitHub -> both badges switch to ready
+    rerender(
+      <RequestMoment
+        services={[...healthyBase, healthyGithub]}
+        loading={false}
+        error={null}
+        draft=""
+        planning={false}
+        input={createRef<HTMLTextAreaElement>()}
+        onDraft={() => {}}
+        onSend={() => {}}
+        onKeyDown={() => {}}
+        onSettings={() => {}}
+        navigate={navigate}
+        servicePrompt={(s) => `Dùng ${s.name}`}
+      />,
+    );
+
+    expect(screen.getByTestId('readiness-badge-DEV-02').textContent).toBe('● Sẵn sàng');
+    const recoveredPlaybook = screen.getByRole('button', { name: /Kịch bản liên dịch vụ: Đồng bộ lỗi liên công cụ/i });
+    expect(recoveredPlaybook.textContent).toContain('● Sẵn sàng');
+  });
 });

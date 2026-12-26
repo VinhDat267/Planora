@@ -357,6 +357,8 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
                   ? `Đã kết nối · Chưa chọn repo${githubHandle ? ` · @${githubHandle}` : ''}`
                   : service.id === 'github' && githubStatus === 'needs_membership'
                   ? `Đã kết nối · Cần cấp quyền repo${githubHandle ? ` · @${githubHandle}` : ''}`
+                  : service.id === 'github' && githubStatus === 'temporarily_unavailable'
+                  ? 'Tạm thời chưa kiểm tra được quyền GitHub'
                   : service.id === 'github' && githubStatus === 'reconnect_required'
                   ? 'Cần kết nối lại'
                   : notionConnected
@@ -488,7 +490,34 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
             <span aria-hidden="true">→</span>
           </a>
         )}
-        {hasGitHub && (
+        {hasGitHub && (githubStatus === 'temporarily_unavailable' ? (
+          onRefreshServices ? (
+            <button
+              id="github-connect"
+              type="button"
+              disabled={Boolean(servicesLoading)}
+              onClick={() => onRefreshServices()}
+              className={`${primary} flex items-center gap-1.5 disabled:opacity-60`}
+            >
+              Kiểm tra lại GitHub
+            </button>
+          ) : (
+            <a
+              id="github-connect"
+              role="link"
+              href="/settings#github"
+              onClick={event => {
+                if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+                event.preventDefault();
+                navigate('/settings#github');
+              }}
+              className={`${primary} flex items-center gap-1.5`}
+            >
+              Kiểm tra lại GitHub
+              <span aria-hidden="true">→</span>
+            </a>
+          )
+        ) : (
           <a
             id="github-connect"
             role="link"
@@ -515,7 +544,7 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
               : 'Kết nối GitHub'}
             <span aria-hidden="true">→</span>
           </a>
-        )}
+        ))}
         {hasNotion && (
           <a
             id="notion-connect"

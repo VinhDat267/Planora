@@ -83,7 +83,7 @@ export interface PlanStep {
   dependsOn?: string[];
 }
 
-export type PersonalStatus = 'not_connected' | 'disconnected' | 'identity_connected' | 'needs_workspace' | 'scope_required' | 'needs_scope' | 'needs_membership' | 'connected' | 'reconnect_required';
+export type PersonalStatus = 'not_connected' | 'disconnected' | 'identity_connected' | 'needs_workspace' | 'scope_required' | 'needs_scope' | 'needs_membership' | 'connected' | 'reconnect_required' | 'temporarily_unavailable';
 
 export interface PersonalCalendarSummary {
   id: string;

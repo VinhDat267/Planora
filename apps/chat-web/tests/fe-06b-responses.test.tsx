@@ -16,6 +16,7 @@ vi.mock('../src/services/api-client', () => ({ apiClient: {
   getConversation: vi.fn(), getActivePlan: vi.fn().mockResolvedValue(null), getLatestExecutionSnapshot: vi.fn().mockResolvedValue(null),
   startTrelloConnection: vi.fn(),
   startGitHubConnection: vi.fn(),
+  startNativeOAuth: vi.fn(),
 } }));
 const prompt = 'Tạo page Notion và issue Jira rồi báo lên Slack #ati-test';
 const services = [
@@ -299,5 +300,143 @@ it('PBI-02: refusal when Trello and GitHub have personalStatus scope_required sh
   fireEvent.click(githubBtn);
   expect(navigate).toHaveBeenCalledWith('/settings#github');
   expect(apiClient.startGitHubConnection).not.toHaveBeenCalled();
+});
+
+it('P3-03: GitHub temporarily_unavailable refusal shows temporary status, rechecks via onRefreshServices without OAuth/auto-resend, and allows resend only after recovery', async () => {
+  const { RefusalMoment } = await import('../src/pages/Responses/ResponseMoment');
+  const navigate = vi.fn();
+  const onResend = vi.fn();
+  const onRefreshServices = vi.fn();
+  const githubRequest = 'Liệt kê PR mở trên nhom/ati';
+  const refusalMessage = {
+    id: 'refusal-gh-temp',
+    role: 'assistant' as const,
+    content: 'Từ chối yêu cầu: Tạm thời chưa kiểm tra được quyền GitHub.',
+    metadata: {
+      type: 'refusal',
+      reason: 'Tạm thời chưa kiểm tra được quyền GitHub.',
+      unavailableServices: [{ id: 'github', name: 'GitHub' }],
+    },
+  };
+  const tempServices = [
+    ...services,
+    {
+      id: 'github',
+      name: 'GitHub',
+      configured: true,
+      connected: false,
+      connectionStatus: 'unhealthy' as const,
+      personalStatus: 'temporarily_unavailable' as const,
+      allowedScope: [],
+      login: 'octocat',
+    },
+  ];
+
+  const { rerender } = render(
+    <RefusalMoment
+      message={refusalMessage}
+      request={githubRequest}
+      services={tempServices}
+      canConfigure={true}
+      navigate={navigate}
+      onEdit={vi.fn()}
+      connectFromChat={true}
+      conversationId="conv-gh-temp"
+      onResend={onResend}
+      servicesLoading={false}
+      onRefreshServices={onRefreshServices}
+    />,
+  );
+
+  const callsAfterMount = onRefreshServices.mock.calls.length;
+  const list = screen.getByLabelText('Trạng thái các dịch vụ trong yêu cầu này');
+  const tempBadge = within(list).getByText('Tạm thời chưa kiểm tra được quyền GitHub');
+  expect(tempBadge.parentElement?.className).not.toMatch(/bg-emerald-50/);
+  expect(within(list).queryByText('Cần kết nối lại')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+
+  // Recheck button calls onRefreshServices strictly +1, triggers 0 OAuth calls and 0 resends
+  const recheckBtn = screen.getByRole('button', { name: /Kiểm tra lại GitHub/ });
+  expect(recheckBtn).not.toBeDisabled();
+  fireEvent.click(recheckBtn);
+  expect(onRefreshServices).toHaveBeenCalledTimes(callsAfterMount + 1);
+  expect(apiClient.startNativeOAuth).not.toHaveBeenCalled();
+  expect(apiClient.startGitHubConnection).not.toHaveBeenCalled();
+  expect(onResend).not.toHaveBeenCalled();
+
+  // Disabled while servicesLoading=true
+  rerender(
+    <RefusalMoment
+      message={refusalMessage}
+      request={githubRequest}
+      services={tempServices}
+      canConfigure={true}
+      navigate={navigate}
+      onEdit={vi.fn()}
+      connectFromChat={true}
+      conversationId="conv-gh-temp"
+      onResend={onResend}
+      servicesLoading={true}
+      onRefreshServices={onRefreshServices}
+    />,
+  );
+  expect(screen.getByRole('button', { name: /Kiểm tra lại GitHub/ })).toBeDisabled();
+
+  // Without onRefreshServices callback, falls back to /settings#github link (no OAuth)
+  rerender(
+    <RefusalMoment
+      message={refusalMessage}
+      request={githubRequest}
+      services={tempServices}
+      canConfigure={true}
+      navigate={navigate}
+      onEdit={vi.fn()}
+      connectFromChat={true}
+      conversationId="conv-gh-temp"
+      onResend={onResend}
+      servicesLoading={false}
+    />,
+  );
+  const settingsLink = screen.getByRole('link', { name: /Kiểm tra lại GitHub|Xem trạng thái GitHub/ });
+  expect(settingsLink).toHaveAttribute('href', '/settings#github');
+  fireEvent.click(settingsLink);
+  expect(navigate).toHaveBeenCalledWith('/settings#github');
+  expect(apiClient.startNativeOAuth).not.toHaveBeenCalled();
+  expect(apiClient.startGitHubConnection).not.toHaveBeenCalled();
+
+  // After GitHub recovers -> still does NOT auto-resend; user explicitly clicks "Gửi lại yêu cầu"
+  const recoveredServices = [
+    ...services,
+    {
+      id: 'github',
+      name: 'GitHub',
+      configured: true,
+      connected: true,
+      connectionStatus: 'healthy' as const,
+      personalStatus: 'connected' as const,
+      allowedScope: ['nhom/ati'],
+      login: 'octocat',
+    },
+  ];
+  rerender(
+    <RefusalMoment
+      message={refusalMessage}
+      request={githubRequest}
+      services={recoveredServices}
+      canConfigure={true}
+      navigate={navigate}
+      onEdit={vi.fn()}
+      connectFromChat={true}
+      conversationId="conv-gh-temp"
+      onResend={onResend}
+      servicesLoading={false}
+      onRefreshServices={onRefreshServices}
+    />,
+  );
+  expect(onResend).not.toHaveBeenCalled();
+  const resendBtn = screen.getByRole('button', { name: 'Gửi lại yêu cầu' });
+  fireEvent.click(resendBtn);
+  expect(onResend).toHaveBeenCalledTimes(1);
+  expect(onResend).toHaveBeenCalledWith(githubRequest);
 });
 
