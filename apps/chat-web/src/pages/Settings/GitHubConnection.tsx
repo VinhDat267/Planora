@@ -54,6 +54,8 @@ function GitHubWorkspaceConnection({
   workspaceScopeId,
 }: GitHubConnectionProps & { workspaceScopeId: string }) {
   const [data, setData] = useState<GitHubStatusData | null>(null);
+  const [statusLoading, setStatusLoading] = useState(true);
+  const [statusError, setStatusError] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [confirm, setConfirm] = useState(false);
@@ -87,23 +89,41 @@ function GitHubWorkspaceConnection({
     : true;
   const ownsWorkspace = () => mounted.current && getActiveWorkspaceId() === workspaceScopeId;
 
-  const fetchStatus = async () => {
+  const fetchStatus = async (options?: { notifyParentOnSuccess?: boolean }) => {
     const request = ++statusRequest.current;
     const isCurrent = () => ownsWorkspace() && request === statusRequest.current;
+    if (isCurrent()) {
+      setStatusLoading(true);
+      setStatusError('');
+    }
+    let loaded = false;
     try {
       const res = await apiClient.getGitHubConnection(workspaceScopeId);
       if (isCurrent()) {
-        setError('');
+        setStatusError('');
         setData(res);
+        setStatusLoading(false);
+        loaded = true;
       }
     } catch (err) {
       if (isCurrent()) {
-        setError(
+        setData(null);
+        setEditingScope(false);
+        setConfirm(false);
+        setStatusError(
           err instanceof Error && err.message
             ? err.message
             : 'Không kiểm tra được trạng thái kết nối GitHub lúc này. Vui lòng thử lại.',
         );
-        setData((prev) => prev ?? { status: 'not_connected', repos: [] });
+        setStatusLoading(false);
+      }
+      return;
+    }
+    if (loaded && options?.notifyParentOnSuccess && isCurrent()) {
+      try {
+        await refresh?.();
+      } catch {
+        // Parent service-list refresh failure must not discard verified GitHub connection state.
       }
     }
   };
@@ -141,7 +161,9 @@ function GitHubWorkspaceConnection({
     };
   }, [selected]);
 
-  const scopeOpen = canManageScope && (data?.status === 'needs_scope' || editingScope);
+  const statusUnverified = statusLoading || !data || Boolean(statusError);
+  const status = statusUnverified ? null : data.status;
+  const scopeOpen = !statusUnverified && canManageScope && (status === 'needs_scope' || editingScope);
   useEffect(() => {
     if (!scopeOpen) {
       setCandidateRepos(null);
@@ -167,7 +189,7 @@ function GitHubWorkspaceConnection({
   }, [scopeOpen, workspaceScopeId]);
 
   const connect = async () => {
-    if (!data || !ownsWorkspace() || pending.current) return;
+    if (statusUnverified || !data || !ownsWorkspace() || pending.current) return;
     const owns = githubSessionOwner();
     const startOwnerKey = `${user?.id ?? ''}::${workspaceScopeId}`;
     pending.current = true;
@@ -260,8 +282,6 @@ function GitHubWorkspaceConnection({
     }
   };
 
-  const status = data?.status ?? 'not_connected';
-
   const rowContent = (
     <div
       ref={row}
@@ -274,7 +294,15 @@ function GitHubWorkspaceConnection({
           <ServiceLogo service="github" className="w-6 h-6" />
           GitHub
         </h3>
-        {status === 'connected' ? (
+        {statusLoading ? (
+          <span className={connectionBadgeClass('neutral')}>
+            Đang kiểm tra kết nối…
+          </span>
+        ) : statusError || !status ? (
+          <span className={connectionBadgeClass('warning')}>
+            Tạm thời gián đoạn
+          </span>
+        ) : status === 'connected' ? (
           <span className={connectionBadgeClass('connected')}>
             Đã kết nối
           </span>
@@ -288,7 +316,7 @@ function GitHubWorkspaceConnection({
           </span>
         ) : (
           <span className={connectionBadgeClass('neutral')}>
-            {data ? 'Chưa kết nối' : 'Đang kiểm tra kết nối…'}
+            Chưa kết nối
           </span>
         )}
       </div>
@@ -365,12 +393,22 @@ function GitHubWorkspaceConnection({
       )}
 
       <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-[#F3F4F6] dark:border-[#3a312a]">
-        {status === 'not_connected' || status === 'reconnect_required' || status === 'unconfigured' ? (
+        {statusUnverified ? (
+          <button
+            id="github-retry-status"
+            type="button"
+            className={secondary}
+            disabled={statusLoading || busy}
+            onClick={() => void fetchStatus({ notifyParentOnSuccess: true })}
+          >
+            Kiểm tra lại GitHub
+          </button>
+        ) : status === 'not_connected' || status === 'reconnect_required' || status === 'unconfigured' ? (
           <button
             id="github-connect"
             type="button"
             className={button}
-            disabled={!data || busy || status === 'unconfigured'}
+            disabled={busy || status === 'unconfigured'}
             onClick={() => void connect()}
           >
             Kết nối GitHub
@@ -544,6 +582,11 @@ function GitHubWorkspaceConnection({
       {busy && (
         <p role="status" className="text-xs text-[#6A5F56]">
           Đang xử lý…
+        </p>
+      )}
+      {statusError && (
+        <p role="alert" className="text-xs text-[#DC2626]">
+          {statusError}
         </p>
       )}
       {error && (
