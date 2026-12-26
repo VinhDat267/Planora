@@ -603,7 +603,8 @@ it('R4-01 & R4-03: GitHub transient refusal over SSE & history preserves retry a
   // While GitHub is temporarily unavailable and Slack is missing: GitHub gets recheck button, Slack gets connect link, no resend, and Slack guidance is preserved
   expect(await screen.findByRole('button', { name: 'Kiểm tra lại GitHub' })).toBeInTheDocument();
   expect(screen.getByRole('link', { name: /Kết nối Slack/ })).toBeInTheDocument();
-  expect(screen.getByText(/Hãy kết nối dịch vụ và cấp phạm vi tài nguyên được phép/)).toBeInTheDocument();
+  expect(screen.getByText('GitHub tạm thời không phản hồi; Slack chưa được kết nối hoặc chưa có tài nguyên được phép.')).toBeInTheDocument();
+  expect(screen.getByText(/kết nối Slack và cấp phạm vi tài nguyên được phép/)).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
   // Once GitHub recovers while Slack is STILL missing: still NO resend!
   mixedView.rerender(
@@ -863,5 +864,243 @@ it('R5-P3: recovered GitHub refusal clears contradictory connect banner and mixe
   expect(onSendMessage).toHaveBeenCalledTimes(1);
   expect(onSendMessage).toHaveBeenCalledWith('Đọc PR nhom/ati và gửi lên Slack');
   viewB.unmount();
+});
+
+it('R6-01 & R6-02: gates unhealthy shared services while keeping unchecked policy and derives live refusal banners across the full state matrix', async () => {
+  const navigate = vi.fn();
+  const onSendMessage = vi.fn();
+  const onRefreshServices = vi.fn();
+  const mixedRequest = 'Đọc PR nhom/ati và gửi lên Slack';
+
+  const ghHealthy = {
+    id: 'github',
+    name: 'GitHub',
+    configured: true,
+    connected: true,
+    connectionStatus: 'healthy' as const,
+    personalStatus: 'connected' as const,
+    allowedScope: ['nhom/ati'],
+    login: 'octocat',
+  };
+  const ghTemp = {
+    id: 'github',
+    name: 'GitHub',
+    configured: true,
+    connected: false,
+    connectionStatus: 'unhealthy' as const,
+    personalStatus: 'temporarily_unavailable' as const,
+    allowedScope: [],
+    login: 'octocat',
+  };
+  const ghNeedsScope = {
+    id: 'github',
+    name: 'GitHub',
+    configured: false,
+    connected: false,
+    connectionStatus: 'unconfigured' as const,
+    personalStatus: 'needs_scope' as const,
+    allowedScope: [],
+    login: 'octocat',
+  };
+  const ghReconnect = {
+    id: 'github',
+    name: 'GitHub',
+    configured: false,
+    connected: false,
+    connectionStatus: 'unconfigured' as const,
+    personalStatus: 'reconnect_required' as const,
+    allowedScope: [],
+  };
+  const slackHealthy = {
+    id: 'slack',
+    name: 'Slack',
+    configured: true,
+    connected: true,
+    connectionStatus: 'healthy' as const,
+  };
+  const slackUnchecked = {
+    id: 'slack',
+    name: 'Slack',
+    configured: true,
+    connected: false,
+    connectionStatus: 'unchecked' as const,
+  };
+  const slackUnhealthy = {
+    id: 'slack',
+    name: 'Slack',
+    configured: true,
+    connected: false,
+    connectionStatus: 'unhealthy' as const,
+  };
+  const slackUnconfigured = {
+    id: 'slack',
+    name: 'Slack',
+    configured: false,
+    connected: false,
+    connectionStatus: 'unconfigured' as const,
+  };
+
+  const renderMixed = (svcs: any[], role: 'admin' | 'member' = 'admin') => (
+    <Cockpit
+      user={user(role)}
+      navigate={navigate}
+      services={svcs}
+      servicesLoading={false}
+      servicesError={null}
+      onRefreshServices={onRefreshServices}
+      onSendMessage={onSendMessage}
+      onNewConversation={() => {}}
+      onSelectConversation={() => {}}
+      onSettings={() => {}}
+      onApprove={() => {}}
+      onCancel={() => {}}
+      recovery={null}
+    />
+  );
+
+  // Seed a mixed [GitHub, Slack] refusal with planner's original combined copy
+  useChatStore.getState().setConversationId('R6M');
+  useChatStore.getState().addMessage({ id: 'u-r6m', role: 'user', content: mixedRequest });
+  act(() => {
+    handleSSEEvent(
+      'refusal',
+      JSON.stringify({
+        reason: 'GitHub và Slack chưa được kết nối hoặc chưa có tài nguyên được phép.',
+        suggestion: 'Hãy kết nối dịch vụ và cấp phạm vi tài nguyên được phép trước khi lập kế hoạch.',
+        unavailableServices: [
+          { id: 'github', name: 'GitHub' },
+          { id: 'slack', name: 'Slack' },
+        ],
+      }),
+      undefined,
+      'R6M',
+    );
+  });
+
+  // 1. R6-01 (P2): GitHub connected + Slack unhealthy -> MUST NOT allow resend, keeps 'Không kết nối được' pill and admin check CTA
+  const { rerender, unmount } = render(renderMixed([ghHealthy, slackUnhealthy]));
+  const list1 = await screen.findByLabelText('Trạng thái các dịch vụ trong yêu cầu này');
+  expect(within(list1).getByText('Không kết nối được')).toBeInTheDocument();
+  expect(within(list1).getByText('Không kết nối được').parentElement?.className).not.toMatch(/bg-emerald-50/);
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  expect(screen.queryByText(/GitHub và Slack đã sẵn sàng/)).toBeNull();
+  expect(screen.queryByText(/GitHub và Slack đã được kết nối/)).toBeNull();
+  expect(screen.getByText('Slack hiện không kết nối được.')).toBeInTheDocument();
+  expect(screen.getByText(/GitHub đã sẵn sàng\./)).toBeInTheDocument();
+  const checkSlackLink = screen.getByRole('link', { name: /Kiểm tra kết nối Slack/ });
+  expect(checkSlackLink).toHaveAttribute('href', '/settings#slack');
+  fireEvent.click(checkSlackLink);
+  expect(navigate).toHaveBeenCalledWith('/settings#slack');
+
+  // 1b. Non-admin member sees admin notice and NO settings link or resend button when Slack is unhealthy
+  rerender(renderMixed([ghHealthy, slackUnhealthy], 'member'));
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  expect(screen.queryByRole('link', { name: /Kiểm tra kết nối Slack/ })).toBeNull();
+  expect(screen.getByText(/báo quản trị viên kiểm tra lại kết nối Slack/)).toBeInTheDocument();
+
+  // 2. R6-02 (P3): GitHub connected + Slack unconfigured -> banner names ONLY Slack as unconfigured, acknowledges GitHub ready
+  rerender(renderMixed([ghHealthy, slackUnconfigured]));
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  expect(screen.queryByText(/GitHub và Slack chưa được kết nối/)).toBeNull();
+  expect(screen.getByText('Slack chưa được kết nối hoặc chưa có tài nguyên được phép.')).toBeInTheDocument();
+  expect(screen.getByText(/GitHub đã sẵn sàng\./)).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: /Kết nối Slack/ })).toHaveAttribute('href', '/settings#slack');
+
+  // 3. R6-02 (P3): GitHub temporarily_unavailable + Slack healthy -> banner names ONLY GitHub transient outage, acknowledges Slack ready
+  rerender(renderMixed([ghTemp, slackHealthy]));
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  expect(screen.queryByText(/GitHub và Slack chưa được kết nối/)).toBeNull();
+  expect(screen.getByText('GitHub tạm thời không phản hồi.')).toBeInTheDocument();
+  expect(screen.getByText(/Slack đã sẵn sàng\./)).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Kiểm tra lại GitHub' })).toBeEnabled();
+  expect(screen.queryByRole('link', { name: /Kết nối Slack/ })).toBeNull();
+
+  // 4. Both missing with distinct live states: GitHub temporarily_unavailable + Slack unhealthy
+  rerender(renderMixed([ghTemp, slackUnhealthy]));
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  expect(screen.getByText('GitHub tạm thời không phản hồi; Slack hiện không kết nối được.')).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Kiểm tra lại GitHub' })).toBeEnabled();
+  expect(screen.getByRole('link', { name: /Kiểm tra kết nối Slack/ })).toHaveAttribute('href', '/settings#slack');
+
+  // 5. GitHub needs_scope + Slack healthy -> banner reports scope issue for GitHub only, acknowledges Slack ready
+  rerender(renderMixed([ghNeedsScope, slackHealthy]));
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  expect(screen.getByText('GitHub chưa chọn phạm vi tài nguyên hoặc chưa đủ quyền truy cập.')).toBeInTheDocument();
+  expect(screen.getByText(/Slack đã sẵn sàng\./)).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: /Chọn repository GitHub/ })).toHaveAttribute('href', '/settings#github-scope');
+
+  // 6. R6-01 (unchecked policy preserved): GitHub connected + Slack unchecked -> neutral 'Chưa kiểm tra' pill AND resend enabled
+  rerender(renderMixed([ghHealthy, slackUnchecked]));
+  const listUnchecked = screen.getByLabelText('Trạng thái các dịch vụ trong yêu cầu này');
+  expect(within(listUnchecked).getByText('Chưa kiểm tra')).toBeInTheDocument();
+  expect(screen.getByText('GitHub và Slack đã sẵn sàng cho yêu cầu này.')).toBeInTheDocument();
+  const resendUnchecked = screen.getByRole('button', { name: 'Gửi lại yêu cầu' });
+  expect(onSendMessage).not.toHaveBeenCalled();
+  fireEvent.click(resendUnchecked);
+  expect(onSendMessage).toHaveBeenCalledTimes(1);
+  expect(onSendMessage).toHaveBeenCalledWith(mixedRequest);
+
+  // 7. Full recovery: GitHub connected + Slack healthy -> resend enabled
+  onSendMessage.mockClear();
+  rerender(renderMixed([ghHealthy, slackHealthy]));
+  expect(screen.getByText('GitHub và Slack đã sẵn sàng cho yêu cầu này.')).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Gửi lại yêu cầu' })).toBeEnabled();
+  unmount();
+
+  // 8. Shared Notion unhealthy is ALSO gated like Slack (not treated as usable just because configured=true)
+  useChatStore.getState().reset();
+  useChatStore.getState().setConversationId('R6N');
+  useChatStore.getState().addMessage({ id: 'u-r6n', role: 'user', content: 'Đọc PR nhom/ati và ghi vào Notion' });
+  act(() => {
+    handleSSEEvent(
+      'refusal',
+      JSON.stringify({
+        reason: 'GitHub và Notion chưa được kết nối hoặc chưa có tài nguyên được phép.',
+        unavailableServices: [
+          { id: 'github', name: 'GitHub' },
+          { id: 'notion', name: 'Notion' },
+        ],
+      }),
+      undefined,
+      'R6N',
+    );
+  });
+  const sharedUnhealthyNotion = {
+    id: 'notion',
+    name: 'Notion',
+    configured: true,
+    connected: false,
+    connectionStatus: 'unhealthy' as const,
+  };
+  const notionView = render(renderMixed([ghHealthy, sharedUnhealthyNotion]));
+  expect(await screen.findByText('Notion hiện không kết nối được.')).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+  expect(screen.getByRole('link', { name: /Kiểm tra kết nối Notion/ })).toHaveAttribute('href', '/settings#notion');
+  notionView.unmount();
+
+  // 9. Single-service transition: GitHub transient refusal turns into genuine reconnect_required after refresh -> clears stale "vẫn còn hiệu lực" copy
+  useChatStore.getState().reset();
+  useChatStore.getState().setConversationId('R6G');
+  useChatStore.getState().addMessage({ id: 'u-r6g', role: 'user', content: 'Liệt kê PR mở trên nhom/ati' });
+  act(() => {
+    handleSSEEvent(
+      'refusal',
+      JSON.stringify({
+        reason: 'GitHub tạm thời không phản hồi.',
+        suggestion: 'Kết nối GitHub của bạn vẫn còn hiệu lực. Hãy thử lại sau ít phút.',
+        unavailableServices: [{ id: 'github', name: 'GitHub' }],
+      }),
+      undefined,
+      'R6G',
+    );
+  });
+  const transitionView = render(renderMixed([ghTemp]));
+  expect(await screen.findByText('GitHub tạm thời không phản hồi.')).toBeInTheDocument();
+  expect(screen.getByText('Kết nối GitHub của bạn vẫn còn hiệu lực. Hãy thử lại sau ít phút.')).toBeInTheDocument();
+  transitionView.rerender(renderMixed([ghReconnect]));
+  expect(screen.getByText('GitHub cần kết nối lại.')).toBeInTheDocument();
+  expect(screen.queryByText(/vẫn còn hiệu lực/)).toBeNull();
+  expect(screen.getByRole('link', { name: /Kết nối lại GitHub/ })).toBeInTheDocument();
+  transitionView.unmount();
 });
 

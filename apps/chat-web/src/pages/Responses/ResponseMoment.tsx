@@ -131,16 +131,22 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
   const githubCheckFailed = Boolean(servicesError);
   const githubChecking = Boolean(servicesLoading);
   const canRecoverShared = connectFromChat || hasPersonalRecoveryService;
+  const isSharedServiceUsable = (svc: ServiceInfo | undefined): boolean => {
+    if (!svc || svc.configured !== true) return false;
+    if (svc.connectionStatus === 'unhealthy' || svc.connectionStatus === 'unconfigured') return false;
+    if (svc.connectionStatus === 'healthy' || svc.connectionStatus === 'unchecked') return true;
+    return svc.connected !== false;
+  };
   const usable = (id: string) => {
     if (servicesError) return false;
     if (id === 'github') return !servicesLoading && current('github')?.personalStatus === 'connected';
     return id === 'trello' || id === 'telegram' || id === 'myjira'
       ? current(id)?.personalStatus === 'connected'
       : id === 'notion'
-      ? current('notion')?.personalStatus === 'connected' || Boolean(canRecoverShared && current('notion')?.configured === true)
+      ? current('notion')?.personalStatus === 'connected' || Boolean(canRecoverShared && isSharedServiceUsable(current('notion')))
       : id === 'gmail' || id === 'mycalendar' || id === 'mysheets'
       ? Boolean(connectFromChat && current(id)?.personalStatus === 'connected')
-      : Boolean(canRecoverShared && current(id)?.configured === true);
+      : Boolean(canRecoverShared && isSharedServiceUsable(current(id)));
   };
   const reconnect = connectFromChat && current('gmail')?.personalStatus === 'reconnect_required';
   const mycalStatus = current('mycalendar')?.personalStatus;
@@ -153,6 +159,7 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
   const telegramStatus = current('telegram')?.personalStatus;
   const myjiraStatus = current('myjira')?.personalStatus;
   const missing = unavailable.filter(row => !usable(row.id));
+  const recovered = unavailable.filter(row => usable(row.id));
   const allRecovered = unavailable.length > 0 && missing.length === 0 && !servicesLoading && !servicesError;
   const resend = allRecovered && onResend;
   const hasGmail = missing.some(row => row.id === 'gmail');
@@ -160,26 +167,6 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
   const hasMySheets = missing.some(row => row.id === 'mysheets');
   const hasTrello = missing.some(row => row.id === 'trello');
   const hasGitHub = missing.some(row => row.id === 'github');
-  const onlyGitHubMissing = missing.length > 0 && missing.every(row => row.id === 'github');
-  const isGenericPlannerConnectReason =
-    reason === 'GitHub chưa được kết nối hoặc chưa có tài nguyên được phép.' ||
-    reason === 'Dịch vụ được yêu cầu chưa khả dụng hoặc chưa được cấp quyền trong kết nối này.';
-  const isGenericPlannerConnectSuggestion =
-    suggestion === 'Hãy kết nối dịch vụ và cấp phạm vi tài nguyên được phép trước khi lập kế hoạch.';
-  const displayReason = allRecovered
-    ? `${listOf(unavailable.map(row => row.name))} đã sẵn sàng cho yêu cầu này.`
-    : onlyGitHubMissing && githubRetryable && isGenericPlannerConnectReason
-    ? githubChecking
-      ? 'Đang kiểm tra trạng thái kết nối GitHub.'
-      : githubCheckFailed
-      ? 'Tạm thời chưa kiểm tra được trạng thái kết nối GitHub.'
-      : 'GitHub tạm thời không phản hồi.'
-    : reason;
-  const displaySuggestion = allRecovered
-    ? ''
-    : onlyGitHubMissing && githubRetryable && isGenericPlannerConnectSuggestion
-    ? 'Kết nối GitHub của bạn có thể vẫn còn hiệu lực. Hãy thử kiểm tra lại GitHub sau ít phút.'
-    : suggestion;
   const notionSvc = current('notion');
   const isNotionPersonal = notionSvc ? Boolean(notionSvc.personalStatus) : Boolean(conversationId);
   const hasNotion = isNotionPersonal && missing.some(row => row.id === 'notion');
@@ -187,6 +174,161 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
   const hasMyJira = missing.some(row => row.id === 'myjira');
   const shared = missing.filter(row => row.id !== 'gmail' && row.id !== 'mycalendar' && row.id !== 'mysheets' && row.id !== 'trello' && row.id !== 'github' && (!isNotionPersonal || row.id !== 'notion') && row.id !== 'telegram' && row.id !== 'myjira');
   const path = shared.length === 1 ? `/settings#${encodeURIComponent(shared[0].id)}` : '/settings';
+  const deriveRefusalBanner = (): { displayReason: string; displaySuggestion: string } => {
+    if (unavailable.length === 0 || !canRecoverShared) {
+      return { displayReason: reason, displaySuggestion: suggestion };
+    }
+    if (servicesError) {
+      if (unavailable.every(row => row.id === 'github')) {
+        return {
+          displayReason: 'Tạm thời chưa kiểm tra được trạng thái kết nối GitHub.',
+          displaySuggestion: 'Kết nối GitHub của bạn có thể vẫn còn hiệu lực. Hãy thử kiểm tra lại GitHub sau ít phút.',
+        };
+      }
+      return {
+        displayReason: 'Tạm thời chưa kiểm tra được trạng thái kết nối dịch vụ.',
+        displaySuggestion: 'Hãy kiểm tra lại trạng thái dịch vụ sau ít phút trước khi gửi lại yêu cầu.',
+      };
+    }
+    if (servicesLoading) {
+      if (unavailable.every(row => row.id === 'github')) {
+        return {
+          displayReason: 'Đang kiểm tra trạng thái kết nối GitHub.',
+          displaySuggestion: 'Kết nối GitHub của bạn có thể vẫn còn hiệu lực. Hãy thử kiểm tra lại GitHub sau ít phút.',
+        };
+      }
+      if (unavailable.some(row => row.id === 'github')) {
+        return {
+          displayReason: 'Đang kiểm tra lại trạng thái các dịch vụ trong yêu cầu này.',
+          displaySuggestion: '',
+        };
+      }
+      return { displayReason: reason, displaySuggestion: suggestion };
+    }
+    if (allRecovered) {
+      return {
+        displayReason: `${listOf(unavailable.map(row => row.name))} đã sẵn sàng cho yêu cầu này.`,
+        displaySuggestion: '',
+      };
+    }
+
+    type MissingBucket = 'transient' | 'unhealthy' | 'reconnect' | 'needsScope' | 'needsConnect';
+    const classifyMissing = (row: { id: string; name: string }): MissingBucket => {
+      const svc = current(row.id);
+      const pStatus = svc?.personalStatus;
+      if ((row.id === 'github' && githubRetryable) || pStatus === 'temporarily_unavailable') {
+        return 'transient';
+      }
+      if (
+        !pStatus &&
+        svc &&
+        (svc.connectionStatus === 'unhealthy' ||
+          (svc.configured === true && svc.connected === false && svc.connectionStatus !== 'unchecked'))
+      ) {
+        return 'unhealthy';
+      }
+      if (pStatus === 'reconnect_required') {
+        return 'reconnect';
+      }
+      if (
+        pStatus === 'scope_required' ||
+        pStatus === 'needs_scope' ||
+        pStatus === 'needs_membership' ||
+        pStatus === 'identity_connected' ||
+        pStatus === 'needs_workspace'
+      ) {
+        return 'needsScope';
+      }
+      return 'needsConnect';
+    };
+
+    const buckets: Record<MissingBucket, Array<{ id: string; name: string }>> = {
+      transient: [],
+      unhealthy: [],
+      reconnect: [],
+      needsScope: [],
+      needsConnect: [],
+    };
+    for (const row of missing) {
+      buckets[classifyMissing(row)].push(row);
+    }
+
+    if (unavailable.length === 1 && missing.length === 1) {
+      const soleBucket = classifyMissing(missing[0]);
+      const combinedOriginal = `${reason} ${suggestion}`;
+      const looksLikeTransientCopy = /tạm thời|vẫn còn hiệu lực|không phản hồi/i.test(combinedOriginal);
+      const looksLikeConnectCopy = /chưa được kết nối|chưa Kết nối|Hãy kết nối dịch vụ|cần kết nối/i.test(combinedOriginal);
+      if (soleBucket === 'needsConnect' && !looksLikeTransientCopy) {
+        return { displayReason: reason, displaySuggestion: suggestion };
+      }
+      if (soleBucket === 'transient' && looksLikeTransientCopy && !looksLikeConnectCopy) {
+        return { displayReason: reason, displaySuggestion: suggestion };
+      }
+      if (
+        soleBucket === 'needsScope' &&
+        /phạm vi|chưa chọn|quyền|repository|bảng|lịch|chat|database|site/i.test(combinedOriginal) &&
+        !looksLikeTransientCopy
+      ) {
+        return { displayReason: reason, displaySuggestion: suggestion };
+      }
+      if (soleBucket === 'reconnect' && !looksLikeTransientCopy && /kết nối lại/i.test(combinedOriginal)) {
+        return { displayReason: reason, displaySuggestion: suggestion };
+      }
+    }
+
+    const reasonClauses: string[] = [];
+    const actionClauses: string[] = [];
+    const isSharedMissing = (row: { id: string }) => shared.some(s => s.id === row.id);
+
+    if (buckets.transient.length > 0) {
+      const names = listOf(buckets.transient.map(r => r.name));
+      reasonClauses.push(`${names} tạm thời không phản hồi`);
+      actionClauses.push(`kiểm tra lại ${names} sau ít phút`);
+    }
+    if (buckets.unhealthy.length > 0) {
+      const names = listOf(buckets.unhealthy.map(r => r.name));
+      reasonClauses.push(`${names} hiện không kết nối được`);
+      actionClauses.push(
+        canConfigure
+          ? `kiểm tra lại kết nối ${names} trong trang Kết nối dịch vụ`
+          : `báo quản trị viên kiểm tra lại kết nối ${names}`,
+      );
+    }
+    if (buckets.reconnect.length > 0) {
+      const names = listOf(buckets.reconnect.map(r => r.name));
+      reasonClauses.push(`${names} cần kết nối lại`);
+      actionClauses.push(`kết nối lại ${names}`);
+    }
+    if (buckets.needsScope.length > 0) {
+      const names = listOf(buckets.needsScope.map(r => r.name));
+      reasonClauses.push(`${names} chưa chọn phạm vi tài nguyên hoặc chưa đủ quyền truy cập`);
+      actionClauses.push(`cập nhật phạm vi tài nguyên cho ${names}`);
+    }
+    if (buckets.needsConnect.length > 0) {
+      const names = listOf(buckets.needsConnect.map(r => r.name));
+      reasonClauses.push(`${names} chưa được kết nối hoặc chưa có tài nguyên được phép`);
+      const allNeedAdmin = !canConfigure && buckets.needsConnect.every(isSharedMissing);
+      actionClauses.push(
+        allNeedAdmin
+          ? `nhờ quản trị viên kết nối ${names}`
+          : `kết nối ${names} và cấp phạm vi tài nguyên được phép`,
+      );
+    }
+
+    const recoveredPrefix = recovered.length > 0 ? `${listOf(recovered.map(r => r.name))} đã sẵn sàng. ` : '';
+    const derivedSuggestion =
+      recovered.length === 0 &&
+      buckets.transient.length === missing.length &&
+      buckets.transient.every(r => r.id === 'github')
+        ? 'Kết nối GitHub của bạn có thể vẫn còn hiệu lực. Hãy thử kiểm tra lại GitHub sau ít phút.'
+        : `${recoveredPrefix}Hãy ${actionClauses.join(', đồng thời ')} trước khi gửi lại yêu cầu.`;
+
+    return {
+      displayReason: `${reasonClauses.join('; ')}.`,
+      displaySuggestion: derivedSuggestion,
+    };
+  };
+  const { displayReason, displaySuggestion } = deriveRefusalBanner();
   const back = conversationId ? conversationReturnPath(`/c/${conversationId}`) : null;
   const [starting, setStarting] = useState(false), [startError, setStartError] = useState('');
   const [pendingNativeRedirect, setPendingNativeRedirect] = useState<{
@@ -341,7 +483,13 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
         <p className="text-xs font-semibold text-[#6A5F56] uppercase tracking-wider mb-1.5 sm:mb-2">Trạng thái các dịch vụ trong yêu cầu này</p>
         <div id="s1-services-list" aria-label="Trạng thái các dịch vụ trong yêu cầu này" className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 sm:gap-2">
           {rows.map(service => {
-            const status = ids.has(service.id) && !usable(service.id) ? 'unconfigured' : service.connectionStatus ?? (service.configured ? 'unchecked' : 'unconfigured');
+            const rawStatus = service.connectionStatus ?? (service.configured ? 'unchecked' : 'unconfigured');
+            const status =
+              ids.has(service.id) && !usable(service.id)
+                ? canRecoverShared && rawStatus === 'unhealthy' && !current(service.id)?.personalStatus
+                  ? 'unhealthy'
+                  : 'unconfigured'
+                : rawStatus;
             const gmailConnected = service.id === 'gmail' && usable('gmail');
             const mycalConnected = service.id === 'mycalendar' && usable('mycalendar');
             const mysheetsConnected = service.id === 'mysheets' && usable('mysheets');
@@ -658,7 +806,7 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
             <span aria-hidden="true">→</span>
           </a>
         )}
-        {shared.length > 0 && (canConfigure ? <a href={path} onClick={event => { event.preventDefault(); navigate(path); }} className={`${primary} flex items-center gap-1.5`}>{shared.length === 1 ? `Kết nối ${shared[0].name}` : 'Kết nối dịch vụ'}<span aria-hidden="true">→</span></a> : <p className="text-xs sm:text-sm text-[#51463E] leading-relaxed">Chỉ quản trị viên kết nối được dịch vụ mới. Bạn hãy báo quản trị viên của nhóm.</p>)}
+        {shared.length > 0 && (canConfigure ? <a href={path} onClick={event => { event.preventDefault(); navigate(path); }} className={`${primary} flex items-center gap-1.5`}>{shared.length === 1 ? (current(shared[0].id)?.connectionStatus === 'unhealthy' ? `Kiểm tra kết nối ${shared[0].name}` : `Kết nối ${shared[0].name}`) : 'Kết nối dịch vụ'}<span aria-hidden="true">→</span></a> : <p className="text-xs sm:text-sm text-[#51463E] leading-relaxed">Chỉ quản trị viên kết nối được dịch vụ mới. Bạn hãy báo quản trị viên của nhóm.</p>)}
         {!unavailable.length && suggestion && <button type="button" onClick={() => onEdit(suggestion)} className={primary}>Thử: {suggestion}</button>}
         <button type="button" onClick={() => onEdit(request)} className={secondary}>Sửa yêu cầu</button>
       </div>
