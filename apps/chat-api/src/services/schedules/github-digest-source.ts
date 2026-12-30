@@ -67,7 +67,8 @@ const WRITE_INTENT_PATTERNS = [
   /\bcreate\s+(?:a\s+)?card\b/i,
 ];
 
-const EXPLICIT_REPO_TOKEN_RE = /\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\b/g;
+const EXPLICIT_REPO_TOKEN_RE =
+  /(?<![\p{L}\p{N}_./-])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+?)(?=(?:\.(?=\s|$|[,;!?)])|[^\p{L}\p{N}_/.-]|$))/gu;
 
 export interface GitHubDigestDeps {
   githubConnection?: (userId: string, scopeId?: string) => Promise<any>;
@@ -250,30 +251,63 @@ const EXPLICIT_SHORT_NAME_STOPWORDS = new Set([
   'team',
 ]);
 
+const KEYWORD_GENERIC_FOLLOWERS = new Set([
+  'github',
+  'in',
+  'on',
+  'of',
+  'from',
+  'to',
+  'for',
+  'with',
+  'by',
+  'at',
+  'and',
+  'or',
+  'va',
+  'hoac',
+  'la',
+  'cua',
+  'nay',
+  'nao',
+  'trong',
+  'tren',
+  'gui',
+  'qua',
+  'len',
+  'vao',
+  'cho',
+  'moi',
+  'hang',
+]);
+
 const REPO_KEYWORD_RE =
   /(?:^|[^\p{L}\p{N}_-])(?:repos?|repository|repositories)(?:\s*:\s*|\s+)/giu;
 
 const REPO_LIST_SEP_RE =
-  /^(?:,\s*(?:(?:và|and|&)\s+)?|\s+(?:và|and|&)\s+)(?:(?:repos?|repository|repositories)(?:\s*:\s*|\s+))?/iu;
+  /^(?:,\s*(?:(?:và|and|&)\s+)?|\s+(?:và|and|&)\s+)((?:repos?|repository|repositories)(?:\s*:\s*|\s+))?/iu;
 
 const REPO_ITEM_RE =
-  /^(?:(['"`])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)\1|\u201C([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)\u201D|\u2018([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)\u2019|((?:\.(?=[A-Za-z0-9_-])|[A-Za-z0-9_-])(?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?(?:\/(?:\.(?=[A-Za-z0-9_-])|[A-Za-z0-9_-])(?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?)*))(?=$|[^\p{L}\p{N}_/.-]|\.(?:$|\s))/u;
+  /^(?:(['"`])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)\1|\u201C([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)\u201D|\u2018([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)\u2019|((?:\.(?=[A-Za-z0-9_-])|[A-Za-z0-9_-])(?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?(?:\/(?:\.(?=[A-Za-z0-9_-])|[A-Za-z0-9_-])(?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?)*))(?=$|[^\p{L}\p{N}_/.-]|\.(?:$|\s|[,;!?)]))/u;
+
+const BARE_COUNT_UNIT_RE =
+  /^\s+(?:ngày|ngay|giờ|gio|tiếng|tieng|tuần|tuan|tháng|thang|days?|hours?|weeks?|months?|issues?|prs?|cards?)(?=$|[^\p{L}\p{N}_-])/iu;
+
+const BARE_REPO_ITEM_TAIL_RE =
+  /^(?:\s*$|\s*[,;:.!?)]|\s+(?:và|and|&|gửi|gui|lên|len|vào|vao|qua|sang|tới|toi|đến|den|cho|trên|tren|trong|mỗi|moi|hàng|hang|hằng|lúc|luc|ngày|ngay|quá|hơn|hon|to|in|into|on|via|every|daily|weekly|at|for)(?=$|[^\p{L}\p{N}_-]))/iu;
 
 function extractExplicitFullNames(request: string): string[] {
   const out = new Set<string>();
   for (const match of request.matchAll(EXPLICIT_REPO_TOKEN_RE)) {
     const token = match[1];
-    if (token && isValidGitHubRepoFullName(token) && !/^\d+\/\d+$/.test(token)) {
+    if (token && !/^\d+(?:\/\d+)+$/.test(token)) {
       out.add(token);
     }
   }
   return [...out];
 }
 
-function extractExplicitShortNames(
-  request: string,
-  knownShortNames?: ReadonlySet<string>,
-): string[] {
+function extractExplicitShortNames(request: string): string[] {
   const out: string[] = [];
   const seenLower = new Set<string>();
   let match: RegExpExecArray | null;
@@ -284,32 +318,70 @@ function extractExplicitShortNames(
     let firstInList = true;
 
     while (cursor < request.length) {
+      let hasRepoKeyword = firstInList;
+      const savedCursor = cursor;
       if (!firstInList) {
         const sep = REPO_LIST_SEP_RE.exec(request.slice(cursor));
         if (!sep) break;
+        hasRepoKeyword = Boolean(sep[1]);
         cursor += sep[0].length;
       }
       firstInList = false;
 
-      const item = REPO_ITEM_RE.exec(request.slice(cursor));
-      if (!item) break;
+      const slice = request.slice(cursor);
+      const item = REPO_ITEM_RE.exec(slice);
+      if (!item) {
+        if (!hasRepoKeyword) cursor = savedCursor;
+        break;
+      }
       const quoted = item[2] ?? item[3] ?? item[4];
       const unquoted = item[5];
       const token = (quoted ?? unquoted ?? '').trim();
+      const afterItem = slice.slice(item[0].length);
       cursor += item[0].length;
 
-      if (!token) break;
+      if (!token) {
+        if (!hasRepoKeyword) cursor = savedCursor;
+        break;
+      }
       if (token.includes('/')) {
         continue;
       }
       const lower = token.toLowerCase();
-      if (
-        !quoted &&
-        !knownShortNames?.has(lower) &&
-        (EXPLICIT_SHORT_NAME_STOPWORDS.has(lower) || /^\d+$/.test(lower))
-      ) {
-        break;
+
+      if (!quoted) {
+        if (hasRepoKeyword) {
+          if (lower === 'github') {
+            const nextSlice = afterItem.replace(/^\s+/, '');
+            const nextItem = REPO_ITEM_RE.exec(nextSlice);
+            const nextQuoted = nextItem ? (nextItem[2] ?? nextItem[3] ?? nextItem[4]) : undefined;
+            const nextToken = nextItem ? (nextQuoted ?? nextItem[5] ?? '').trim() : '';
+            const shouldSkipGithub =
+              Boolean(nextToken) &&
+              (Boolean(nextQuoted) ||
+                nextToken.includes('/') ||
+                !EXPLICIT_SHORT_NAME_STOPWORDS.has(nextToken.toLowerCase()));
+            if (shouldSkipGithub) {
+              firstInList = true;
+              continue;
+            }
+            break;
+          }
+          if (KEYWORD_GENERIC_FOLLOWERS.has(lower)) {
+            break;
+          }
+        } else {
+          if (
+            EXPLICIT_SHORT_NAME_STOPWORDS.has(lower) ||
+            (/^\d+$/.test(lower) && BARE_COUNT_UNIT_RE.test(afterItem)) ||
+            !BARE_REPO_ITEM_TAIL_RE.test(afterItem)
+          ) {
+            cursor = savedCursor;
+            break;
+          }
+        }
       }
+
       if (!seenLower.has(lower)) {
         seenLower.add(lower);
         out.push(token);
@@ -545,10 +617,7 @@ export function createGitHubSourceParamsResolver(
     }
 
     const explicitFullNames = extractExplicitFullNames(normalizedRequest);
-    const explicitShortNames = extractExplicitShortNames(
-      normalizedRequest,
-      new Set(byShortName.keys()),
-    );
+    const explicitShortNames = extractExplicitShortNames(normalizedRequest);
     const hasExplicitRepos = explicitFullNames.length > 0 || explicitShortNames.length > 0;
 
     const matchedRepos = new Set<string>();
@@ -556,6 +625,10 @@ export function createGitHubSourceParamsResolver(
     const ambiguousExplicit: string[] = [];
 
     for (const full of explicitFullNames) {
+      if (!isValidGitHubRepoFullName(full)) {
+        outOfScopeExplicit.push(full);
+        continue;
+      }
       const found = byFullName.get(full.toLowerCase());
       if (found) {
         matchedRepos.add(found.fullName);
@@ -592,6 +665,7 @@ export function createGitHubSourceParamsResolver(
     if (!hasExplicitRepos) {
       for (const item of memberRepos) {
         const nameLower = item.name.toLowerCase();
+        if (EXPLICIT_SHORT_NAME_STOPWORDS.has(nameLower)) continue;
         if ((byShortName.get(nameLower)?.length ?? 0) > 1) continue;
         const escaped = nameLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         if (new RegExp(`(?:^|[^a-z0-9_./-])${escaped}(?:$|[^a-z0-9_./-])`, 'i').test(normalizedRequest)) {

@@ -107,6 +107,12 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
       'Tóm tắt repo “forbidden” gửi Slack',
       'Tóm tắt repo ‘forbidden’ gửi Slack',
       'Tóm tắt repo org/only-one và repo “forbidden” gửi Slack',
+      'Tóm tắt repo report gửi Slack',
+      'Tóm tắt repo 123 gửi Slack',
+      'Tóm tắt repository only-one, 123 gửi Slack',
+      'Tóm tắt repo a/b/c gửi Slack',
+      'Tóm tắt repo org/only-one- gửi Slack',
+      'Tóm tắt repo org/only-one/extra gửi Slack',
     ]) {
       expect((await resolver({ ...baseCtx, request })).ok, request).toBe(false);
     }
@@ -115,6 +121,8 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
       'Tóm tắt repo “only-one” gửi Slack',
       'Mỗi sáng gửi bản tin GitHub qua Slack',
       'Mỗi sáng ngày 12/12 tóm tắt GitHub gửi Slack',
+      'Mỗi sáng lấy PR quá 2 ngày trên repo GitHub org/only-one gửi Slack',
+      'Tóm tắt các repo GitHub gửi Slack',
       'Mỗi sáng tóm tắt repo org/only-one và xem thẻ Trello gửi Telegram',
       'Tóm tắt repo org/only-one và pull request quá 3 ngày gửi Slack',
       'Tóm tắt repo org/only-one, sau đó gửi Slack',
@@ -126,6 +134,31 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
         params: { repos: ['org/only-one'] },
       });
     }
+
+    // Clause continuations / other sources must NOT pull in in-scope repos named pull/email/post/trello
+    ghState.memberRepos = [
+      { repoId: '101', fullName: 'org/only-one', name: 'only-one' },
+      { repoId: '102', fullName: 'org/pull', name: 'pull' },
+      { repoId: '103', fullName: 'org/email', name: 'email' },
+      { repoId: '104', fullName: 'org/post', name: 'post' },
+      { repoId: '105', fullName: 'org/trello', name: 'trello' },
+    ];
+    ghState.connection.repos = ghState.memberRepos.map((r) => r.fullName);
+    for (const [request, expected] of [
+      ['Tóm tắt repo org/only-one và pull request quá 3 ngày gửi Slack', { repos: ['org/only-one'], staleDays: 3 }],
+      ['Tóm tắt repo only-one và pull request quá 3 ngày gửi Slack', { repos: ['org/only-one'], staleDays: 3 }],
+      ['Tóm tắt repo org/only-one và email chưa đọc gửi Telegram', { repos: ['org/only-one'], staleDays: 2 }],
+      ['Summarize repo org/only-one and post to Slack', { repos: ['org/only-one'], staleDays: 2 }],
+      ['Tóm tắt repo org/only-one và Trello gửi Slack', { repos: ['org/only-one'], staleDays: 2 }],
+      ['Mỗi sáng tóm tắt repo org/only-one và xem thẻ Trello gửi Telegram', { repos: ['org/only-one'], staleDays: 2 }],
+      ['Tóm tắt repo org/only-one và repo pull gửi Slack', { repos: ['org/only-one', 'org/pull'], staleDays: 2 }],
+    ] as const) {
+      expect(await resolver({ ...baseCtx, request }), request).toEqual({ ok: true, params: expected });
+    }
+    // Implicit matching must ignore service/stopword repo names when no repo keyword or owner/repo was given
+    expect(
+      (await resolver({ ...baseCtx, request: 'Mỗi sáng gửi bản tin GitHub qua Trello' })).ok,
+    ).toBe(false);
 
     // Duplicate short name must not match ambiguously
     ghState.memberRepos = [
@@ -148,19 +181,24 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
       expect((await resolver({ ...baseCtx, request })).ok, request).toBe(false);
     }
 
-    // In-scope repo whose short name collides with a stopword (e.g. `report`) must be retained when explicitly named
+    // In-scope repos whose short names collide with stopwords or digits must be retained when explicitly named after `repo`
     ghState.memberRepos = [
       { repoId: '1', fullName: 'team-a/api', name: 'api' },
       { repoId: '3', fullName: 'team-a/report', name: 'report' },
+      { repoId: '4', fullName: 'team-a/123', name: '123' },
     ];
-    ghState.connection.repos = ['team-a/api', 'team-a/report'];
-    const stopwordNamedRepo = await resolver({
-      ...baseCtx,
-      request: 'Tóm tắt repo team-a/api và repo report gửi Slack',
-    });
-    expect(stopwordNamedRepo).toEqual({
+    ghState.connection.repos = ['team-a/api', 'team-a/report', 'team-a/123'];
+    expect(
+      await resolver({ ...baseCtx, request: 'Tóm tắt repo team-a/api và repo report gửi Slack' }),
+    ).toEqual({
       ok: true,
       params: { repos: ['team-a/api', 'team-a/report'], staleDays: 2 },
+    });
+    expect(
+      await resolver({ ...baseCtx, request: 'Tóm tắt repo 123 gửi Slack' }),
+    ).toEqual({
+      ok: true,
+      params: { repos: ['team-a/123'], staleDays: 2 },
     });
 
     // Restore duplicate api repos before explicit fullName disambiguation check
