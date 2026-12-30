@@ -33,6 +33,7 @@ import {
   verifyApprovedGenericDigestLive,
   verifyApprovedGenericDigestScheduleRecord,
   verifyGenericDigestSourceLive,
+  type GenericDigestAuthorityErrorCode,
   type GenericDigestAuthorityScheduleRecord,
   type GenericDigestWorkspaceContextRecord,
   type VerifyGenericDigestLocalInTxFn,
@@ -59,6 +60,15 @@ const SAFE_UNCERTAIN_MESSAGES: Readonly<Record<GenericDigestUnknownReasonCode, s
 
 function safeUncertainReason(reasonCode: GenericDigestUnknownReasonCode): string {
   return SAFE_UNCERTAIN_MESSAGES[reasonCode] ?? SAFE_UNCERTAIN_MESSAGES.unknown;
+}
+
+function preDispatchStatus(
+  code: GenericDigestAuthorityErrorCode,
+  signal: AbortSignal,
+): 'interrupted' | 'digest_failed' | 'blocked' {
+  if (code === 'ABORTED' || signal.aborted) return 'interrupted';
+  if (code === 'CONNECTION_UNAVAILABLE') return 'digest_failed';
+  return 'blocked';
 }
 
 export type GenericDigestPluginSource =
@@ -643,10 +653,7 @@ export async function runGenericDigest(
     signal,
   });
   if (!initialLive.ok) {
-    await stop(
-      initialLive.code === 'ABORTED' || signal.aborted ? 'interrupted' : 'blocked',
-      initialLive.reason,
-    );
+    await stop(preDispatchStatus(initialLive.code, signal), initialLive.reason);
   }
   const approved = initialLive as Extract<typeof initialLive, { ok: true }>;
   const approvedConfig = approved.config;
@@ -712,10 +719,7 @@ export async function runGenericDigest(
       signal,
     });
     if (!srcLive.ok) {
-      await stop(
-        srcLive.code === 'ABORTED' || signal.aborted ? 'interrupted' : 'blocked',
-        srcLive.reason,
-      );
+      await stop(preDispatchStatus(srcLive.code, signal), srcLive.reason);
     }
 
     const sourcePlugin = lookupPluginEntry(srcPluginLookup, entry.pluginId);
@@ -876,10 +880,7 @@ export async function runGenericDigest(
       signal,
     });
     if (!liveBeforeAi.ok) {
-      await stop(
-        liveBeforeAi.code === 'ABORTED' || signal.aborted ? 'interrupted' : 'blocked',
-        liveBeforeAi.reason,
-      );
+      await stop(preDispatchStatus(liveBeforeAi.code, signal), liveBeforeAi.reason);
     }
     unionInto(
       expectedCredentialIds,
@@ -1130,10 +1131,7 @@ export async function runGenericDigest(
     signal,
   });
   if (!liveBeforeClaim.ok) {
-    await stop(
-      liveBeforeClaim.code === 'ABORTED' || signal.aborted ? 'interrupted' : 'blocked',
-      liveBeforeClaim.reason,
-    );
+    await stop(preDispatchStatus(liveBeforeClaim.code, signal), liveBeforeClaim.reason);
   }
   unionInto(
     expectedCredentialIds,

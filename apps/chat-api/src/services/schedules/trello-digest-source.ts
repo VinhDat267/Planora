@@ -430,6 +430,14 @@ export function createTrelloSourceParamsResolver(
       return { ok: false, reason: 'Không kiểm tra được kết nối Trello lúc này.' };
     }
 
+    if (trello?.status === 'unavailable') {
+      return {
+        ok: false,
+        transient: true,
+        reason: 'Trello tạm thời không phản hồi. Lịch sẽ thử lại ở kỳ tiếp theo.',
+      };
+    }
+
     if (!trello || trello.status !== 'connected' || !trello.connection) {
       return {
         ok: false,

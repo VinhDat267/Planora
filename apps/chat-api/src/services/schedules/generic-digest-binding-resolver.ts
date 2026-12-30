@@ -17,7 +17,7 @@ import {
 
 export type GenericDigestTargetResolution =
   | { ok: true; target: Record<string, unknown> }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; transient?: true };
 
 export interface GenericDigestTargetResolverContext {
   userId: string;
@@ -38,7 +38,7 @@ export type GenericDigestTargetResolver = (
 
 export type GenericDigestSourceParamsResolution =
   | { ok: true; params: Record<string, unknown> }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; transient?: true };
 
 export interface GenericDigestSourceParamsResolverContext {
   userId: string;

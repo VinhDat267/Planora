@@ -172,13 +172,19 @@ describe.skipIf(!process.env.DATABASE_URL)(
     function buildStack(
       fx: Awaited<ReturnType<typeof seedPersonalUser>>,
       hooks: {
+        githubPluginConnection?: (userId: string, scopeId?: string) => Promise<any>;
+        githubResolverConnection?: (userId: string, scopeId?: string) => Promise<any>;
+        trelloPluginConnection?: (userId: string, scopeId?: string) => Promise<any>;
+        trelloResolverConnection?: (userId: string, scopeId?: string) => Promise<any>;
+        onDestinationVerified?: () => Promise<void>;
         onAfterGitHubRead?: () => Promise<void>;
+        onAfterTrelloRead?: () => Promise<void>;
         onBeforeDeliver?: () => Promise<void>;
         deliverImpl?: (input: any) => Promise<{ externalId: string }>;
         summarizeWithAi?: (input: { renderedText: string; focus?: string; signal: AbortSignal }) => Promise<string>;
       } = {},
     ) {
-      const ghConn = async () => ({
+      const defaultGhConn = async () => ({
         status: 'connected',
         connection: {
           credentialId: fx.ghCred.id,
@@ -188,7 +194,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         },
         memberRepos: [{ repoId: '101', fullName: 'acme/ati', name: 'ati' }],
       });
-      const trConn = async () => {
+      const defaultTrConn = async () => {
         const scope = await trTeamRepo.get(fx.scopeId);
         const boards = scope?.boards ?? [];
         return {
@@ -204,12 +210,16 @@ describe.skipIf(!process.env.DATABASE_URL)(
           memberBoards: boards,
         };
       };
+      const ghPluginConn = hooks.githubPluginConnection ?? defaultGhConn;
+      const ghResolverConn = hooks.githubResolverConnection ?? defaultGhConn;
+      const trPluginConn = hooks.trelloPluginConnection ?? defaultTrConn;
+      const trResolverConn = hooks.trelloResolverConnection ?? defaultTrConn;
 
       const ghPlugin = createGitHubPlugin({
         credentialRepo: credRepo,
         encryptionKey: ENCRYPTION_KEY,
         githubTeamRepo: ghTeamRepo,
-        githubConnection: ghConn,
+        githubConnection: ghPluginConn,
         getDigestAdapter: async () => ({
           execute: async () => {
             await hooks.onAfterGitHubRead?.();
@@ -221,12 +231,13 @@ describe.skipIf(!process.env.DATABASE_URL)(
         credentialRepo: credRepo,
         encryptionKey: ENCRYPTION_KEY,
         trelloTeamRepo: trTeamRepo,
-        trelloConnection: trConn,
+        trelloConnection: trPluginConn,
         getDigestAdapter: async () => ({
           execute: async (tool: string) => {
             if (tool === 'trello.search_lists') {
               return [{ id: 'l-todo', name: 'To Do', boardId: 'b1' }];
             }
+            await hooks.onAfterTrelloRead?.();
             return [
               {
                 id: 'c-1',
@@ -257,8 +268,8 @@ describe.skipIf(!process.env.DATABASE_URL)(
       registry.register(tgPlugin);
 
       const sourceParamsResolvers = new Map([
-        [GITHUB_SERVICE.id, createGitHubSourceParamsResolver({ githubConnection: ghConn })],
-        [TRELLO_SERVICE.id, createTrelloSourceParamsResolver({ trelloConnection: trConn })],
+        [GITHUB_SERVICE.id, createGitHubSourceParamsResolver({ githubConnection: ghResolverConn })],
+        [TRELLO_SERVICE.id, createTrelloSourceParamsResolver({ trelloConnection: trResolverConn })],
       ]);
 
       const telegramConnection = async (uid: string) => {
@@ -275,13 +286,21 @@ describe.skipIf(!process.env.DATABASE_URL)(
         };
       };
 
+      const baseTelegramTargetResolver = createTelegramDigestTargetResolver({
+        pool,
+        telegramConnection: telegramConnection as any,
+      });
+
       const destinationTargetResolvers = new Map([
         [
           'telegram',
-          createTelegramDigestTargetResolver({
-            pool,
-            telegramConnection: telegramConnection as any,
-          }),
+          async (ctx: any) => {
+            const res = await baseTelegramTargetResolver(ctx);
+            if (res.ok && ctx.purpose === 'verify') {
+              await hooks.onDestinationVerified?.();
+            }
+            return res;
+          },
         ],
       ]);
 
@@ -294,6 +313,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
       const runner = createGenericDigestRunner({
         pool,
         pluginRegistry: registry,
+        bindingResolver,
         verifyLocalInTx: createVerifyNativeDigestScopeInTx(),
         ...(hooks.summarizeWithAi ? { summarizeWithAi: hooks.summarizeWithAi } : {}),
       });
@@ -301,9 +321,10 @@ describe.skipIf(!process.env.DATABASE_URL)(
       return { registry, bindingResolver, runner, deliver };
     }
 
-    async function seedScheduleAndRun(
+    async function seedSchedule(
       fx: Awaited<ReturnType<typeof seedPersonalUser>>,
       includeAiSummary: boolean,
+      dueAt: Date = DUE_AT,
     ) {
       const ghScopeHash = computeGitHubScopeHash(fx.scopeId, [{ repoId: '101', fullName: 'acme/ati' }]);
       const trScopeHash = computeTrelloScopeHash(fx.scopeId, 'tw-1', ['b1']);
@@ -366,7 +387,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
             identityVersion: 1,
             metadata: { chatIds: ['-100999888'] },
           },
-          target: { chatId: '-100999888', title: 'ATI Team' },
+          target: { chatId: '-100999888' },
         },
         includeAiSummary,
       };
@@ -383,19 +404,73 @@ describe.skipIf(!process.env.DATABASE_URL)(
           `INSERT INTO schedules(user_id, conv_id, name, request, recurrence, services, status, next_run_at, workspace_mode, workspace_id, kind, digest_config, digest_config_hash, digest_approved_at)
            VALUES($1, $2, 'E3.2 Multi', 'lấy PR quá 7 ngày và thẻ đến hạn trong 48 giờ gửi Telegram', $3::jsonb, ARRAY['github','trello','telegram'], 'active', $4, 'personal', NULL, 'digest', $5::jsonb, $6, now())
            RETURNING id`,
-          [fx.userId, convId, JSON.stringify(RECURRENCE), DUE_AT.toISOString(), JSON.stringify(config), hash],
+          [fx.userId, convId, JSON.stringify(RECURRENCE), dueAt.toISOString(), JSON.stringify(config), hash],
         )
       ).rows[0].id as string;
       await certifyScheduleFixture(pool, scheduleId);
+      return { convId, scheduleId, config, hash };
+    }
+
+    async function seedScheduleAndRun(
+      fx: Awaited<ReturnType<typeof seedPersonalUser>>,
+      includeAiSummary: boolean,
+    ) {
+      const seeded = await seedSchedule(fx, includeAiSummary, DUE_AT);
       const runId = (
         await pool.query(
           `INSERT INTO schedule_runs(schedule_id, schedule_version, conv_id, due_at, status, trigger)
            VALUES($1, 1, $2, $3, 'planning', 'scheduled')
            RETURNING id`,
-          [scheduleId, convId, DUE_AT.toISOString()],
+          [seeded.scheduleId, seeded.convId, DUE_AT.toISOString()],
         )
       ).rows[0].id as string;
-      return { convId, scheduleId, runId, config, hash };
+      return { ...seeded, runId };
+    }
+
+    async function readScheduledRunRow(scheduleId: string, dueAt: Date) {
+      const res = await pool.query<{
+        id: string;
+        status: string;
+        schedule_status: string;
+        delivery_started_at: string | Date | null;
+        dispatched_config_hash: string | null;
+        dispatched_config: any;
+        error: string | null;
+      }>(
+        `SELECT r.id,
+                r.status,
+                s.status AS schedule_status,
+                r.delivery_started_at,
+                r.dispatched_config_hash,
+                r.dispatched_config,
+                r.error
+           FROM schedule_runs r
+           JOIN schedules s ON s.id = r.schedule_id
+          WHERE r.schedule_id = $1
+            AND r.due_at = $2::timestamptz`,
+        [scheduleId, dueAt.toISOString()],
+      );
+      return res.rows[0];
+    }
+
+    async function runDueTick(
+      genericRunner: { runGenericDigest(runId: string, signal: AbortSignal): Promise<{ externalId: string }> },
+      nowAt: Date,
+      timeZone = 'UTC',
+    ) {
+      const scheduleSvc = new ScheduleService({ pool, timeZone });
+      const sr = new ScheduleRunner({
+        pool,
+        timeZone,
+        recordState: (client, row, at) => scheduleSvc.recordState(client, row, at),
+        planRun: async () => {
+          throw new Error('planRun must not be called for V1 generic digest schedules');
+        },
+        runGenericDigest: (runId, signal) => genericRunner.runGenericDigest(runId, signal),
+        now: () => nowAt,
+      });
+      await sr.tick();
+      await sr.stop();
     }
 
     it('parses "lấy PR quá 7 ngày và thẻ đến hạn trong 48 giờ gửi Telegram" and chat_id/chatId/chat id variants without confusing 7/48 for chat IDs', async () => {
@@ -1003,6 +1078,442 @@ describe.skipIf(!process.env.DATABASE_URL)(
         { id: '101', name: 'renamed', fullName: 'acme/renamed', private: true },
         { id: '999', name: 'ati', fullName: 'acme/ati', private: true },
       ]);
+    });
+
+    it('keeps recurring digest active on first unavailable lookup across GitHub/Trello plugin and resolver paths', async () => {
+      const cases = [
+        { label: 'github-plugin', provider: 'github' as const, path: 'plugin' as const },
+        { label: 'github-resolver', provider: 'github' as const, path: 'resolver' as const },
+        { label: 'trello-plugin', provider: 'trello' as const, path: 'plugin' as const },
+        { label: 'trello-resolver', provider: 'trello' as const, path: 'resolver' as const },
+      ];
+
+      for (const tc of cases) {
+        const fx = await seedPersonalUser(`unavail-${tc.label}`);
+        const scheduled = await seedSchedule(fx, false, DUE_AT);
+        let sendCount = 0;
+
+        const unavailableGh = async () => ({
+          status: 'unavailable' as const,
+          teamRepos: [{ repoId: '101', fullName: 'acme/ati', name: 'ati' }],
+          memberRepos: [],
+        });
+        const unavailableTr = async () => ({
+          status: 'unavailable' as const,
+          teamBoards: [{ boardId: 'b1', boardName: 'Sprint Board' }],
+          memberBoards: [],
+        });
+
+        const stack = buildStack(fx, {
+          ...(tc.provider === 'github' && tc.path === 'plugin'
+            ? { githubPluginConnection: unavailableGh }
+            : {}),
+          ...(tc.provider === 'github' && tc.path === 'resolver'
+            ? { githubResolverConnection: unavailableGh }
+            : {}),
+          ...(tc.provider === 'trello' && tc.path === 'plugin'
+            ? { trelloPluginConnection: unavailableTr }
+            : {}),
+          ...(tc.provider === 'trello' && tc.path === 'resolver'
+            ? { trelloResolverConnection: unavailableTr }
+            : {}),
+          deliverImpl: async () => {
+            sendCount += 1;
+            return { externalId: '7001' };
+          },
+        });
+
+        await runDueTick(stack.runner, new Date(DUE_AT.getTime() + 1_000));
+
+        const row = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
+        expect(row, tc.label).toMatchObject({
+          status: 'digest_failed',
+          schedule_status: 'active',
+          delivery_started_at: null,
+        });
+        expect(sendCount, tc.label).toBe(0);
+      }
+    });
+
+    it('handles stage-specific transient outages, recovery on next window, 3x pause rule, real revocations, and pre-claim abort', async () => {
+      const makeHealthyGh = (fx: Awaited<ReturnType<typeof seedPersonalUser>>) => ({
+        status: 'connected' as const,
+        connection: {
+          credentialId: fx.ghCred.id,
+          githubUserId: '9001',
+          login: 'octo-e32',
+          repos: ['acme/ati'],
+        },
+        memberRepos: [{ repoId: '101', fullName: 'acme/ati', name: 'ati' }],
+      });
+      const makeHealthyTr = (fx: Awaited<ReturnType<typeof seedPersonalUser>>) => ({
+        status: 'connected' as const,
+        connection: {
+          credentialId: fx.trCred.id,
+          memberId: 'tr-e32',
+          username: 'trello-e32',
+          boardIds: ['b1'],
+        },
+        memberBoards: [{ boardId: 'b1', boardName: 'Sprint Board' }],
+      });
+      const unavailableGh = {
+        status: 'unavailable' as const,
+        teamRepos: [{ repoId: '101', fullName: 'acme/ati', name: 'ati' }],
+        memberRepos: [],
+      };
+      const unavailableTr = {
+        status: 'unavailable' as const,
+        teamBoards: [{ boardId: 'b1', boardName: 'Sprint Board' }],
+        memberBoards: [],
+      };
+
+      // Stage 1: unavailable before reading source 1 (GitHub), triggered right after initialLive destination verify
+      {
+        const fx = await seedPersonalUser('stage-before-src1');
+        const scheduled = await seedSchedule(fx, false, DUE_AT);
+        let ghDown = false;
+        let sendCount = 0;
+        const stack = buildStack(fx, {
+          githubResolverConnection: async () => (ghDown ? unavailableGh : makeHealthyGh(fx)),
+          onDestinationVerified: async () => {
+            ghDown = true;
+          },
+          deliverImpl: async () => {
+            sendCount += 1;
+            return { externalId: '7001' };
+          },
+        });
+        await runDueTick(stack.runner, new Date(DUE_AT.getTime() + 1_000));
+        const row = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
+        expect(row).toMatchObject({
+          status: 'digest_failed',
+          schedule_status: 'active',
+          delivery_started_at: null,
+        });
+        expect(sendCount).toBe(0);
+      }
+
+      // Stage 2: unavailable before reading source 2 (Trello), triggered after GitHub read
+      {
+        const fx = await seedPersonalUser('stage-before-src2');
+        const scheduled = await seedSchedule(fx, false, DUE_AT);
+        let trDown = false;
+        let sendCount = 0;
+        const stack = buildStack(fx, {
+          trelloPluginConnection: async () => (trDown ? unavailableTr : makeHealthyTr(fx)),
+          onAfterGitHubRead: async () => {
+            trDown = true;
+          },
+          deliverImpl: async () => {
+            sendCount += 1;
+            return { externalId: '7001' };
+          },
+        });
+        await runDueTick(stack.runner, new Date(DUE_AT.getTime() + 1_000));
+        const row = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
+        expect(row).toMatchObject({
+          status: 'digest_failed',
+          schedule_status: 'active',
+          delivery_started_at: null,
+        });
+        expect(sendCount).toBe(0);
+      }
+
+      // Stage 3: unavailable before AI -> 0 AI calls, active schedule, then recovers on next window (only new window sends once)
+      {
+        const fx = await seedPersonalUser('stage-before-ai');
+        const scheduled = await seedSchedule(fx, true, DUE_AT);
+        let ghDown = false;
+        let failBeforeAiOnce = true;
+        let aiCalls = 0;
+        let sendCount = 0;
+        const stack = buildStack(fx, {
+          githubResolverConnection: async () => (ghDown ? unavailableGh : makeHealthyGh(fx)),
+          onAfterTrelloRead: async () => {
+            if (failBeforeAiOnce) {
+              failBeforeAiOnce = false;
+              ghDown = true;
+            }
+          },
+          summarizeWithAi: async () => {
+            aiCalls += 1;
+            return 'Tóm tắt AI';
+          },
+          deliverImpl: async () => {
+            sendCount += 1;
+            return { externalId: '7002' };
+          },
+        });
+        await runDueTick(stack.runner, new Date(DUE_AT.getTime() + 1_000));
+        const row1 = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
+        expect(row1).toMatchObject({
+          status: 'digest_failed',
+          schedule_status: 'active',
+          delivery_started_at: null,
+        });
+        expect(aiCalls).toBe(0);
+        expect(sendCount).toBe(0);
+
+        // Next scheduled window (next day 08:00 UTC) recovers -> only new window sends once
+        ghDown = false;
+        const nextDueAt = new Date('2026-12-26T08:00:00.000Z');
+        await runDueTick(stack.runner, new Date(nextDueAt.getTime() + 1_000));
+        const row1After = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
+        const row2 = await readScheduledRunRow(scheduled.scheduleId, nextDueAt);
+        expect(row1After).toMatchObject({ status: 'digest_failed', delivery_started_at: null });
+        expect(row2).toMatchObject({ status: 'digest_sent', schedule_status: 'active' });
+        expect(aiCalls).toBe(1);
+        expect(sendCount).toBe(1);
+      }
+
+      // Stage 4: unavailable before claim (after AI) -> digest_failed, active, 0 sends
+      {
+        const fx = await seedPersonalUser('stage-before-claim');
+        const scheduled = await seedSchedule(fx, true, DUE_AT);
+        let trDown = false;
+        let sendCount = 0;
+        const stack = buildStack(fx, {
+          trelloResolverConnection: async () => (trDown ? unavailableTr : makeHealthyTr(fx)),
+          summarizeWithAi: async () => {
+            trDown = true;
+            return 'Tóm tắt AI';
+          },
+          deliverImpl: async () => {
+            sendCount += 1;
+            return { externalId: '7003' };
+          },
+        });
+        await runDueTick(stack.runner, new Date(DUE_AT.getTime() + 1_000));
+        const row = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
+        expect(row).toMatchObject({
+          status: 'digest_failed',
+          schedule_status: 'active',
+          delivery_started_at: null,
+        });
+        expect(sendCount).toBe(0);
+      }
+
+      // 3 consecutive scheduled digest_failed still pauses recurring schedule
+      {
+        const fx = await seedPersonalUser('stage-3x-pause');
+        const scheduled = await seedSchedule(fx, false, DUE_AT);
+        let sendCount = 0;
+        const stack = buildStack(fx, {
+          githubPluginConnection: async () => unavailableGh,
+          deliverImpl: async () => {
+            sendCount += 1;
+            return { externalId: '7004' };
+          },
+        });
+
+        const day1 = new Date('2026-12-25T08:00:00.000Z');
+        const day2 = new Date('2026-12-26T08:00:00.000Z');
+        const day3 = new Date('2026-12-27T08:00:00.000Z');
+
+        await runDueTick(stack.runner, new Date(day1.getTime() + 1_000));
+        expect(await readScheduledRunRow(scheduled.scheduleId, day1)).toMatchObject({
+          status: 'digest_failed',
+          schedule_status: 'active',
+          delivery_started_at: null,
+        });
+
+        await runDueTick(stack.runner, new Date(day2.getTime() + 1_000));
+        expect(await readScheduledRunRow(scheduled.scheduleId, day2)).toMatchObject({
+          status: 'digest_failed',
+          schedule_status: 'active',
+          delivery_started_at: null,
+        });
+
+        await runDueTick(stack.runner, new Date(day3.getTime() + 1_000));
+        expect(await readScheduledRunRow(scheduled.scheduleId, day3)).toMatchObject({
+          status: 'digest_failed',
+          schedule_status: 'paused',
+          delivery_started_at: null,
+        });
+        expect(sendCount).toBe(0);
+      }
+
+      // Real revocations (reconnect_required, lost membership, repoId swap) -> blocked, paused, 0 sends
+      for (const revCase of [
+        {
+          label: 'reconnect_required',
+          hooks: {
+            githubPluginConnection: async () => ({
+              status: 'reconnect_required' as const,
+              teamRepos: [{ repoId: '101', fullName: 'acme/ati', name: 'ati' }],
+              memberRepos: [],
+            }),
+          },
+        },
+        {
+          label: 'needs_membership',
+          hooks: {
+            trelloPluginConnection: async () => ({
+              status: 'needs_membership' as const,
+              teamBoards: [{ boardId: 'b1', boardName: 'Sprint Board' }],
+              memberBoards: [],
+            }),
+          },
+        },
+        {
+          label: 'repoId_swap',
+          hooks: (fx: Awaited<ReturnType<typeof seedPersonalUser>>) => ({
+            githubPluginConnection: async () => ({
+              status: 'connected' as const,
+              connection: {
+                credentialId: fx.ghCred.id,
+                githubUserId: '9001',
+                login: 'octo-e32',
+                repos: ['acme/ati'],
+              },
+              memberRepos: [{ repoId: '999', fullName: 'acme/ati', name: 'ati' }],
+            }),
+          }),
+        },
+        {
+          label: 'unclassified_throw_with_429_message',
+          hooks: {
+            githubPluginConnection: async () => {
+              throw new Error('HTTP 429 transient text must not be inferred from string');
+            },
+          },
+        },
+      ] as const) {
+        const fx = await seedPersonalUser(`rev-${revCase.label}`);
+        const scheduled = await seedSchedule(fx, false, DUE_AT);
+        let sendCount = 0;
+        const resolvedHooks = typeof revCase.hooks === 'function' ? revCase.hooks(fx) : revCase.hooks;
+        const stack = buildStack(fx, {
+          ...resolvedHooks,
+          deliverImpl: async () => {
+            sendCount += 1;
+            return { externalId: '7005' };
+          },
+        });
+        await runDueTick(stack.runner, new Date(DUE_AT.getTime() + 1_000));
+        const row = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
+        expect(row, revCase.label).toMatchObject({
+          status: 'blocked',
+          schedule_status: 'paused',
+          delivery_started_at: null,
+        });
+        expect(sendCount, revCase.label).toBe(0);
+      }
+
+      // Abort before claim -> interrupted (even if lookup also returns unavailable)
+      {
+        const fx = await seedPersonalUser('stage-abort-pre-claim');
+        const seeded = await seedScheduleAndRun(fx, false);
+        const controller = new AbortController();
+        let ghDown = false;
+        let sendCount = 0;
+        const stack = buildStack(fx, {
+          githubResolverConnection: async () => (ghDown ? unavailableGh : makeHealthyGh(fx)),
+          onAfterTrelloRead: async () => {
+            ghDown = true;
+            controller.abort(new Error('worker shutdown'));
+          },
+          deliverImpl: async () => {
+            sendCount += 1;
+            return { externalId: '7006' };
+          },
+        });
+        await expect(
+          stack.runner.runGenericDigest(seeded.runId, controller.signal),
+        ).rejects.toThrow();
+        const row = await readScheduledRunRow(seeded.scheduleId, DUE_AT);
+        expect(row).toMatchObject({
+          status: 'interrupted',
+          schedule_status: 'active',
+          delivery_started_at: null,
+        });
+        expect(sendCount).toBe(0);
+      }
+    });
+
+    it('unavailable in assertDispatchAuthority after claim -> needs_attention, preserves marker and snapshot, 0 HTTP even after reconcile and tick', async () => {
+      const fx = await seedPersonalUser('unavail-post-claim');
+      const scheduled = await seedSchedule(fx, false, DUE_AT);
+      let ghDown = false;
+      let deliverCalls = 0;
+      let httpHits = 0;
+
+      const tgServer = http.createServer((_req, res) => {
+        httpHits += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: { message_id: 9100, chat: { id: -100999888, type: 'supergroup' } },
+          }),
+        );
+      });
+      await new Promise<void>((resolve) => tgServer.listen(0, '127.0.0.1', resolve));
+      const tgBaseUrl = `http://127.0.0.1:${(tgServer.address() as any).port}`;
+
+      try {
+        const stack = buildStack(fx, {
+          githubResolverConnection: async () =>
+            ghDown
+              ? {
+                  status: 'unavailable' as const,
+                  teamRepos: [{ repoId: '101', fullName: 'acme/ati', name: 'ati' }],
+                  memberRepos: [],
+                }
+              : {
+                  status: 'connected' as const,
+                  connection: {
+                    credentialId: fx.ghCred.id,
+                    githubUserId: '9001',
+                    login: 'octo-e32',
+                    repos: ['acme/ati'],
+                  },
+                  memberRepos: [{ repoId: '101', fullName: 'acme/ati', name: 'ati' }],
+                },
+          deliverImpl: async (input) => {
+            deliverCalls += 1;
+            ghDown = true;
+            await input.assertDispatchAuthority();
+            const resp = await fetch(`${tgBaseUrl}/bot123456:e32_bot_token/sendMessage`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ chat_id: '-100999888', text: input.renderedText }),
+            });
+            const body = (await resp.json()) as any;
+            return { externalId: String(body.result.message_id) };
+          },
+        });
+
+        await runDueTick(stack.runner, new Date(DUE_AT.getTime() + 1_000));
+
+        expect(deliverCalls).toBe(1);
+        expect(httpHits).toBe(0);
+
+        const rowBeforeReconcile = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
+        expect(rowBeforeReconcile).toMatchObject({
+          status: 'needs_attention',
+          dispatched_config_hash: scheduled.hash,
+        });
+        expect(rowBeforeReconcile?.delivery_started_at).not.toBeNull();
+        expect(rowBeforeReconcile?.dispatched_config?.destination?.target?.chatId).toBe('-100999888');
+
+        // Restore provider health, reconcile, and tick again inside the same window -> still 0 HTTP
+        ghDown = false;
+        await reconcileScheduleRuns(pool);
+        await runDueTick(stack.runner, new Date(DUE_AT.getTime() + 60_000));
+
+        expect(deliverCalls).toBe(1);
+        expect(httpHits).toBe(0);
+        const rowAfterReconcile = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
+        expect(rowAfterReconcile).toMatchObject({
+          status: 'needs_attention',
+          dispatched_config_hash: scheduled.hash,
+        });
+        expect(rowAfterReconcile?.delivery_started_at).toEqual(rowBeforeReconcile?.delivery_started_at);
+        expect(rowAfterReconcile?.dispatched_config?.destination?.target?.chatId).toBe('-100999888');
+      } finally {
+        await new Promise<void>((resolve) => tgServer.close(() => resolve()));
+      }
     });
   },
 );

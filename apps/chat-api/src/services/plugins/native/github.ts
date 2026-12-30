@@ -317,6 +317,25 @@ interface ResolvedGitHubIdentity {
   repos: Array<{ repoId?: string; fullName: string }>;
 }
 
+function isClassifiedTransientGitHubError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return false;
+  if (err instanceof GitHubOAuthError) {
+    if (err.kind === 'network' || err.kind === 'server') return true;
+    if (err.kind === 'rejected') {
+      return err.status === 429 || (typeof err.status === 'number' && err.status >= 500);
+    }
+    return false;
+  }
+  if (err instanceof StepError) {
+    return (
+      err.category === 'NETWORK' ||
+      err.category === 'SERVER_ERROR' ||
+      err.category === 'RATE_LIMIT'
+    );
+  }
+  return err instanceof DOMException && err.name === 'TimeoutError';
+}
+
 async function resolveGitHubIdentity(
   deps: GitHubPluginDeps,
   ctx: PluginRuntimeContext,
@@ -327,6 +346,10 @@ async function resolveGitHubIdentity(
   if (deps.githubConnection) {
     try {
       const gh = await deps.githubConnection(ctx.userId, scopeId);
+      if (gh?.status === 'unavailable') {
+        ctx.onConnectionUnavailable?.();
+        return null;
+      }
       if (gh?.status === 'connected' && Array.isArray(gh.connection?.repos) && gh.connection.repos.length > 0) {
         const memberRepos: Array<{ repoId?: string; fullName: string }> =
           Array.isArray(gh.memberRepos) && gh.memberRepos.length > 0
@@ -349,8 +372,10 @@ async function resolveGitHubIdentity(
             : undefined;
         return { credentialId, githubUserId, login, repos: memberRepos };
       }
-    } catch {
-      // fall closed on lookup error
+    } catch (err) {
+      if (isClassifiedTransientGitHubError(err, ctx.signal)) {
+        ctx.onConnectionUnavailable?.();
+      }
     }
     return null;
   }
@@ -370,16 +395,22 @@ async function resolveGitHubIdentity(
   const cred = await deps.credentialRepo.getPersonalCredentials(SERVICE_ID, ctx.userId);
   if (!cred || cred.status !== 'active') return null;
 
+  let teamRepos: GitHubTeamRepoItem[];
+  let dec: Record<string, any>;
   try {
-    const teamRepos: GitHubTeamRepoItem[] =
+    teamRepos =
       typeof deps.githubTeamRepo.repos === 'function'
         ? await deps.githubTeamRepo.repos()
         : (await deps.githubTeamRepo.get(scopeId))?.repos ?? [];
     if (!Array.isArray(teamRepos) || teamRepos.length === 0) return null;
 
-    const dec = decryptCredentials(cred.config, deps.encryptionKey);
+    dec = decryptCredentials(cred.config, deps.encryptionKey);
     if (!dec.accessToken) return null;
+  } catch {
+    return null;
+  }
 
+  try {
     const provider = deps.githubTokens.forConnection(ctx.userId, cred.id, {
       accessToken: dec.accessToken,
       refreshToken: typeof dec.refreshToken === 'string' ? dec.refreshToken : undefined,
@@ -407,7 +438,10 @@ async function resolveGitHubIdentity(
           : undefined,
       repos: memberRepos.map((r) => ({ repoId: r.repoId, fullName: r.fullName })),
     };
-  } catch {
+  } catch (err) {
+    if (isClassifiedTransientGitHubError(err, ctx.signal)) {
+      ctx.onConnectionUnavailable?.();
+    }
     return null;
   }
 }

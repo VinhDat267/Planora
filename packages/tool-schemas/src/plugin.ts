@@ -102,6 +102,7 @@ export interface PluginRuntimeContext {
   requestId?: string;
   signal?: AbortSignal;
   isFeatureEnabled?: (flag: string) => boolean;
+  onConnectionUnavailable?: () => void;
 }
 
 export interface PluginExecutionContext {

@@ -280,6 +280,14 @@ export function createGitHubSourceParamsResolver(
       return { ok: false, reason: 'Không kiểm tra được kết nối GitHub lúc này.' };
     }
 
+    if (gh?.status === 'unavailable') {
+      return {
+        ok: false,
+        transient: true,
+        reason: 'GitHub tạm thời không phản hồi. Lịch sẽ thử lại ở kỳ tiếp theo.',
+      };
+    }
+
     if (!gh || gh.status !== 'connected' || !gh.connection) {
       return {
         ok: false,

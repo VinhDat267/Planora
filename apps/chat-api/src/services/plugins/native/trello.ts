@@ -27,6 +27,7 @@ import {
 import type { AdapterContext, ServiceAdapterDelegate } from '../../adapter-factory.js';
 import type { TrelloConnectionLookupResult } from '../../trello/connection-reference.js';
 import { isTrelloAuthFailure, toTrelloStepError, trelloSignal } from '../../trello/failure.js';
+import { TrelloOAuthError } from '../../trello/oauth-client.js';
 import { effectiveTrelloScopeMode, trelloLookupScopeId } from '../../trello/scope-mode.js';
 import type { TrelloTokenManager } from '../../trello/token-manager.js';
 
@@ -319,6 +320,26 @@ interface ResolvedTrelloIdentity {
   boards: Array<{ boardId: string; boardName: string }>;
 }
 
+function isClassifiedTransientTrelloError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return false;
+  if (isTrelloAuthFailure(err)) return false;
+  if (err instanceof TrelloOAuthError) {
+    if (err.kind === 'network' || err.kind === 'server') return true;
+    if (err.kind === 'rejected') {
+      return err.status === 429 || (typeof err.status === 'number' && err.status >= 500);
+    }
+    return false;
+  }
+  if (err instanceof StepError) {
+    return (
+      err.category === 'NETWORK' ||
+      err.category === 'SERVER_ERROR' ||
+      err.category === 'RATE_LIMIT'
+    );
+  }
+  return err instanceof DOMException && err.name === 'TimeoutError';
+}
+
 async function resolveTrelloIdentity(
   deps: TrelloPluginDeps,
   ctx: PluginRuntimeContext,
@@ -333,6 +354,10 @@ async function resolveTrelloIdentity(
       if (!lookupScopeId) return null;
       const teamScope = await loadTeamScope(deps.trelloTeamRepo, scopeMode, ctx.userId, ctx.workspaceId);
       const trello = await deps.trelloConnection(ctx.userId, lookupScopeId);
+      if (trello?.status === 'unavailable') {
+        ctx.onConnectionUnavailable?.();
+        return null;
+      }
       if (
         trello?.status === 'connected' &&
         Array.isArray(trello.connection?.boardIds) &&
@@ -371,8 +396,10 @@ async function resolveTrelloIdentity(
           boards: memberBoards,
         };
       }
-    } catch {
-      // fail closed on lookup error
+    } catch (err) {
+      if (isClassifiedTransientTrelloError(err, ctx.signal)) {
+        ctx.onConnectionUnavailable?.();
+      }
     }
     return null;
   }
@@ -390,13 +417,19 @@ async function resolveTrelloIdentity(
   const cred = await deps.credentialRepo.getPersonalCredentials(SERVICE_ID, ctx.userId);
   if (!cred || cred.status !== 'active') return null;
 
+  let scope: any;
+  let dec: Record<string, any>;
   try {
-    const scope = await loadTeamScope(deps.trelloTeamRepo, scopeMode, ctx.userId, ctx.workspaceId);
+    scope = await loadTeamScope(deps.trelloTeamRepo, scopeMode, ctx.userId, ctx.workspaceId);
     if (!scope || !Array.isArray(scope.boards) || scope.boards.length === 0) return null;
 
-    const dec = decryptCredentials(cred.config, deps.encryptionKey);
+    dec = decryptCredentials(cred.config, deps.encryptionKey);
     if (!dec.refreshToken) return null;
+  } catch {
+    return null;
+  }
 
+  try {
     const provider = deps.trelloTokens.forConnection(ctx.userId, cred.id, dec.refreshToken);
     const accessToken = await provider.getAccessToken({
       signal: trelloSignal(10_000, ctx.signal),
@@ -422,7 +455,10 @@ async function resolveTrelloIdentity(
           : undefined,
       boards: memberBoards,
     };
-  } catch {
+  } catch (err) {
+    if (isClassifiedTransientTrelloError(err, ctx.signal)) {
+      ctx.onConnectionUnavailable?.();
+    }
     return null;
   }
 }

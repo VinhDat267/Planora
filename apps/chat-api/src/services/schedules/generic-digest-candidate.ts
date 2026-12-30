@@ -76,6 +76,7 @@ export interface GenericDigestLiveBindingResult {
 export interface GenericDigestLiveBindingDenied {
   ok: false;
   reason: string;
+  transient?: true;
 }
 
 export type GenericDigestBindingResolution =
@@ -163,6 +164,7 @@ export async function resolveNativePluginBinding(
   },
   existingBinding?: GenericConnectionBinding,
 ): Promise<GenericDigestBindingResolution> {
+  let connectionUnavailable = false;
   let runtime;
   try {
     runtime = await plugin.resolveRuntime({
@@ -172,6 +174,9 @@ export async function resolveNativePluginBinding(
       phase: 'planning',
       actorId: ctx.userId,
       signal: ctx.signal,
+      onConnectionUnavailable: () => {
+        connectionUnavailable = true;
+      },
     });
   } catch (err) {
     return {
@@ -180,6 +185,13 @@ export async function resolveNativePluginBinding(
     };
   }
   if (!runtime || !isPlainObject(runtime.bindings)) {
+    if (connectionUnavailable) {
+      return {
+        ok: false,
+        transient: true,
+        reason: `Dịch vụ '${plugin.id}' tạm thời không phản hồi. Lịch sẽ thử lại ở kỳ tiếp theo.`,
+      };
+    }
     return {
       ok: false,
       reason: `Dịch vụ '${plugin.id}' chưa được kết nối hoặc đã mất quyền truy cập.`,
@@ -434,7 +446,12 @@ export async function verifyGenericDigestLiveAuthority(
   input: VerifyGenericDigestLiveAuthorityInput,
 ): Promise<
   | { ok: true; config: GenericDigestConfigV1; configHash: string }
-  | { ok: false; code: 'DIGEST_PREVIEW_CHANGED' | 'REAUTHORIZATION_REQUIRED'; reason: string }
+  | {
+      ok: false;
+      code: 'DIGEST_PREVIEW_CHANGED' | 'REAUTHORIZATION_REQUIRED';
+      reason: string;
+      transient?: true;
+    }
 > {
   const wsRes = normalizeEffectiveWorkspace(input.workspaceMode, input.workspaceId);
   if (!wsRes.ok) {
@@ -502,7 +519,12 @@ export async function verifyGenericDigestLiveAuthority(
           entry.binding,
         );
     if (!res.ok) {
-      return { ok: false, code: 'REAUTHORIZATION_REQUIRED', reason: res.reason };
+      return {
+        ok: false,
+        code: 'REAUTHORIZATION_REQUIRED',
+        reason: res.reason,
+        ...(res.transient ? { transient: true as const } : {}),
+      };
     }
     if (!canonicalBindingEquals(res.binding, entry.binding)) {
       return {
@@ -544,7 +566,12 @@ export async function verifyGenericDigestLiveAuthority(
         cfg.destination.binding,
       );
   if (!destRes.ok) {
-    return { ok: false, code: 'REAUTHORIZATION_REQUIRED', reason: destRes.reason };
+    return {
+      ok: false,
+      code: 'REAUTHORIZATION_REQUIRED',
+      reason: destRes.reason,
+      ...(destRes.transient ? { transient: true as const } : {}),
+    };
   }
   if (!canonicalBindingEquals(destRes.binding, cfg.destination.binding)) {
     return {
