@@ -654,7 +654,9 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
         prevIso: prevScheduledSentDueAt.toISOString(),
       },
     ]);
-    expect(observedQueries[0]?.query).toContain('created:>=2026-12-14T01:00:00Z');
+    expect(observedQueries[0]?.query).toBe(
+      'is:issue created:>=2026-12-14T01:00:00Z created:<2026-12-21T01:00:00Z',
+    );
     expect(observedQueries[1]?.query).toContain('created:<=2026-12-18T01:00:00Z');
 
     // Direct reader error aborts instead of returning partial data
@@ -673,5 +675,116 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
         signal: AbortSignal.timeout(5000),
       }),
     ).rejects.toThrow('boom');
+  });
+
+  it('assigns issues to one scheduled window even when the worker runs late', async () => {
+    // Fixture evaluates the exact created:>= / created:< qualifiers sent in query BEFORE slicing to limit=20.
+    // This verifies query construction and simulated boundary semantics (not live GitHub API execution).
+    interface MockIssue {
+      number: number;
+      title: string;
+      createdAt: string;
+    }
+
+    const filterByQuery = (
+      dataset: readonly MockIssue[],
+      query: string,
+      limit: number,
+    ): Array<{ number: number; title: string }> => {
+      if (!query.includes('is:issue') || query.includes('no:assignee')) return [];
+      const gteMatch = query.match(/created:>=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)/);
+      const ltMatch = query.match(/created:<(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)/);
+      const lteMatch = query.match(/created:<=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)/);
+      const gtMatch = query.match(/created:>(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)/);
+
+      const gteMs = gteMatch ? Date.parse(gteMatch[1]!) : null;
+      const ltMs = ltMatch ? Date.parse(ltMatch[1]!) : null;
+      const lteMs = lteMatch ? Date.parse(lteMatch[1]!) : null;
+      const gtMs = gtMatch ? Date.parse(gtMatch[1]!) : null;
+
+      return dataset
+        .filter((item) => {
+          const ts = Date.parse(item.createdAt);
+          if (gteMs !== null && ts < gteMs) return false;
+          if (gtMs !== null && ts <= gtMs) return false;
+          if (ltMs !== null && ts >= ltMs) return false;
+          if (lteMs !== null && ts > lteMs) return false;
+          return true;
+        })
+        .slice(0, limit)
+        .map((item) => ({ number: item.number, title: item.title }));
+    };
+
+    const window1Start = new Date('2026-12-14T01:00:00.000Z');
+    const window1End = new Date('2026-12-21T01:00:00.000Z');
+    const window2End = new Date('2026-12-28T01:00:00.000Z');
+
+    // Boundary issues visible when worker runs late at 2026-12-21T10:00:00Z (and at next window)
+    const boundaryDataset: MockIssue[] = [
+      { number: 43, title: 'Exactly at window 2 end', createdAt: '2026-12-28T01:00:00Z' },
+      { number: 42, title: '2h after window 1 due_at', createdAt: '2026-12-21T03:00:00Z' },
+      { number: 41, title: 'Exactly at Dec 21 boundary', createdAt: '2026-12-21T01:00:00Z' },
+      { number: 40, title: 'Exactly at Dec 14 start', createdAt: '2026-12-14T01:00:00Z' },
+    ];
+
+    const observedQueries: string[] = [];
+    const makeAdapter = (dataset: readonly MockIssue[]) => ({
+      execute: async (_tool: string, args: { repo: string; query: string; limit?: number }) => {
+        if (args.query.includes('is:issue') && args.query.includes('created:')) {
+          observedQueries.push(args.query);
+        }
+        return filterByQuery(dataset, args.query, args.limit ?? 20);
+      },
+    });
+
+    // Window 1 (14 -> 21 Dec 01:00Z) run late at 2026-12-21T10:00:00Z: only #40
+    const snap1 = await readGitHubDigestSections({
+      adapter: makeAdapter(boundaryDataset),
+      repos: ['org/app'],
+      staleDays: 2,
+      sinceDate: window1Start,
+      dueAt: window1End,
+      signal: AbortSignal.timeout(5000),
+    });
+    expect(snap1.newIssues.map((i) => i.number)).toEqual([40]);
+    expect(snap1.newHitCap).toBe(false);
+
+    // Window 2 (21 -> 28 Dec 01:00Z): #41 and #42 (never #40, never #43)
+    const snap2 = await readGitHubDigestSections({
+      adapter: makeAdapter(boundaryDataset),
+      repos: ['org/app'],
+      staleDays: 2,
+      sinceDate: window1End,
+      dueAt: window2End,
+      signal: AbortSignal.timeout(5000),
+    });
+    expect(snap2.newIssues.map((i) => i.number)).toEqual([42, 41]);
+    expect(snap2.newHitCap).toBe(false);
+    expect(observedQueries).toEqual([
+      'is:issue created:>=2026-12-14T01:00:00Z created:<2026-12-21T01:00:00Z',
+      'is:issue created:>=2026-12-21T01:00:00Z created:<2026-12-28T01:00:00Z',
+    ]);
+
+    // 21 later-window issues sorted ahead of #40 must NOT evict #40 or trigger newHitCap in window 1
+    const laterIssues: MockIssue[] = Array.from({ length: 21 }, (_, idx) => ({
+      number: 101 + idx,
+      title: `Later window issue ${idx + 1}`,
+      createdAt: `2026-12-21T0${Math.floor(idx / 3) + 2}:${String((idx % 3) * 15).padStart(2, '0')}:00Z`,
+    }));
+    const overflowDataset: MockIssue[] = [
+      ...laterIssues,
+      { number: 40, title: 'Window 1 issue', createdAt: '2026-12-14T01:00:00Z' },
+    ];
+
+    const snap1Overflow = await readGitHubDigestSections({
+      adapter: makeAdapter(overflowDataset),
+      repos: ['org/app'],
+      staleDays: 2,
+      sinceDate: window1Start,
+      dueAt: window1End,
+      signal: AbortSignal.timeout(5000),
+    });
+    expect(snap1Overflow.newIssues.map((i) => i.number)).toEqual([40]);
+    expect(snap1Overflow.newHitCap).toBe(false);
   });
 });

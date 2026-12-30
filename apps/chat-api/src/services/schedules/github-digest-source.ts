@@ -320,6 +320,7 @@ export async function readGitHubDigestSections(input: {
   signal: AbortSignal;
 }): Promise<GitHubDigestRepoSnapshot> {
   const sinceIso = toUtcIsoSeconds(input.sinceDate);
+  const dueIso = toUtcIsoSeconds(input.dueAt);
   const staleDays = Math.min(14, Math.max(1, input.staleDays || 2));
   const staleIso = toUtcIsoSeconds(new Date(input.dueAt.getTime() - staleDays * 24 * 3600_000));
 
@@ -335,7 +336,7 @@ export async function readGitHubDigestSections(input: {
     const [newRes, prRes, unassignedRes] = await Promise.all([
       input.adapter.execute(
         `${GITHUB_ID}.search_issues`,
-        { repo, query: `is:issue created:>=${sinceIso}`, limit: 20 },
+        { repo, query: `is:issue created:>=${sinceIso} created:<${dueIso}`, limit: 20 },
         { signal: input.signal, repo },
       ),
       input.adapter.execute(
