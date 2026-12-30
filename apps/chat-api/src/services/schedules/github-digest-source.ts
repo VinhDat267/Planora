@@ -140,6 +140,85 @@ function resolveScopeId(
   return userId && userId.trim() ? `personal:${userId.trim()}` : null;
 }
 
+const EXPLICIT_SHORT_NAME_STOPWORDS = new Set([
+  'github',
+  'slack',
+  'telegram',
+  'trello',
+  'jira',
+  'gmail',
+  'notion',
+  'calendar',
+  'sheets',
+  'mycalendar',
+  'mysheets',
+  'gui',
+  'va',
+  'and',
+  'or',
+  'qua',
+  'len',
+  'vao',
+  'cho',
+  'cua',
+  'nay',
+  'nao',
+  'moi',
+  'tren',
+  'trong',
+  'tu',
+  'den',
+  'ngay',
+  'sang',
+  'chieu',
+  'toi',
+  'pr',
+  'prs',
+  'issue',
+  'issues',
+  'card',
+  'cards',
+  'board',
+  'boards',
+  'the',
+  'send',
+  'to',
+  'in',
+  'on',
+  'from',
+  'for',
+  'of',
+  'with',
+  'every',
+  'daily',
+  'weekly',
+  'summarize',
+  'summary',
+  'digest',
+  'report',
+  'stale',
+  'open',
+  'new',
+  'unassigned',
+  'draft',
+  'review',
+  'comment',
+  'comments',
+  'all',
+  'my',
+  'our',
+  'team',
+]);
+
+const REPO_KEYWORD_RE =
+  /(?:^|[^\p{L}\p{N}_-])(?:repos?|repository|repositories)(?:\s*:\s*|\s+)/giu;
+
+const REPO_LIST_SEP_RE =
+  /^(?:,\s*(?:(?:và|and|&)\s+)?|\s+(?:và|and|&)\s+)(?:(?:repos?|repository|repositories)(?:\s*:\s*|\s+))?/iu;
+
+const REPO_ITEM_RE =
+  /^(?:(['"`])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)\1|((?:\.(?=[A-Za-z0-9_-])|[A-Za-z0-9_-])(?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?(?:\/(?:\.(?=[A-Za-z0-9_-])|[A-Za-z0-9_-])(?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?)*))(?=$|[^\p{L}\p{N}_/.-]|\.(?:$|\s))/u;
+
 function extractExplicitFullNames(request: string): string[] {
   const out = new Set<string>();
   for (const match of request.matchAll(EXPLICIT_REPO_TOKEN_RE)) {
@@ -149,6 +228,53 @@ function extractExplicitFullNames(request: string): string[] {
     }
   }
   return [...out];
+}
+
+function extractExplicitShortNames(request: string): string[] {
+  const out: string[] = [];
+  const seenLower = new Set<string>();
+  let match: RegExpExecArray | null;
+  REPO_KEYWORD_RE.lastIndex = 0;
+
+  while ((match = REPO_KEYWORD_RE.exec(request)) !== null) {
+    let cursor = match.index + match[0].length;
+    let firstInList = true;
+
+    while (cursor < request.length) {
+      if (!firstInList) {
+        const sep = REPO_LIST_SEP_RE.exec(request.slice(cursor));
+        if (!sep) break;
+        cursor += sep[0].length;
+      }
+      firstInList = false;
+
+      const item = REPO_ITEM_RE.exec(request.slice(cursor));
+      if (!item) break;
+      const quoted = item[2];
+      const unquoted = item[3];
+      const token = (quoted ?? unquoted ?? '').trim();
+      cursor += item[0].length;
+
+      if (!token) break;
+      if (token.includes('/')) {
+        continue;
+      }
+      const lower = token.toLowerCase();
+      if (!quoted && (EXPLICIT_SHORT_NAME_STOPWORDS.has(lower) || /^\d+$/.test(lower))) {
+        break;
+      }
+      if (!seenLower.has(lower)) {
+        seenLower.add(lower);
+        out.push(token);
+      }
+    }
+
+    if (cursor > REPO_KEYWORD_RE.lastIndex) {
+      REPO_KEYWORD_RE.lastIndex = cursor;
+    }
+  }
+
+  return out;
 }
 
 function parseStaleDaysFromRequest(request: string, fallback = 2): number | { error: string } {
@@ -166,8 +292,9 @@ function isTimeOnlyScheduleUpdate(request: string): boolean {
   return (
     /(?:đổi|sửa|chỉnh|cập nhật)\s*(?:lại\s*)?(?:giờ|thời gian|lịch chạy|tần suất)/.test(lower) &&
     !extractExplicitFullNames(request).length &&
+    !extractExplicitShortNames(request).length &&
     !/(?:quá|trên|hơn)\s*-?\d+\s*ngày/.test(lower) &&
-    !/\brepo\b|\brepository\b/.test(lower)
+    !/\brepos?\b|\brepository\b|\brepositories\b/.test(lower)
   );
 }
 
@@ -357,8 +484,21 @@ export function createGitHubSourceParamsResolver(
     }
 
     const explicitFullNames = extractExplicitFullNames(normalizedRequest);
+    const explicitShortNames = extractExplicitShortNames(normalizedRequest);
+    const hasExplicitRepos = explicitFullNames.length > 0 || explicitShortNames.length > 0;
+
+    const byShortName = new Map<string, Array<{ repoId: string; fullName: string; name: string }>>();
+    for (const item of memberRepos) {
+      const key = item.name.toLowerCase();
+      const bucket = byShortName.get(key) ?? [];
+      bucket.push(item);
+      byShortName.set(key, bucket);
+    }
+
     const matchedRepos = new Set<string>();
     const outOfScopeExplicit: string[] = [];
+    const ambiguousExplicit: string[] = [];
+
     for (const full of explicitFullNames) {
       const found = byFullName.get(full.toLowerCase());
       if (found) {
@@ -367,6 +507,18 @@ export function createGitHubSourceParamsResolver(
         outOfScopeExplicit.push(full);
       }
     }
+
+    for (const shortName of explicitShortNames) {
+      const matches = byShortName.get(shortName.toLowerCase()) ?? [];
+      if (matches.length === 1) {
+        matchedRepos.add(matches[0]!.fullName);
+      } else if (matches.length > 1) {
+        ambiguousExplicit.push(shortName);
+      } else {
+        outOfScopeExplicit.push(shortName);
+      }
+    }
+
     if (outOfScopeExplicit.length > 0) {
       return {
         ok: false,
@@ -374,25 +526,27 @@ export function createGitHubSourceParamsResolver(
       };
     }
 
-    if (matchedRepos.size === 0) {
-      const nameCounts = new Map<string, number>();
-      for (const item of memberRepos) {
-        const n = item.name.toLowerCase();
-        nameCounts.set(n, (nameCounts.get(n) ?? 0) + 1);
-      }
+    if (ambiguousExplicit.length > 0) {
+      return {
+        ok: false,
+        reason: `Tên repository '${ambiguousExplicit.join(', ')}' khớp nhiều kho lưu trữ GitHub. Hãy nêu rõ dạng owner/repo.`,
+      };
+    }
+
+    if (!hasExplicitRepos) {
       for (const item of memberRepos) {
         const nameLower = item.name.toLowerCase();
-        if ((nameCounts.get(nameLower) ?? 0) > 1) continue;
+        if ((byShortName.get(nameLower)?.length ?? 0) > 1) continue;
         const escaped = nameLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         if (new RegExp(`(?:^|[^a-z0-9_./-])${escaped}(?:$|[^a-z0-9_./-])`, 'i').test(normalizedRequest)) {
           matchedRepos.add(item.fullName);
         }
       }
-    }
 
-    // Only auto-select the sole repo when the user did not name a specific repository at all.
-    if (matchedRepos.size === 0 && explicitFullNames.length === 0 && memberRepos.length === 1) {
-      matchedRepos.add(memberRepos[0]!.fullName);
+      // Only auto-select the sole repo when the user did not name a specific repository at all.
+      if (matchedRepos.size === 0 && memberRepos.length === 1) {
+        matchedRepos.add(memberRepos[0]!.fullName);
+      }
     }
 
     if (matchedRepos.size === 0 || matchedRepos.size > 5) {

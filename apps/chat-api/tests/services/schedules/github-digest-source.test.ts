@@ -98,6 +98,26 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
       params: { repos: ['org/only-one'], staleDays: 2 },
     });
 
+    // Reject explicit out-of-scope short repos even when only one repo is in scope or paired with a valid full name
+    for (const request of [
+      'Mỗi sáng tóm tắt GitHub repo forbidden gửi Slack',
+      'Tóm tắt repo org/only-one và repo forbidden gửi Slack',
+      'Tóm tắt repository only-one, forbidden gửi Slack',
+      'Tóm tắt repo .github gửi Slack',
+    ]) {
+      expect((await resolver({ ...baseCtx, request })).ok, request).toBe(false);
+    }
+    for (const request of [
+      'Tóm tắt repo ONLY-one gửi Slack',
+      'Mỗi sáng gửi bản tin GitHub qua Slack',
+      'Mỗi sáng ngày 12/12 tóm tắt GitHub gửi Slack',
+    ]) {
+      expect(await resolver({ ...baseCtx, request }), request).toMatchObject({
+        ok: true,
+        params: { repos: ['org/only-one'] },
+      });
+    }
+
     // Duplicate short name must not match ambiguously
     ghState.memberRepos = [
       { repoId: '1', fullName: 'team-a/api', name: 'api' },
@@ -110,6 +130,13 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
     });
     expect(dupShort.ok).toBe(false);
 
+    // Mixed valid fullName + ambiguous short name must reject the entire selection
+    const mixedAmbiguous = await resolver({
+      ...baseCtx,
+      request: 'Tóm tắt repo team-a/api và repo api gửi Slack',
+    });
+    expect(mixedAmbiguous.ok).toBe(false);
+
     // Explicit fullName disambiguates cleanly and parses staleDays
     const fullNameOk = await resolver({
       ...baseCtx,
@@ -119,6 +146,39 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
       ok: true,
       params: { repos: ['team-b/api'], staleDays: 7 },
     });
+
+    // Two distinct repos: mixed explicit fullName + valid short name (with dots/quotes) both resolve; dates & destinations ignored
+    ghState.memberRepos = [
+      { repoId: '11', fullName: 'team-a/web', name: 'web' },
+      { repoId: '12', fullName: 'team-b/worker.v2', name: 'worker.v2' },
+    ];
+    ghState.connection.repos = ['team-a/web', 'team-b/worker.v2'];
+    const mixedValid = await resolver({
+      ...baseCtx,
+      request: 'Tóm tắt repo team-a/web và repo worker.v2 ngày 12/12 gửi Slack',
+    });
+    expect(mixedValid).toEqual({
+      ok: true,
+      params: { repos: ['team-a/web', 'team-b/worker.v2'], staleDays: 2 },
+    });
+    const quotedList = await resolver({
+      ...baseCtx,
+      request: 'Tóm tắt repository "web", "worker.v2" gửi Telegram',
+    });
+    expect(quotedList).toEqual({
+      ok: true,
+      params: { repos: ['team-a/web', 'team-b/worker.v2'], staleDays: 2 },
+    });
+    expect(
+      (await resolver({ ...baseCtx, request: 'Tóm tắt repo web, forbidden gửi Telegram' })).ok,
+    ).toBe(false);
+
+    // Restore team-b/api for time-only update check
+    ghState.memberRepos = [
+      { repoId: '1', fullName: 'team-a/api', name: 'api' },
+      { repoId: '2', fullName: 'team-b/api', name: 'api' },
+    ];
+    ghState.connection.repos = ['team-a/api', 'team-b/api'];
 
     // Time-only schedule update preserves existing repos and staleDays
     const timeOnly = await resolver({
