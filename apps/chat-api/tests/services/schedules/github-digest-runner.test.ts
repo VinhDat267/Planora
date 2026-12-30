@@ -341,7 +341,13 @@ describe('Task 8: GitHub auto_digest execution in ScheduleRunner on PostgreSQL',
 
     // Manual run at 08:05 VN (2026-10-26T01:05:00Z)
     now = new Date('2026-10-26T01:05:00.000Z');
-    await serviceWithRunner.startRun({ userId: owner.id, scheduleId: schedule.id, trigger: 'manual', now });
+    const manualRun = await serviceWithRunner.startRun({ userId: owner.id, scheduleId: schedule.id, trigger: 'manual', now });
+    // startRun enqueues runner.planNow asynchronously; wait for it to finish before stopping the runner.
+    await vi.waitFor(async () => {
+      expect(capturedNewIssueQueries).toHaveLength(1);
+      const row = (await db.pool.query('SELECT status FROM schedule_runs WHERE id = $1', [manualRun.id])).rows[0];
+      expect(row?.status).toBe('digest_sent');
+    });
     await runner.stop();
 
     // Now run scheduled tick at 08:07 VN (2026-10-26T01:07:10Z)

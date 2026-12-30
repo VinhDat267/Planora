@@ -113,6 +113,10 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
       'Tóm tắt repo a/b/c gửi Slack',
       'Tóm tắt repo org/only-one- gửi Slack',
       'Tóm tắt repo org/only-one/extra gửi Slack',
+      'Tóm tắt repo GitHub forbidden gửi Slack',
+      'Tóm tắt repo GitHub 123 gửi Slack',
+      'Tóm tắt repo GitHub org/only-one và forbidden gửi Slack',
+      'Tóm tắt repo org/only-one và repo GitHub forbidden gửi Slack',
     ]) {
       expect((await resolver({ ...baseCtx, request })).ok, request).toBe(false);
     }
@@ -128,6 +132,8 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
       'Tóm tắt repo org/only-one, sau đó gửi Slack',
       'Summarize repo org/only-one and post to Slack',
       'Tóm tắt repo org/only-one và email chưa đọc gửi Telegram',
+      'Tóm tắt repo org/only-one. Gửi Slack',
+      'Mỗi sáng gửi bản tin repo org/only-one.',
     ]) {
       expect(await resolver({ ...baseCtx, request }), request).toMatchObject({
         ok: true,
@@ -199,6 +205,29 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
     ).toEqual({
       ok: true,
       params: { repos: ['team-a/123'], staleDays: 2 },
+    });
+    expect(
+      await resolver({ ...baseCtx, request: 'Tóm tắt repo GitHub "report" gửi Slack' }),
+    ).toEqual({
+      ok: true,
+      params: { repos: ['team-a/report'], staleDays: 2 },
+    });
+    ghState.memberRepos = [
+      { repoId: '101', fullName: 'org/only-one', name: 'only-one' },
+      { repoId: '12', fullName: 'team-b/worker.v2', name: 'worker.v2' },
+    ];
+    ghState.connection.repos = ['org/only-one', 'team-b/worker.v2'];
+    expect(
+      await resolver({ ...baseCtx, request: 'Tóm tắt repo GitHub org/only-one, worker.v2 gửi Slack' }),
+    ).toEqual({
+      ok: true,
+      params: { repos: ['org/only-one', 'team-b/worker.v2'], staleDays: 2 },
+    });
+    expect(
+      await resolver({ ...baseCtx, request: 'Tóm tắt repo team-b/worker.v2.' }),
+    ).toEqual({
+      ok: true,
+      params: { repos: ['team-b/worker.v2'], staleDays: 2 },
     });
 
     // Restore duplicate api repos before explicit fullName disambiguation check

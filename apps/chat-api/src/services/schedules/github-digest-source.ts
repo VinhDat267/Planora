@@ -68,7 +68,7 @@ const WRITE_INTENT_PATTERNS = [
 ];
 
 const EXPLICIT_REPO_TOKEN_RE =
-  /(?<![\p{L}\p{N}_./-])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+?)(?=(?:\.(?=\s|$|[,;!?)])|[^\p{L}\p{N}_/.-]|$))/gu;
+  /(?<![\p{L}\p{N}_./-])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+?)+)(?=(?:\.(?=\s|$|[,;!?)])|[^\p{L}\p{N}_/.-]|$))/gu;
 
 export interface GitHubDigestDeps {
   githubConnection?: (userId: string, scopeId?: string) => Promise<any>;
@@ -352,7 +352,7 @@ function extractExplicitShortNames(request: string): string[] {
       if (!quoted) {
         if (hasRepoKeyword) {
           if (lower === 'github') {
-            const nextSlice = afterItem.replace(/^\s+/, '');
+            const nextSlice = afterItem.replace(/^(?:\s*:\s*|\s+)/, '');
             const nextItem = REPO_ITEM_RE.exec(nextSlice);
             const nextQuoted = nextItem ? (nextItem[2] ?? nextItem[3] ?? nextItem[4]) : undefined;
             const nextToken = nextItem ? (nextQuoted ?? nextItem[5] ?? '').trim() : '';
@@ -362,6 +362,7 @@ function extractExplicitShortNames(request: string): string[] {
                 nextToken.includes('/') ||
                 !EXPLICIT_SHORT_NAME_STOPWORDS.has(nextToken.toLowerCase()));
             if (shouldSkipGithub) {
+              cursor += afterItem.length - nextSlice.length;
               firstInList = true;
               continue;
             }
