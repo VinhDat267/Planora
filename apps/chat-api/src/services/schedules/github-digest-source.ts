@@ -11,6 +11,7 @@ import {
 import { isValidGitHubRepoFullName } from '../../db/repositories/github-team-repo.js';
 import { isUuid } from '../../db/repositories/uuid.js';
 import type { GenericDigestSourceParamsResolver } from './generic-digest-binding-resolver.js';
+import { parseExplicitRepos } from './github-repo-selection.js';
 
 const GITHUB_ID = GITHUB_SERVICE.id;
 
@@ -67,9 +68,6 @@ const WRITE_INTENT_PATTERNS = [
   /(?:^|[^\p{L}\p{N}_])(?:(?:gắn|thêm|gỡ|đổi)\s+(?:một\s+)?nhãn|(?:gán|thêm)\s+(?:một\s+)?reviewers?|(?:yêu\s+cầu|nhờ|xin)\s+(?:một\s+)?(?:review|đánh\s+giá)|(?:thêm|đăng|gửi|viết|để\s+lại)\s+(?:một\s+)?(?:bình\s+luận|comments?)|bình\s+luận\s+(?:vào|trên|cho))(?![\p{L}\p{N}_])/iu,
   /\bcreate\s+(?:a\s+)?card\b/i,
 ];
-
-const EXPLICIT_REPO_TOKEN_RE =
-  /(?<![\p{L}\p{N}_./-])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+?)+)(?=(?:\.(?=\s|$|[,;!?)])|[^\p{L}\p{N}_/.-]|$))/gu;
 
 export interface GitHubDigestDeps {
   githubConnection?: (userId: string, scopeId?: string) => Promise<any>;
@@ -245,146 +243,6 @@ const EXPLICIT_SHORT_NAME_STOPWORDS = new Set([
   'our',
   'team',
 ]);
-
-const KEYWORD_GENERIC_FOLLOWERS = new Set([
-  'in',
-  'on',
-  'of',
-  'from',
-  'to',
-  'for',
-  'with',
-  'by',
-  'at',
-  'and',
-  'or',
-  'va',
-  'hoac',
-  'la',
-  'cua',
-  'nay',
-  'nao',
-  'trong',
-  'tren',
-  'gui',
-  'qua',
-  'len',
-  'vao',
-  'cho',
-  'moi',
-  'hang',
-]);
-
-const GENERIC_SCHEDULE_RE = /^(?:every|daily|weekly|via)(?![\p{L}\p{N}_-])/iu;
-const GENERIC_REPO_SUFFIX_RE = /^(?:gửi|mỗi|hàng|hằng|trên|vào|đến|lúc|của|qua|và|rồi|sau đó)(?![\p{L}\p{N}_-])/iu;
-const NEXT_CLAUSE_RE =
-  /^(?:rồi|sau\s+đó|then|gửi|send|xem|lấy|đọc|thẻ|bảng|các\s+thẻ|pull\s+requests?|email\s+chưa\s+đọc|post\s+to)(?![\p{L}\p{N}_-])/iu;
-const DELIVERY_TAIL_RE = /^\s+(?:rồi|sau\s+đó|then|bằng\s+tiếng)(?![\p{L}\p{N}_-])/iu;
-const ALTERNATIVE_RE = /^\s+(?:hoặc|or)(?![\p{L}\p{N}_-])/iu;
-const SERVICE_CLAUSE_RE = /^\s+(?:gửi|send|board|bảng|thẻ|cards?|issues?)(?![\p{L}\p{N}_-])/iu;
-
-const REPO_KEYWORD_RE =
-  /(?:^|[^\p{L}\p{N}_/-])(repos?|repository|repositories)(?:\s*:\s*|\s+)/giu;
-
-const REPO_LIST_SEP_RE =
-  /^(?:,\s*(?:(?:và|and|&)\s+)?|\s+(?:và|and|&)\s+)((?:repos?|repository|repositories)(?:\s*:\s*|\s+))?/iu;
-
-const REPO_ITEM_RE =
-  /^(?:(['"`])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)\1|\u201C([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)\u201D|\u2018([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)\u2019|((?:\.(?=[A-Za-z0-9_-])|[A-Za-z0-9_-])(?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?(?:\/(?:\.(?=[A-Za-z0-9_-])|[A-Za-z0-9_-])(?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?)*))(?=$|[^\p{L}\p{N}_/.-]|\.(?:$|\s|[,;!?)]))/u;
-
-const BARE_COUNT_UNIT_RE =
-  /^\s+(?:ngày|ngay|giờ|gio|tiếng|tieng|tuần|tuan|tháng|thang|days?|hours?|weeks?|months?|issues?|prs?|cards?)(?=$|[^\p{L}\p{N}_-])/iu;
-
-const BARE_REPO_ITEM_TAIL_RE =
-  /^(?:\s*$|\s*[,;:.!?)]|\s+(?:và|and|&|gửi|gui|lên|len|vào|vao|qua|sang|tới|toi|đến|den|cho|trên|tren|trong|mỗi|moi|hàng|hang|hằng|lúc|luc|ngày|ngay|quá|hơn|hon|to|in|into|on|via|every|daily|weekly|at|for)(?=$|[^\p{L}\p{N}_-]))/iu;
-
-type RepoSelection =
-  | { kind: 'none' }
-  | { kind: 'explicit'; fullNames: string[]; shortNames: string[] }
-  | { kind: 'unclear' };
-
-function parseExplicitRepos(request: string): RepoSelection {
-  const fullNames = new Set<string>();
-  const shortNames = new Set<string>();
-
-  // Outside a repo list, a numeric path can be a date. Inside a list it is a target.
-  for (const match of request.matchAll(EXPLICIT_REPO_TOKEN_RE)) {
-    const token = match[1]!;
-    if (!/^\d+(?:\/\d+)+$/.test(token)) fullNames.add(token);
-  }
-
-  let consumedUntil = 0;
-  for (const match of request.matchAll(REPO_KEYWORD_RE)) {
-    let cursor = match.index + match[0].length;
-    if (cursor <= consumedUntil) continue;
-    let hasRepoKeyword = true;
-    let requiresTarget = match[0].includes(':');
-    const plural = /^(?:repos|repositories)$/i.test(match[1]!);
-
-    while (cursor < request.length) {
-      const slice = request.slice(cursor);
-      if (!hasRepoKeyword && NEXT_CLAUSE_RE.test(slice)) break;
-      if (!requiresTarget && plural && hasRepoKeyword && GENERIC_SCHEDULE_RE.test(slice)) break;
-      if (hasRepoKeyword && GENERIC_REPO_SUFFIX_RE.test(slice)) {
-        if (requiresTarget) return { kind: 'unclear' };
-        break;
-      }
-      const item = REPO_ITEM_RE.exec(slice);
-      if (!item) return { kind: 'unclear' };
-      const quoted = item[2] ?? item[3] ?? item[4];
-      const token = quoted ?? item[5]!;
-      const lower = token.toLowerCase();
-      const afterItem = slice.slice(item[0].length);
-      cursor += item[0].length;
-
-      if (!quoted && lower === GITHUB_ID) {
-        // Treat the service name as an optional prefix, then parse the target normally.
-        const separator = /^(?:\s*:\s*|\s+)/.exec(afterItem);
-        if (!separator) {
-          if (requiresTarget) return { kind: 'unclear' };
-          break;
-        }
-        requiresTarget ||= !hasRepoKeyword || separator[0].includes(':');
-        hasRepoKeyword = true;
-        cursor += separator[0].length;
-        continue;
-      }
-
-      if (ALTERNATIVE_RE.test(afterItem)) return { kind: 'unclear' };
-      if (token.includes('/')) {
-        fullNames.add(token);
-      } else {
-        if (!quoted && hasRepoKeyword && KEYWORD_GENERIC_FOLLOWERS.has(lower)) {
-          if (requiresTarget) return { kind: 'unclear' };
-          break;
-        }
-        if (!quoted && !hasRepoKeyword) {
-          if (SERVICE_IDS.has(lower)) {
-            if (SERVICE_CLAUSE_RE.test(afterItem)) break;
-            return { kind: 'unclear' };
-          }
-          if (/^\d+$/.test(lower) && BARE_COUNT_UNIT_RE.test(afterItem)) break;
-          if (!BARE_REPO_ITEM_TAIL_RE.test(afterItem) && !DELIVERY_TAIL_RE.test(afterItem)) {
-            return { kind: 'unclear' };
-          }
-        }
-        shortNames.add(token);
-      }
-
-      requiresTarget = false;
-      const sep = REPO_LIST_SEP_RE.exec(afterItem);
-      if (!sep) break;
-      cursor += sep[0].length;
-      hasRepoKeyword = Boolean(sep[1]);
-      requiresTarget = true;
-    }
-    if (requiresTarget && cursor === request.length) return { kind: 'unclear' };
-    consumedUntil = cursor;
-  }
-
-  if (!fullNames.size && !shortNames.size) return { kind: 'none' };
-  return { kind: 'explicit', fullNames: [...fullNames], shortNames: [...shortNames] };
-}
 
 function parseStaleDaysFromRequest(request: string, fallback = 2): number | { error: string } {
   const staleMatch = request.match(/(?:quá|trên|hơn)\s*(-?\d+)\s*ngày/i);

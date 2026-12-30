@@ -39,7 +39,12 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
     await ctx?.cleanup();
   });
 
-  async function checkSelection(repos: string[], request: string, expected: string[] | null) {
+  async function checkSelection(
+    repos: string[],
+    request: string,
+    expected: string[] | null,
+    expectedStaleDays = 2,
+  ) {
     const credentialId = randomUUID();
     const resolver = createGitHubSourceParamsResolver({
       githubConnection: async () => ({ status: 'connected', connection: { credentialId, repos } }),
@@ -57,9 +62,72 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
     if (expected === null) {
       expect(result, request).toMatchObject({ ok: false, reason: expect.any(String) });
     } else {
-      expect(result, request).toEqual({ ok: true, params: { repos: expected, staleDays: 2 } });
+      expect(result, request).toEqual({ ok: true, params: { repos: expected, staleDays: expectedStaleDays } });
     }
   }
+
+  describe('Round 12 acceptance table (A–H) and variants', () => {
+    it('A: treats daily.dev as explicit repo name and rejects when out of scope', async () => {
+      await checkSelection(
+        ['acme/secret'],
+        'Summarize GitHub repos daily.dev then send to Telegram',
+        null,
+      );
+    });
+
+    it('B: selects daily.dev and web together and rejects when any target is missing', async () => {
+      const reqB = 'Summarize GitHub repos daily.dev and web then send to Telegram';
+      await checkSelection(['acme/daily.dev', 'acme/web', 'acme/secret'], reqB, ['acme/daily.dev', 'acme/web']);
+      await checkSelection(['acme/web'], reqB, null);
+      await checkSelection(['acme/daily.dev'], reqB, null);
+      await checkSelection(['acme/web', 'acme/secret'], reqB, null);
+    });
+
+    it('C: selects web and send.app together and rejects when any target is missing', async () => {
+      const reqC = 'Summarize GitHub repos web and send.app via Telegram';
+      await checkSelection(['acme/web', 'acme/send.app'], reqC, ['acme/send.app', 'acme/web']);
+      await checkSelection(['acme/web'], reqC, null);
+      await checkSelection(['acme/send.app'], reqC, null);
+    });
+
+    it('D: keeps PR stale clause separate from acme/pr across scopes', async () => {
+      const reqD = 'Tóm tắt GitHub repo web và PR quá 7 ngày gửi Telegram';
+      await checkSelection(['acme/web', 'acme/pr'], reqD, ['acme/web'], 7);
+      await checkSelection(['acme/web'], reqD, ['acme/web'], 7);
+    });
+
+    it('E: keeps daily schedule clause separate from acme/daily across scopes', async () => {
+      const reqE = 'Summarize GitHub repo web, daily at 9am via Telegram';
+      await checkSelection(['acme/web', 'acme/daily'], reqE, ['acme/web'], 2);
+      await checkSelection(['acme/web'], reqE, ['acme/web'], 2);
+    });
+
+    it('F: does not reopen repo list from .repo inside acme/web.repo', async () => {
+      const reqF = 'Tóm tắt GitHub repo acme/web.repo PR quá 7 ngày gửi Telegram';
+      await checkSelection(['acme/web.repo', 'acme/pr'], reqF, ['acme/web.repo'], 7);
+      await checkSelection(['acme/web.repo'], reqF, ['acme/web.repo'], 7);
+    });
+
+    it('G: preserves explicitly quoted keyword-colliding repo name', async () => {
+      await checkSelection(
+        ['acme/web', 'acme/pr'],
+        'Tóm tắt GitHub repo web và repo "pr" gửi Telegram',
+        ['acme/pr', 'acme/web'],
+        2,
+      );
+    });
+
+    it('H and controls: handles generic plural repos and delivery continuations', async () => {
+      const reqH = 'Summarize my repos every morning and send to Telegram';
+      await checkSelection(['acme/web'], reqH, ['acme/web'], 2);
+      await checkSelection(['acme/web', 'acme/daily'], reqH, null);
+      await checkSelection(['acme/web', 'acme/mobile'], 'Tóm tắt repo web và mobile rồi gửi Telegram', [
+        'acme/mobile',
+        'acme/web',
+      ]);
+      await checkSelection(['acme/web', 'acme/mobile'], 'Tóm tắt repo web và forbidden rồi gửi Telegram', null);
+    });
+  });
 
   it('preserves explicit targets after GitHub and distinguishes numeric repos from dates', async () => {
     for (const target of ['repo report', 'repo GitHub report', 'repo GitHub: report', 'repo GitHub “report”']) {
