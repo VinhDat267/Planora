@@ -239,6 +239,87 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
         ['acme/daily.dev'],
       );
     });
+
+    it('Round 12 review fixes: blocks implicit fallback leaks, standalone/quoted owner/repo traps, greedy drops, and continuation collisions', async () => {
+      // C4: generic prompts (including Case H) must NOT match prose/time/repo words via implicit fallback
+      await checkSelection(
+        ['acme/web', 'acme/morning'],
+        'Summarize my repos every morning and send to Telegram',
+        null,
+      );
+      await checkSelection(
+        ['acme/web', 'acme/repos'],
+        'Summarize my repos every morning and send to Telegram',
+        null,
+      );
+      await checkSelection(['acme/web', 'acme/repo'], 'Tóm tắt các repo GitHub gửi Telegram', null);
+      await checkSelection(['acme/web', 'acme/via'], 'Summarize my repos via Telegram', null);
+      await checkSelection(['acme/web', 'acme/at'], 'Summarize my repos daily at 9am via Telegram', null);
+      await checkSelection(['acme/web', 'acme/9am'], 'Summarize my repos daily at 9am via Telegram', null);
+      await checkSelection(['acme/web', 'acme/monthly'], 'Summarize GitHub repos monthly and send to Telegram', null);
+      await checkSelection(['acme/web'], 'Summarize GitHub repos monthly and send to Telegram', ['acme/web']);
+
+      // C1 & C2: standalone owner/repo lists, hoặc/or ambiguity, and quoted standalone owner/repo
+      await checkSelection(
+        ['acme/web', 'acme/mobile'],
+        'Tóm tắt acme/web hoặc acme/mobile gửi Telegram',
+        null,
+      );
+      await checkSelection(
+        ['acme/web', 'acme/send.app'],
+        'Summarize acme/web and send.app via Telegram',
+        ['acme/send.app', 'acme/web'],
+      );
+      await checkSelection(['acme/web'], 'Tóm tắt acme/web và forbidden rồi gửi Telegram', null);
+      await checkSelection(['acme/secret'], 'Tóm tắt "acme/forbidden" gửi Telegram', null);
+      await checkSelection(['acme/web'], 'Tóm tắt acme/web và "acme/forbidden" gửi Telegram', null);
+      await checkSelection(['acme/web', 'beta/web'], 'Tóm tắt "acme/web" gửi Telegram', ['acme/web']);
+      await checkSelection(['acme/secret'], 'Tóm tắt "acme/web gửi Telegram', null);
+
+      // C3: greedy clause traps fail closed instead of dropping trailing/out-of-scope repos
+      await checkSelection(
+        ['acme/web'],
+        'Summarize GitHub repos web, daily, forbidden then send to Telegram',
+        null,
+      );
+      await checkSelection(
+        ['acme/web', 'acme/daily', 'acme/mobile'],
+        'Summarize GitHub repos web, daily and mobile then send to Telegram',
+        null,
+      );
+      await checkSelection(
+        ['acme/web'],
+        'Summarize GitHub repos web, send, and forbidden then send to Telegram',
+        null,
+      );
+      await checkSelection(
+        ['acme/secret'],
+        'Summarize GitHub repos daily and forbidden then send to Telegram',
+        null,
+      );
+
+      // C5: continuation clauses stay invariant whether colliding decoy repo is in scope or not
+      for (const [req, decoy] of [
+        ['Tóm tắt GitHub repo web và issues gửi Telegram', 'acme/issues'],
+        ['Summarize GitHub repo web and pull-requests via Telegram', 'acme/pull-requests'],
+        ['Tóm tắt GitHub repo web, 09:00 gửi Telegram', 'acme/09'],
+        ['Summarize GitHub repo web, 9am via Telegram', 'acme/9am'],
+        ['Tóm tắt GitHub repo web, 8h gửi Telegram', 'acme/8h'],
+        ['Tóm tắt GitHub repo web, chatId: -100999888 gửi Telegram', 'acme/chatid'],
+        ['Summarize GitHub repo web, Mondays at 9am via Telegram', 'acme/mondays'],
+        ['Tom tat GitHub repo web, moi ngay gui Telegram', 'acme/moi'],
+        ['Tóm tắt GitHub repo web và Gmail gửi Telegram', 'acme/gmail'],
+      ] as const) {
+        await checkSelection(['acme/web', decoy], req, ['acme/web']);
+        await checkSelection(['acme/web'], req, ['acme/web']);
+      }
+
+      // I6 & I7: repo pr before English prepositions and malformed dot-prefixed targets
+      await checkSelection(['acme/secret'], 'Summarize GitHub repo pr for me via Telegram', null);
+      await checkSelection(['acme/pr', 'acme/secret'], 'Summarize GitHub repo pr for me via Telegram', ['acme/pr']);
+      await checkSelection(['acme/secret'], 'Tóm tắt repo ./web gửi Telegram', null);
+      await checkSelection(['acme/secret'], 'Tóm tắt repo ..foo gửi Telegram', null);
+    });
   });
 
   describe('Round 12 acceptance table (A–H) and variants', () => {

@@ -231,4 +231,139 @@ describe('parseExplicitRepos (GitHub digest V1 single-pass syntax parser)', () =
       });
     });
   });
+
+  describe('Round 12 review fix regressions (Critical #1-#5, Important #6-#7)', () => {
+    it('C1: standalone owner/repo enters list continuation and rejects hoặc/or ambiguity', () => {
+      expect(parseExplicitRepos('Tóm tắt acme/web hoặc acme/mobile gửi Telegram')).toEqual({
+        kind: 'unclear',
+      });
+      expect(parseExplicitRepos('Summarize acme/web or acme/mobile via Telegram')).toEqual({
+        kind: 'unclear',
+      });
+      expect(parseExplicitRepos('Summarize acme/web and send.app via Telegram')).toEqual({
+        kind: 'explicit',
+        fullNames: ['acme/web'],
+        shortNames: ['send.app'],
+      });
+      expect(parseExplicitRepos('Summarize acme/web and daily.dev then send to Telegram')).toEqual({
+        kind: 'explicit',
+        fullNames: ['acme/web'],
+        shortNames: ['daily.dev'],
+      });
+      expect(parseExplicitRepos('Tóm tắt acme/web và forbidden rồi gửi Telegram')).toEqual({
+        kind: 'explicit',
+        fullNames: ['acme/web'],
+        shortNames: ['forbidden'],
+      });
+      expect(parseExplicitRepos('Tóm tắt acme/web, mobile rồi gửi Telegram')).toEqual({
+        kind: 'explicit',
+        fullNames: ['acme/web'],
+        shortNames: ['mobile'],
+      });
+    });
+
+    it('C2: recognizes quoted standalone owner/repo and rejects unclosed quoted owner/repo', () => {
+      for (const req of [
+        'Tóm tắt "acme/forbidden" gửi Telegram',
+        'Tóm tắt “acme/forbidden” gửi Telegram',
+        'Tóm tắt `acme/forbidden` gửi Telegram',
+      ]) {
+        expect(parseExplicitRepos(req), req).toEqual({
+          kind: 'explicit',
+          fullNames: ['acme/forbidden'],
+          shortNames: [],
+        });
+      }
+      expect(parseExplicitRepos('Tóm tắt "acme/web" và "acme/mobile" gửi Telegram')).toEqual({
+        kind: 'explicit',
+        fullNames: ['acme/web', 'acme/mobile'],
+        shortNames: [],
+      });
+      expect(parseExplicitRepos('Tóm tắt acme/web và "acme/forbidden" gửi Telegram')).toEqual({
+        kind: 'explicit',
+        fullNames: ['acme/web', 'acme/forbidden'],
+        shortNames: [],
+      });
+      expect(parseExplicitRepos('Tóm tắt "acme/web gửi Telegram')).toEqual({
+        kind: 'unclear',
+      });
+    });
+
+    it('C3: refuses greedy clause termination that would drop trailing or out-of-scope targets', () => {
+      for (const req of [
+        'Summarize GitHub repos web, daily, mobile then send to Telegram',
+        'Summarize GitHub repos web, daily, forbidden then send to Telegram',
+        'Summarize GitHub repos web, daily and mobile then send to Telegram',
+        'Summarize GitHub repos web, daily and forbidden then send to Telegram',
+        'Summarize GitHub repos web, weekly and send.app via Telegram',
+        'Summarize GitHub repos web, send, and forbidden then send to Telegram',
+        'Summarize GitHub repos web, fetch, and forbidden then send to Telegram',
+        'Summarize GitHub repos web, via, and forbidden then send to Telegram',
+        'Summarize GitHub repos web, every, and forbidden then send to Telegram',
+        'Summarize GitHub repos web and list then send to Telegram',
+        'Summarize GitHub repos web and send then send to Telegram',
+        'Summarize GitHub repos web and notify then send to Telegram',
+      ]) {
+        expect(parseExplicitRepos(req), req).toEqual({ kind: 'unclear' });
+      }
+      expect(parseExplicitRepos('Summarize GitHub repos daily and web then send to Telegram')).toEqual({
+        kind: 'explicit',
+        fullNames: [],
+        shortNames: ['daily', 'web'],
+      });
+      expect(parseExplicitRepos('Summarize GitHub repos daily and forbidden then send to Telegram')).toEqual({
+        kind: 'explicit',
+        fullNames: [],
+        shortNames: ['daily', 'forbidden'],
+      });
+    });
+
+    it('C5: separates PR/issue nouns, clock/weekday/diacritic-less schedules, chatId:, monthly, and Gmail from repo names', () => {
+      for (const req of [
+        'Tóm tắt GitHub repo web và issues gửi Telegram',
+        'Summarize GitHub repo web and issues then send to Telegram',
+        'Summarize GitHub repo web and pull-requests via Telegram',
+        'Tóm tắt GitHub repo web, 09:00 gửi Telegram',
+        'Summarize GitHub repo web, 9am via Telegram',
+        'Tóm tắt GitHub repo web, 8h gửi Telegram',
+        'Tóm tắt GitHub repo web, chatId: -100999888 gửi Telegram',
+        'Summarize GitHub repo web, Mondays at 9am via Telegram',
+        'Tom tat GitHub repo web, moi ngay gui Telegram',
+        'Tom tat GitHub repo web, hang ngay gui Telegram',
+        'Tom tat GitHub repo web, vao luc 9h gui Telegram',
+        'Tóm tắt GitHub repo web và Gmail gửi Telegram',
+      ]) {
+        expect(parseExplicitRepos(req), req).toEqual({
+          kind: 'explicit',
+          fullNames: [],
+          shortNames: ['web'],
+        });
+      }
+      expect(parseExplicitRepos('Summarize GitHub repos monthly and send to Telegram')).toEqual({
+        kind: 'none',
+      });
+      expect(parseExplicitRepos('Summarize GitHub repos web, issues, and forbidden then send to Telegram')).toEqual({
+        kind: 'unclear',
+      });
+    });
+
+    it('I6: keeps singular repo pr explicit before generic English prepositions', () => {
+      expect(parseExplicitRepos('Summarize GitHub repo pr for me via Telegram')).toEqual({
+        kind: 'explicit',
+        fullNames: [],
+        shortNames: ['pr'],
+      });
+      expect(parseExplicitRepos('Summarize GitHub repo pr with web via Telegram')).toEqual({
+        kind: 'explicit',
+        fullNames: [],
+        shortNames: ['pr'],
+      });
+    });
+
+    it('I7: rejects malformed dot-prefixed targets after repo instead of returning none', () => {
+      expect(parseExplicitRepos('Tóm tắt repo ./web gửi Telegram')).toEqual({ kind: 'unclear' });
+      expect(parseExplicitRepos('Tóm tắt repo ..foo gửi Telegram')).toEqual({ kind: 'unclear' });
+      expect(parseExplicitRepos('Tóm tắt các repo. Gửi Telegram')).toEqual({ kind: 'none' });
+    });
+  });
 });

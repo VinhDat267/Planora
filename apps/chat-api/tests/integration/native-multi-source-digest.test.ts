@@ -689,6 +689,37 @@ describe.skipIf(!process.env.DATABASE_URL)(
         'Tóm tắt repo web hoặc mobile gửi Telegram',
         null,
       );
+      // Review fix regressions through V1 selectScheduleDigestCandidate preview path
+      await checkScheduleCreatePreview(
+        fx,
+        ['acme/web', 'acme/morning'],
+        'Summarize my repos every morning and send to Telegram',
+        null,
+      );
+      await checkScheduleCreatePreview(
+        fx,
+        ['acme/secret'],
+        'Tóm tắt "acme/forbidden" gửi Telegram',
+        null,
+      );
+      await checkScheduleCreatePreview(
+        fx,
+        ['acme/web', 'acme/mobile'],
+        'Tóm tắt acme/web hoặc acme/mobile gửi Telegram',
+        null,
+      );
+      await checkScheduleCreatePreview(
+        fx,
+        ['acme/web'],
+        'Summarize GitHub repos web, daily, forbidden then send to Telegram',
+        null,
+      );
+      await checkScheduleCreatePreview(
+        fx,
+        ['acme/web', 'acme/issues'],
+        'Tóm tắt GitHub repo web và issues gửi Telegram',
+        ['acme/web'],
+      );
     });
 
     it('preserves explicit targets after GitHub and distinguishes numeric repos from dates in V1 previews', async () => {

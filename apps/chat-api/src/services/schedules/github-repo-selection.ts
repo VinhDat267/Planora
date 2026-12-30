@@ -1,7 +1,9 @@
-import { GITHUB_SERVICE, SERVICE_REGISTRY } from '@wap/tool-schemas';
+import { GITHUB_SERVICE, PERSONAL_OPT_IN_SERVICES, SERVICE_REGISTRY } from '@wap/tool-schemas';
 
 const GITHUB_ID = GITHUB_SERVICE.id.toLowerCase();
-const SERVICE_IDS = new Set(SERVICE_REGISTRY.map((service) => service.id.toLowerCase()));
+const SERVICE_IDS = new Set(
+  [...SERVICE_REGISTRY, ...PERSONAL_OPT_IN_SERVICES].map((service) => service.id.toLowerCase()),
+);
 
 export type RepoSelection =
   | { kind: 'none' }
@@ -52,9 +54,11 @@ const STANDALONE_FULL_NAME_RE =
   /^(?:\.(?=[A-Za-z0-9_-])|[A-Za-z0-9_-])[A-Za-z0-9_.-]*(?:\/(?:\.(?=[A-Za-z0-9_-])|[A-Za-z0-9_-])[A-Za-z0-9_.-]*)+$/;
 const NUMERIC_PATH_RE = /^\d+(?:\/\d+)+$/;
 const DIGITS_ONLY_RE = /^\d+$/;
+const CLOCK_SUFFIX_RE = /^\d{1,2}(?:am|pm|h)$/i;
+const CLOCK_HOUR_RE = /^\d{1,2}$/;
+const CLOCK_MINUTE_RE = /^\d{2}(?:am|pm)?$/i;
 
 const GENERIC_REPO_FOLLOWERS = new Set([
-  // English prepositions / conjunctions
   'in',
   'on',
   'of',
@@ -66,7 +70,6 @@ const GENERIC_REPO_FOLLOWERS = new Set([
   'at',
   'and',
   'or',
-  // Vietnamese generic suffixes / prepositions (with and without diacritics)
   'gửi',
   'gui',
   'mỗi',
@@ -104,17 +107,12 @@ const GENERIC_REPO_FOLLOWERS = new Set([
   'với',
 ]);
 
-const PLURAL_GENERIC_SCHEDULE_WORDS = new Set(['every', 'daily', 'weekly', 'via', 'then']);
-
-const DELIVERY_LEAD_WORDS = new Set(['rồi', 'then', 'gửi', 'gui', 'send', 'notify']);
+const UNCONDITIONAL_DELIVERY_WORDS = new Set(['rồi', 'then', 'gửi', 'gui']);
+const VERB_DELIVERY_WORDS = new Set(['send', 'notify']);
 const POST_PREPOSITIONS = new Set(['to', 'on', 'in', 'into', 'via']);
 
-const ACTION_CLAUSE_WORDS = new Set([
-  'xem',
-  'lấy',
-  'đọc',
-  'thẻ',
-  'bảng',
+const VI_ACTION_CLAUSE_WORDS = new Set(['xem', 'lấy', 'đọc', 'thẻ', 'bảng']);
+const EN_ACTION_CLAUSE_WORDS = new Set([
   'check',
   'list',
   'fetch',
@@ -168,11 +166,20 @@ const SERVICE_CLAUSE_FOLLOWERS = new Set([
   'lịch',
 ]);
 
-const PR_CONDITION_FOLLOWERS = new Set([
+const STRICT_PR_STALE_FOLLOWERS = new Set([
   'quá',
   'trên',
   'hơn',
   'chờ',
+  'older',
+  'stale',
+  'unreviewed',
+  'waiting',
+  'overdue',
+]);
+
+const PR_CONDITION_FOLLOWERS = new Set([
+  ...STRICT_PR_STALE_FOLLOWERS,
   'chưa',
   'đang',
   'mở',
@@ -182,20 +189,12 @@ const PR_CONDITION_FOLLOWERS = new Set([
   'không',
   'cần',
   'đợi',
-  'older',
-  'stale',
   'open',
-  'unreviewed',
   'pending',
-  'waiting',
-  'overdue',
   'without',
-  'with',
   'over',
   'more',
   'aged',
-  'from',
-  'for',
   'created',
 ]);
 
@@ -218,8 +217,6 @@ const ISSUE_CONDITION_FOLLOWERS = new Set([
   'stale',
   'created',
   'over',
-  'from',
-  'for',
 ]);
 
 const PR_ISSUE_ADJECTIVES = new Set([
@@ -232,9 +229,79 @@ const PR_ISSUE_ADJECTIVES = new Set([
   'overdue',
 ]);
 
-const PR_ISSUE_NOUNS = new Set(['pr', 'prs', 'pull', 'issue', 'issues']);
+const PR_ISSUE_NOUNS = new Set(['pr', 'prs', 'pull', 'pull-request', 'pull-requests', 'issue', 'issues']);
 
-const SCHEDULE_LEAD_WORDS = new Set(['mỗi', 'hàng', 'hằng', 'lúc']);
+const ACCENTED_SCHEDULE_LEADS = new Set(['mỗi', 'hàng', 'hằng', 'lúc']);
+const VI_SCHEDULE_UNITS = new Set([
+  'ngay',
+  'ngày',
+  'sang',
+  'sáng',
+  'chieu',
+  'chiều',
+  'toi',
+  'tối',
+  'tuan',
+  'tuần',
+  'thang',
+  'tháng',
+  'thu',
+  'thứ',
+  'gio',
+  'giờ',
+  'luc',
+  'lúc',
+]);
+const EVERY_SCHEDULE_UNITS = new Set([
+  'morning',
+  'afternoon',
+  'evening',
+  'night',
+  'day',
+  'week',
+  'month',
+  'hour',
+  'weekday',
+  'weekend',
+  'other',
+  'monday',
+  'tuesday',
+  'wednesday',
+  'thursday',
+  'friday',
+  'saturday',
+  'sunday',
+  'mon',
+  'tue',
+  'wed',
+  'thu',
+  'fri',
+  'sat',
+  'sun',
+]);
+const WEEKDAY_WORDS = new Set([
+  'monday',
+  'mondays',
+  'tuesday',
+  'tuesdays',
+  'wednesday',
+  'wednesdays',
+  'thursday',
+  'thursdays',
+  'friday',
+  'fridays',
+  'saturday',
+  'saturdays',
+  'sunday',
+  'sundays',
+  'mon',
+  'tue',
+  'wed',
+  'thu',
+  'fri',
+  'sat',
+  'sun',
+]);
 const STRICT_SCHEDULE_FOLLOWERS = new Set([
   'at',
   'on',
@@ -242,25 +309,17 @@ const STRICT_SCHEDULE_FOLLOWERS = new Set([
   'every',
   'from',
   'lúc',
+  'luc',
   'vào',
+  'vao',
   'mỗi',
+  'moi',
   'morning',
   'afternoon',
   'evening',
   'night',
 ]);
-const COMMA_SCHEDULE_FOLLOWERS = new Set([
-  ...STRICT_SCHEDULE_FOLLOWERS,
-  'via',
-  'to',
-  'gửi',
-  'gui',
-  'qua',
-  'then',
-  'and',
-  'rồi',
-  'send',
-]);
+const TIME_OF_DAY_VI = new Set(['sáng', 'sang', 'chiều', 'chieu', 'tối', 'toi']);
 
 const COUNT_UNITS = new Set([
   'ngày',
@@ -328,6 +387,7 @@ const BARE_REPO_TAIL_WORDS = new Set([
   'every',
   'daily',
   'weekly',
+  'monthly',
   'at',
   'for',
   'rồi',
@@ -336,7 +396,29 @@ const BARE_REPO_TAIL_WORDS = new Set([
   'notify',
 ]);
 
-const AMBIGUOUS_BARE_KEYWORDS = new Set(['pr', 'prs', 'daily', 'weekly', 'monthly', 'every']);
+const AMBIGUOUS_BARE_KEYWORDS = new Set([
+  'pr',
+  'prs',
+  'pull',
+  'pull-request',
+  'pull-requests',
+  'issue',
+  'issues',
+  'daily',
+  'weekly',
+  'monthly',
+  'every',
+  'via',
+  'send',
+  'notify',
+  'check',
+  'list',
+  'fetch',
+  'get',
+  'read',
+  'show',
+  'summarize',
+]);
 
 function tokenize(request: string): Token[] {
   const tokens: Token[] = [];
@@ -350,7 +432,6 @@ function tokenize(request: string): Token[] {
       continue;
     }
 
-    // Quoted token (avoid treating mid-word apostrophes like team's as quote openers)
     const closingQuote = QUOTE_PAIRS[ch];
     const isContractionApostrophe =
       ch === "'" && i > 0 && LETTER_OR_DIGIT_RE.test(request[i - 1]!);
@@ -383,7 +464,6 @@ function tokenize(request: string): Token[] {
       continue;
     }
 
-    // Word / identifier / path token (includes leading dot when followed by ASCII ident, e.g. .github)
     const startsWord =
       WORD_START_RE.test(ch) ||
       (ch === '.' && i + 1 < len && ASCII_IDENT_RE.test(request[i + 1]!));
@@ -407,7 +487,6 @@ function tokenize(request: string): Token[] {
         }
         break;
       }
-      // Split sentence-ending periods off from the token.
       let end = i;
       while (end > start && request[end - 1] === '.') {
         end -= 1;
@@ -425,7 +504,6 @@ function tokenize(request: string): Token[] {
       continue;
     }
 
-    // Single-character punctuation
     const kind: TokenKind =
       ch === ','
         ? 'comma'
@@ -455,28 +533,18 @@ function isWord(tok: Token | undefined, lower?: string): tok is Token {
   return lower === undefined || tok.lower === lower;
 }
 
-function isPrOrIssueConditionClause(tokens: readonly Token[], i: number): boolean {
-  const cur = tokens[i];
-  const next = tokens[i + 1];
-  if (!isWord(cur)) return false;
+function isListSeparator(tok: Token | undefined): boolean {
+  if (!tok) return false;
+  return (
+    tok.kind === 'comma' ||
+    tok.kind === 'amp' ||
+    isWord(tok, 'and') ||
+    isWord(tok, 'và')
+  );
+}
 
-  if (cur.lower === 'pull' && isWord(next) && (next.lower === 'request' || next.lower === 'requests')) {
-    return true;
-  }
-  if ((cur.lower === 'pr' || cur.lower === 'prs') && isWord(next) && PR_CONDITION_FOLLOWERS.has(next.lower)) {
-    return true;
-  }
-  if (
-    (cur.lower === 'issue' || cur.lower === 'issues') &&
-    isWord(next) &&
-    ISSUE_CONDITION_FOLLOWERS.has(next.lower)
-  ) {
-    return true;
-  }
-  if (PR_ISSUE_ADJECTIVES.has(cur.lower) && isWord(next) && PR_ISSUE_NOUNS.has(next.lower)) {
-    return true;
-  }
-  return false;
+function isStandaloneFullName(value: string): boolean {
+  return value.includes('/') && STANDALONE_FULL_NAME_RE.test(value) && !NUMERIC_PATH_RE.test(value);
 }
 
 function isDeliveryOrTransitionClause(tokens: readonly Token[], i: number): boolean {
@@ -484,11 +552,26 @@ function isDeliveryOrTransitionClause(tokens: readonly Token[], i: number): bool
   const next = tokens[i + 1];
   if (!isWord(cur)) return false;
 
-  if (DELIVERY_LEAD_WORDS.has(cur.lower)) return true;
+  if (UNCONDITIONAL_DELIVERY_WORDS.has(cur.lower)) return true;
   if (cur.lower === 'sau' && isWord(next, 'đó')) return true;
   if (cur.lower === 'bằng' && isWord(next, 'tiếng')) return true;
   if (cur.lower === 'post' && isWord(next) && POST_PREPOSITIONS.has(next.lower)) return true;
-  if (cur.lower === 'via' && isWord(next)) return true;
+  if (
+    (VERB_DELIVERY_WORDS.has(cur.lower) || cur.lower === 'via') &&
+    isWord(next) &&
+    !isListSeparator(next) &&
+    !isWord(next, 'then') &&
+    !isWord(next, 'rồi')
+  ) {
+    return true;
+  }
+  if (
+    (cur.lower === 'chatid' || cur.lower === 'chat_id') &&
+    (next?.kind === 'colon' || (isWord(next) && /^-?\d+$/.test(next.value)))
+  ) {
+    return true;
+  }
+  if (cur.lower === 'chat' && isWord(next, 'id')) return true;
   return false;
 }
 
@@ -497,7 +580,16 @@ function isOtherActionOrSourceClause(tokens: readonly Token[], i: number): boole
   const next = tokens[i + 1];
   if (!isWord(cur)) return false;
 
-  if (ACTION_CLAUSE_WORDS.has(cur.lower)) return true;
+  if (VI_ACTION_CLAUSE_WORDS.has(cur.lower)) return true;
+  if (
+    EN_ACTION_CLAUSE_WORDS.has(cur.lower) &&
+    isWord(next) &&
+    !isListSeparator(next) &&
+    !isWord(next, 'then') &&
+    !isWord(next, 'rồi')
+  ) {
+    return true;
+  }
   if (cur.lower === 'các' && isWord(next)) return true;
   if (cur.lower === 'tóm' && isWord(next, 'tắt')) return true;
   if (cur.lower === 'tổng' && isWord(next, 'hợp')) return true;
@@ -518,33 +610,142 @@ function isOtherActionOrSourceClause(tokens: readonly Token[], i: number): boole
   return false;
 }
 
+function isServiceClause(tokens: readonly Token[], i: number): boolean {
+  const cur = tokens[i];
+  const next = tokens[i + 1];
+  if (!isWord(cur) || cur.lower === GITHUB_ID || !SERVICE_IDS.has(cur.lower)) return false;
+  return isWord(next) && SERVICE_CLAUSE_FOLLOWERS.has(next.lower);
+}
+
+function isPrOrIssueConditionClause(tokens: readonly Token[], i: number): boolean {
+  const cur = tokens[i];
+  const next = tokens[i + 1];
+  if (!isWord(cur)) return false;
+
+  if (cur.lower === 'pull' && isWord(next) && (next.lower === 'request' || next.lower === 'requests')) {
+    return true;
+  }
+  if (cur.lower === 'pull-request' || cur.lower === 'pull-requests') {
+    if (!next || next.kind === 'period') return true;
+    if (isWord(next) && PR_CONDITION_FOLLOWERS.has(next.lower)) return true;
+    if (isDeliveryOrTransitionClause(tokens, i + 1)) return true;
+    return false;
+  }
+  if ((cur.lower === 'pr' || cur.lower === 'prs') && isWord(next) && PR_CONDITION_FOLLOWERS.has(next.lower)) {
+    return true;
+  }
+  if (cur.lower === 'issue' || cur.lower === 'issues') {
+    if (!next || next.kind === 'period') return true;
+    if (isWord(next) && ISSUE_CONDITION_FOLLOWERS.has(next.lower)) return true;
+    if (isDeliveryOrTransitionClause(tokens, i + 1)) return true;
+    return false;
+  }
+  if (PR_ISSUE_ADJECTIVES.has(cur.lower) && isWord(next) && PR_ISSUE_NOUNS.has(next.lower)) {
+    return true;
+  }
+  return false;
+}
+
+function isClockOrWeekdaySchedule(tokens: readonly Token[], i: number): boolean {
+  const cur = tokens[i];
+  const next = tokens[i + 1];
+  const afterNext = tokens[i + 2];
+  if (!isWord(cur)) return false;
+
+  // HH:MM (e.g. 09:00, 8:30am)
+  if (
+    CLOCK_HOUR_RE.test(cur.value) &&
+    next?.kind === 'colon' &&
+    isWord(afterNext) &&
+    CLOCK_MINUTE_RE.test(afterNext.value)
+  ) {
+    return true;
+  }
+  // 9am, 10pm, 8h followed by delivery, time-of-day, period, or EOF
+  if (CLOCK_SUFFIX_RE.test(cur.value)) {
+    if (!next || next.kind === 'period') return true;
+    if (isWord(next) && TIME_OF_DAY_VI.has(next.lower)) return true;
+    if (isDeliveryOrTransitionClause(tokens, i + 1)) return true;
+    return false;
+  }
+  // Weekday schedule (e.g. Mondays at 9am via Telegram)
+  if (WEEKDAY_WORDS.has(cur.lower)) {
+    if (!next || next.kind === 'period') return true;
+    if (isWord(next) && (next.lower === 'at' || next.lower === 'lúc' || next.lower === 'luc')) {
+      return true;
+    }
+    if (isDeliveryOrTransitionClause(tokens, i + 1)) return true;
+    return false;
+  }
+  return false;
+}
+
+function isConfirmedClauseStart(tokens: readonly Token[], i: number): boolean {
+  return (
+    isDeliveryOrTransitionClause(tokens, i) ||
+    isPrOrIssueConditionClause(tokens, i) ||
+    isOtherActionOrSourceClause(tokens, i) ||
+    isServiceClause(tokens, i) ||
+    isClockOrWeekdaySchedule(tokens, i) ||
+    isScheduleOrDateClause(tokens, i, false, false)
+  );
+}
+
 function isScheduleOrDateClause(
   tokens: readonly Token[],
   i: number,
   sepWasComma: boolean,
+  allowAfterSeparator = true,
 ): boolean {
   const cur = tokens[i];
   const next = tokens[i + 1];
   if (!isWord(cur)) return false;
 
-  if (SCHEDULE_LEAD_WORDS.has(cur.lower)) return true;
-  if (cur.lower === 'every' && isWord(next)) return true;
+  if (isClockOrWeekdaySchedule(tokens, i)) return true;
+
+  if (ACCENTED_SCHEDULE_LEADS.has(cur.lower) && isWord(next) && !isListSeparator(next)) {
+    return true;
+  }
+  if ((cur.lower === 'moi' || cur.lower === 'hang') && isWord(next) && VI_SCHEDULE_UNITS.has(next.lower)) {
+    return true;
+  }
+  if (
+    (cur.lower === 'luc' || cur.lower === 'vao') &&
+    isWord(next) &&
+    (/^\d/.test(next.value) || VI_SCHEDULE_UNITS.has(next.lower) || next.lower === 'moi' || next.lower === 'mỗi')
+  ) {
+    return true;
+  }
+  if (
+    cur.lower === 'every' &&
+    isWord(next) &&
+    (EVERY_SCHEDULE_UNITS.has(next.lower) || DIGITS_ONLY_RE.test(next.value))
+  ) {
+    return true;
+  }
   if (cur.lower === 'daily' || cur.lower === 'weekly' || cur.lower === 'monthly') {
     if (isWord(next) && STRICT_SCHEDULE_FOLLOWERS.has(next.lower)) return true;
     if (sepWasComma) {
-      if (!next || next.kind === 'comma' || next.kind === 'period') return true;
-      if (isWord(next) && COMMA_SCHEDULE_FOLLOWERS.has(next.lower)) return true;
+      if (!next || next.kind === 'period') return true;
+      if (isDeliveryOrTransitionClause(tokens, i + 1)) return true;
+      if (allowAfterSeparator && isListSeparator(next) && isConfirmedClauseStart(tokens, i + 2)) {
+        return true;
+      }
     }
     return false;
   }
   if (
     (cur.lower === 'at' || cur.lower === 'vào') &&
     isWord(next) &&
-    (/^\d/.test(next.value) || next.lower === 'lúc' || next.lower === 'thứ')
+    (/^\d/.test(next.value) || next.lower === 'lúc' || next.lower === 'luc' || next.lower === 'thứ' || next.lower === 'thu')
   ) {
     return true;
   }
-  if (cur.lower === 'ngày' && isWord(next) && (/^\d/.test(next.value) || next.lower === 'mai')) {
+  if (
+    (cur.lower === 'ngày' || cur.lower === 'ngay') &&
+    isWord(next) &&
+    (/^\d/.test(next.value) || next.lower === 'mai')
+  ) {
     return true;
   }
   if (DIGITS_ONLY_RE.test(cur.value) && isWord(next) && COUNT_UNITS.has(next.lower)) {
@@ -559,7 +760,6 @@ function isValidBareRepoTail(tokens: readonly Token[], nextIdx: number): boolean
   if (
     next.kind === 'comma' ||
     next.kind === 'period' ||
-    next.kind === 'colon' ||
     next.kind === 'amp' ||
     (next.kind === 'punct' && /^[;!?)]$/.test(next.raw))
   ) {
@@ -584,8 +784,43 @@ function isGenericKeywordFollower(
   if (GENERIC_REPO_FOLLOWERS.has(cur.lower)) return true;
   if (cur.lower === 'sau' && isWord(next, 'đó')) return true;
   if (cur.lower === 'bằng' && isWord(next, 'tiếng')) return true;
-  if (pluralKeyword && PLURAL_GENERIC_SCHEDULE_WORDS.has(cur.lower)) return true;
-  if (isPrOrIssueConditionClause(tokens, i)) return true;
+
+  if (pluralKeyword) {
+    if (
+      cur.lower === 'every' &&
+      isWord(next) &&
+      (EVERY_SCHEDULE_UNITS.has(next.lower) || DIGITS_ONLY_RE.test(next.value))
+    ) {
+      return true;
+    }
+    if (
+      cur.lower === 'via' &&
+      isWord(next) &&
+      !isListSeparator(next) &&
+      !isWord(next, 'then') &&
+      !isWord(next, 'rồi')
+    ) {
+      return true;
+    }
+    if (cur.lower === 'then' && isDeliveryOrTransitionClause(tokens, i + 1)) {
+      return true;
+    }
+    if (cur.lower === 'daily' || cur.lower === 'weekly' || cur.lower === 'monthly') {
+      if (!next || next.kind === 'period') return true;
+      if (isWord(next) && STRICT_SCHEDULE_FOLLOWERS.has(next.lower)) return true;
+      if (isDeliveryOrTransitionClause(tokens, i + 1)) return true;
+      if (isListSeparator(next) && isConfirmedClauseStart(tokens, i + 2)) return true;
+      return false;
+    }
+    if (isPrOrIssueConditionClause(tokens, i)) return true;
+  } else if (
+    (cur.lower === 'pr' || cur.lower === 'prs') &&
+    isWord(next) &&
+    STRICT_PR_STALE_FOLLOWERS.has(next.lower)
+  ) {
+    return true;
+  }
+
   return false;
 }
 
@@ -619,12 +854,25 @@ export function parseExplicitRepos(request: string): RepoSelection {
       }
 
       if (
-        tok.kind === 'word' &&
-        tok.value.includes('/') &&
-        STANDALONE_FULL_NAME_RE.test(tok.value) &&
-        !NUMERIC_PATH_RE.test(tok.value)
+        (tok.kind === 'word' || tok.kind === 'quoted') &&
+        isStandaloneFullName(tok.value)
       ) {
         fullNames.add(tok.value);
+        i += 1;
+        state = 'after_item';
+        hasRepoKeyword = false;
+        requiresTarget = false;
+        inContinuation = false;
+        pluralKeyword = false;
+        sepWasComma = false;
+        continue;
+      }
+
+      if (tok.kind === 'unclosed_quote') {
+        const firstToken = tok.value.trim().split(/\s+/)[0] ?? '';
+        if (isStandaloneFullName(firstToken)) {
+          return { kind: 'unclear' };
+        }
       }
 
       i += 1;
@@ -675,7 +923,6 @@ export function parseExplicitRepos(request: string): RepoSelection {
         continue;
       }
 
-      // Not a list separator: close the current repo list and inspect this token in outside state.
       state = 'outside';
       hasRepoKeyword = false;
       requiresTarget = false;
@@ -690,7 +937,6 @@ export function parseExplicitRepos(request: string): RepoSelection {
       return { kind: 'unclear' };
     }
 
-    // Explicit quoted target always wins over keyword/clause classification.
     if (tok.kind === 'quoted') {
       if (!QUOTED_REPO_TOKEN_RE.test(tok.value)) {
         return { kind: 'unclear' };
@@ -710,12 +956,14 @@ export function parseExplicitRepos(request: string): RepoSelection {
       continue;
     }
 
-    // Non-word token in target position
     if (tok.kind !== 'word') {
+      const prevTok = tokens[i - 1];
+      const attachedToKeyword = prevTok !== undefined && tok.start === prevTok.end;
       if (
         !requiresTarget &&
         !inContinuation &&
         hasRepoKeyword &&
+        attachedToKeyword &&
         (tok.kind === 'period' || tok.kind === 'comma' || (tok.kind === 'punct' && /^[!?)]$/.test(tok.raw)))
       ) {
         state = 'outside';
@@ -726,7 +974,6 @@ export function parseExplicitRepos(request: string): RepoSelection {
       return { kind: 'unclear' };
     }
 
-    // Optional unquoted GitHub prefix (e.g. `repo GitHub report`, `repo GitHub: report`, `và GitHub report`)
     if (tok.lower === GITHUB_ID) {
       const hasColon = tokens[i + 1]?.kind === 'colon';
       i += hasColon ? 2 : 1;
@@ -765,7 +1012,6 @@ export function parseExplicitRepos(request: string): RepoSelection {
     }
 
     // Bare continuation after `,` / `và` / `and` / `&` (no repeated `repo` keyword).
-    // 1. Explicit owner/repo path wins before clause classification.
     if (tok.value.includes('/')) {
       if (!UNQUOTED_REPO_TOKEN_RE.test(tok.value)) {
         return { kind: 'unclear' };
@@ -778,7 +1024,6 @@ export function parseExplicitRepos(request: string): RepoSelection {
       continue;
     }
 
-    // 2. Clause transitions (delivery, PR/issue conditions, schedules, other sources).
     if (
       isDeliveryOrTransitionClause(tokens, i) ||
       isPrOrIssueConditionClause(tokens, i) ||
@@ -791,10 +1036,8 @@ export function parseExplicitRepos(request: string): RepoSelection {
       continue;
     }
 
-    // 3. Other registered service names (e.g. `và Trello gửi Slack` vs ambiguous `và slack rồi gửi Telegram`).
     if (SERVICE_IDS.has(tok.lower)) {
-      const next = tokens[i + 1];
-      if (isWord(next) && SERVICE_CLAUSE_FOLLOWERS.has(next.lower)) {
+      if (isServiceClause(tokens, i)) {
         state = 'outside';
         inContinuation = false;
         sepWasComma = false;
@@ -803,16 +1046,16 @@ export function parseExplicitRepos(request: string): RepoSelection {
       return { kind: 'unclear' };
     }
 
-    // 4. Bare ambiguous clause-head words without a clear clause or explicit `repo`/quotes.
     if (
       AMBIGUOUS_BARE_KEYWORDS.has(tok.lower) ||
+      CLOCK_SUFFIX_RE.test(tok.value) ||
+      WEEKDAY_WORDS.has(tok.lower) ||
       tok.lower === 'hoặc' ||
       tok.lower === 'or'
     ) {
       return { kind: 'unclear' };
     }
 
-    // 5. Bare short repo name with valid trailing boundary.
     if (!UNQUOTED_REPO_TOKEN_RE.test(tok.value) || !isValidBareRepoTail(tokens, i + 1)) {
       return { kind: 'unclear' };
     }
@@ -824,7 +1067,6 @@ export function parseExplicitRepos(request: string): RepoSelection {
     sepWasComma = false;
   }
 
-  // Dangling required target or separator at end of input.
   if (state === 'expecting' && (requiresTarget || inContinuation)) {
     return { kind: 'unclear' };
   }
