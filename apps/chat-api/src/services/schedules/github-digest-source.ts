@@ -246,7 +246,6 @@ const EXPLICIT_SHORT_NAME_STOPWORDS = new Set([
 ]);
 
 const KEYWORD_GENERIC_FOLLOWERS = new Set([
-  GITHUB_ID,
   'in',
   'on',
   'of',
@@ -290,105 +289,72 @@ const BARE_COUNT_UNIT_RE =
 const BARE_REPO_ITEM_TAIL_RE =
   /^(?:\s*$|\s*[,;:.!?)]|\s+(?:và|and|&|gửi|gui|lên|len|vào|vao|qua|sang|tới|toi|đến|den|cho|trên|tren|trong|mỗi|moi|hàng|hang|hằng|lúc|luc|ngày|ngay|quá|hơn|hon|to|in|into|on|via|every|daily|weekly|at|for)(?=$|[^\p{L}\p{N}_-]))/iu;
 
-function extractExplicitFullNames(request: string): string[] {
-  const out = new Set<string>();
+type RepoSelection =
+  | { kind: 'none' }
+  | { kind: 'explicit'; fullNames: string[]; shortNames: string[] }
+  | { kind: 'unclear' };
+
+function parseExplicitRepos(request: string): RepoSelection {
+  const fullNames = new Set<string>();
+  const shortNames = new Set<string>();
+
+  // Outside a repo list, a numeric path can be a date. Inside a list it is a target.
   for (const match of request.matchAll(EXPLICIT_REPO_TOKEN_RE)) {
-    const token = match[1];
-    if (token && !/^\d+(?:\/\d+)+$/.test(token)) {
-      out.add(token);
-    }
+    const token = match[1]!;
+    if (!/^\d+(?:\/\d+)+$/.test(token)) fullNames.add(token);
   }
-  return [...out];
-}
 
-function extractExplicitShortNames(request: string): string[] {
-  const out: string[] = [];
-  const seenLower = new Set<string>();
-  let match: RegExpExecArray | null;
-  REPO_KEYWORD_RE.lastIndex = 0;
-
-  while ((match = REPO_KEYWORD_RE.exec(request)) !== null) {
+  let consumedUntil = 0;
+  for (const match of request.matchAll(REPO_KEYWORD_RE)) {
     let cursor = match.index + match[0].length;
-    let firstInList = true;
+    if (cursor <= consumedUntil) continue;
+    let hasRepoKeyword = true;
 
     while (cursor < request.length) {
-      let hasRepoKeyword = firstInList;
-      const savedCursor = cursor;
-      if (!firstInList) {
-        const sep = REPO_LIST_SEP_RE.exec(request.slice(cursor));
-        if (!sep) break;
-        hasRepoKeyword = Boolean(sep[1]);
-        cursor += sep[0].length;
-      }
-      firstInList = false;
-
       const slice = request.slice(cursor);
       const item = REPO_ITEM_RE.exec(slice);
       if (!item) {
-        if (!hasRepoKeyword) cursor = savedCursor;
+        if (hasRepoKeyword && !/^(?:gửi|mỗi|hàng|hằng|trên|vào|đến|lúc|của|qua|và)(?![\p{L}\p{N}_-])/iu.test(slice)) {
+          return { kind: 'unclear' };
+        }
         break;
       }
       const quoted = item[2] ?? item[3] ?? item[4];
-      const unquoted = item[5];
-      const token = (quoted ?? unquoted ?? '').trim();
+      const token = quoted ?? item[5]!;
+      const lower = token.toLowerCase();
       const afterItem = slice.slice(item[0].length);
       cursor += item[0].length;
 
-      if (!token) {
-        if (!hasRepoKeyword) cursor = savedCursor;
-        break;
-      }
-      if (token.includes('/')) {
+      if (hasRepoKeyword && !quoted && lower === GITHUB_ID) {
+        // Treat the service name as an optional prefix, then parse the target normally.
+        const separator = /^(?:\s*:\s*|\s+)/.exec(afterItem);
+        if (!separator) break;
+        cursor += separator[0].length;
         continue;
       }
-      const lower = token.toLowerCase();
 
-      if (!quoted) {
-        if (hasRepoKeyword) {
-          if (lower === GITHUB_ID) {
-            const nextSlice = afterItem.replace(/^(?:\s*:\s*|\s+)/, '');
-            const nextItem = REPO_ITEM_RE.exec(nextSlice);
-            const nextQuoted = nextItem ? (nextItem[2] ?? nextItem[3] ?? nextItem[4]) : undefined;
-            const nextToken = nextItem ? (nextQuoted ?? nextItem[5] ?? '').trim() : '';
-            const shouldSkipGithub =
-              Boolean(nextToken) &&
-              (Boolean(nextQuoted) ||
-                nextToken.includes('/') ||
-                !EXPLICIT_SHORT_NAME_STOPWORDS.has(nextToken.toLowerCase()));
-            if (shouldSkipGithub) {
-              cursor += afterItem.length - nextSlice.length;
-              firstInList = true;
-              continue;
-            }
-            break;
-          }
-          if (KEYWORD_GENERIC_FOLLOWERS.has(lower)) {
-            break;
-          }
-        } else {
-          if (
-            EXPLICIT_SHORT_NAME_STOPWORDS.has(lower) ||
-            (/^\d+$/.test(lower) && BARE_COUNT_UNIT_RE.test(afterItem)) ||
-            !BARE_REPO_ITEM_TAIL_RE.test(afterItem)
-          ) {
-            cursor = savedCursor;
-            break;
-          }
-        }
+      if (token.includes('/')) {
+        fullNames.add(token);
+      } else {
+        if (!quoted && hasRepoKeyword && KEYWORD_GENERIC_FOLLOWERS.has(lower)) break;
+        if (!quoted && !hasRepoKeyword && (
+          EXPLICIT_SHORT_NAME_STOPWORDS.has(lower) ||
+          (/^\d+$/.test(lower) && BARE_COUNT_UNIT_RE.test(afterItem)) ||
+          !BARE_REPO_ITEM_TAIL_RE.test(afterItem)
+        )) break;
+        shortNames.add(token);
       }
 
-      if (!seenLower.has(lower)) {
-        seenLower.add(lower);
-        out.push(token);
-      }
+      const sep = REPO_LIST_SEP_RE.exec(afterItem);
+      if (!sep) break;
+      cursor += sep[0].length;
+      hasRepoKeyword = Boolean(sep[1]);
     }
-
-    if (cursor > REPO_KEYWORD_RE.lastIndex) {
-      REPO_KEYWORD_RE.lastIndex = cursor;
-    }
+    consumedUntil = cursor;
   }
 
-  return out;
+  if (!fullNames.size && !shortNames.size) return { kind: 'none' };
+  return { kind: 'explicit', fullNames: [...fullNames], shortNames: [...shortNames] };
 }
 
 function parseStaleDaysFromRequest(request: string, fallback = 2): number | { error: string } {
@@ -405,8 +371,6 @@ function isTimeOnlyScheduleUpdate(request: string): boolean {
   const lower = request.toLowerCase();
   return (
     /(?:đổi|sửa|chỉnh|cập nhật)\s*(?:lại\s*)?(?:giờ|thời gian|lịch chạy|tần suất)/.test(lower) &&
-    !extractExplicitFullNames(request).length &&
-    !extractExplicitShortNames(request).length &&
     !/(?:quá|trên|hơn)\s*-?\d+\s*ngày/.test(lower) &&
     !/\brepos?\b|\brepository\b|\brepositories\b/.test(lower)
   );
@@ -597,7 +561,11 @@ export function createGitHubSourceParamsResolver(
       };
     }
 
-    if (ctx.existingEntry && isTimeOnlyScheduleUpdate(normalizedRequest)) {
+    const selection = parseExplicitRepos(normalizedRequest);
+    if (selection.kind === 'unclear') {
+      return { ok: false, reason: 'Hãy ghi rõ từng repository theo dạng owner/repo.' };
+    }
+    if (selection.kind === 'none' && ctx.existingEntry && isTimeOnlyScheduleUpdate(normalizedRequest)) {
       const existingErr = validateGitHubDigestParams(ctx.existingEntry.params);
       if (existingErr) return { ok: false, reason: existingErr };
       return { ok: true, params: ctx.existingEntry.params };
@@ -611,15 +579,11 @@ export function createGitHubSourceParamsResolver(
       byShortName.set(key, bucket);
     }
 
-    const explicitFullNames = extractExplicitFullNames(normalizedRequest);
-    const explicitShortNames = extractExplicitShortNames(normalizedRequest);
-    const hasExplicitRepos = explicitFullNames.length > 0 || explicitShortNames.length > 0;
-
     const matchedRepos = new Set<string>();
     const outOfScopeExplicit: string[] = [];
     const ambiguousExplicit: string[] = [];
 
-    for (const full of explicitFullNames) {
+    for (const full of selection.kind === 'explicit' ? selection.fullNames : []) {
       if (!isValidGitHubRepoFullName(full)) {
         outOfScopeExplicit.push(full);
         continue;
@@ -632,7 +596,7 @@ export function createGitHubSourceParamsResolver(
       }
     }
 
-    for (const shortName of explicitShortNames) {
+    for (const shortName of selection.kind === 'explicit' ? selection.shortNames : []) {
       const matches = byShortName.get(shortName.toLowerCase()) ?? [];
       if (matches.length === 1) {
         matchedRepos.add(matches[0]!.fullName);
@@ -657,7 +621,7 @@ export function createGitHubSourceParamsResolver(
       };
     }
 
-    if (!hasExplicitRepos) {
+    if (selection.kind === 'none') {
       for (const item of memberRepos) {
         const nameLower = item.name.toLowerCase();
         if (EXPLICIT_SHORT_NAME_STOPWORDS.has(nameLower)) continue;

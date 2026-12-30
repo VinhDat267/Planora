@@ -39,6 +39,45 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
     await ctx?.cleanup();
   });
 
+  async function checkSelection(repos: string[], request: string, expected: string[] | null) {
+    const credentialId = randomUUID();
+    const resolver = createGitHubSourceParamsResolver({
+      githubConnection: async () => ({ status: 'connected', connection: { credentialId, repos } }),
+    });
+    const result = await resolver({
+      userId: randomUUID(),
+      workspaceMode: 'personal',
+      workspaceId: null,
+      plugin: createGitHubPlugin({ enableDigestSource: true }),
+      binding: { pluginId: GITHUB_SERVICE.id, bindingKey: 'native:github', credentialId, identityVersion: 1 },
+      purpose: 'select',
+      services: ['github', 'telegram'],
+      request,
+    });
+    if (expected === null) {
+      expect(result, request).toMatchObject({ ok: false, reason: expect.any(String) });
+    } else {
+      expect(result, request).toEqual({ ok: true, params: { repos: expected, staleDays: 2 } });
+    }
+  }
+
+  it('preserves explicit targets after GitHub and distinguishes numeric repos from dates', async () => {
+    for (const target of ['repo report', 'repo GitHub report', 'repo GitHub: report', 'repo GitHub “report”']) {
+      const request = `Tóm tắt ${target} gửi Telegram`;
+      await checkSelection(['acme/ati'], request, null);
+      await checkSelection(['acme/ati', 'acme/report'], request, ['acme/report']);
+    }
+    for (const target of ['repo "123/456"', 'repo 123/456', 'repo GitHub 123/456']) {
+      const request = `Tóm tắt ${target} gửi Telegram`;
+      await checkSelection(['acme/ati'], request, null);
+      await checkSelection(['acme/ati', '123/456'], request, ['123/456']);
+    }
+    for (const date of ['12/12', '12/12/2026']) {
+      await checkSelection(['acme/ati', '12/12'], `Tóm tắt repo acme/ati ngày ${date} gửi Telegram`, ['acme/ati']);
+    }
+    await checkSelection(['acme/ati'], 'Tóm tắt các repo GitHub gửi Telegram', ['acme/ati']);
+  });
+
   it('validates select edge cases and never substitutes explicitly named out-of-scope repos', async () => {
     const ghState = {
       status: 'connected',

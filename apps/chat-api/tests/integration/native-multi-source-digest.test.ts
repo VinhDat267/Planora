@@ -481,6 +481,68 @@ describe.skipIf(!process.env.DATABASE_URL)(
       await sr.stop();
     }
 
+    async function checkPreview(
+      fx: Awaited<ReturnType<typeof seedPersonalUser>>,
+      repos: string[],
+      request: string,
+      expected: string[] | null,
+    ) {
+      const memberRepos = repos.map((fullName, index) => ({
+        repoId: String(101 + index),
+        fullName,
+        name: fullName.split('/')[1]!,
+      }));
+      await ghTeamRepo.replace({ scopeId: fx.scopeId, chosenBy: fx.userId, repos: memberRepos });
+      const lookup = async () => ({
+        status: 'connected',
+        connection: { credentialId: fx.ghCred.id, githubUserId: '9001', login: 'octo-e32', repos },
+        memberRepos,
+      });
+      const { registry, bindingResolver, deliver } = buildStack(fx, {
+        githubPluginConnection: lookup,
+        githubResolverConnection: lookup,
+      });
+      const result = await resolveGenericDigestCandidate({
+        userId: fx.userId,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        sourcePluginIds: ['github'],
+        destinationPluginId: 'telegram',
+        request,
+        services: ['github', 'telegram'],
+        recurrence: RECURRENCE,
+        plugins: registry.list(),
+        bindingResolver,
+        includeAiSummary: false,
+        timeZone: 'Asia/Ho_Chi_Minh',
+      });
+      expect(deliver).not.toHaveBeenCalled();
+      if (expected === null) {
+        expect(result, request).toMatchObject({ canAutoDigest: false, disabledReason: expect.any(String) });
+        expect(result).not.toHaveProperty('config');
+      } else {
+        expect(result.canAutoDigest, request).toBe(true);
+        if (result.canAutoDigest) {
+          expect(result.config.sources[0]!.params, request).toEqual({ repos: expected, staleDays: 2 });
+        }
+      }
+    }
+
+    it('preserves explicit targets after GitHub and distinguishes numeric repos from dates in V1 previews', async () => {
+      const fx = await seedPersonalUser('explicit-targets');
+      for (const [target, repo] of [
+        ['repo GitHub report', 'acme/report'],
+        ['repo GitHub: report', 'acme/report'],
+        ['repo "123/456"', '123/456'],
+        ['repo 123/456', '123/456'],
+      ] as const) {
+        const request = `Tóm tắt ${target} gửi Telegram`;
+        await checkPreview(fx, ['acme/ati'], request, null);
+        await checkPreview(fx, ['acme/ati', repo], request, [repo]);
+      }
+      await checkPreview(fx, ['acme/ati', '12/12'], 'Tóm tắt repo acme/ati ngày 12/12 gửi Telegram', ['acme/ati']);
+    });
+
     it('parses "lấy PR quá 7 ngày và thẻ đến hạn trong 48 giờ gửi Telegram" and chat_id/chatId/chat id variants without confusing 7/48 for chat IDs', async () => {
       const fx = await seedPersonalUser('parse');
       const { registry, bindingResolver } = buildStack(fx);
