@@ -2,6 +2,7 @@ import type pg from 'pg';
 import { decryptCredentials } from '@wap/tool-adapters';
 import {
   GITHUB_SERVICE,
+  SERVICE_REGISTRY,
   isPlainObject,
   type DigestSourceCapability,
   type DigestSourceReadContext,
@@ -142,15 +143,8 @@ function resolveScopeId(
 }
 
 const EXPLICIT_SHORT_NAME_STOPWORDS = new Set([
-  'github',
-  'slack',
-  'telegram',
-  'trello',
-  'jira',
+  ...SERVICE_REGISTRY.map((service) => service.id.toLowerCase()),
   'gmail',
-  'notion',
-  'calendar',
-  'sheets',
   'mycalendar',
   'mysheets',
   'gui',
@@ -252,7 +246,7 @@ const EXPLICIT_SHORT_NAME_STOPWORDS = new Set([
 ]);
 
 const KEYWORD_GENERIC_FOLLOWERS = new Set([
-  'github',
+  GITHUB_ID,
   'in',
   'on',
   'of',
@@ -351,7 +345,7 @@ function extractExplicitShortNames(request: string): string[] {
 
       if (!quoted) {
         if (hasRepoKeyword) {
-          if (lower === 'github') {
+          if (lower === GITHUB_ID) {
             const nextSlice = afterItem.replace(/^(?:\s*:\s*|\s+)/, '');
             const nextItem = REPO_ITEM_RE.exec(nextSlice);
             const nextQuoted = nextItem ? (nextItem[2] ?? nextItem[3] ?? nextItem[4]) : undefined;
