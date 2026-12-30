@@ -60,11 +60,186 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
       request,
     });
     if (expected === null) {
-      expect(result, request).toMatchObject({ ok: false, reason: expect.any(String) });
+      expect(result, JSON.stringify({ request, scope: repos })).toMatchObject({
+        ok: false,
+        reason: expect.any(String),
+      });
     } else {
-      expect(result, request).toEqual({ ok: true, params: { repos: expected, staleDays: expectedStaleDays } });
+      expect(result, JSON.stringify({ request, scope: repos })).toEqual({
+        ok: true,
+        params: { repos: expected, staleDays: expectedStaleDays },
+      });
     }
   }
+
+  describe('Task 2.2 scope-invariance, ambiguity, and cardinality invariants', () => {
+    const clauseCollidingDecoys = [
+      'acme/pr',
+      'acme/daily',
+      'acme/weekly',
+      'acme/send',
+      'acme/telegram',
+      'acme/via',
+      'acme/repo',
+      'acme/then',
+    ];
+    const unrelatedDecoys = ['other/noise', 'zeta/secret'];
+
+    it('keeps explicit selections invariant across scope order, unrelated repos, and clause-colliding repos', async () => {
+      const cases: Array<{
+        request: string;
+        required: string[];
+        expected: string[];
+        staleDays: number;
+      }> = [
+        {
+          request: 'Summarize GitHub repos daily.dev and web then send to Telegram',
+          required: ['acme/daily.dev', 'acme/web'],
+          expected: ['acme/daily.dev', 'acme/web'],
+          staleDays: 2,
+        },
+        {
+          request: 'Summarize GitHub repos web and send.app via Telegram',
+          required: ['acme/web', 'acme/send.app'],
+          expected: ['acme/send.app', 'acme/web'],
+          staleDays: 2,
+        },
+        {
+          request: 'Tóm tắt GitHub repos web.repo và worker.v2 và PR quá 7 ngày gửi Telegram',
+          required: ['acme/web.repo', 'acme/worker.v2'],
+          expected: ['acme/web.repo', 'acme/worker.v2'],
+          staleDays: 7,
+        },
+        {
+          request: 'Tóm tắt GitHub repos .github, web rồi gửi Telegram',
+          required: ['acme/.github', 'acme/web'],
+          expected: ['acme/.github', 'acme/web'],
+          staleDays: 2,
+        },
+        {
+          request: 'Tóm tắt GitHub repos weekly.tools and via.api và PR quá 7 ngày gửi Telegram',
+          required: ['acme/weekly.tools', 'acme/via.api'],
+          expected: ['acme/via.api', 'acme/weekly.tools'],
+          staleDays: 7,
+        },
+        {
+          request: 'Tóm tắt GitHub repo web và PR quá 7 ngày gửi Telegram',
+          required: ['acme/web'],
+          expected: ['acme/web'],
+          staleDays: 7,
+        },
+        {
+          request: 'Summarize GitHub repo web, daily at 9am via Telegram',
+          required: ['acme/web'],
+          expected: ['acme/web'],
+          staleDays: 2,
+        },
+        {
+          request: 'Tóm tắt GitHub repo acme/web.repo PR quá 7 ngày gửi Telegram',
+          required: ['acme/web.repo'],
+          expected: ['acme/web.repo'],
+          staleDays: 7,
+        },
+        {
+          request: 'Tóm tắt GitHub repo web và repo "pr" gửi Telegram',
+          required: ['acme/web', 'acme/pr'],
+          expected: ['acme/pr', 'acme/web'],
+          staleDays: 2,
+        },
+      ];
+
+      for (const tc of cases) {
+        const dedup = (items: string[]) => [...new Set(items)];
+        const scopeVariants = [
+          dedup(tc.required),
+          dedup([...tc.required].reverse()),
+          dedup([...unrelatedDecoys, ...tc.required]),
+          dedup([...tc.required, ...clauseCollidingDecoys]),
+          dedup([...clauseCollidingDecoys, ...[...tc.required].reverse(), ...unrelatedDecoys]),
+        ];
+        for (const scope of scopeVariants) {
+          await checkSelection(scope, tc.request, tc.expected, tc.staleDays);
+        }
+      }
+    });
+
+    it('rejects missing targets and ambiguous short names across owners, while allowing full owner/repo disambiguation', async () => {
+      const trickyPairs = [
+        ['daily.dev', 'web'],
+        ['web', 'send.app'],
+        ['web.repo', 'web'],
+        ['.github', 'web'],
+        ['weekly.tools', 'via.api'],
+        ['worker.v2', 'web'],
+      ] as const;
+
+      for (const [first, second] of trickyPairs) {
+        const shortReq = `Tóm tắt GitHub repos ${first} và ${second} và PR quá 7 ngày gửi Telegram`;
+        const fullReq = `Tóm tắt GitHub repos acme/${first} và acme/${second} và PR quá 7 ngày gửi Telegram`;
+        const expected = [`acme/${first}`, `acme/${second}`].sort((a, b) => a.localeCompare(b));
+
+        // Dropping either target must reject (even when only one valid repo remains in scope)
+        await checkSelection([`acme/${first}`], shortReq, null, 7);
+        await checkSelection([`acme/${second}`], shortReq, null, 7);
+        await checkSelection([`acme/${first}`, 'acme/secret'], shortReq, null, 7);
+        await checkSelection([`acme/${second}`, 'acme/secret'], shortReq, null, 7);
+
+        // Adding a second owner for either short name rejects short-name request
+        const dupFirstScope = [`acme/${first}`, `acme/${second}`, `beta/${first}`];
+        const dupSecondScope = [`acme/${first}`, `acme/${second}`, `beta/${second}`];
+        await checkSelection(dupFirstScope, shortReq, null, 7);
+        await checkSelection(dupSecondScope, shortReq, null, 7);
+
+        // Explicit owner/repo disambiguates cleanly against the exact same multi-owner scopes
+        await checkSelection(dupFirstScope, fullReq, expected, 7);
+        await checkSelection(dupSecondScope, fullReq, expected, 7);
+      }
+    });
+
+    it('allows 5 distinct repos, blocks 6 distinct repos, and deduplicates repeated mentions', async () => {
+      const sixRepos = [
+        'acme/daily.dev',
+        'acme/send.app',
+        'acme/web',
+        'acme/web.repo',
+        'acme/worker.v2',
+        'acme/.github',
+      ];
+      const fiveExpected = [
+        'acme/daily.dev',
+        'acme/send.app',
+        'acme/web',
+        'acme/web.repo',
+        'acme/worker.v2',
+      ];
+
+      // Exactly 5 distinct repos -> allowed
+      await checkSelection(
+        sixRepos,
+        'Tóm tắt GitHub repos daily.dev, send.app, web, web.repo và worker.v2 rồi gửi Telegram',
+        fiveExpected,
+      );
+
+      // 6 distinct repos -> rejected
+      await checkSelection(
+        sixRepos,
+        'Tóm tắt GitHub repos daily.dev, send.app, web, web.repo, worker.v2 và .github rồi gửi Telegram',
+        null,
+      );
+
+      // Repeated mentions (same token, case variant, short + fullName) count once -> still 5 distinct repos
+      await checkSelection(
+        sixRepos,
+        'Tóm tắt GitHub repos daily.dev, web, WEB, acme/web, send.app, web.repo, acme/worker.v2 và worker.v2 rồi gửi Telegram',
+        fiveExpected,
+      );
+      await checkSelection(
+        sixRepos,
+        'Tóm tắt GitHub repos daily.dev, acme/daily.dev và DAILY.DEV rồi gửi Telegram',
+        ['acme/daily.dev'],
+      );
+    });
+  });
 
   describe('Round 12 acceptance table (A–H) and variants', () => {
     it('A: treats daily.dev as explicit repo name and rejects when out of scope', async () => {
