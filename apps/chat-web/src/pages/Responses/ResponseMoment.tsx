@@ -11,6 +11,7 @@ import { notionSessionOwner, redirectToNotion } from '../../services/notion-conn
 import { telegramSessionOwner, buildTelegramCallbackPath } from '../../services/telegram-connection';
 import { jiraApi } from '../../services/jira-api';
 import { jiraSessionOwner, redirectToJira } from '../../services/jira-connection';
+import { normalizeRefusalResourceBlock } from '../../services/refusal-resource';
 import type { ChatMessage, ClarificationState, RefusalCause, RefusalResourceBlock, ServiceInfo } from '../../types';
 import { RequestEcho, useScheduledOrigin } from '../Cockpit/RequestEcho';
 import { serviceName as formatCockpitServiceName } from '../Cockpit/presentation';
@@ -159,7 +160,7 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
   const telegramStatus = current('telegram')?.personalStatus;
   const myjiraStatus = current('myjira')?.personalStatus;
   const missing = unavailable.filter(row => !usable(row.id));
-  const blockedResource = metadata?.blockedResource;
+  const blockedResource = normalizeRefusalResourceBlock(metadata?.blockedResource);
   const effectiveCause: RefusalCause =
     metadata?.refusalCause === 'service_unavailable' ||
     metadata?.refusalCause === 'resource_permission' ||
@@ -170,16 +171,57 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
       : /chỉ cho xem|chỉ có quyền (?:xem|đọc)|chưa có quyền ghi|không nằm trong (?:danh sách|phạm vi)|chưa được cấp quyền truy cập Jira site|chưa được chọn trong workspace|không tồn tại trong workspace|đã bị vô hiệu hóa|đã bị chuyển sang project|thiếu siteId hợp lệ/i.test(reason)
       ? 'resource_permission'
       : 'service_unavailable';
-  const blockedSheet = blockedResource?.serviceId === 'mysheets' && blockedResource.resourceId
-    ? current('mysheets')?.selectedSpreadsheets?.find(item => item.id === blockedResource.resourceId)
-    : undefined;
-  const sheetInScope = Boolean(
-    blockedResource?.serviceId === 'mysheets' && blockedResource.resourceId &&
-    current('mysheets')?.allowedScope?.includes(blockedResource.resourceId),
-  );
-  // Older refusals lack the requested access level. Require edit permission when it is unknown.
-  const sheetNeedsEdit = blockedResource?.serviceId === 'mysheets' &&
-    (blockedResource.issue === 'read_only' || blockedResource.requiredAccess !== 'read');
+  type MySheetsUnmetReason =
+    | { kind: 'incomplete' }
+    | { kind: 'out_of_scope'; resourceId: string; requiredAccess: 'read' | 'write' }
+    | { kind: 'read_only'; resourceId: string }
+    | { kind: 'unverified_edit'; resourceId: string };
+  const mysheetsSvc = current('mysheets');
+  const firstUnmetSheet: MySheetsUnmetReason | null = (() => {
+    if (blockedResource?.serviceId !== 'mysheets' || blockedResource.issue === 'missing_write_scope') {
+      return null;
+    }
+    const allowedScope = Array.isArray(mysheetsSvc?.allowedScope) ? mysheetsSvc.allowedScope : [];
+    const selectedSheets = Array.isArray(mysheetsSvc?.selectedSpreadsheets)
+      ? mysheetsSvc.selectedSpreadsheets
+      : undefined;
+    const checkTarget = (resourceId: string, requiredAccess: 'read' | 'write'): MySheetsUnmetReason | null => {
+      if (!allowedScope.includes(resourceId)) {
+        return { kind: 'out_of_scope', resourceId, requiredAccess };
+      }
+      if (requiredAccess === 'write') {
+        const selected = selectedSheets?.find(item => item.id === resourceId);
+        if (selected?.canEdit !== true) {
+          return selected?.canEdit === false
+            ? { kind: 'read_only', resourceId }
+            : { kind: 'unverified_edit', resourceId };
+        }
+      }
+      return null;
+    };
+
+    if (blockedResource.sheetRequirements !== undefined) {
+      const reqs = blockedResource.sheetRequirements;
+      if (!reqs.complete || reqs.targets.length === 0) {
+        return { kind: 'incomplete' };
+      }
+      for (const target of reqs.targets) {
+        const unmet = checkTarget(target.resourceId, target.requiredAccess);
+        if (unmet) return unmet;
+      }
+      return null;
+    }
+
+    if (!blockedResource.resourceId) {
+      return { kind: 'incomplete' };
+    }
+    // Older refusals lack the requested access level. Require edit permission when it is unknown.
+    const legacyAccess: 'read' | 'write' =
+      blockedResource.issue === 'read_only' || blockedResource.requiredAccess !== 'read'
+        ? 'write'
+        : 'read';
+    return checkTarget(blockedResource.resourceId, legacyAccess);
+  })();
   const isRefusalCauseResolved = (): boolean => {
     if (effectiveCause === 'service_unavailable') return true;
     if (effectiveCause === 'policy_restricted') return false;
@@ -187,7 +229,7 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
     const svc = current(blockedResource.serviceId);
     if (!svc) return false;
     if (blockedResource.serviceId === 'mysheets' && blockedResource.issue !== 'missing_write_scope') {
-      return sheetInScope && (!sheetNeedsEdit || blockedSheet?.canEdit === true);
+      return firstUnmetSheet === null;
     }
     if (blockedResource.issue === 'out_of_scope') {
       if (!Array.isArray(svc.allowedScope)) return false;
@@ -265,12 +307,46 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
       };
     }
     if (missing.length === 0 && !causeResolved) {
-      if (sheetInScope && sheetNeedsEdit && blockedResource?.issue === 'out_of_scope') {
+      if (firstUnmetSheet) {
+        if (firstUnmetSheet.kind === 'read_only') {
+          if (
+            blockedResource?.issue === 'read_only' &&
+            firstUnmetSheet.resourceId === blockedResource.resourceId
+          ) {
+            return { displayReason: reason, displaySuggestion: suggestion };
+          }
+          return {
+            displayReason: 'Bảng tính cần ghi hiện chỉ có quyền xem.',
+            displaySuggestion: 'Hãy cấp quyền chỉnh sửa cho bảng tính này rồi chọn lại bằng Google Picker.',
+          };
+        }
+        if (firstUnmetSheet.kind === 'unverified_edit') {
+          return {
+            displayReason: 'Chưa xác minh được quyền chỉnh sửa bảng tính đã chọn.',
+            displaySuggestion: 'Hãy kiểm tra quyền chỉnh sửa rồi chọn lại bảng tính.',
+          };
+        }
+        if (firstUnmetSheet.kind === 'incomplete') {
+          const primaryInScope = Boolean(
+            blockedResource?.resourceId && mysheetsSvc?.allowedScope?.includes(blockedResource.resourceId),
+          );
+          if (blockedResource?.issue === 'out_of_scope' && primaryInScope) {
+            return {
+              displayReason: 'Chưa xác minh được quyền truy cập của toàn bộ bảng tính trong yêu cầu này.',
+              displaySuggestion: 'Hãy kiểm tra đủ quyền xem và chỉnh sửa các bảng tính liên quan rồi thử lại.',
+            };
+          }
+          return { displayReason: reason, displaySuggestion: suggestion };
+        }
+        if (
+          blockedResource?.issue === 'out_of_scope' &&
+          firstUnmetSheet.resourceId === blockedResource.resourceId
+        ) {
+          return { displayReason: reason, displaySuggestion: suggestion };
+        }
         return {
-          displayReason: blockedSheet?.canEdit === false
-            ? 'Bảng tính đã chọn chỉ có quyền xem.'
-            : 'Chưa xác minh được quyền chỉnh sửa bảng tính đã chọn.',
-          displaySuggestion: 'Hãy kiểm tra quyền chỉnh sửa rồi chọn lại bảng tính.',
+          displayReason: 'Vẫn còn bảng tính trong yêu cầu này chưa nằm trong phạm vi được phép.',
+          displaySuggestion: 'Hãy chọn thêm đủ các bảng tính liên quan bằng Google Picker.',
         };
       }
       return { displayReason: reason, displaySuggestion: suggestion };
@@ -581,12 +657,14 @@ export function RefusalMoment({ message, request, services, canConfigure, naviga
                 : blockedResource?.issue === 'missing_write_scope' ||
                   (!blockedResource && /chưa có quyền ghi|JIRA_WRITE_SCOPE_REQUIRED/i.test(reason))
                 ? `Đã kết nối · Thiếu quyền ghi${blockedAccountSuffix}`
-                : blockedResource?.issue === 'read_only' ||
-                  (sheetInScope && sheetNeedsEdit && blockedSheet?.canEdit === false) ||
+                : (service.id === 'mysheets' && firstUnmetSheet?.kind === 'read_only') ||
+                  (service.id !== 'mysheets' && blockedResource?.issue === 'read_only') ||
                   (!blockedResource && /chỉ cho xem|chỉ có quyền (?:xem|đọc)/i.test(reason))
                 ? `Đã kết nối · Chỉ có quyền xem${blockedAccountSuffix}`
-                : sheetInScope && sheetNeedsEdit
+                : service.id === 'mysheets' && firstUnmetSheet?.kind === 'unverified_edit'
                 ? `Đã kết nối · Chưa xác minh quyền chỉnh sửa${blockedAccountSuffix}`
+                : service.id === 'mysheets' && firstUnmetSheet?.kind === 'incomplete'
+                ? `Đã kết nối · Chưa xác minh đủ bảng tính${blockedAccountSuffix}`
                 : `Đã kết nối · Ngoài phạm vi đã chọn${blockedAccountSuffix}`;
             const good = !blockedByCause && (gmailConnected || mycalConnected || mysheetsConnected || trelloConnected || githubConnected || notionConnected || telegramConnected || myjiraConnected || status === 'healthy');
             return <div key={service.id} className="flex items-center justify-between px-2.5 py-1.5 sm:p-3 rounded-xl bg-white border border-[#E8E0D6] shadow-sm gap-2 flex-wrap">

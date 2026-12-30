@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { fetchEventSource } from '@microsoft/fetch-event-source';
+import { normalizeRefusalResourceBlock } from '../services/refusal-resource';
 import { useChatStore } from '../store/chat-store';
 import type { GatherStep, StepState, PlanStatus } from '../types';
 import { authStorage } from '../services/auth-storage';
@@ -316,26 +317,7 @@ export function handleSSEEvent(
           data.refusalCause === 'policy_restricted'
             ? data.refusalCause
             : undefined;
-        const rawBlock = data.blockedResource;
-        const blockedResource =
-          rawBlock &&
-          typeof rawBlock === 'object' &&
-          typeof rawBlock.serviceId === 'string' &&
-          rawBlock.serviceId.trim() &&
-          (rawBlock.issue === 'out_of_scope' ||
-            rawBlock.issue === 'read_only' ||
-            rawBlock.issue === 'missing_write_scope')
-            ? {
-                serviceId: rawBlock.serviceId,
-                ...(typeof rawBlock.resourceId === 'string' && rawBlock.resourceId.trim()
-                  ? { resourceId: rawBlock.resourceId }
-                  : {}),
-                ...(rawBlock.requiredAccess === 'read' || rawBlock.requiredAccess === 'write'
-                  ? { requiredAccess: rawBlock.requiredAccess }
-                  : {}),
-                issue: rawBlock.issue,
-              }
-            : undefined;
+        const blockedResource = normalizeRefusalResourceBlock(data.blockedResource);
         store.addMessage({
           id: `refusal_${Date.now()}`,
           role: 'assistant',

@@ -898,6 +898,34 @@ export class ChatService {
         unavailableServices.push({ id: 'mysheets', name: 'Google Sheets của bạn' });
         reasons.push('Google Sheets của bạn chưa được kết nối hoặc chưa chọn bảng tính.');
       } else {
+        const recordSheetTarget = (
+          targets: Map<string, 'read' | 'write'>,
+          id: string,
+          access: 'read' | 'write',
+        ) => {
+          const prev = targets.get(id);
+          if (!prev || access === 'write') {
+            targets.set(id, prev === 'write' ? 'write' : access);
+          }
+        };
+        const mysheetsStepAccess = (step: PlanStep): 'read' | 'write' =>
+          MYSHEETS_TOOLS.some((tool) => tool.name === step.tool && tool.sideEffect === 'write')
+            ? 'write'
+            : 'read';
+        const buildSheetRequirements = (
+          targets: Map<string, 'read' | 'write'>,
+          complete: boolean,
+        ) => {
+          if (complete && targets.size <= 1) return undefined;
+          return {
+            complete,
+            targets: [...targets.entries()].map(([resourceId, requiredAccess]) => ({
+              resourceId,
+              requiredAccess,
+            })),
+          };
+        };
+
         const allowedSet = new Set(mysheets.allowedSpreadsheets);
         const forbiddenStep = bound.steps.find((step) => {
           if (!step.tool.startsWith('mysheets.')) return false;
@@ -906,11 +934,33 @@ export class ChatService {
         });
         if (forbiddenStep) {
           const sId = String(forbiddenStep.args.spreadsheetId);
+          const oosTargets = new Map<string, 'read' | 'write'>();
+          let oosComplete = true;
+          for (const step of bound.steps) {
+            if (
+              !step.tool.startsWith('mysheets.') ||
+              !step.args ||
+              !Object.hasOwn(step.args, 'spreadsheetId') ||
+              step.args.spreadsheetId === undefined
+            ) {
+              continue;
+            }
+            const access = mysheetsStepAccess(step);
+            const rawId = step.args.spreadsheetId;
+            if (typeof rawId === 'string' && rawId.trim()) {
+              recordSheetTarget(oosTargets, rawId.trim(), access);
+            } else {
+              // Avoid calling the provider outside scope solely to build a refusal notice.
+              oosComplete = false;
+            }
+          }
           // A later write to the same spreadsheet takes precedence over an initial read.
           const requiresWrite = bound.steps.some((step) =>
             step.args?.spreadsheetId === sId &&
             MYSHEETS_TOOLS.some((tool) => tool.name === step.tool && tool.sideEffect === 'write'),
           );
+          const primaryAccess = oosTargets.get(sId.trim()) ?? (requiresWrite ? 'write' : 'read');
+          const sheetRequirements = buildSheetRequirements(oosTargets, oosComplete);
           return {
             kind: 'refusal',
             reason: `Bảng tính "${sId}" không nằm trong danh sách bảng tính Google Sheets bạn đã cho phép Planora sử dụng.`,
@@ -921,7 +971,8 @@ export class ChatService {
               serviceId: 'mysheets',
               resourceId: sId,
               issue: 'out_of_scope',
-              requiredAccess: requiresWrite ? 'write' : 'read',
+              requiredAccess: primaryAccess,
+              ...(sheetRequirements ? { sheetRequirements } : {}),
             },
           };
         }
@@ -965,6 +1016,7 @@ export class ChatService {
         } : undefined;
 
         let readOnlyAppendInfo: { step: PlanStep; sheet: PersonalSpreadsheetItem } | null = null;
+        const resolvedRefTargets = new Map<string, PersonalSpreadsheetItem | null>();
         for (const step of bound.steps) {
           if (
             step.tool !== 'mysheets.append_rows' &&
@@ -974,19 +1026,60 @@ export class ChatService {
           ) {
             continue;
           }
-          const target = await resolveTargetSpreadsheetAsync(
-            step.args?.spreadsheetId,
-            bound.steps,
-            mysheets.selectedSpreadsheets ?? [],
-            lookup
-          );
+          const rawId = step.args?.spreadsheetId;
+          const refKey =
+            rawId && typeof rawId === 'object' && '$ref' in rawId && typeof (rawId as any).$ref === 'string'
+              ? ((rawId as any).$ref as string)
+              : null;
+          const target =
+            refKey !== null && resolvedRefTargets.has(refKey)
+              ? resolvedRefTargets.get(refKey)!
+              : await resolveTargetSpreadsheetAsync(
+                  rawId,
+                  bound.steps,
+                  mysheets.selectedSpreadsheets ?? [],
+                  lookup,
+                );
           signal?.throwIfAborted();
+          if (refKey !== null) {
+            resolvedRefTargets.set(refKey, target);
+          }
           if (target && target.canEdit === false) {
             readOnlyAppendInfo = { step, sheet: target };
             break;
           }
         }
         if (readOnlyAppendInfo) {
+          const roTargets = new Map<string, 'read' | 'write'>();
+          let roComplete = true;
+          for (const step of bound.steps) {
+            if (
+              !step.tool.startsWith('mysheets.') ||
+              !step.args ||
+              !Object.hasOwn(step.args, 'spreadsheetId') ||
+              step.args.spreadsheetId === undefined
+            ) {
+              continue;
+            }
+            const access = mysheetsStepAccess(step);
+            const rawId = step.args.spreadsheetId;
+            if (typeof rawId === 'string' && rawId.trim()) {
+              recordSheetTarget(roTargets, rawId.trim(), access);
+            } else {
+              const refKey =
+                rawId && typeof rawId === 'object' && '$ref' in rawId && typeof (rawId as any).$ref === 'string'
+                  ? ((rawId as any).$ref as string)
+                  : null;
+              const cached = refKey !== null ? resolvedRefTargets.get(refKey) : undefined;
+              if (cached?.id) {
+                recordSheetTarget(roTargets, cached.id, access);
+              } else {
+                roComplete = false;
+              }
+            }
+          }
+          recordSheetTarget(roTargets, readOnlyAppendInfo.sheet.id, 'write');
+          const sheetRequirements = buildSheetRequirements(roTargets, roComplete);
           const title = readOnlyAppendInfo.sheet.title;
           return {
             kind: 'refusal',
@@ -994,7 +1087,13 @@ export class ChatService {
             suggestion: 'Hãy chọn bảng tính bạn có quyền chỉnh sửa, hoặc cấp quyền chỉnh sửa cho tài khoản Google của bạn rồi chọn lại.',
             unavailableServices: [{ id: 'mysheets', name: 'Google Sheets của bạn' }],
             refusalCause: 'resource_permission',
-            blockedResource: { serviceId: 'mysheets', resourceId: readOnlyAppendInfo.sheet.id, issue: 'read_only' },
+            blockedResource: {
+              serviceId: 'mysheets',
+              resourceId: readOnlyAppendInfo.sheet.id,
+              issue: 'read_only',
+              requiredAccess: 'write',
+              ...(sheetRequirements ? { sheetRequirements } : {}),
+            },
           };
         }
 

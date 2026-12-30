@@ -1542,3 +1542,461 @@ it('R7-01: preserves resource permission and policy refusals on connected Sheets
   orgNotionView.unmount();
 });
 
+it('checks all sheet permissions on stream and history', async () => {
+  const navigate = vi.fn();
+  const onSendMessage = vi.fn();
+  const onRefreshServices = vi.fn();
+
+  vi.spyOn(apiClient, 'getRuntime').mockResolvedValue({
+    runtimeMode: 'sandbox',
+    mysheetsEnabled: true,
+    mycalendarEnabled: true,
+  } as any);
+
+  const renderWithServices = (svcs: any[]) => (
+    <Cockpit
+      user={user('admin')}
+      navigate={navigate}
+      services={svcs}
+      servicesLoading={false}
+      servicesError={null}
+      onRefreshServices={onRefreshServices}
+      onSendMessage={onSendMessage}
+      onNewConversation={() => {}}
+      onSelectConversation={() => {}}
+      onSettings={() => {}}
+      onApprove={() => {}}
+      onCancel={() => {}}
+      recovery={null}
+    />
+  );
+
+  const baseSvc = {
+    id: 'mysheets',
+    name: 'Google Sheets của bạn',
+    connection: 'personal' as const,
+    configured: true,
+    connected: true,
+    connectionStatus: 'healthy' as const,
+    personalStatus: 'connected' as const,
+    email: 'alice@gmail.test',
+    allowedScope: ['sheet-ro'],
+    selectedSpreadsheets: [{ id: 'sheet-ro', title: 'Bảng B (Chỉ xem)', canEdit: false }],
+  };
+
+  const multiRefusalPayload = {
+    reason: 'Bảng tính "sheet-foreign" không nằm trong danh sách bảng tính Google Sheets bạn đã cho phép Planora sử dụng.',
+    suggestion: 'Hãy chọn thêm bảng tính này bằng Google Picker hoặc chọn một trong các bảng tính đã được cấp quyền.',
+    unavailableServices: [{ id: 'mysheets', name: 'Google Sheets của bạn' }],
+    refusalCause: 'resource_permission' as const,
+    blockedResource: {
+      serviceId: 'mysheets',
+      resourceId: 'sheet-foreign',
+      issue: 'out_of_scope' as const,
+      requiredAccess: 'read' as const,
+      sheetRequirements: {
+        complete: true,
+        targets: [
+          { resourceId: 'sheet-foreign', requiredAccess: 'read' as const },
+          { resourceId: 'sheet-ro', requiredAccess: 'write' as const },
+        ],
+      },
+    },
+  };
+
+  // Run the full A+B lifecycle through BOTH SSE stream and loadConversationHistory
+  for (const mode of ['sse', 'history'] as const) {
+    const convId = `R9-MULTI-${mode}`;
+    useChatStore.getState().reset();
+    useChatStore.getState().setConversationId(convId);
+
+    if (mode === 'sse') {
+      useChatStore.getState().addMessage({ id: `u-${convId}`, role: 'user', content: 'Đọc A rồi ghi B' });
+      act(() => {
+        handleSSEEvent('refusal', JSON.stringify(multiRefusalPayload), undefined, convId);
+      });
+    } else {
+      vi.mocked(apiClient.getConversation).mockResolvedValue({
+        conversation: { id: convId },
+        messages: [
+          { id: `u-${convId}`, role: 'user', content: 'Đọc A rồi ghi B' },
+          {
+            id: `r-${convId}`,
+            role: 'assistant',
+            content: `Từ chối yêu cầu: ${multiRefusalPayload.reason}\nGợi ý: ${multiRefusalPayload.suggestion}`,
+            metadata: { type: 'refusal', ...multiRefusalPayload },
+          },
+        ],
+      } as never);
+      await loadConversationHistory(convId, () => true);
+    }
+
+    const view = render(renderWithServices([baseSvc]));
+    expect(await screen.findByText(/Bảng tính "sheet-foreign"/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+    expect(screen.queryByText(/đã sẵn sàng cho yêu cầu này/i)).toBeNull();
+
+    // 1. Add ONLY A (B is still read-only) -> no retry, no ready banner, guidance switches to edit permission
+    const addedAOnly = {
+      ...baseSvc,
+      allowedScope: ['sheet-ro', 'sheet-foreign'],
+      selectedSpreadsheets: [
+        { id: 'sheet-ro', title: 'Bảng B (Chỉ xem)', canEdit: false },
+        { id: 'sheet-foreign', title: 'Bảng A', canEdit: false },
+      ],
+    };
+    view.rerender(renderWithServices([addedAOnly]));
+    expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+    expect(screen.queryByText(/đã sẵn sàng cho yêu cầu này/i)).toBeNull();
+    expect(screen.getByText(/quyền chỉnh sửa/i)).toBeInTheDocument();
+    expect(screen.queryByText(/chọn thêm bảng tính này/i)).toBeNull();
+
+    // 2. Grant edit to unrelated C -> still blocked
+    view.rerender(
+      renderWithServices([
+        {
+          ...addedAOnly,
+          allowedScope: ['sheet-ro', 'sheet-foreign', 'sheet-c'],
+          selectedSpreadsheets: [
+            ...addedAOnly.selectedSpreadsheets,
+            { id: 'sheet-c', title: 'Bảng C', canEdit: true },
+          ],
+        },
+      ]),
+    );
+    expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+    expect(screen.queryByText(/đã sẵn sàng cho yêu cầu này/i)).toBeNull();
+
+    // 3. Grant edit to B itself while A remains in scope -> retry button appears exactly once
+    const bothSatisfied = {
+      ...baseSvc,
+      allowedScope: ['sheet-ro', 'sheet-foreign'],
+      selectedSpreadsheets: [
+        { id: 'sheet-ro', title: 'Bảng B', canEdit: true },
+        { id: 'sheet-foreign', title: 'Bảng A', canEdit: false },
+      ],
+    };
+    view.rerender(renderWithServices([bothSatisfied]));
+    expect(screen.getAllByRole('button', { name: 'Gửi lại yêu cầu' })).toHaveLength(1);
+    expect(screen.getByRole('button', { name: 'Gửi lại yêu cầu' })).toBeEnabled();
+
+    // 4. Remove A from allowedScope while B stays writable -> retry button disappears immediately
+    view.rerender(
+      renderWithServices([
+        {
+          ...baseSvc,
+          allowedScope: ['sheet-ro'],
+          selectedSpreadsheets: [{ id: 'sheet-ro', title: 'Bảng B', canEdit: true }],
+        },
+      ]),
+    );
+    expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+    expect(screen.queryByText(/đã sẵn sàng cho yêu cầu này/i)).toBeNull();
+    view.unmount();
+  }
+
+  // Edge case A: two sheets both out_of_scope
+  {
+    const convId = 'R9-DUAL-OOS';
+    useChatStore.getState().reset();
+    useChatStore.getState().setConversationId(convId);
+    useChatStore.getState().addMessage({ id: 'u1', role: 'user', content: 'Đọc A và B' });
+    act(() => {
+      handleSSEEvent(
+        'refusal',
+        JSON.stringify({
+          reason: 'Bảng tính "sheet-a" ngoài phạm vi.',
+          suggestion: 'Hãy chọn bảng tính bằng Google Picker.',
+          unavailableServices: [{ id: 'mysheets', name: 'Google Sheets của bạn' }],
+          refusalCause: 'resource_permission',
+          blockedResource: {
+            serviceId: 'mysheets',
+            resourceId: 'sheet-a',
+            issue: 'out_of_scope',
+            requiredAccess: 'read',
+            sheetRequirements: {
+              complete: true,
+              targets: [
+                { resourceId: 'sheet-a', requiredAccess: 'read' },
+                { resourceId: 'sheet-b', requiredAccess: 'read' },
+              ],
+            },
+          },
+        }),
+        undefined,
+        convId,
+      );
+    });
+    const v = render(
+      renderWithServices([
+        {
+          ...baseSvc,
+          allowedScope: ['sheet-a'],
+          selectedSpreadsheets: [{ id: 'sheet-a', title: 'A', canEdit: false }],
+        },
+      ]),
+    );
+    expect(await screen.findByText(/Vẫn còn bảng tính trong yêu cầu này/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+    expect(screen.queryByText(/đã sẵn sàng cho yêu cầu này/i)).toBeNull();
+    v.rerender(
+      renderWithServices([
+        {
+          ...baseSvc,
+          allowedScope: ['sheet-a', 'sheet-b'],
+          selectedSpreadsheets: [
+            { id: 'sheet-a', title: 'A', canEdit: false },
+            { id: 'sheet-b', title: 'B', canEdit: false },
+          ],
+        },
+      ]),
+    );
+    expect(await screen.findAllByRole('button', { name: 'Gửi lại yêu cầu' })).toHaveLength(1);
+    v.unmount();
+  }
+
+  // Edge case B: two read-only sheets needing write
+  {
+    const convId = 'R9-DUAL-RO';
+    useChatStore.getState().reset();
+    useChatStore.getState().setConversationId(convId);
+    useChatStore.getState().addMessage({ id: 'u1', role: 'user', content: 'Ghi B1 và B2' });
+    act(() => {
+      handleSSEEvent(
+        'refusal',
+        JSON.stringify({
+          reason: 'Bảng tính "B1" chỉ cho xem, Planora không thêm dòng được.',
+          suggestion: 'Hãy cấp quyền chỉnh sửa.',
+          unavailableServices: [{ id: 'mysheets', name: 'Google Sheets của bạn' }],
+          refusalCause: 'resource_permission',
+          blockedResource: {
+            serviceId: 'mysheets',
+            resourceId: 'sheet-b1',
+            issue: 'read_only',
+            requiredAccess: 'write',
+            sheetRequirements: {
+              complete: true,
+              targets: [
+                { resourceId: 'sheet-b1', requiredAccess: 'write' },
+                { resourceId: 'sheet-b2', requiredAccess: 'write' },
+              ],
+            },
+          },
+        }),
+        undefined,
+        convId,
+      );
+    });
+    const v = render(
+      renderWithServices([
+        {
+          ...baseSvc,
+          allowedScope: ['sheet-b1', 'sheet-b2'],
+          selectedSpreadsheets: [
+            { id: 'sheet-b1', title: 'B1', canEdit: true },
+            { id: 'sheet-b2', title: 'B2', canEdit: false },
+          ],
+        },
+      ]),
+    );
+    expect(await screen.findByText(/Bảng tính cần ghi hiện chỉ có quyền xem/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' })).toBeNull();
+    expect(screen.queryByText(/đã sẵn sàng cho yêu cầu này/i)).toBeNull();
+    v.rerender(
+      renderWithServices([
+        {
+          ...baseSvc,
+          allowedScope: ['sheet-b1', 'sheet-b2'],
+          selectedSpreadsheets: [
+            { id: 'sheet-b1', title: 'B1', canEdit: true },
+            { id: 'sheet-b2', title: 'B2', canEdit: true },
+          ],
+        },
+      ]),
+    );
+    expect(await screen.findAllByRole('button', { name: 'Gửi lại yêu cầu' })).toHaveLength(1);
+    v.unmount();
+  }
+
+  // Edge case C: read + write on same ID, missing canEdit, malformed/empty sheetRequirements, and legacy history without requiredAccess
+  const failClosedCases: Array<{ id: string; via: 'sse' | 'history'; blockedResource: any; svc: any }> = [
+    {
+      id: 'R9-SAME-ID-RW',
+      via: 'sse',
+      blockedResource: {
+        serviceId: 'mysheets',
+        resourceId: 'sheet-a',
+        issue: 'out_of_scope',
+        requiredAccess: 'write',
+      },
+      svc: {
+        ...baseSvc,
+        allowedScope: ['sheet-a'],
+        selectedSpreadsheets: [{ id: 'sheet-a', title: 'A', canEdit: false }],
+      },
+    },
+    {
+      id: 'R9-MISSING-CANEDIT',
+      via: 'sse',
+      blockedResource: multiRefusalPayload.blockedResource,
+      svc: {
+        ...baseSvc,
+        allowedScope: ['sheet-ro', 'sheet-foreign'],
+        selectedSpreadsheets: [{ id: 'sheet-foreign', title: 'A', canEdit: true }], // sheet-ro missing from selectedSpreadsheets
+      },
+    },
+    {
+      id: 'R9-EMPTY-TARGETS-SSE',
+      via: 'sse',
+      blockedResource: {
+        serviceId: 'mysheets',
+        resourceId: 'sheet-foreign',
+        issue: 'out_of_scope',
+        requiredAccess: 'read',
+        sheetRequirements: { complete: true, targets: [] },
+      },
+      svc: {
+        ...baseSvc,
+        allowedScope: ['sheet-ro', 'sheet-foreign'],
+        selectedSpreadsheets: [
+          { id: 'sheet-ro', title: 'B', canEdit: true },
+          { id: 'sheet-foreign', title: 'A', canEdit: true },
+        ],
+      },
+    },
+    {
+      id: 'R9-MALFORMED-ITEM-SSE',
+      via: 'sse',
+      blockedResource: {
+        serviceId: 'mysheets',
+        resourceId: 'sheet-foreign',
+        issue: 'out_of_scope',
+        requiredAccess: 'read',
+        sheetRequirements: {
+          complete: true,
+          targets: [
+            { resourceId: 'sheet-foreign', requiredAccess: 'read' },
+            { resourceId: '', requiredAccess: 'write' },
+          ],
+        },
+      },
+      svc: {
+        ...baseSvc,
+        allowedScope: ['sheet-ro', 'sheet-foreign'],
+        selectedSpreadsheets: [
+          { id: 'sheet-ro', title: 'B', canEdit: true },
+          { id: 'sheet-foreign', title: 'A', canEdit: true },
+        ],
+      },
+    },
+    {
+      id: 'R9-MALFORMED-HISTORY',
+      via: 'history',
+      blockedResource: {
+        serviceId: 'mysheets',
+        resourceId: 'sheet-foreign',
+        issue: 'out_of_scope',
+        requiredAccess: 'read',
+        sheetRequirements: {
+          complete: true,
+          targets: [
+            { resourceId: 'sheet-foreign', requiredAccess: 'read' },
+            { resourceId: 'sheet-ro', requiredAccess: 'invalid_mode' },
+          ],
+        },
+      },
+      svc: {
+        ...baseSvc,
+        allowedScope: ['sheet-ro', 'sheet-foreign'],
+        selectedSpreadsheets: [
+          { id: 'sheet-ro', title: 'B', canEdit: true },
+          { id: 'sheet-foreign', title: 'A', canEdit: true },
+        ],
+      },
+    },
+    {
+      id: 'R9-MISSING-PRIMARY-IN-TARGETS',
+      via: 'history',
+      blockedResource: {
+        serviceId: 'mysheets',
+        resourceId: 'sheet-foreign',
+        issue: 'out_of_scope',
+        requiredAccess: 'write',
+        sheetRequirements: {
+          complete: true,
+          targets: [{ resourceId: 'sheet-foreign', requiredAccess: 'read' }], // weaker than primary write!
+        },
+      },
+      svc: {
+        ...baseSvc,
+        allowedScope: ['sheet-foreign'],
+        selectedSpreadsheets: [{ id: 'sheet-foreign', title: 'A', canEdit: false }],
+      },
+    },
+    {
+      id: 'R9-LEGACY-NO-REQ-ACCESS',
+      via: 'history',
+      blockedResource: {
+        serviceId: 'mysheets',
+        resourceId: 'sheet-foreign',
+        issue: 'out_of_scope',
+      },
+      svc: {
+        ...baseSvc,
+        allowedScope: ['sheet-foreign'],
+        selectedSpreadsheets: [{ id: 'sheet-foreign', title: 'A', canEdit: false }],
+      },
+    },
+  ];
+
+  for (const tc of failClosedCases) {
+    useChatStore.getState().reset();
+    useChatStore.getState().setConversationId(tc.id);
+    if (tc.via === 'sse') {
+      useChatStore.getState().addMessage({ id: `u-${tc.id}`, role: 'user', content: 'Thao tác bảng tính' });
+      act(() => {
+        handleSSEEvent(
+          'refusal',
+          JSON.stringify({
+            reason: 'Bảng tính ngoài phạm vi.',
+            suggestion: 'Hãy chọn bảng tính.',
+            unavailableServices: [{ id: 'mysheets', name: 'Google Sheets của bạn' }],
+            refusalCause: 'resource_permission',
+            blockedResource: tc.blockedResource,
+          }),
+          undefined,
+          tc.id,
+        );
+      });
+    } else {
+      vi.mocked(apiClient.getConversation).mockResolvedValue({
+        conversation: { id: tc.id },
+        messages: [
+          { id: `u-${tc.id}`, role: 'user', content: 'Thao tác bảng tính' },
+          {
+            id: `r-${tc.id}`,
+            role: 'assistant',
+            content: 'Từ chối yêu cầu: Bảng tính ngoài phạm vi.',
+            metadata: {
+              type: 'refusal',
+              reason: 'Bảng tính ngoài phạm vi.',
+              suggestion: 'Hãy chọn bảng tính.',
+              unavailableServices: [{ id: 'mysheets', name: 'Google Sheets của bạn' }],
+              refusalCause: 'resource_permission',
+              blockedResource: tc.blockedResource,
+            },
+          },
+        ],
+      } as never);
+      await loadConversationHistory(tc.id, () => true);
+    }
+    const v = render(renderWithServices([tc.svc]));
+    expect(await screen.findByText(/Google Sheets của bạn/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Gửi lại yêu cầu' }), tc.id).toBeNull();
+    expect(screen.queryByText(/đã sẵn sàng cho yêu cầu này/i), tc.id).toBeNull();
+    v.unmount();
+  }
+
+  expect(onSendMessage).not.toHaveBeenCalled();
+});
+

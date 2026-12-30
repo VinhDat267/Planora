@@ -156,11 +156,22 @@ export type RefusalCause =
   | 'resource_permission'
   | 'policy_restricted';
 
+export interface RefusalSheetRequirementTarget {
+  resourceId: string;
+  requiredAccess: 'read' | 'write';
+}
+
+export interface RefusalSheetRequirements {
+  complete: boolean;
+  targets: RefusalSheetRequirementTarget[];
+}
+
 export interface RefusalResourceBlock {
   serviceId: string;
   resourceId?: string;
   issue: 'out_of_scope' | 'read_only' | 'missing_write_scope';
   requiredAccess?: 'read' | 'write';
+  sheetRequirements?: RefusalSheetRequirements;
 }
 
 export interface RefusalResponse {

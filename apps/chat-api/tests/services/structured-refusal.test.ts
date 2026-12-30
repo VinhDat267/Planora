@@ -370,4 +370,156 @@ describe('R7-01: structured refusalCause and blockedResource classification acro
       unavailableServices: [{ id: 'myjira', name: 'Jira' }],
     });
   });
+
+  it('retains every required sheet when an earlier step is out of scope', async () => {
+    const { convRepo, msgRepo } = createMemoryConversationRepositories();
+    const conv = await convRepo.createConversation('u-ms-multi');
+    let lookupCalls = 0;
+    const noopPlanner = { processMessage: async () => ({ kind: 'refusal', reason: 'unused' }) } as any;
+    const noopEmitter = { emit: () => {} };
+
+    const service = new ChatService({
+      convRepo: convRepo as any,
+      msgRepo: msgRepo as any,
+      planner: noopPlanner,
+      eventEmitter: noopEmitter,
+      mysheetsConnection: async () => ({
+        credentialId: 'cred-ms',
+        email: 'u1@gmail.test',
+        allowedSpreadsheets: ['sheet-ok', 'sheet-ro', 'sheet-ro-2'],
+        selectedSpreadsheets: [
+          { id: 'sheet-ok', title: 'Bảng đọc được', canEdit: true },
+          { id: 'sheet-ro', title: 'Bảng chỉ xem B', canEdit: false },
+          { id: 'sheet-ro-2', title: 'Bảng chỉ xem B2', canEdit: false },
+        ],
+        lookupSpreadsheets: async () => {
+          lookupCalls += 1;
+          return [];
+        },
+      }),
+    });
+
+    const bind = (svc: ChatService, plan: any) =>
+      (svc as any).bindConnections(plan, 'u-ms-multi', undefined, undefined, undefined, 'default', undefined, undefined, undefined, conv.id);
+
+    // 1. Earlier read_range on out-of-scope A + later append_rows on selected read-only B
+    const result = await bind(service, {
+      kind: 'plan',
+      thinking: 'read A then append B',
+      summary: 'Đọc A rồi thêm dòng vào B',
+      steps: [
+        { id: 's1', tool: 'mysheets.read_range', description: 'Đọc A', args: { spreadsheetId: 'sheet-foreign', range: 'A1:B2' }, dependsOn: [] },
+        { id: 's2', tool: 'mysheets.append_rows', description: 'Ghi B', args: { spreadsheetId: 'sheet-ro', sheet: 'Sheet1', rows: [['x']] }, dependsOn: ['s1'] },
+      ],
+    });
+    expect(result.kind).toBe('refusal');
+    expect(result.blockedResource).toMatchObject({
+      serviceId: 'mysheets',
+      resourceId: 'sheet-foreign',
+      issue: 'out_of_scope',
+      requiredAccess: 'read',
+      sheetRequirements: {
+        complete: true,
+        targets: [
+          { resourceId: 'sheet-foreign', requiredAccess: 'read' },
+          { resourceId: 'sheet-ro', requiredAccess: 'write' },
+        ],
+      },
+    });
+    expect(lookupCalls).toBe(0);
+
+    // 2. End-to-end handleUserMessage preserves sheetRequirements on SSE and persisted DB metadata via refusalOf
+    const events = new EventEmitter();
+    const emitted = new Promise<any>((resolve) => events.once('refusal', resolve));
+    const e2eConv = await convRepo.createConversation('u-ms-multi');
+    const e2eSvc = new ChatService({
+      convRepo: convRepo as any,
+      msgRepo: msgRepo as any,
+      planner: {
+        processMessage: async () => ({
+          kind: 'plan',
+          thinking: 'read A then append B',
+          summary: 'Đọc A rồi thêm dòng vào B',
+          steps: [
+            { id: 's1', tool: 'mysheets.read_range', description: 'Đọc A', args: { spreadsheetId: 'sheet-foreign', range: 'A1:B2' }, dependsOn: [] },
+            { id: 's2', tool: 'mysheets.append_rows', description: 'Ghi B', args: { spreadsheetId: 'sheet-ro', sheet: 'Sheet1', rows: [['x']] }, dependsOn: ['s1'] },
+          ],
+        }),
+      } as any,
+      eventEmitter: { emit: (event, payload) => { events.emit(event, payload); } },
+      mysheetsConnection: async () => ({
+        credentialId: 'cred-ms',
+        email: 'u1@gmail.test',
+        allowedSpreadsheets: ['sheet-ro'],
+        selectedSpreadsheets: [{ id: 'sheet-ro', title: 'Bảng chỉ xem B', canEdit: false }],
+      }),
+    });
+    await e2eSvc.handleUserMessage({ conversationId: e2eConv.id, userId: 'u-ms-multi', content: 'Đọc A rồi ghi B' });
+    const ssePayload = await emitted;
+    const saved = (await msgRepo.listMessages(e2eConv.id)).find((m) => m.metadata?.type === 'refusal');
+    for (const payload of [ssePayload, saved?.metadata]) {
+      expect(payload?.blockedResource).toMatchObject({
+        serviceId: 'mysheets',
+        resourceId: 'sheet-foreign',
+        issue: 'out_of_scope',
+        requiredAccess: 'read',
+        sheetRequirements: {
+          complete: true,
+          targets: [
+            { resourceId: 'sheet-foreign', requiredAccess: 'read' },
+            { resourceId: 'sheet-ro', requiredAccess: 'write' },
+          ],
+        },
+      });
+    }
+
+    // 3. Multi-sheet read_only refusal includes permitted read sheets and later write sheets, write winning over read
+    const multiRo = await bind(service, {
+      kind: 'plan',
+      thinking: 'read ok + read ro + append ro + append ro2',
+      summary: 'Đọc rồi ghi nhiều bảng',
+      steps: [
+        { id: 's1', tool: 'mysheets.read_range', description: 'Đọc ok', args: { spreadsheetId: 'sheet-ok', range: 'A1:B2' }, dependsOn: [] },
+        { id: 's2', tool: 'mysheets.read_range', description: 'Đọc ro', args: { spreadsheetId: 'sheet-ro', range: 'A1:B2' }, dependsOn: [] },
+        { id: 's3', tool: 'mysheets.append_rows', description: 'Ghi ro', args: { spreadsheetId: 'sheet-ro', sheet: 'Sheet1', rows: [['1']] }, dependsOn: ['s1', 's2'] },
+        { id: 's4', tool: 'mysheets.append_rows', description: 'Ghi ro2', args: { spreadsheetId: 'sheet-ro-2', sheet: 'Sheet1', rows: [['2']] }, dependsOn: ['s3'] },
+      ],
+    });
+    expect(multiRo.blockedResource).toMatchObject({
+      serviceId: 'mysheets',
+      resourceId: 'sheet-ro',
+      issue: 'read_only',
+      sheetRequirements: {
+        complete: true,
+        targets: [
+          { resourceId: 'sheet-ok', requiredAccess: 'read' },
+          { resourceId: 'sheet-ro', requiredAccess: 'write' },
+          { resourceId: 'sheet-ro-2', requiredAccess: 'write' },
+        ],
+      },
+    });
+
+    // 4. Out-of-scope paired with unresolved $ref marks incomplete and makes 0 provider lookups
+    const incompleteOos = await bind(service, {
+      kind: 'plan',
+      thinking: 'read foreign then append ref',
+      summary: 'Đọc ngoài phạm vi rồi ghi theo ref',
+      steps: [
+        { id: 's0', tool: 'mysheets.list_spreadsheets', description: 'Tìm bảng', args: { query: 'Báo cáo' }, dependsOn: [] },
+        { id: 's1', tool: 'mysheets.read_range', description: 'Đọc A', args: { spreadsheetId: 'sheet-foreign', range: 'A1:B2' }, dependsOn: [] },
+        { id: 's2', tool: 'mysheets.append_rows', description: 'Ghi ref', args: { spreadsheetId: { $ref: 's0.output.0.id' }, sheet: 'Sheet1', rows: [['x']] }, dependsOn: ['s0', 's1'] },
+      ],
+    });
+    expect(incompleteOos.blockedResource).toMatchObject({
+      serviceId: 'mysheets',
+      resourceId: 'sheet-foreign',
+      issue: 'out_of_scope',
+      requiredAccess: 'read',
+      sheetRequirements: {
+        complete: false,
+        targets: [{ resourceId: 'sheet-foreign', requiredAccess: 'read' }],
+      },
+    });
+    expect(lookupCalls).toBe(0);
+  });
 });

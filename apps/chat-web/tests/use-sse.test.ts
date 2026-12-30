@@ -201,6 +201,54 @@ describe('SSE Client Event Handler', () => {
     expect(useChatStore.getState().planStatus).toBe('rejected');
   });
 
+  it('preserves valid sheetRequirements on refusal and fails closed to incomplete on malformed entries', () => {
+    useChatStore.getState().setConversationId('c-sheets-sse');
+    const validBlock = {
+      serviceId: 'mysheets',
+      resourceId: 'sheet-a',
+      issue: 'out_of_scope',
+      requiredAccess: 'read',
+      sheetRequirements: {
+        complete: true,
+        targets: [
+          { resourceId: 'sheet-a', requiredAccess: 'read' },
+          { resourceId: 'sheet-b', requiredAccess: 'write' },
+        ],
+      },
+    };
+    handleSSEEvent('refusal', JSON.stringify({
+      reason: 'Ngoài phạm vi',
+      refusalCause: 'resource_permission',
+      blockedResource: validBlock,
+    }), 1, 'c-sheets-sse');
+    expect(useChatStore.getState().messages.at(-1)?.metadata?.blockedResource).toEqual(validBlock);
+
+    handleSSEEvent('refusal', JSON.stringify({
+      reason: 'Ngoài phạm vi',
+      refusalCause: 'resource_permission',
+      blockedResource: {
+        serviceId: 'mysheets',
+        resourceId: 'sheet-a',
+        issue: 'out_of_scope',
+        requiredAccess: 'read',
+        sheetRequirements: {
+          complete: true,
+          targets: [
+            { resourceId: 'sheet-a', requiredAccess: 'read' },
+            { resourceId: '', requiredAccess: 'write' },
+          ],
+        },
+      },
+    }), 2, 'c-sheets-sse');
+    expect(useChatStore.getState().messages.at(-1)?.metadata?.blockedResource).toEqual({
+      serviceId: 'mysheets',
+      resourceId: 'sheet-a',
+      issue: 'out_of_scope',
+      requiredAccess: 'read',
+      sheetRequirements: { complete: false, targets: [] },
+    });
+  });
+
   it('safely defaults steps to empty array when plan event omits steps', () => {
     handleSSEEvent(
       'plan_preview',
