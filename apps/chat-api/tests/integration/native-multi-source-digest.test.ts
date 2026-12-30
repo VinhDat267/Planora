@@ -453,6 +453,14 @@ describe.skipIf(!process.env.DATABASE_URL)(
       return res.rows[0];
     }
 
+    async function cancelOtherActiveSchedules() {
+      await pool.query("UPDATE schedules SET status = 'cancelled', next_run_at = NULL WHERE status = 'active'");
+    }
+
+    async function cancelSchedule(scheduleId: string) {
+      await pool.query("UPDATE schedules SET status = 'cancelled', next_run_at = NULL WHERE id = $1", [scheduleId]);
+    }
+
     async function runDueTick(
       genericRunner: { runGenericDigest(runId: string, signal: AbortSignal): Promise<{ externalId: string }> },
       nowAt: Date,
@@ -1081,6 +1089,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
     });
 
     it('keeps recurring digest active on first unavailable lookup across GitHub/Trello plugin and resolver paths', async () => {
+      await cancelOtherActiveSchedules();
       const cases = [
         { label: 'github-plugin', provider: 'github' as const, path: 'plugin' as const },
         { label: 'github-resolver', provider: 'github' as const, path: 'resolver' as const },
@@ -1091,51 +1100,56 @@ describe.skipIf(!process.env.DATABASE_URL)(
       for (const tc of cases) {
         const fx = await seedPersonalUser(`unavail-${tc.label}`);
         const scheduled = await seedSchedule(fx, false, DUE_AT);
-        let sendCount = 0;
+        try {
+          let sendCount = 0;
 
-        const unavailableGh = async () => ({
-          status: 'unavailable' as const,
-          teamRepos: [{ repoId: '101', fullName: 'acme/ati', name: 'ati' }],
-          memberRepos: [],
-        });
-        const unavailableTr = async () => ({
-          status: 'unavailable' as const,
-          teamBoards: [{ boardId: 'b1', boardName: 'Sprint Board' }],
-          memberBoards: [],
-        });
+          const unavailableGh = async () => ({
+            status: 'unavailable' as const,
+            teamRepos: [{ repoId: '101', fullName: 'acme/ati', name: 'ati' }],
+            memberRepos: [],
+          });
+          const unavailableTr = async () => ({
+            status: 'unavailable' as const,
+            teamBoards: [{ boardId: 'b1', boardName: 'Sprint Board' }],
+            memberBoards: [],
+          });
 
-        const stack = buildStack(fx, {
-          ...(tc.provider === 'github' && tc.path === 'plugin'
-            ? { githubPluginConnection: unavailableGh }
-            : {}),
-          ...(tc.provider === 'github' && tc.path === 'resolver'
-            ? { githubResolverConnection: unavailableGh }
-            : {}),
-          ...(tc.provider === 'trello' && tc.path === 'plugin'
-            ? { trelloPluginConnection: unavailableTr }
-            : {}),
-          ...(tc.provider === 'trello' && tc.path === 'resolver'
-            ? { trelloResolverConnection: unavailableTr }
-            : {}),
-          deliverImpl: async () => {
-            sendCount += 1;
-            return { externalId: '7001' };
-          },
-        });
+          const stack = buildStack(fx, {
+            ...(tc.provider === 'github' && tc.path === 'plugin'
+              ? { githubPluginConnection: unavailableGh }
+              : {}),
+            ...(tc.provider === 'github' && tc.path === 'resolver'
+              ? { githubResolverConnection: unavailableGh }
+              : {}),
+            ...(tc.provider === 'trello' && tc.path === 'plugin'
+              ? { trelloPluginConnection: unavailableTr }
+              : {}),
+            ...(tc.provider === 'trello' && tc.path === 'resolver'
+              ? { trelloResolverConnection: unavailableTr }
+              : {}),
+            deliverImpl: async () => {
+              sendCount += 1;
+              return { externalId: '7001' };
+            },
+          });
 
-        await runDueTick(stack.runner, new Date(DUE_AT.getTime() + 1_000));
+          await runDueTick(stack.runner, new Date(DUE_AT.getTime() + 1_000));
 
-        const row = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
-        expect(row, tc.label).toMatchObject({
-          status: 'digest_failed',
-          schedule_status: 'active',
-          delivery_started_at: null,
-        });
-        expect(sendCount, tc.label).toBe(0);
+          const row = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
+          expect(row, tc.label).toMatchObject({
+            status: 'digest_failed',
+            schedule_status: 'active',
+            delivery_started_at: null,
+          });
+          expect(sendCount, tc.label).toBe(0);
+        } finally {
+          await cancelSchedule(scheduled.scheduleId);
+        }
       }
     });
 
     it('handles stage-specific transient outages, recovery on next window, 3x pause rule, real revocations, and pre-claim abort', async () => {
+      await cancelOtherActiveSchedules();
       const makeHealthyGh = (fx: Awaited<ReturnType<typeof seedPersonalUser>>) => ({
         status: 'connected' as const,
         connection: {
@@ -1171,169 +1185,189 @@ describe.skipIf(!process.env.DATABASE_URL)(
       {
         const fx = await seedPersonalUser('stage-before-src1');
         const scheduled = await seedSchedule(fx, false, DUE_AT);
-        let ghDown = false;
-        let sendCount = 0;
-        const stack = buildStack(fx, {
-          githubResolverConnection: async () => (ghDown ? unavailableGh : makeHealthyGh(fx)),
-          onDestinationVerified: async () => {
-            ghDown = true;
-          },
-          deliverImpl: async () => {
-            sendCount += 1;
-            return { externalId: '7001' };
-          },
-        });
-        await runDueTick(stack.runner, new Date(DUE_AT.getTime() + 1_000));
-        const row = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
-        expect(row).toMatchObject({
-          status: 'digest_failed',
-          schedule_status: 'active',
-          delivery_started_at: null,
-        });
-        expect(sendCount).toBe(0);
+        try {
+          let ghDown = false;
+          let sendCount = 0;
+          const stack = buildStack(fx, {
+            githubResolverConnection: async () => (ghDown ? unavailableGh : makeHealthyGh(fx)),
+            onDestinationVerified: async () => {
+              ghDown = true;
+            },
+            deliverImpl: async () => {
+              sendCount += 1;
+              return { externalId: '7001' };
+            },
+          });
+          await runDueTick(stack.runner, new Date(DUE_AT.getTime() + 1_000));
+          const row = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
+          expect(row).toMatchObject({
+            status: 'digest_failed',
+            schedule_status: 'active',
+            delivery_started_at: null,
+          });
+          expect(sendCount).toBe(0);
+        } finally {
+          await cancelSchedule(scheduled.scheduleId);
+        }
       }
 
       // Stage 2: unavailable before reading source 2 (Trello), triggered after GitHub read
       {
         const fx = await seedPersonalUser('stage-before-src2');
         const scheduled = await seedSchedule(fx, false, DUE_AT);
-        let trDown = false;
-        let sendCount = 0;
-        const stack = buildStack(fx, {
-          trelloPluginConnection: async () => (trDown ? unavailableTr : makeHealthyTr(fx)),
-          onAfterGitHubRead: async () => {
-            trDown = true;
-          },
-          deliverImpl: async () => {
-            sendCount += 1;
-            return { externalId: '7001' };
-          },
-        });
-        await runDueTick(stack.runner, new Date(DUE_AT.getTime() + 1_000));
-        const row = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
-        expect(row).toMatchObject({
-          status: 'digest_failed',
-          schedule_status: 'active',
-          delivery_started_at: null,
-        });
-        expect(sendCount).toBe(0);
+        try {
+          let trDown = false;
+          let sendCount = 0;
+          const stack = buildStack(fx, {
+            trelloPluginConnection: async () => (trDown ? unavailableTr : makeHealthyTr(fx)),
+            onAfterGitHubRead: async () => {
+              trDown = true;
+            },
+            deliverImpl: async () => {
+              sendCount += 1;
+              return { externalId: '7001' };
+            },
+          });
+          await runDueTick(stack.runner, new Date(DUE_AT.getTime() + 1_000));
+          const row = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
+          expect(row).toMatchObject({
+            status: 'digest_failed',
+            schedule_status: 'active',
+            delivery_started_at: null,
+          });
+          expect(sendCount).toBe(0);
+        } finally {
+          await cancelSchedule(scheduled.scheduleId);
+        }
       }
 
       // Stage 3: unavailable before AI -> 0 AI calls, active schedule, then recovers on next window (only new window sends once)
       {
         const fx = await seedPersonalUser('stage-before-ai');
         const scheduled = await seedSchedule(fx, true, DUE_AT);
-        let ghDown = false;
-        let failBeforeAiOnce = true;
-        let aiCalls = 0;
-        let sendCount = 0;
-        const stack = buildStack(fx, {
-          githubResolverConnection: async () => (ghDown ? unavailableGh : makeHealthyGh(fx)),
-          onAfterTrelloRead: async () => {
-            if (failBeforeAiOnce) {
-              failBeforeAiOnce = false;
-              ghDown = true;
-            }
-          },
-          summarizeWithAi: async () => {
-            aiCalls += 1;
-            return 'Tóm tắt AI';
-          },
-          deliverImpl: async () => {
-            sendCount += 1;
-            return { externalId: '7002' };
-          },
-        });
-        await runDueTick(stack.runner, new Date(DUE_AT.getTime() + 1_000));
-        const row1 = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
-        expect(row1).toMatchObject({
-          status: 'digest_failed',
-          schedule_status: 'active',
-          delivery_started_at: null,
-        });
-        expect(aiCalls).toBe(0);
-        expect(sendCount).toBe(0);
+        try {
+          let ghDown = false;
+          let failBeforeAiOnce = true;
+          let aiCalls = 0;
+          let sendCount = 0;
+          const stack = buildStack(fx, {
+            githubResolverConnection: async () => (ghDown ? unavailableGh : makeHealthyGh(fx)),
+            onAfterTrelloRead: async () => {
+              if (failBeforeAiOnce) {
+                failBeforeAiOnce = false;
+                ghDown = true;
+              }
+            },
+            summarizeWithAi: async () => {
+              aiCalls += 1;
+              return 'Tóm tắt AI';
+            },
+            deliverImpl: async () => {
+              sendCount += 1;
+              return { externalId: '7002' };
+            },
+          });
+          await runDueTick(stack.runner, new Date(DUE_AT.getTime() + 1_000));
+          const row1 = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
+          expect(row1).toMatchObject({
+            status: 'digest_failed',
+            schedule_status: 'active',
+            delivery_started_at: null,
+          });
+          expect(aiCalls).toBe(0);
+          expect(sendCount).toBe(0);
 
-        // Next scheduled window (next day 08:00 UTC) recovers -> only new window sends once
-        ghDown = false;
-        const nextDueAt = new Date('2026-12-26T08:00:00.000Z');
-        await runDueTick(stack.runner, new Date(nextDueAt.getTime() + 1_000));
-        const row1After = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
-        const row2 = await readScheduledRunRow(scheduled.scheduleId, nextDueAt);
-        expect(row1After).toMatchObject({ status: 'digest_failed', delivery_started_at: null });
-        expect(row2).toMatchObject({ status: 'digest_sent', schedule_status: 'active' });
-        expect(aiCalls).toBe(1);
-        expect(sendCount).toBe(1);
+          // Next scheduled window (next day 08:00 UTC) recovers -> only new window sends once
+          ghDown = false;
+          const nextDueAt = new Date('2026-12-26T08:00:00.000Z');
+          await runDueTick(stack.runner, new Date(nextDueAt.getTime() + 1_000));
+          const row1After = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
+          const row2 = await readScheduledRunRow(scheduled.scheduleId, nextDueAt);
+          expect(row1After).toMatchObject({ status: 'digest_failed', delivery_started_at: null });
+          expect(row2).toMatchObject({ status: 'digest_sent', schedule_status: 'active' });
+          expect(aiCalls).toBe(1);
+          expect(sendCount).toBe(1);
+        } finally {
+          await cancelSchedule(scheduled.scheduleId);
+        }
       }
 
       // Stage 4: unavailable before claim (after AI) -> digest_failed, active, 0 sends
       {
         const fx = await seedPersonalUser('stage-before-claim');
         const scheduled = await seedSchedule(fx, true, DUE_AT);
-        let trDown = false;
-        let sendCount = 0;
-        const stack = buildStack(fx, {
-          trelloResolverConnection: async () => (trDown ? unavailableTr : makeHealthyTr(fx)),
-          summarizeWithAi: async () => {
-            trDown = true;
-            return 'Tóm tắt AI';
-          },
-          deliverImpl: async () => {
-            sendCount += 1;
-            return { externalId: '7003' };
-          },
-        });
-        await runDueTick(stack.runner, new Date(DUE_AT.getTime() + 1_000));
-        const row = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
-        expect(row).toMatchObject({
-          status: 'digest_failed',
-          schedule_status: 'active',
-          delivery_started_at: null,
-        });
-        expect(sendCount).toBe(0);
+        try {
+          let trDown = false;
+          let sendCount = 0;
+          const stack = buildStack(fx, {
+            trelloResolverConnection: async () => (trDown ? unavailableTr : makeHealthyTr(fx)),
+            summarizeWithAi: async () => {
+              trDown = true;
+              return 'Tóm tắt AI';
+            },
+            deliverImpl: async () => {
+              sendCount += 1;
+              return { externalId: '7003' };
+            },
+          });
+          await runDueTick(stack.runner, new Date(DUE_AT.getTime() + 1_000));
+          const row = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
+          expect(row).toMatchObject({
+            status: 'digest_failed',
+            schedule_status: 'active',
+            delivery_started_at: null,
+          });
+          expect(sendCount).toBe(0);
+        } finally {
+          await cancelSchedule(scheduled.scheduleId);
+        }
       }
 
       // 3 consecutive scheduled digest_failed still pauses recurring schedule
       {
         const fx = await seedPersonalUser('stage-3x-pause');
         const scheduled = await seedSchedule(fx, false, DUE_AT);
-        let sendCount = 0;
-        const stack = buildStack(fx, {
-          githubPluginConnection: async () => unavailableGh,
-          deliverImpl: async () => {
-            sendCount += 1;
-            return { externalId: '7004' };
-          },
-        });
+        try {
+          let sendCount = 0;
+          const stack = buildStack(fx, {
+            githubPluginConnection: async () => unavailableGh,
+            deliverImpl: async () => {
+              sendCount += 1;
+              return { externalId: '7004' };
+            },
+          });
 
-        const day1 = new Date('2026-12-25T08:00:00.000Z');
-        const day2 = new Date('2026-12-26T08:00:00.000Z');
-        const day3 = new Date('2026-12-27T08:00:00.000Z');
+          const day1 = new Date('2026-12-25T08:00:00.000Z');
+          const day2 = new Date('2026-12-26T08:00:00.000Z');
+          const day3 = new Date('2026-12-27T08:00:00.000Z');
 
-        await runDueTick(stack.runner, new Date(day1.getTime() + 1_000));
-        expect(await readScheduledRunRow(scheduled.scheduleId, day1)).toMatchObject({
-          status: 'digest_failed',
-          schedule_status: 'active',
-          delivery_started_at: null,
-        });
+          await runDueTick(stack.runner, new Date(day1.getTime() + 1_000));
+          expect(await readScheduledRunRow(scheduled.scheduleId, day1)).toMatchObject({
+            status: 'digest_failed',
+            schedule_status: 'active',
+            delivery_started_at: null,
+          });
 
-        await runDueTick(stack.runner, new Date(day2.getTime() + 1_000));
-        expect(await readScheduledRunRow(scheduled.scheduleId, day2)).toMatchObject({
-          status: 'digest_failed',
-          schedule_status: 'active',
-          delivery_started_at: null,
-        });
+          await runDueTick(stack.runner, new Date(day2.getTime() + 1_000));
+          expect(await readScheduledRunRow(scheduled.scheduleId, day2)).toMatchObject({
+            status: 'digest_failed',
+            schedule_status: 'active',
+            delivery_started_at: null,
+          });
 
-        await runDueTick(stack.runner, new Date(day3.getTime() + 1_000));
-        expect(await readScheduledRunRow(scheduled.scheduleId, day3)).toMatchObject({
-          status: 'digest_failed',
-          schedule_status: 'paused',
-          delivery_started_at: null,
-        });
-        expect(sendCount).toBe(0);
+          await runDueTick(stack.runner, new Date(day3.getTime() + 1_000));
+          expect(await readScheduledRunRow(scheduled.scheduleId, day3)).toMatchObject({
+            status: 'digest_failed',
+            schedule_status: 'paused',
+            delivery_started_at: null,
+          });
+          expect(sendCount).toBe(0);
+        } finally {
+          await cancelSchedule(scheduled.scheduleId);
+        }
       }
 
-      // Real revocations (reconnect_required, lost membership, repoId swap) -> blocked, paused, 0 sends
+      // Real revocations (reconnect_required, lost membership, repoId swap, unclassified throw) -> blocked, paused, 0 sends
       for (const revCase of [
         {
           label: 'reconnect_required',
@@ -1381,57 +1415,66 @@ describe.skipIf(!process.env.DATABASE_URL)(
       ] as const) {
         const fx = await seedPersonalUser(`rev-${revCase.label}`);
         const scheduled = await seedSchedule(fx, false, DUE_AT);
-        let sendCount = 0;
-        const resolvedHooks = typeof revCase.hooks === 'function' ? revCase.hooks(fx) : revCase.hooks;
-        const stack = buildStack(fx, {
-          ...resolvedHooks,
-          deliverImpl: async () => {
-            sendCount += 1;
-            return { externalId: '7005' };
-          },
-        });
-        await runDueTick(stack.runner, new Date(DUE_AT.getTime() + 1_000));
-        const row = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
-        expect(row, revCase.label).toMatchObject({
-          status: 'blocked',
-          schedule_status: 'paused',
-          delivery_started_at: null,
-        });
-        expect(sendCount, revCase.label).toBe(0);
+        try {
+          let sendCount = 0;
+          const resolvedHooks = typeof revCase.hooks === 'function' ? revCase.hooks(fx) : revCase.hooks;
+          const stack = buildStack(fx, {
+            ...resolvedHooks,
+            deliverImpl: async () => {
+              sendCount += 1;
+              return { externalId: '7005' };
+            },
+          });
+          await runDueTick(stack.runner, new Date(DUE_AT.getTime() + 1_000));
+          const row = await readScheduledRunRow(scheduled.scheduleId, DUE_AT);
+          expect(row, revCase.label).toMatchObject({
+            status: 'blocked',
+            schedule_status: 'paused',
+            delivery_started_at: null,
+          });
+          expect(sendCount, revCase.label).toBe(0);
+        } finally {
+          await cancelSchedule(scheduled.scheduleId);
+        }
       }
 
       // Abort before claim -> interrupted (even if lookup also returns unavailable)
       {
         const fx = await seedPersonalUser('stage-abort-pre-claim');
         const seeded = await seedScheduleAndRun(fx, false);
-        const controller = new AbortController();
-        let ghDown = false;
-        let sendCount = 0;
-        const stack = buildStack(fx, {
-          githubResolverConnection: async () => (ghDown ? unavailableGh : makeHealthyGh(fx)),
-          onAfterTrelloRead: async () => {
-            ghDown = true;
-            controller.abort(new Error('worker shutdown'));
-          },
-          deliverImpl: async () => {
-            sendCount += 1;
-            return { externalId: '7006' };
-          },
-        });
-        await expect(
-          stack.runner.runGenericDigest(seeded.runId, controller.signal),
-        ).rejects.toThrow();
-        const row = await readScheduledRunRow(seeded.scheduleId, DUE_AT);
-        expect(row).toMatchObject({
-          status: 'interrupted',
-          schedule_status: 'active',
-          delivery_started_at: null,
-        });
-        expect(sendCount).toBe(0);
+        try {
+          const controller = new AbortController();
+          let ghDown = false;
+          let sendCount = 0;
+          const stack = buildStack(fx, {
+            githubResolverConnection: async () => (ghDown ? unavailableGh : makeHealthyGh(fx)),
+            onAfterTrelloRead: async () => {
+              ghDown = true;
+              controller.abort(new Error('worker shutdown'));
+            },
+            deliverImpl: async () => {
+              sendCount += 1;
+              return { externalId: '7006' };
+            },
+          });
+          await expect(
+            stack.runner.runGenericDigest(seeded.runId, controller.signal),
+          ).rejects.toThrow();
+          const row = await readScheduledRunRow(seeded.scheduleId, DUE_AT);
+          expect(row).toMatchObject({
+            status: 'interrupted',
+            schedule_status: 'active',
+            delivery_started_at: null,
+          });
+          expect(sendCount).toBe(0);
+        } finally {
+          await cancelSchedule(seeded.scheduleId);
+        }
       }
     });
 
     it('unavailable in assertDispatchAuthority after claim -> needs_attention, preserves marker and snapshot, 0 HTTP even after reconcile and tick', async () => {
+      await cancelOtherActiveSchedules();
       const fx = await seedPersonalUser('unavail-post-claim');
       const scheduled = await seedSchedule(fx, false, DUE_AT);
       let ghDown = false;
@@ -1512,6 +1555,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         expect(rowAfterReconcile?.delivery_started_at).toEqual(rowBeforeReconcile?.delivery_started_at);
         expect(rowAfterReconcile?.dispatched_config?.destination?.target?.chatId).toBe('-100999888');
       } finally {
+        await cancelSchedule(scheduled.scheduleId);
         await new Promise<void>((resolve) => tgServer.close(() => resolve()));
       }
     });
