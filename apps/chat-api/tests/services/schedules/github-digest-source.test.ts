@@ -104,13 +104,22 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
       'Tóm tắt repo org/only-one và repo forbidden gửi Slack',
       'Tóm tắt repository only-one, forbidden gửi Slack',
       'Tóm tắt repo .github gửi Slack',
+      'Tóm tắt repo “forbidden” gửi Slack',
+      'Tóm tắt repo ‘forbidden’ gửi Slack',
+      'Tóm tắt repo org/only-one và repo “forbidden” gửi Slack',
     ]) {
       expect((await resolver({ ...baseCtx, request })).ok, request).toBe(false);
     }
     for (const request of [
       'Tóm tắt repo ONLY-one gửi Slack',
+      'Tóm tắt repo “only-one” gửi Slack',
       'Mỗi sáng gửi bản tin GitHub qua Slack',
       'Mỗi sáng ngày 12/12 tóm tắt GitHub gửi Slack',
+      'Mỗi sáng tóm tắt repo org/only-one và xem thẻ Trello gửi Telegram',
+      'Tóm tắt repo org/only-one và pull request quá 3 ngày gửi Slack',
+      'Tóm tắt repo org/only-one, sau đó gửi Slack',
+      'Summarize repo org/only-one and post to Slack',
+      'Tóm tắt repo org/only-one và email chưa đọc gửi Telegram',
     ]) {
       expect(await resolver({ ...baseCtx, request }), request).toMatchObject({
         ok: true,
@@ -130,12 +139,36 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
     });
     expect(dupShort.ok).toBe(false);
 
-    // Mixed valid fullName + ambiguous short name must reject the entire selection
-    const mixedAmbiguous = await resolver({
+    // Mixed valid fullName + ambiguous short name (unquoted or curly-quoted) must reject the entire selection
+    for (const request of [
+      'Tóm tắt repo team-a/api và repo api gửi Slack',
+      'Tóm tắt repo team-a/api và repo “api” gửi Slack',
+      'Tóm tắt repo team-a/api và repo ‘api’ gửi Slack',
+    ]) {
+      expect((await resolver({ ...baseCtx, request })).ok, request).toBe(false);
+    }
+
+    // In-scope repo whose short name collides with a stopword (e.g. `report`) must be retained when explicitly named
+    ghState.memberRepos = [
+      { repoId: '1', fullName: 'team-a/api', name: 'api' },
+      { repoId: '3', fullName: 'team-a/report', name: 'report' },
+    ];
+    ghState.connection.repos = ['team-a/api', 'team-a/report'];
+    const stopwordNamedRepo = await resolver({
       ...baseCtx,
-      request: 'Tóm tắt repo team-a/api và repo api gửi Slack',
+      request: 'Tóm tắt repo team-a/api và repo report gửi Slack',
     });
-    expect(mixedAmbiguous.ok).toBe(false);
+    expect(stopwordNamedRepo).toEqual({
+      ok: true,
+      params: { repos: ['team-a/api', 'team-a/report'], staleDays: 2 },
+    });
+
+    // Restore duplicate api repos before explicit fullName disambiguation check
+    ghState.memberRepos = [
+      { repoId: '1', fullName: 'team-a/api', name: 'api' },
+      { repoId: '2', fullName: 'team-b/api', name: 'api' },
+    ];
+    ghState.connection.repos = ['team-a/api', 'team-b/api'];
 
     // Explicit fullName disambiguates cleanly and parses staleDays
     const fullNameOk = await resolver({

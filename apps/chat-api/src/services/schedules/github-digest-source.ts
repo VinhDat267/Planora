@@ -156,6 +156,7 @@ const EXPLICIT_SHORT_NAME_STOPWORDS = new Set([
   'va',
   'and',
   'or',
+  'hoac',
   'qua',
   'len',
   'vao',
@@ -172,8 +173,23 @@ const EXPLICIT_SHORT_NAME_STOPWORDS = new Set([
   'sang',
   'chieu',
   'toi',
+  'xem',
+  'lay',
+  'tim',
+  'theo',
+  'sau',
+  'con',
+  'roi',
+  'lich',
+  'bang',
+  'bao',
+  'tin',
+  'nhom',
+  'kenh',
+  'cac',
   'pr',
   'prs',
+  'pull',
   'issue',
   'issues',
   'card',
@@ -181,7 +197,31 @@ const EXPLICIT_SHORT_NAME_STOPWORDS = new Set([
   'board',
   'boards',
   'the',
+  'email',
+  'mail',
+  'task',
+  'tasks',
+  'ticket',
+  'tickets',
+  'channel',
+  'chat',
+  'group',
+  'message',
+  'messages',
+  'event',
+  'events',
   'send',
+  'post',
+  'notify',
+  'check',
+  'get',
+  'list',
+  'read',
+  'show',
+  'fetch',
+  'then',
+  'also',
+  'please',
   'to',
   'in',
   'on',
@@ -217,7 +257,7 @@ const REPO_LIST_SEP_RE =
   /^(?:,\s*(?:(?:và|and|&)\s+)?|\s+(?:và|and|&)\s+)(?:(?:repos?|repository|repositories)(?:\s*:\s*|\s+))?/iu;
 
 const REPO_ITEM_RE =
-  /^(?:(['"`])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)\1|((?:\.(?=[A-Za-z0-9_-])|[A-Za-z0-9_-])(?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?(?:\/(?:\.(?=[A-Za-z0-9_-])|[A-Za-z0-9_-])(?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?)*))(?=$|[^\p{L}\p{N}_/.-]|\.(?:$|\s))/u;
+  /^(?:(['"`])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)\1|\u201C([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)\u201D|\u2018([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)\u2019|((?:\.(?=[A-Za-z0-9_-])|[A-Za-z0-9_-])(?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?(?:\/(?:\.(?=[A-Za-z0-9_-])|[A-Za-z0-9_-])(?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?)*))(?=$|[^\p{L}\p{N}_/.-]|\.(?:$|\s))/u;
 
 function extractExplicitFullNames(request: string): string[] {
   const out = new Set<string>();
@@ -230,7 +270,10 @@ function extractExplicitFullNames(request: string): string[] {
   return [...out];
 }
 
-function extractExplicitShortNames(request: string): string[] {
+function extractExplicitShortNames(
+  request: string,
+  knownShortNames?: ReadonlySet<string>,
+): string[] {
   const out: string[] = [];
   const seenLower = new Set<string>();
   let match: RegExpExecArray | null;
@@ -250,8 +293,8 @@ function extractExplicitShortNames(request: string): string[] {
 
       const item = REPO_ITEM_RE.exec(request.slice(cursor));
       if (!item) break;
-      const quoted = item[2];
-      const unquoted = item[3];
+      const quoted = item[2] ?? item[3] ?? item[4];
+      const unquoted = item[5];
       const token = (quoted ?? unquoted ?? '').trim();
       cursor += item[0].length;
 
@@ -260,7 +303,11 @@ function extractExplicitShortNames(request: string): string[] {
         continue;
       }
       const lower = token.toLowerCase();
-      if (!quoted && (EXPLICIT_SHORT_NAME_STOPWORDS.has(lower) || /^\d+$/.test(lower))) {
+      if (
+        !quoted &&
+        !knownShortNames?.has(lower) &&
+        (EXPLICIT_SHORT_NAME_STOPWORDS.has(lower) || /^\d+$/.test(lower))
+      ) {
         break;
       }
       if (!seenLower.has(lower)) {
@@ -484,10 +531,6 @@ export function createGitHubSourceParamsResolver(
       return { ok: true, params: ctx.existingEntry.params };
     }
 
-    const explicitFullNames = extractExplicitFullNames(normalizedRequest);
-    const explicitShortNames = extractExplicitShortNames(normalizedRequest);
-    const hasExplicitRepos = explicitFullNames.length > 0 || explicitShortNames.length > 0;
-
     const byShortName = new Map<string, Array<{ repoId: string; fullName: string; name: string }>>();
     for (const item of memberRepos) {
       const key = item.name.toLowerCase();
@@ -495,6 +538,13 @@ export function createGitHubSourceParamsResolver(
       bucket.push(item);
       byShortName.set(key, bucket);
     }
+
+    const explicitFullNames = extractExplicitFullNames(normalizedRequest);
+    const explicitShortNames = extractExplicitShortNames(
+      normalizedRequest,
+      new Set(byShortName.keys()),
+    );
+    const hasExplicitRepos = explicitFullNames.length > 0 || explicitShortNames.length > 0;
 
     const matchedRepos = new Set<string>();
     const outOfScopeExplicit: string[] = [];
