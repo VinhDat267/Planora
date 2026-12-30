@@ -366,8 +366,11 @@ export async function readGitHubDigestSections(input: {
   dueAt: Date;
   signal: AbortSignal;
 }): Promise<GitHubDigestRepoSnapshot> {
-  const sinceIso = toUtcIsoSeconds(input.sinceDate);
-  const dueIso = toUtcIsoSeconds(input.dueAt);
+  const startSecMs = Math.ceil(input.sinceDate.getTime() / 1000) * 1000;
+  const endSecMs = Math.ceil(input.dueAt.getTime() / 1000) * 1000 - 1000;
+  const hasNewIssueWindow = startSecMs <= endSecMs;
+  const startIso = hasNewIssueWindow ? toUtcIsoSeconds(new Date(startSecMs)) : '';
+  const endIso = hasNewIssueWindow ? toUtcIsoSeconds(new Date(endSecMs)) : '';
   const staleDays = Math.min(14, Math.max(1, input.staleDays || 2));
   const staleIso = toUtcIsoSeconds(new Date(input.dueAt.getTime() - staleDays * 24 * 3600_000));
 
@@ -381,11 +384,13 @@ export async function readGitHubDigestSections(input: {
   for (const repo of input.repos) {
     input.signal.throwIfAborted();
     const [newRes, prRes, unassignedRes] = await Promise.all([
-      input.adapter.execute(
-        `${GITHUB_ID}.search_issues`,
-        { repo, query: `is:issue created:>=${sinceIso} created:<${dueIso}`, limit: 20 },
-        { signal: input.signal, repo },
-      ),
+      hasNewIssueWindow
+        ? input.adapter.execute(
+            `${GITHUB_ID}.search_issues`,
+            { repo, query: `is:issue created:${startIso}..${endIso}`, limit: 20 },
+            { signal: input.signal, repo },
+          )
+        : Promise.resolve([]),
       input.adapter.execute(
         `${GITHUB_ID}.search_issues`,
         { repo, query: `is:pr is:open draft:false review:none created:<=${staleIso}`, limit: 20 },

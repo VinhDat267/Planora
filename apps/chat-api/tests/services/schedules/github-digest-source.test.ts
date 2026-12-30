@@ -477,7 +477,7 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
       getAdapter: async () => ({
         execute: async (_tool: string, args: { repo: string; query: string }) => {
           observedQueries.push({ repo: args.repo, query: args.query });
-          if (args.query.includes('created:>=')) {
+          if (args.query.includes('created:') && args.query.includes('..')) {
             return [{ number: 1, title: 'New issue' }];
           }
           if (args.query.includes('is:pr')) {
@@ -688,7 +688,7 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
       },
     ]);
     expect(observedQueries[0]?.query).toBe(
-      'is:issue created:>=2026-12-14T01:00:00Z created:<2026-12-21T01:00:00Z',
+      'is:issue created:2026-12-14T01:00:00Z..2026-12-21T00:59:59Z',
     );
     expect(observedQueries[1]?.query).toContain('created:<=2026-12-18T01:00:00Z');
 
@@ -711,8 +711,9 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
   });
 
   it('assigns issues to one scheduled window even when the worker runs late', async () => {
-    // Fixture evaluates the exact created:>= / created:< qualifiers sent in query BEFORE slicing to limit=20.
-    // This verifies query construction and simulated boundary semantics (not live GitHub API execution).
+    // Fixture enforces real GitHub REST Search API semantics:
+    // - Rejects queries with more than one created: qualifier (GitHub ignores duplicate created: bounds).
+    // - Filters inclusively on the single closed range created:startIso..endIso BEFORE slicing to limit=20.
     interface MockIssue {
       number: number;
       title: string;
@@ -725,24 +726,26 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
       limit: number,
     ): Array<{ number: number; title: string }> => {
       if (!query.includes('is:issue') || query.includes('no:assignee')) return [];
-      const gteMatch = query.match(/created:>=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)/);
-      const ltMatch = query.match(/created:<(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)/);
-      const lteMatch = query.match(/created:<=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)/);
-      const gtMatch = query.match(/created:>(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)/);
-
-      const gteMs = gteMatch ? Date.parse(gteMatch[1]!) : null;
-      const ltMs = ltMatch ? Date.parse(ltMatch[1]!) : null;
-      const lteMs = lteMatch ? Date.parse(lteMatch[1]!) : null;
-      const gtMs = gtMatch ? Date.parse(gtMatch[1]!) : null;
+      const createdTokens = query.match(/created:\S+/g) ?? [];
+      if (createdTokens.length !== 1) {
+        throw new Error(`Expected exactly 1 created: qualifier (GitHub Search API semantics), got: ${query}`);
+      }
+      const rangeMatch = createdTokens[0]!.match(
+        /^created:(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\.\.(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)$/,
+      );
+      if (!rangeMatch) {
+        throw new Error(`Expected closed range created:start..end, got: ${createdTokens[0]}`);
+      }
+      const startMs = Date.parse(rangeMatch[1]!);
+      const endMs = Date.parse(rangeMatch[2]!);
+      if (startMs > endMs) {
+        throw new Error(`Reversed created range would fail on GitHub API: ${createdTokens[0]}`);
+      }
 
       return dataset
         .filter((item) => {
           const ts = Date.parse(item.createdAt);
-          if (gteMs !== null && ts < gteMs) return false;
-          if (gtMs !== null && ts <= gtMs) return false;
-          if (ltMs !== null && ts >= ltMs) return false;
-          if (lteMs !== null && ts > lteMs) return false;
-          return true;
+          return ts >= startMs && ts <= endMs;
         })
         .slice(0, limit)
         .map((item) => ({ number: item.number, title: item.title }));
@@ -757,6 +760,7 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
       { number: 43, title: 'Exactly at window 2 end', createdAt: '2026-12-28T01:00:00Z' },
       { number: 42, title: '2h after window 1 due_at', createdAt: '2026-12-21T03:00:00Z' },
       { number: 41, title: 'Exactly at Dec 21 boundary', createdAt: '2026-12-21T01:00:00Z' },
+      { number: 39, title: '1s before Dec 21 boundary', createdAt: '2026-12-21T00:59:59Z' },
       { number: 40, title: 'Exactly at Dec 14 start', createdAt: '2026-12-14T01:00:00Z' },
     ];
 
@@ -770,7 +774,7 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
       },
     });
 
-    // Window 1 (14 -> 21 Dec 01:00Z) run late at 2026-12-21T10:00:00Z: only #40
+    // Window 1 (14 -> 21 Dec 01:00Z) run late at 2026-12-21T10:00:00Z: #39 and #40 only
     const snap1 = await readGitHubDigestSections({
       adapter: makeAdapter(boundaryDataset),
       repos: ['org/app'],
@@ -779,10 +783,10 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
       dueAt: window1End,
       signal: AbortSignal.timeout(5000),
     });
-    expect(snap1.newIssues.map((i) => i.number)).toEqual([40]);
+    expect(snap1.newIssues.map((i) => i.number)).toEqual([39, 40]);
     expect(snap1.newHitCap).toBe(false);
 
-    // Window 2 (21 -> 28 Dec 01:00Z): #41 and #42 (never #40, never #43)
+    // Window 2 (21 -> 28 Dec 01:00Z): #41 and #42 (never #39, #40, or #43)
     const snap2 = await readGitHubDigestSections({
       adapter: makeAdapter(boundaryDataset),
       repos: ['org/app'],
@@ -794,8 +798,8 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
     expect(snap2.newIssues.map((i) => i.number)).toEqual([42, 41]);
     expect(snap2.newHitCap).toBe(false);
     expect(observedQueries).toEqual([
-      'is:issue created:>=2026-12-14T01:00:00Z created:<2026-12-21T01:00:00Z',
-      'is:issue created:>=2026-12-21T01:00:00Z created:<2026-12-28T01:00:00Z',
+      'is:issue created:2026-12-14T01:00:00Z..2026-12-21T00:59:59Z',
+      'is:issue created:2026-12-21T01:00:00Z..2026-12-28T00:59:59Z',
     ]);
 
     // 21 later-window issues sorted ahead of #40 must NOT evict #40 or trigger newHitCap in window 1
@@ -819,5 +823,29 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
     });
     expect(snap1Overflow.newIssues.map((i) => i.number)).toEqual([40]);
     expect(snap1Overflow.newHitCap).toBe(false);
+
+    // Degenerate / empty window (sinceDate >= dueAt) must NOT send a reversed range,
+    // while still reading stalePrs and unassignedIssues.
+    const degenerateQueries: string[] = [];
+    const degenerateSnap = await readGitHubDigestSections({
+      adapter: {
+        execute: async (_tool, args) => {
+          degenerateQueries.push(args.query);
+          if (args.query.includes('is:pr')) return [{ number: 55, title: 'Stale PR' }];
+          if (args.query.includes('no:assignee')) return [{ number: 66, title: 'Unassigned' }];
+          return [];
+        },
+      },
+      repos: ['org/app'],
+      staleDays: 2,
+      sinceDate: window1End,
+      dueAt: window1End,
+      signal: AbortSignal.timeout(5000),
+    });
+    expect(degenerateSnap.newIssues).toEqual([]);
+    expect(degenerateSnap.newHitCap).toBe(false);
+    expect(degenerateSnap.stalePrs.map((i) => i.number)).toEqual([55]);
+    expect(degenerateSnap.unassignedIssues.map((i) => i.number)).toEqual([66]);
+    expect(degenerateQueries.some((q) => q.includes('is:issue created:'))).toBe(false);
   });
 });

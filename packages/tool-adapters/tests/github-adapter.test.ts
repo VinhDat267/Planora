@@ -654,14 +654,28 @@ describe('GitHub adapter', () => {
     ).rejects.toMatchObject({ category: 'VALIDATION' });
   });
 
-  it('preserves both lower and upper created bounds with a single pinned repo qualifier in search_issues', async () => {
-    const rawQuery = 'is:issue created:>=2026-12-14T01:00:00Z created:<2026-12-21T01:00:00Z';
+  it('preserves closed created start..end range with a single pinned repo qualifier and neutralizes injected range tokens', async () => {
+    const rawQuery = 'is:issue created:2026-12-14T01:00:00Z..2026-12-21T00:59:59Z';
     const built = buildIssueSearchQuery(repo, rawQuery);
     expect(built).toEqual({
-      q: 'repo:team/project is:issue created:>=2026-12-14T01:00:00Z created:<2026-12-21T01:00:00Z',
+      q: 'repo:team/project is:issue created:2026-12-14T01:00:00Z..2026-12-21T00:59:59Z',
       allowPullRequests: false,
     });
     expect(built.q.match(/\brepo:/g)).toHaveLength(1);
+
+    // Date-only closed range is also allowed
+    expect(buildIssueSearchQuery(repo, 'is:issue created:2026-12-14..2026-12-21').q).toBe(
+      'repo:team/project is:issue created:2026-12-14..2026-12-21',
+    );
+
+    // Malformed / injected range tokens must be neutralized into plain keywords, never emitted as qualifiers
+    const injected = buildIssueSearchQuery(repo, 'is:issue created:2026-12-14..repo:evil/x');
+    expect(injected.q).not.toContain('repo:evil/x');
+    expect(injected.q.match(/\brepo:/g)).toHaveLength(1);
+    const missingEnd = buildIssueSearchQuery(repo, 'is:issue created:2026-12-14..');
+    expect(missingEnd.q).not.toContain('created:');
+    const missingStart = buildIssueSearchQuery(repo, 'is:issue created:..2026-12-21');
+    expect(missingStart.q).not.toContain('created:');
 
     const fetchFn = vi.fn(async (_url: string) =>
       json({
@@ -674,7 +688,7 @@ describe('GitHub adapter', () => {
     const url = new URL(fetchFn.mock.calls[0]![0]);
     expect(url.pathname).toBe('/search/issues');
     expect(url.searchParams.get('q')).toBe(
-      'repo:team/project is:issue created:>=2026-12-14T01:00:00Z created:<2026-12-21T01:00:00Z',
+      'repo:team/project is:issue created:2026-12-14T01:00:00Z..2026-12-21T00:59:59Z',
     );
     expect(url.searchParams.get('q')?.match(/\brepo:/g)).toHaveLength(1);
   });
