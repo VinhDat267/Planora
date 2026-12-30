@@ -1882,6 +1882,16 @@ export class ScheduleRunner {
     });
   }
 
+  private waitForAbort(controller: AbortController): Promise<never> {
+    return new Promise<never>((_, reject) => {
+      if (controller.signal.aborted) {
+        reject(new Error('aborted'));
+        return;
+      }
+      controller.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    });
+  }
+
   private async executePlanOne(runId: string, started: StartedScheduleRun): Promise<void> {
     const { pool } = this.options;
 
@@ -1892,9 +1902,15 @@ export class ScheduleRunner {
     let prepared: PreparedRun | null = null;
     let failure: string | null = null;
     try {
+      if (this.stopping) {
+        controller.abort();
+        throw new Error('stopped');
+      }
       // Do not wait past the limit even if planning ignores its signal.
-      const aborted = new Promise<never>((_, reject) => controller.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
-      prepared = await Promise.race([this.options.planRun(started.toPlan, started.convId, controller.signal), aborted]);
+      prepared = await Promise.race([
+        this.options.planRun(started.toPlan, started.convId, controller.signal),
+        this.waitForAbort(controller),
+      ]);
     } catch (error) {
       failure = timedOut ? TIMED_OUT : this.stopping ? STOPPED : FAILED;
       if (!timedOut && !this.stopping) console.error('[schedules] planning a run failed:', scheduleSourceContext(started.toPlan)?'SLACK_SCHEDULE_UNAVAILABLE':error instanceof Error ? error.message : error);
@@ -1978,9 +1994,10 @@ export class ScheduleRunner {
     let outcome: Awaited<ReturnType<SheetsDigestRunner['executeDigest']>>;
     let caughtException = false;
     try {
-      const aborted = new Promise<never>((_, reject) =>
-        controller.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
-      );
+      if (this.stopping) {
+        controller.abort();
+        throw new Error('stopped');
+      }
       outcome = await Promise.race([
         this.options.sheetsDigestRunner!.executeDigest(
           started.scheduleRow,
@@ -1988,7 +2005,7 @@ export class ScheduleRunner {
           runId,
           controller.signal
         ),
-        aborted,
+        this.waitForAbort(controller),
       ]);
     } catch {
       caughtException = true;
@@ -2187,11 +2204,12 @@ export class ScheduleRunner {
     let outcome: CalendarDigestRunOutcome;
     let stoppedError = false;
     try {
+      if (this.stopping) {
+        controller.abort();
+        throw new Error('stopped');
+      }
       const calendarRunner = this.options.runDigest as RunCalendarDigest | undefined;
       if (!calendarRunner) throw new Error('Chưa nối digest runner');
-      const aborted = new Promise<never>((_, reject) =>
-        controller.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }),
-      );
       outcome = await Promise.race([
         calendarRunner(
           {
@@ -2201,7 +2219,7 @@ export class ScheduleRunner {
           },
           controller.signal,
         ),
-        aborted,
+        this.waitForAbort(controller),
       ]);
     } catch {
       if (this.stopping && !timedOut) {
@@ -2325,13 +2343,14 @@ export class ScheduleRunner {
     let outcome: GithubDigestRunOutcome | TrelloDigestRunOutcome | NotionDigestRunOutcome | MyJiraDigestRunOutcome | null = null;
     let failure: string | null = null;
     try {
+      if (this.stopping) {
+        controller.abort();
+        throw new Error('stopped');
+      }
       const githubRunner = (overrideRunner ?? this.options.runGithubDigest ?? this.options.runDigest) as
         | ((run: any, convId: string, signal: AbortSignal) => Promise<any>)
         | undefined;
       if (!githubRunner) throw new Error('Chưa nối digest runner');
-      const aborted = new Promise<never>((_, reject) =>
-        controller.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }),
-      );
       outcome = await Promise.race([
         githubRunner(
           {
@@ -2343,7 +2362,7 @@ export class ScheduleRunner {
           started.convId,
           controller.signal,
         ),
-        aborted,
+        this.waitForAbort(controller),
       ]);
     } catch (error) {
       failure = timedOut ? TIMED_OUT : this.stopping ? STOPPED : 'Không gửi được bản tin lúc này. Hãy thử lại.';
@@ -2508,9 +2527,10 @@ export class ScheduleRunner {
     let stoppedError = false;
     let threwOrTimedOut = false;
     try {
-      const aborted = new Promise<never>((_, reject) =>
-        controller.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }),
-      );
+      if (this.stopping) {
+        controller.abort();
+        throw new Error('stopped');
+      }
       const beforeSendCheck = async () => {
         const checkRes = await pool.query<Pick<ScheduleRow, 'id' | 'kind' | 'version' | 'status' | 'recurrence'>>(
           'SELECT id, kind, version, status, recurrence FROM schedules WHERE id = $1',
@@ -2544,7 +2564,7 @@ export class ScheduleRunner {
               },
               controller.signal,
             );
-      outcome = await Promise.race([execPromise, aborted]);
+      outcome = await Promise.race([execPromise, this.waitForAbort(controller)]);
     } catch {
       threwOrTimedOut = true;
       if (this.stopping && !timedOut) {
