@@ -44,6 +44,7 @@ import {
 } from '../../src/services/schedules/generic-digest-candidate.js';
 import { createGenericDigestRunner } from '../../src/services/schedules/generic-digest-runner.js';
 import { classifyLegacyDigestScheduleKind } from '../../src/services/schedules/legacy-digest-policy.js';
+import { selectScheduleDigestCandidate } from '../../src/services/schedules/multi-source-digest-candidate.js';
 import { reconcileScheduleRuns, ScheduleRunner } from '../../src/services/schedules/schedule-runner.js';
 import { ScheduleService } from '../../src/services/schedules/schedule-service.js';
 import { certifyScheduleFixture } from '../../src/services/slack/slack-schedule-origin.js';
@@ -481,11 +482,9 @@ describe.skipIf(!process.env.DATABASE_URL)(
       await sr.stop();
     }
 
-    async function checkPreview(
+    async function prepareGitHubPreviewFixture(
       fx: Awaited<ReturnType<typeof seedPersonalUser>>,
       repos: string[],
-      request: string,
-      expected: string[] | null,
     ) {
       const memberRepos = repos.map((fullName, index) => ({
         repoId: String(101 + index),
@@ -498,10 +497,19 @@ describe.skipIf(!process.env.DATABASE_URL)(
         connection: { credentialId: fx.ghCred.id, githubUserId: '9001', login: 'octo-e32', repos },
         memberRepos,
       });
-      const { registry, bindingResolver, deliver } = buildStack(fx, {
+      return buildStack(fx, {
         githubPluginConnection: lookup,
         githubResolverConnection: lookup,
       });
+    }
+
+    async function checkPreview(
+      fx: Awaited<ReturnType<typeof seedPersonalUser>>,
+      repos: string[],
+      request: string,
+      expected: string[] | null,
+    ) {
+      const { registry, bindingResolver, deliver } = await prepareGitHubPreviewFixture(fx, repos);
       const result = await resolveGenericDigestCandidate({
         userId: fx.userId,
         workspaceMode: 'personal',
@@ -527,6 +535,161 @@ describe.skipIf(!process.env.DATABASE_URL)(
         }
       }
     }
+
+    async function checkScheduleCreatePreview(
+      fx: Awaited<ReturnType<typeof seedPersonalUser>>,
+      repos: string[],
+      request: string,
+      expected: string[] | null,
+      expectedStaleDays = 2,
+    ) {
+      const label = JSON.stringify({ request, scope: repos });
+      const { registry, bindingResolver, deliver } = await prepareGitHubPreviewFixture(fx, repos);
+      const legacyFallback = vi.fn(async () => ({ services: ['github', 'telegram'] }));
+      const result = await selectScheduleDigestCandidate({
+        genericDigestCreateEnabled: true,
+        pluginRegistry: registry,
+        genericDigestBindingResolver: bindingResolver,
+        includeAiSummary: false,
+        proposal: {
+          kind: 'schedule',
+          action: 'create',
+          name: 'GitHub Digest V1',
+          request,
+          recurrence: RECURRENCE,
+          summary: 'Preview GitHub digest',
+        },
+        services: ['github', 'telegram'],
+        uniqueServices: ['github', 'telegram'],
+        recurrence: RECURRENCE,
+        actor: { userId: fx.userId, workspaceMode: 'personal', workspaceId: null },
+        trustedScope: { workspaceMode: 'personal', workspaceId: null },
+        current: null,
+        timeZone: 'Asia/Ho_Chi_Minh',
+        now: DUE_AT,
+        legacyFallback,
+      });
+      expect(legacyFallback, label).toHaveBeenCalledTimes(0);
+      expect(deliver, label).toHaveBeenCalledTimes(0);
+      const candidate = result.digestCandidate;
+      expect(candidate, label).toBeDefined();
+      if (!candidate) return;
+      if (expected === null) {
+        expect(candidate, label).toMatchObject({
+          canAutoDigest: false,
+          disabledReason: expect.any(String),
+        });
+        expect((candidate as { disabledReason?: string }).disabledReason?.trim().length, label).toBeGreaterThan(0);
+        expect(candidate, label).not.toHaveProperty('config');
+      } else {
+        expect(candidate.canAutoDigest, label).toBe(true);
+        if (
+          candidate.canAutoDigest &&
+          'kind' in candidate &&
+          candidate.kind === 'digest' &&
+          'config' in candidate &&
+          candidate.config &&
+          'sources' in candidate.config
+        ) {
+          expect(candidate.config.sources[0]!.params, label).toEqual({
+            repos: expected,
+            staleDays: expectedStaleDays,
+          });
+        } else {
+          throw new Error(`Expected V1 digest candidate for ${label}`);
+        }
+      }
+    }
+
+    it('verifies Round 12 acceptance groups (A–H) and variants through V1 selectScheduleDigestCandidate previews (PG16)', async () => {
+      const fx = await seedPersonalUser('r12-create-preview');
+
+      // A: daily.dev is explicit, not generic -> reject when only secret is in scope
+      await checkScheduleCreatePreview(
+        fx,
+        ['acme/secret'],
+        'Summarize GitHub repos daily.dev then send to Telegram',
+        null,
+      );
+
+      // B: daily.dev + web (full scope and missing-one-target variants)
+      const reqB = 'Summarize GitHub repos daily.dev and web then send to Telegram';
+      await checkScheduleCreatePreview(
+        fx,
+        ['acme/daily.dev', 'acme/web', 'acme/secret'],
+        reqB,
+        ['acme/daily.dev', 'acme/web'],
+      );
+      await checkScheduleCreatePreview(fx, ['acme/web'], reqB, null);
+      await checkScheduleCreatePreview(fx, ['acme/daily.dev'], reqB, null);
+      await checkScheduleCreatePreview(fx, ['acme/web', 'acme/secret'], reqB, null);
+
+      // C: web + send.app (full scope and missing-one-target variants)
+      const reqC = 'Summarize GitHub repos web and send.app via Telegram';
+      await checkScheduleCreatePreview(
+        fx,
+        ['acme/web', 'acme/send.app'],
+        reqC,
+        ['acme/send.app', 'acme/web'],
+      );
+      await checkScheduleCreatePreview(fx, ['acme/web'], reqC, null);
+      await checkScheduleCreatePreview(fx, ['acme/send.app'], reqC, null);
+
+      // D: PR stale clause does not pull in acme/pr (with and without acme/pr in scope)
+      const reqD = 'Tóm tắt GitHub repo web và PR quá 7 ngày gửi Telegram';
+      await checkScheduleCreatePreview(fx, ['acme/web', 'acme/pr'], reqD, ['acme/web'], 7);
+      await checkScheduleCreatePreview(fx, ['acme/web'], reqD, ['acme/web'], 7);
+
+      // E: daily schedule clause does not pull in acme/daily (with and without acme/daily in scope)
+      const reqE = 'Summarize GitHub repo web, daily at 9am via Telegram';
+      await checkScheduleCreatePreview(fx, ['acme/web', 'acme/daily'], reqE, ['acme/web'], 2);
+      await checkScheduleCreatePreview(fx, ['acme/web'], reqE, ['acme/web'], 2);
+
+      // F: acme/web.repo does not reopen repo list from .repo (with and without acme/pr in scope)
+      const reqF = 'Tóm tắt GitHub repo acme/web.repo PR quá 7 ngày gửi Telegram';
+      await checkScheduleCreatePreview(fx, ['acme/web.repo', 'acme/pr'], reqF, ['acme/web.repo'], 7);
+      await checkScheduleCreatePreview(fx, ['acme/web.repo'], reqF, ['acme/web.repo'], 7);
+
+      // G: quoted keyword-colliding repo name is preserved
+      await checkScheduleCreatePreview(
+        fx,
+        ['acme/web', 'acme/pr'],
+        'Tóm tắt GitHub repo web và repo "pr" gửi Telegram',
+        ['acme/pr', 'acme/web'],
+        2,
+      );
+
+      // H: generic plural repos + schedule auto-selects sole repo or rejects multiple
+      const reqH = 'Summarize my repos every morning and send to Telegram';
+      await checkScheduleCreatePreview(fx, ['acme/web'], reqH, ['acme/web'], 2);
+      await checkScheduleCreatePreview(fx, ['acme/web', 'acme/daily'], reqH, null);
+
+      // Controls: delivery continuation, out-of-scope rejection, ambiguity, and unclear syntax
+      await checkScheduleCreatePreview(
+        fx,
+        ['acme/web', 'acme/mobile'],
+        'Tóm tắt repo web và mobile rồi gửi Telegram',
+        ['acme/mobile', 'acme/web'],
+      );
+      await checkScheduleCreatePreview(
+        fx,
+        ['acme/web', 'acme/mobile'],
+        'Tóm tắt repo web và forbidden rồi gửi Telegram',
+        null,
+      );
+      await checkScheduleCreatePreview(
+        fx,
+        ['acme/web', 'acme/mobile', 'beta/mobile'],
+        'Tóm tắt repo web và mobile rồi gửi Telegram',
+        null,
+      );
+      await checkScheduleCreatePreview(
+        fx,
+        ['acme/web', 'acme/mobile'],
+        'Tóm tắt repo web hoặc mobile gửi Telegram',
+        null,
+      );
+    });
 
     it('preserves explicit targets after GitHub and distinguishes numeric repos from dates in V1 previews', async () => {
       const fx = await seedPersonalUser('explicit-targets');
