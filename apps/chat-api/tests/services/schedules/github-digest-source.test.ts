@@ -78,6 +78,61 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
     await checkSelection(['acme/ati'], 'Tóm tắt các repo GitHub gửi Telegram', ['acme/ati']);
   });
 
+  it('keeps the full repo list before delivery clauses or rejects the entire request', async () => {
+    const repos = ['acme/web', 'acme/mobile'];
+    const expected = ['acme/mobile', 'acme/web'];
+    for (const request of [
+      'Tóm tắt repo web và mobile gửi Telegram',
+      'Tóm tắt repo web và mobile rồi gửi Telegram',
+      'Tóm tắt repo web, mobile sau đó gửi Telegram',
+      'Summarize repos web and mobile then send to Telegram',
+      'Tóm tắt repo web, mobile, rồi gửi Telegram',
+      'Tóm tắt repo web và mobile bằng tiếng Việt gửi Telegram',
+    ]) {
+      await checkSelection(repos, request, expected);
+    }
+    for (const request of [
+      'Tóm tắt repo web và forbidden rồi gửi Telegram',
+      'Tóm tắt repo web, forbidden sau đó gửi Telegram',
+      'Summarize repos web and forbidden then send to Telegram',
+      'Tóm tắt repo web và “mobile gửi Telegram',
+      'Tóm tắt repo web, mobile hoặc backend gửi Telegram',
+      'Tóm tắt repo web và report gửi Telegram',
+      'Tóm tắt repo web và repo GitHub report gửi Telegram',
+      'Tóm tắt repo web và repo GitHub gửi Telegram',
+      'Tóm tắt repo web và repo:',
+      'Tóm tắt repo web và GitHub forbidden gửi Telegram',
+      'Tóm tắt repo web và slack rồi gửi Telegram',
+      'Tóm tắt repo web và “mobile” hoặc backend gửi Telegram',
+    ]) {
+      await checkSelection(repos, request, null);
+    }
+    await checkSelection([...repos, 'other/mobile'], 'Tóm tắt repo web và mobile rồi gửi Telegram', null);
+    await checkSelection(
+      [...repos, 'acme/report'],
+      'Tóm tắt repo web và repo GitHub report gửi Telegram',
+      ['acme/report', 'acme/web'],
+    );
+  });
+
+  it('distinguishes generic schedules and delivery clauses from explicit names', async () => {
+    for (const suffix of ['every morning and send to Telegram', 'daily', 'weekly', 'via Telegram']) {
+      const request = `Summarize my repos ${suffix}`;
+      await checkSelection(['acme/ati'], request, ['acme/ati']);
+      await checkSelection(['acme/ati', 'acme/daily'], request, null);
+    }
+    await checkSelection(['acme/ati', 'acme/daily'], 'Tóm tắt repo "daily" gửi Telegram', ['acme/daily']);
+    await checkSelection(['acme/ati', 'acme/daily'], 'Tóm tắt repo GitHub daily gửi Telegram', ['acme/daily']);
+    await checkSelection(['acme/ati'], 'Tóm tắt repo GitHub daily gửi Telegram', null);
+    await checkSelection(['acme/web'], 'Tóm tắt repo web và repo GitHub: gửi Telegram', null);
+    await checkSelection(['acme/web', 'acme/report'], 'Tóm tắt repo web, report rồi gửi Telegram', ['acme/report', 'acme/web']);
+    await checkSelection(['acme/ati', 'acme/daily'], 'Tóm tắt repo GitHub: daily gửi Telegram', ['acme/daily']);
+    await checkSelection(['acme/ati', 'acme/daily'], 'Summarize repo daily then send to Telegram', ['acme/daily']);
+    await checkSelection(['acme/ati', 'acme/repo'], 'Tóm tắt acme/repo PR gửi Telegram', ['acme/repo']);
+    await checkSelection(['acme/ati', 'acme/trello'], 'Tóm tắt repo ati và repo Trello gửi Telegram', ['acme/ati', 'acme/trello']);
+    await checkSelection(['acme/ati', 'acme/report'], 'Tóm tắt repo ati và GitHub report rồi gửi Telegram', ['acme/ati', 'acme/report']);
+  });
+
   it('validates select edge cases and never substitutes explicitly named out-of-scope repos', async () => {
     const ghState = {
       status: 'connected',

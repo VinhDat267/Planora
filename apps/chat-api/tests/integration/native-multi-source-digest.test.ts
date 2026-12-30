@@ -543,6 +543,27 @@ describe.skipIf(!process.env.DATABASE_URL)(
       await checkPreview(fx, ['acme/ati', '12/12'], 'Tóm tắt repo acme/ati ngày 12/12 gửi Telegram', ['acme/ati']);
     });
 
+    it('keeps the full repo list before delivery clauses or rejects the entire request in V1 previews', async () => {
+      const fx = await seedPersonalUser('complete-repo-list');
+      const repos = ['acme/web', 'acme/mobile'];
+      const expected = ['acme/mobile', 'acme/web'];
+      for (const request of [
+        'Tóm tắt repo web và mobile rồi gửi Telegram',
+        'Tóm tắt repo web, mobile sau đó gửi Telegram',
+        'Summarize repos web and mobile then send to Telegram',
+      ]) {
+        await checkPreview(fx, repos, request, expected);
+      }
+      await checkPreview(fx, repos, 'Tóm tắt repo web và forbidden rồi gửi Telegram', null);
+      await checkPreview(fx, [...repos, 'other/mobile'], 'Tóm tắt repo web và mobile rồi gửi Telegram', null);
+      const mixed = 'Tóm tắt repo web và repo GitHub report gửi Telegram';
+      await checkPreview(fx, repos, mixed, null);
+      await checkPreview(fx, [...repos, 'acme/report'], mixed, ['acme/report', 'acme/web']);
+      const generic = 'Summarize my repos every morning and send to Telegram';
+      await checkPreview(fx, ['acme/ati'], generic, ['acme/ati']);
+      await checkPreview(fx, repos, generic, null);
+    });
+
     it('parses "lấy PR quá 7 ngày và thẻ đến hạn trong 48 giờ gửi Telegram" and chat_id/chatId/chat id variants without confusing 7/48 for chat IDs', async () => {
       const fx = await seedPersonalUser('parse');
       const { registry, bindingResolver } = buildStack(fx);

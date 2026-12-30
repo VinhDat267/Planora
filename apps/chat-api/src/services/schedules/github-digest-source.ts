@@ -142,8 +142,9 @@ function resolveScopeId(
   return userId && userId.trim() ? `personal:${userId.trim()}` : null;
 }
 
+const SERVICE_IDS = new Set(SERVICE_REGISTRY.map((service) => service.id.toLowerCase()));
 const EXPLICIT_SHORT_NAME_STOPWORDS = new Set([
-  ...SERVICE_REGISTRY.map((service) => service.id.toLowerCase()),
+  ...SERVICE_IDS,
   'gmail',
   'mycalendar',
   'mysheets',
@@ -274,8 +275,16 @@ const KEYWORD_GENERIC_FOLLOWERS = new Set([
   'hang',
 ]);
 
+const GENERIC_SCHEDULE_RE = /^(?:every|daily|weekly|via)(?![\p{L}\p{N}_-])/iu;
+const GENERIC_REPO_SUFFIX_RE = /^(?:gửi|mỗi|hàng|hằng|trên|vào|đến|lúc|của|qua|và|rồi|sau đó)(?![\p{L}\p{N}_-])/iu;
+const NEXT_CLAUSE_RE =
+  /^(?:rồi|sau\s+đó|then|gửi|send|xem|lấy|đọc|thẻ|bảng|các\s+thẻ|pull\s+requests?|email\s+chưa\s+đọc|post\s+to)(?![\p{L}\p{N}_-])/iu;
+const DELIVERY_TAIL_RE = /^\s+(?:rồi|sau\s+đó|then|bằng\s+tiếng)(?![\p{L}\p{N}_-])/iu;
+const ALTERNATIVE_RE = /^\s+(?:hoặc|or)(?![\p{L}\p{N}_-])/iu;
+const SERVICE_CLAUSE_RE = /^\s+(?:gửi|send|board|bảng|thẻ|cards?|issues?)(?![\p{L}\p{N}_-])/iu;
+
 const REPO_KEYWORD_RE =
-  /(?:^|[^\p{L}\p{N}_-])(?:repos?|repository|repositories)(?:\s*:\s*|\s+)/giu;
+  /(?:^|[^\p{L}\p{N}_/-])(repos?|repository|repositories)(?:\s*:\s*|\s+)/giu;
 
 const REPO_LIST_SEP_RE =
   /^(?:,\s*(?:(?:và|and|&)\s+)?|\s+(?:và|and|&)\s+)((?:repos?|repository|repositories)(?:\s*:\s*|\s+))?/iu;
@@ -309,47 +318,67 @@ function parseExplicitRepos(request: string): RepoSelection {
     let cursor = match.index + match[0].length;
     if (cursor <= consumedUntil) continue;
     let hasRepoKeyword = true;
+    let requiresTarget = match[0].includes(':');
+    const plural = /^(?:repos|repositories)$/i.test(match[1]!);
 
     while (cursor < request.length) {
       const slice = request.slice(cursor);
-      const item = REPO_ITEM_RE.exec(slice);
-      if (!item) {
-        if (hasRepoKeyword && !/^(?:gửi|mỗi|hàng|hằng|trên|vào|đến|lúc|của|qua|và)(?![\p{L}\p{N}_-])/iu.test(slice)) {
-          return { kind: 'unclear' };
-        }
+      if (!hasRepoKeyword && NEXT_CLAUSE_RE.test(slice)) break;
+      if (!requiresTarget && plural && hasRepoKeyword && GENERIC_SCHEDULE_RE.test(slice)) break;
+      if (hasRepoKeyword && GENERIC_REPO_SUFFIX_RE.test(slice)) {
+        if (requiresTarget) return { kind: 'unclear' };
         break;
       }
+      const item = REPO_ITEM_RE.exec(slice);
+      if (!item) return { kind: 'unclear' };
       const quoted = item[2] ?? item[3] ?? item[4];
       const token = quoted ?? item[5]!;
       const lower = token.toLowerCase();
       const afterItem = slice.slice(item[0].length);
       cursor += item[0].length;
 
-      if (hasRepoKeyword && !quoted && lower === GITHUB_ID) {
+      if (!quoted && lower === GITHUB_ID) {
         // Treat the service name as an optional prefix, then parse the target normally.
         const separator = /^(?:\s*:\s*|\s+)/.exec(afterItem);
-        if (!separator) break;
+        if (!separator) {
+          if (requiresTarget) return { kind: 'unclear' };
+          break;
+        }
+        requiresTarget ||= !hasRepoKeyword || separator[0].includes(':');
+        hasRepoKeyword = true;
         cursor += separator[0].length;
         continue;
       }
 
+      if (ALTERNATIVE_RE.test(afterItem)) return { kind: 'unclear' };
       if (token.includes('/')) {
         fullNames.add(token);
       } else {
-        if (!quoted && hasRepoKeyword && KEYWORD_GENERIC_FOLLOWERS.has(lower)) break;
-        if (!quoted && !hasRepoKeyword && (
-          EXPLICIT_SHORT_NAME_STOPWORDS.has(lower) ||
-          (/^\d+$/.test(lower) && BARE_COUNT_UNIT_RE.test(afterItem)) ||
-          !BARE_REPO_ITEM_TAIL_RE.test(afterItem)
-        )) break;
+        if (!quoted && hasRepoKeyword && KEYWORD_GENERIC_FOLLOWERS.has(lower)) {
+          if (requiresTarget) return { kind: 'unclear' };
+          break;
+        }
+        if (!quoted && !hasRepoKeyword) {
+          if (SERVICE_IDS.has(lower)) {
+            if (SERVICE_CLAUSE_RE.test(afterItem)) break;
+            return { kind: 'unclear' };
+          }
+          if (/^\d+$/.test(lower) && BARE_COUNT_UNIT_RE.test(afterItem)) break;
+          if (!BARE_REPO_ITEM_TAIL_RE.test(afterItem) && !DELIVERY_TAIL_RE.test(afterItem)) {
+            return { kind: 'unclear' };
+          }
+        }
         shortNames.add(token);
       }
 
+      requiresTarget = false;
       const sep = REPO_LIST_SEP_RE.exec(afterItem);
       if (!sep) break;
       cursor += sep[0].length;
       hasRepoKeyword = Boolean(sep[1]);
+      requiresTarget = true;
     }
+    if (requiresTarget && cursor === request.length) return { kind: 'unclear' };
     consumedUntil = cursor;
   }
 
