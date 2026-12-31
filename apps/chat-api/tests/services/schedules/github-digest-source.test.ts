@@ -104,6 +104,43 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
     ]);
   });
 
+  it('resolves a list before GitHub in full, including comma plus conjunction', async () => {
+    const repos = ['acme/api', 'acme/mobile', 'acme/web'];
+    for (const separator of [' and ', ', and ', ' và ', ', và ', ' & ', ', & ']) {
+      const request = `Summarize web, api${separator}mobile on GitHub then send to Telegram`;
+      await checkSelection(repos, request, repos);
+      await checkSelection(['acme/mobile'], request, null);
+      await checkSelection([...repos, 'other/api'], request, null);
+    }
+    for (const list of ['web, api, and acme/mobile', 'web, acme/api, and mobile', 'acme/web, api, and mobile']) {
+      const request = `Summarize ${list} on GitHub then send to Telegram`;
+      await checkSelection(repos, request, repos);
+      await checkSelection(['acme/api', 'acme/mobile'], request, null);
+    }
+    await checkSelection(
+      [...repos, 'acme/ops', 'acme/db', 'acme/auth'],
+      'Summarize web, mobile, api, ops, db, and auth on GitHub then send to Telegram',
+      null,
+    );
+  });
+
+  it('does not infer GUI from a generic request with a scheduled delivery', async () => {
+    const repos = ['acme/gui', 'acme/web'];
+    for (const when of ['vao 8h', 'vào 8h', 'vao luc 8h moi sang', 'vao 08:00']) {
+      const generic = `Tom tat cac repo GitHub gui ${when} qua Telegram`;
+      await checkSelection(repos, generic, null);
+      await checkSelection(['acme/web'], generic, ['acme/web']);
+      await checkSelection(repos, `Tóm tắt repo web và gui ${when} qua Telegram`, null);
+      await checkSelection(repos, `Tóm tắt repo web và GUI ${when} rồi gửi Telegram`, repos);
+    }
+    await checkSelection(repos, 'Tóm tắt các repo GitHub gui vào 8h qua Telegram', null);
+    await checkSelection(repos, 'Tóm tắt các repo GitHub "GUI" vào 8h qua Telegram', ['acme/gui']);
+    const named = 'Tóm tắt các repo GitHub GUI vào 8h rồi gửi Telegram';
+    await checkSelection(repos, named, ['acme/gui']);
+    await checkSelection(['acme/web'], named, null);
+    await checkSelection(['acme/web'], 'Tóm tắt GitHub repos GUI vào 8h qua Telegram', null);
+  });
+
   it('never infers a repository from the destination, its title or the schedule', async () => {
     const repos = ['acme/web', 'acme/engineering', 'acme/ops', 'acme/tai', 'acme/tom'];
     for (const delivery of [

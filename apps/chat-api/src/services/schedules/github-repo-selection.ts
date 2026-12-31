@@ -538,14 +538,12 @@ function isWord(tok: Token | undefined, lower?: string): tok is Token {
   return lower === undefined || tok.lower === lower;
 }
 
+function isListConjunction(tok: Token | undefined): boolean {
+  return tok?.kind === 'amp' || isWord(tok, 'and') || isWord(tok, 'và');
+}
+
 function isListSeparator(tok: Token | undefined): boolean {
-  if (!tok) return false;
-  return (
-    tok.kind === 'comma' ||
-    tok.kind === 'amp' ||
-    isWord(tok, 'and') ||
-    isWord(tok, 'và')
-  );
+  return tok?.kind === 'comma' || isListConjunction(tok);
 }
 
 function isStandaloneFullName(value: string): boolean {
@@ -567,14 +565,13 @@ function destinationContext(tokens: readonly Token[], i: number): 'group' | 'unc
 
 // In a repo list, "gui" can be a name or unaccented "gửi". A partial delivery
 // phrase must not turn into a repository just because that name is in scope.
-function classifyGui(tokens: readonly Token[], i: number, afterComma = false): 'delivery' | 'unclear' | 'repo' {
+function classifyGui(tokens: readonly Token[], i: number): 'delivery' | 'timed' | 'unclear' | 'repo' {
   let cursor = i + 1;
   let target = tokens[cursor];
   if (isWord(target, 'vào') || isWord(target, 'vao')) {
     const time = tokens[cursor + 1];
     if (isWord(time) && /^(?:lúc|luc|thứ|thu|\d{1,2}(?:h\d{0,2}|am|pm)?)$/.test(time.lower)) {
-      // "web, gui vao 8h" can also mean "send at 8". Require a clear repo marker.
-      return afterComma ? 'unclear' : 'repo';
+      return 'timed';
     }
   }
   if ((isWord(target, 'trên') || isWord(target, 'tren')) && isWord(tokens[cursor + 1], GITHUB_ID)) {
@@ -871,24 +868,26 @@ function isGenericKeywordFollower(
   return false;
 }
 
-// Only an unmarked source phrase can supply implicit short names. A generic
-// request ("my repos") has already been parsed and supplies no such names.
-function implicitSourceNames(tokens: readonly Token[]): ReadonlySet<string> {
-  const names = new Set<string>();
-  if (tokens.some(token => isWord(token) && REPO_KEYWORDS.has(token.lower))) return names;
-
-  const github = tokens.findIndex(token => isWord(token, GITHUB_ID));
-  // A short-name list can precede the service too: "web và api trên GitHub".
+// A list can precede the service too: "web, api, and acme/mobile on GitHub".
+function namesBeforeGitHub(tokens: readonly Token[], github: number): string[] {
   let end = github - 1;
   if (['trên', 'tren', 'on'].includes(tokens[end]?.lower ?? '')) end -= 1;
-  for (let i = end; i >= 0; i -= 2) {
+  const preceding: string[] = [];
+  for (let i = end; i >= 0;) {
     const token = tokens[i]!;
     if (!UNQUOTED_REPO_TOKEN_RE.test(token.value) || destinationContext(tokens, i)) break;
     if (token.lower === 'tat' && isWord(tokens[i - 1], 'tom')) break;
-    names.add(token.lower);
-    if (!isListSeparator(tokens[i - 1])) break;
+    preceding.push(token.value);
+    const separator = tokens[i - 1];
+    if (!isListSeparator(separator)) break;
+    i -= isListConjunction(separator) && tokens[i - 2]?.kind === 'comma' ? 3 : 2;
   }
+  return preceding.reverse();
+}
 
+function implicitSourceNames(tokens: readonly Token[], github: number, preceding?: string): ReadonlySet<string> {
+  const names = new Set<string>();
+  if (preceding) names.add(preceding.toLowerCase());
   for (let i = github + 1; i < tokens.length; i += 1) {
     const token = tokens[i]!;
     if (token.kind !== 'word' && token.kind !== 'quoted') continue;
@@ -967,25 +966,12 @@ export function parseExplicitRepos(request: string): RepoSelection {
         return { kind: 'unclear' };
       }
 
-      const isComma = tok.kind === 'comma';
-      const isConj =
-        tok.kind === 'amp' ||
-        (tok.kind === 'word' && (tok.lower === 'và' || tok.lower === 'and'));
-
-      if (isComma || isConj) {
+      if (isListSeparator(tok)) {
         i += 1;
-        sepWasComma = isComma;
-        if (isComma) {
-          const afterComma = tokens[i];
-          if (
-            afterComma &&
-            (afterComma.kind === 'amp' ||
-              (afterComma.kind === 'word' &&
-                (afterComma.lower === 'và' || afterComma.lower === 'and')))
-          ) {
-            i += 1;
-            sepWasComma = false;
-          }
+        sepWasComma = tok.kind === 'comma';
+        if (sepWasComma && isListConjunction(tokens[i])) {
+          i += 1;
+          sepWasComma = false;
         }
 
         const nextTok = tokens[i];
@@ -1064,8 +1050,27 @@ export function parseExplicitRepos(request: string): RepoSelection {
       continue;
     }
 
-    if (tok.lower === 'gui' && classifyGui(tokens, i, sepWasComma && !hasRepoKeyword) === 'unclear') {
-      return { kind: 'unclear' };
+    if (tok.lower === 'gui') {
+      const usage = classifyGui(tokens, i);
+      if (usage === 'unclear') return { kind: 'unclear' };
+      if (usage === 'timed') {
+        const keyword = isWord(tokens[i - 1], GITHUB_ID) ? i - 2 : i - 1;
+        const prefix = tokens[keyword - 1];
+        const separateDelivery = tokens.slice(i + 2).some(t =>
+          isWord(t, 'gửi') || isWord(t, 'gui') || isWord(t, 'send'),
+        );
+        if (hasRepoKeyword && !requiresTarget && !separateDelivery) {
+          // "cac repo GitHub gui vao 8h" describes when to send the generic digest.
+          if (isWord(prefix, 'cac') || isWord(prefix, 'các')) {
+            state = 'outside';
+            i += 1;
+            continue;
+          }
+          if (pluralKeyword) return { kind: 'unclear' };
+        }
+        // "web và GUI vào 8h rồi gửi ..." has a separate delivery verb.
+        if (!hasRepoKeyword && (sepWasComma || !separateDelivery)) return { kind: 'unclear' };
+      }
     }
 
     if (hasRepoKeyword) {
@@ -1157,6 +1162,17 @@ export function parseExplicitRepos(request: string): RepoSelection {
     return { kind: 'unclear' };
   }
 
-  if (!fullNames.size && !shortNames.size) return { kind: 'none', implicitNames: implicitSourceNames(tokens) };
+  if (!tokens.some(token => isWord(token) && REPO_KEYWORDS.has(token.lower))) {
+    const github = tokens.findIndex(token => isWord(token, GITHUB_ID));
+    const preceding = namesBeforeGitHub(tokens, github);
+    // A full name in the middle can start the forward parser after the first
+    // short name. Resolve every member of the list, including that prefix.
+    if (preceding.length > 1) {
+      for (const name of preceding) (name.includes('/') ? fullNames : shortNames).add(name);
+    } else if (!fullNames.size && !shortNames.size) {
+      return { kind: 'none', implicitNames: implicitSourceNames(tokens, github, preceding[0]) };
+    }
+  }
+  if (!fullNames.size && !shortNames.size) return { kind: 'none', implicitNames: new Set() };
   return { kind: 'explicit', fullNames: [...fullNames], shortNames: [...shortNames] };
 }
