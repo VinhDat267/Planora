@@ -85,6 +85,25 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
     await checkSelection(['acme/web', 'acme/gui'], list, null);
     await checkSelection(repos, 'Tom tat repo web, gui qua Telegram', ['acme/web']);
   });
+  it('keeps the same repository scope for unaccented group delivery with or without a gui repository', async () => {
+    for (const scope of [['acme/web'], ['acme/gui', 'acme/web']]) {
+      for (const delivery of [
+        'gui vao nhom Telegram',
+        'gui qua nhom Telegram',
+        'gui tren Telegram',
+        'gui vào nhóm Telegram',
+      ]) {
+        await checkSelection(scope, `Tom tat GitHub repo web, ${delivery}`, ['acme/web']);
+      }
+      await checkSelection(scope, 'Tom tat GitHub repo web, gui vao nhom', null);
+    }
+    await checkSelection(['acme/secret'], 'Tom tat GitHub repo web, gui vao nhom Telegram', null);
+    await checkSelection(['acme/web', 'acme/gui'], 'Tom tat GitHub repo web, GUI gui vao nhom Telegram', [
+      'acme/gui',
+      'acme/web',
+    ]);
+  });
+
   describe('Task 2.2 scope-invariance, ambiguity, and cardinality invariants', () => {
     const clauseCollidingDecoys = [
       'acme/pr',

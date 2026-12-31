@@ -107,7 +107,11 @@ const GENERIC_REPO_FOLLOWERS = new Set([
 ]);
 
 const UNCONDITIONAL_DELIVERY_WORDS = new Set(['rồi', 'then', 'gửi']);
-const VI_DELIVERY_PREPOSITIONS = new Set(['qua', 'vao', 'den', 'toi', 'len', 've', 'cho', 'sang']);
+const VI_DELIVERY_PREPOSITIONS = new Set([
+  'qua', 'vao', 'vào', 'den', 'đến', 'toi', 'tới', 'len', 'lên',
+  've', 'về', 'cho', 'sang', 'tren', 'trên', 'tai', 'tại',
+]);
+const DELIVERY_TARGET_NOUNS = new Set(['nhom', 'nhóm', 'kenh', 'kênh', 'group', 'channel']);
 const VERB_DELIVERY_WORDS = new Set(['send', 'notify']);
 const POST_PREPOSITIONS = new Set(['to', 'on', 'in', 'into', 'via']);
 
@@ -548,17 +552,32 @@ function isStandaloneFullName(value: string): boolean {
   return value.includes('/') && STANDALONE_FULL_NAME_RE.test(value) && !NUMERIC_PATH_RE.test(value);
 }
 
+// In a repo list, "gui" can be a name or unaccented "gửi". A partial delivery
+// phrase must not turn into a repository just because that name is in scope.
+function classifyGui(tokens: readonly Token[], i: number): 'delivery' | 'unclear' | 'repo' {
+  let cursor = i + 1;
+  let target = tokens[cursor];
+  if (isWord(target) && VI_DELIVERY_PREPOSITIONS.has(target.lower)) {
+    cursor += 1;
+    target = tokens[cursor];
+  }
+  if (isWord(target) && DELIVERY_TARGET_NOUNS.has(target.lower)) {
+    cursor += 1;
+    target = tokens[cursor];
+  }
+  if (isWord(target) && getServiceMetadata(target.lower)?.ui.category === 'messaging') {
+    return 'delivery';
+  }
+  return cursor > i + 1 ? 'unclear' : 'repo';
+}
+
 function isDeliveryOrTransitionClause(tokens: readonly Token[], i: number): boolean {
   const cur = tokens[i];
   const next = tokens[i + 1];
   if (!isWord(cur)) return false;
 
   if (UNCONDITIONAL_DELIVERY_WORDS.has(cur.lower)) return !isListSeparator(next);
-  // "gui" can be a repository name. Require a messaging destination for unaccented "gửi".
-  if (cur.lower === 'gui') {
-    const destination = isWord(next) && VI_DELIVERY_PREPOSITIONS.has(next.lower) ? tokens[i + 2] : next;
-    return isWord(destination) && getServiceMetadata(destination.lower)?.ui.category === 'messaging';
-  }
+  if (cur.lower === 'gui') return classifyGui(tokens, i) === 'delivery';
   if (cur.lower === 'sau' && isWord(next, 'đó')) return true;
   if (cur.lower === 'bằng' && isWord(next, 'tiếng')) return true;
   if (cur.lower === 'post' && isWord(next) && POST_PREPOSITIONS.has(next.lower)) return true;
@@ -988,6 +1007,8 @@ export function parseExplicitRepos(request: string): RepoSelection {
       hasRepoKeyword = true;
       continue;
     }
+
+    if (tok.lower === 'gui' && classifyGui(tokens, i) === 'unclear') return { kind: 'unclear' };
 
     if (hasRepoKeyword) {
       if (isGenericKeywordFollower(tokens, i, pluralKeyword)) {

@@ -47,6 +47,53 @@ describe('parseExplicitRepos (GitHub digest V1 single-pass syntax parser)', () =
     }
   });
 
+  it('recognizes messaging destinations after gui with optional prepositions and group or channel nouns', () => {
+    for (const preposition of ['', 'vao', 'qua', 'den', 'toi', 'tren', 'tai', 'cho', 'len', 've', 'sang']) {
+      for (const noun of ['', 'nhom', 'kenh', 'group', 'channel']) {
+        for (const service of ['Telegram', 'Slack']) {
+          const delivery = ['gui', preposition, noun, service].filter(Boolean).join(' ');
+          const request = `Tom tat GitHub repo web, ${delivery}`;
+          expect(parseExplicitRepos(request), request).toEqual({
+            kind: 'explicit',
+            fullNames: [],
+            shortNames: ['web'],
+          });
+        }
+      }
+    }
+    for (const request of [
+      'Tóm tắt GitHub repo web, gui vào nhóm Telegram',
+      'Tóm tắt GitHub repo web và gui trên kênh Slack',
+      'Tóm tắt GitHub repo web, gui đến nhom Telegram',
+      'Tom tat GitHub repo web, gui vao nhom Telegram luc 8h hang ngay',
+    ]) {
+      expect(parseExplicitRepos(request), request).toEqual({ kind: 'explicit', fullNames: [], shortNames: ['web'] });
+    }
+    expect(parseExplicitRepos('Tom tat cac repo GitHub gui vao nhom Telegram')).toEqual({ kind: 'none' });
+  });
+
+  it('asks for clarification when gui starts a delivery phrase without a recognized destination', () => {
+    for (const request of [
+      'Tom tat GitHub repo web, gui vao nhom',
+      'Tom tat GitHub repo web, gui tren',
+      'Tom tat GitHub repo web và gui qua nhom unknown',
+      'Tom tat GitHub repo web, gui vao GitHub',
+      'Tom tat cac repo GitHub gui vao nhom',
+    ]) {
+      expect(parseExplicitRepos(request), request).toEqual({ kind: 'unclear' });
+    }
+  });
+
+  it('keeps an explicit GUI target before an unaccented delivery phrase', () => {
+    for (const [request, shortNames] of [
+      ['Tom tat GitHub repo GUI gui vao nhom Telegram', ['GUI']],
+      ['Tom tat GitHub repo web, GUI gui qua kenh Slack', ['web', 'GUI']],
+      ['Tom tat GitHub repo web, "GUI" gui qua kenh Slack', ['web', 'GUI']],
+    ] as const) {
+      expect(parseExplicitRepos(request), request).toEqual({ kind: 'explicit', fullNames: [], shortNames });
+    }
+  });
+
   it('does not truncate a list at a transition word followed by another separator', () => {
     expect(parseExplicitRepos('Summarize GitHub repos web, then, and forbidden then send to Telegram')).toEqual({
       kind: 'unclear',

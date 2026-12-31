@@ -741,6 +741,21 @@ describe.skipIf(!process.env.DATABASE_URL)(
       await checkScheduleCreatePreview(fx, repos, 'Tom tat repo web, gui Telegram', ['acme/web']);
     });
 
+    it('separates GUI repository targets from unaccented Vietnamese group delivery in V1 previews', async () => {
+      const fx = await seedPersonalUser('vi-group-delivery');
+      const repos = ['acme/web', 'acme/gui'];
+      for (const scope of [['acme/web'], repos]) {
+        for (const delivery of ['gui vao nhom Telegram', 'gui qua nhom Telegram', 'gui tren Telegram']) {
+          await checkScheduleCreatePreview(fx, scope, `Tom tat GitHub repo web, ${delivery}`, ['acme/web']);
+        }
+      }
+      await checkScheduleCreatePreview(fx, repos, 'Tom tat GitHub repo web, gui vao nhom', null);
+      await checkScheduleCreatePreview(fx, repos, 'Tom tat GitHub repo web, GUI gui vao nhom Telegram', [
+        'acme/gui',
+        'acme/web',
+      ]);
+    });
+
     it('preserves explicit targets after GitHub and distinguishes numeric repos from dates in V1 previews', async () => {
       const fx = await seedPersonalUser('explicit-targets');
       for (const [target, repo] of [
