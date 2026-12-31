@@ -104,6 +104,47 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
     ]);
   });
 
+  it('never infers a repository from the destination, its title or the schedule', async () => {
+    const repos = ['acme/web', 'acme/engineering', 'acme/ops', 'acme/tai', 'acme/tom'];
+    for (const delivery of [
+      'gui vao nhom Telegram "Engineering"',
+      'gui tai nhom Telegram "Engineering Ops"',
+      'gửi tới nhóm Telegram Engineering',
+      'via Telegram "Engineering"',
+      'then send to Slack #engineering',
+    ]) {
+      const generic = `Summarize my repos ${delivery}`;
+      await checkSelection(repos, generic, null);
+      await checkSelection(repos, `Tóm tắt GitHub ${delivery}`, null);
+      await checkSelection(repos, `Tóm tắt GitHub web ${delivery}`, ['acme/web']);
+      await checkSelection(repos, `Tóm tắt repo web ${delivery}`, ['acme/web']);
+      await checkSelection(['acme/web'], generic, ['acme/web']);
+    }
+    await checkSelection([...repos, 'acme/ict'], 'Tóm tắt GitHub web lúc 8h ICT gửi Telegram', ['acme/web']);
+    await checkSelection(repos, 'Tóm tắt GitHub Engineering gửi Telegram "Ops"', ['acme/engineering']);
+    await checkSelection(repos, 'Tóm tắt web trên GitHub gửi Telegram "Engineering"', ['acme/web']);
+    await checkSelection(repos, 'Tóm tắt web GitHub gửi Telegram "Engineering"', ['acme/web']);
+    await checkSelection(repos, 'Tóm tắt web và ops trên GitHub gửi Telegram "Engineering"', ['acme/ops', 'acme/web']);
+    for (const title of ['"acme/engineering"', '“acme/engineering”', 'acme/engineering']) {
+      await checkSelection(repos, `Tom tat cac repo GitHub gui vao nhom Telegram ${title}`, null);
+      await checkSelection(repos, `Tóm tắt repo web gửi vào nhóm Telegram ${title}`, ['acme/web']);
+      await checkSelection(['acme/secret'], `Tóm tắt GitHub gửi Telegram ${title}`, null);
+      await checkSelection(['acme/secret'], `Tóm tắt GitHub nhóm ${title} rồi gửi Telegram`, null);
+    }
+    await checkSelection(['acme/tat', 'acme/web'], 'Tom tat GitHub gui vao nhom Telegram', null);
+    await checkSelection(['acme/web', 'acme/gui'], 'Tom tat GitHub repo web, gui vao 8h sang qua Telegram', null);
+    await checkSelection(repos, 'Tóm tắt repo web gửi Telegram rồi thêm repo forbidden', null);
+  });
+
+  it('keeps GUI before a time or GitHub source qualifier and enforces its scope', async () => {
+    for (const when of ['vào 8h mỗi sáng', 'vào lúc 8 giờ', 'vao luc 08:00', 'trên GitHub vào 8h']) {
+      const request = `Tóm tắt repo GUI ${when} rồi gửi Telegram`;
+      await checkSelection(['acme/web', 'acme/gui'], request, ['acme/gui']);
+      await checkSelection(['acme/web'], request, null);
+      await checkSelection(['acme/web', 'acme/gui', 'org/gui'], request, null);
+    }
+  });
+
   describe('Task 2.2 scope-invariance, ambiguity, and cardinality invariants', () => {
     const clauseCollidingDecoys = [
       'acme/pr',

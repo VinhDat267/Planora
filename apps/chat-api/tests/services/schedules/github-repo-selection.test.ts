@@ -33,7 +33,7 @@ describe('parseExplicitRepos (GitHub digest V1 single-pass syntax parser)', () =
   });
 
   it('recognizes unaccented delivery phrases with a messaging destination', () => {
-    expect(parseExplicitRepos('Tom tat cac repo GitHub gui Telegram')).toEqual({ kind: 'none' });
+    expect(parseExplicitRepos('Tom tat cac repo GitHub gui Telegram')).toEqual({ kind: 'none', implicitNames: new Set() });
     for (const request of [
       'Tom tat repo web và gui Telegram',
       'Tom tat repo web, gui qua Slack',
@@ -69,7 +69,7 @@ describe('parseExplicitRepos (GitHub digest V1 single-pass syntax parser)', () =
     ]) {
       expect(parseExplicitRepos(request), request).toEqual({ kind: 'explicit', fullNames: [], shortNames: ['web'] });
     }
-    expect(parseExplicitRepos('Tom tat cac repo GitHub gui vao nhom Telegram')).toEqual({ kind: 'none' });
+    expect(parseExplicitRepos('Tom tat cac repo GitHub gui vao nhom Telegram')).toEqual({ kind: 'none', implicitNames: new Set() });
   });
 
   it('asks for clarification when gui starts a delivery phrase without a recognized destination', () => {
@@ -78,6 +78,7 @@ describe('parseExplicitRepos (GitHub digest V1 single-pass syntax parser)', () =
       'Tom tat GitHub repo web, gui tren',
       'Tom tat GitHub repo web và gui qua nhom unknown',
       'Tom tat GitHub repo web, gui vao GitHub',
+      'Tom tat GitHub repo web, gui vao 12345',
       'Tom tat cac repo GitHub gui vao nhom',
     ]) {
       expect(parseExplicitRepos(request), request).toEqual({ kind: 'unclear' });
@@ -91,6 +92,17 @@ describe('parseExplicitRepos (GitHub digest V1 single-pass syntax parser)', () =
       ['Tom tat GitHub repo web, "GUI" gui qua kenh Slack', ['web', 'GUI']],
     ] as const) {
       expect(parseExplicitRepos(request), request).toEqual({ kind: 'explicit', fullNames: [], shortNames });
+    }
+  });
+
+  it('distinguishes GUI before a schedule from gui before a messaging target', () => {
+    for (const suffix of ['vào 8h', 'vào lúc 08:00', 'vao 9h', 'vao luc 9h', 'trên GitHub']) {
+      const request = `Tóm tắt repo web và GUI ${suffix} mỗi sáng rồi gửi Telegram`;
+      expect(parseExplicitRepos(request), request).toEqual({
+        kind: 'explicit',
+        fullNames: [],
+        shortNames: ['web', 'GUI'],
+      });
     }
   });
 
@@ -160,6 +172,7 @@ describe('parseExplicitRepos (GitHub digest V1 single-pass syntax parser)', () =
     it('H: treats generic plural repos with schedule as none', () => {
       expect(parseExplicitRepos('Summarize my repos every morning and send to Telegram')).toEqual({
         kind: 'none',
+        implicitNames: new Set(),
       });
     });
   });
@@ -283,6 +296,7 @@ describe('parseExplicitRepos (GitHub digest V1 single-pass syntax parser)', () =
       });
       expect(parseExplicitRepos('Mỗi sáng ngày 12/12 tóm tắt GitHub gửi Slack')).toEqual({
         kind: 'none',
+        implicitNames: new Set(),
       });
 
       // Service-name & keyword-colliding explicit targets vs multi-source clauses
@@ -439,6 +453,7 @@ describe('parseExplicitRepos (GitHub digest V1 single-pass syntax parser)', () =
       }
       expect(parseExplicitRepos('Summarize GitHub repos monthly and send to Telegram')).toEqual({
         kind: 'none',
+        implicitNames: new Set(),
       });
       expect(parseExplicitRepos('Summarize GitHub repos web, issues, and forbidden then send to Telegram')).toEqual({
         kind: 'unclear',
@@ -461,7 +476,7 @@ describe('parseExplicitRepos (GitHub digest V1 single-pass syntax parser)', () =
     it('I7: rejects malformed dot-prefixed targets after repo instead of returning none', () => {
       expect(parseExplicitRepos('Tóm tắt repo ./web gửi Telegram')).toEqual({ kind: 'unclear' });
       expect(parseExplicitRepos('Tóm tắt repo ..foo gửi Telegram')).toEqual({ kind: 'unclear' });
-      expect(parseExplicitRepos('Tóm tắt các repo. Gửi Telegram')).toEqual({ kind: 'none' });
+      expect(parseExplicitRepos('Tóm tắt các repo. Gửi Telegram')).toEqual({ kind: 'none', implicitNames: new Set() });
     });
   });
 });

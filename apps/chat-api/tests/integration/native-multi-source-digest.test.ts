@@ -756,6 +756,23 @@ describe.skipIf(!process.env.DATABASE_URL)(
       ]);
     });
 
+    it('isolates GitHub sources from the Telegram group title and schedule in V1 previews', async () => {
+      const fx = await seedPersonalUser('github-source-boundaries');
+      const delivery = 'gui vao nhom Telegram "ATI Team"';
+      for (const scope of [['acme/web', 'acme/ati'], ['acme/web', 'acme/mobile']]) {
+        await checkScheduleCreatePreview(fx, scope, `Tom tat cac repo GitHub ${delivery}`, null);
+        await checkScheduleCreatePreview(fx, scope, `Tom tat GitHub web ${delivery}`, ['acme/web']);
+        await checkScheduleCreatePreview(fx, scope, `Tom tat repo web ${delivery}`, ['acme/web']);
+      }
+      await checkScheduleCreatePreview(fx, ['acme/web'], `Tom tat cac repo GitHub ${delivery}`, ['acme/web']);
+      const repos = ['acme/web', 'acme/gui'];
+      await checkScheduleCreatePreview(fx, repos, 'Tóm tắt repo GUI vào 8h mỗi sáng rồi gửi Telegram', ['acme/gui']);
+      await checkScheduleCreatePreview(fx, repos, 'Tóm tắt repo web và GUI vào lúc 8 giờ rồi gửi Telegram', [
+        'acme/gui',
+        'acme/web',
+      ]);
+    });
+
     it('preserves explicit targets after GitHub and distinguishes numeric repos from dates in V1 previews', async () => {
       const fx = await seedPersonalUser('explicit-targets');
       for (const [target, repo] of [

@@ -582,15 +582,11 @@ export function createGitHubSourceParamsResolver(
     }
 
     if (selection.kind === 'none') {
-      for (const item of memberRepos) {
-        const nameLower = item.name.toLowerCase();
+      for (const nameLower of selection.implicitNames) {
         if (EXPLICIT_SHORT_NAME_STOPWORDS.has(nameLower)) continue;
         if (IMPLICIT_CLOCK_OR_NUMBER_RE.test(nameLower)) continue;
-        if ((byShortName.get(nameLower)?.length ?? 0) > 1) continue;
-        const escaped = nameLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        if (new RegExp(`(?:^|[^a-z0-9_./-])${escaped}(?:$|[^a-z0-9_./-])`, 'i').test(normalizedRequest)) {
-          matchedRepos.add(item.fullName);
-        }
+        const matches = byShortName.get(nameLower);
+        if (matches?.length === 1) matchedRepos.add(matches[0]!.fullName);
       }
 
       // Only auto-select the sole repo when the user did not name a specific repository at all.

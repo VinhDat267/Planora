@@ -6,7 +6,7 @@ const SERVICE_IDS = new Set(
 );
 
 export type RepoSelection =
-  | { kind: 'none' }
+  | { kind: 'none'; implicitNames: ReadonlySet<string> }
   | { kind: 'explicit'; fullNames: string[]; shortNames: string[] }
   | { kind: 'unclear' };
 
@@ -552,11 +552,34 @@ function isStandaloneFullName(value: string): boolean {
   return value.includes('/') && STANDALONE_FULL_NAME_RE.test(value) && !NUMERIC_PATH_RE.test(value);
 }
 
+function isMessagingService(token: Token | undefined): boolean {
+  return isWord(token) && getServiceMetadata(token.lower)?.ui.category === 'messaging';
+}
+
+function destinationContext(tokens: readonly Token[], i: number): 'group' | 'unclear' | undefined {
+  const end = tokens[i - 1]?.kind === 'colon' ? i - 2 : i - 1;
+  const service = isMessagingService(tokens[end]);
+  const noun = tokens[service ? end - 1 : end];
+  const group = isWord(noun) && DELIVERY_TARGET_NOUNS.has(noun.lower);
+  if (group && (service || isMessagingService(tokens[end - 1]))) return 'group';
+  if (service || group) return 'unclear';
+}
+
 // In a repo list, "gui" can be a name or unaccented "gửi". A partial delivery
 // phrase must not turn into a repository just because that name is in scope.
-function classifyGui(tokens: readonly Token[], i: number): 'delivery' | 'unclear' | 'repo' {
+function classifyGui(tokens: readonly Token[], i: number, afterComma = false): 'delivery' | 'unclear' | 'repo' {
   let cursor = i + 1;
   let target = tokens[cursor];
+  if (isWord(target, 'vào') || isWord(target, 'vao')) {
+    const time = tokens[cursor + 1];
+    if (isWord(time) && /^(?:lúc|luc|thứ|thu|\d{1,2}(?:h\d{0,2}|am|pm)?)$/.test(time.lower)) {
+      // "web, gui vao 8h" can also mean "send at 8". Require a clear repo marker.
+      return afterComma ? 'unclear' : 'repo';
+    }
+  }
+  if ((isWord(target, 'trên') || isWord(target, 'tren')) && isWord(tokens[cursor + 1], GITHUB_ID)) {
+    return 'repo';
+  }
   if (isWord(target) && VI_DELIVERY_PREPOSITIONS.has(target.lower)) {
     cursor += 1;
     target = tokens[cursor];
@@ -565,9 +588,7 @@ function classifyGui(tokens: readonly Token[], i: number): 'delivery' | 'unclear
     cursor += 1;
     target = tokens[cursor];
   }
-  if (isWord(target) && getServiceMetadata(target.lower)?.ui.category === 'messaging') {
-    return 'delivery';
-  }
+  if (isMessagingService(target)) return 'delivery';
   return cursor > i + 1 ? 'unclear' : 'repo';
 }
 
@@ -850,6 +871,38 @@ function isGenericKeywordFollower(
   return false;
 }
 
+// Only an unmarked source phrase can supply implicit short names. A generic
+// request ("my repos") has already been parsed and supplies no such names.
+function implicitSourceNames(tokens: readonly Token[]): ReadonlySet<string> {
+  const names = new Set<string>();
+  if (tokens.some(token => isWord(token) && REPO_KEYWORDS.has(token.lower))) return names;
+
+  const github = tokens.findIndex(token => isWord(token, GITHUB_ID));
+  // A short-name list can precede the service too: "web và api trên GitHub".
+  let end = github - 1;
+  if (['trên', 'tren', 'on'].includes(tokens[end]?.lower ?? '')) end -= 1;
+  for (let i = end; i >= 0; i -= 2) {
+    const token = tokens[i]!;
+    if (!UNQUOTED_REPO_TOKEN_RE.test(token.value) || destinationContext(tokens, i)) break;
+    if (token.lower === 'tat' && isWord(tokens[i - 1], 'tom')) break;
+    names.add(token.lower);
+    if (!isListSeparator(tokens[i - 1])) break;
+  }
+
+  for (let i = github + 1; i < tokens.length; i += 1) {
+    const token = tokens[i]!;
+    if (token.kind !== 'word' && token.kind !== 'quoted') continue;
+    if (token.kind === 'word' && (
+      isMessagingService(token) ||
+      DELIVERY_TARGET_NOUNS.has(token.lower) ||
+      isDeliveryOrTransitionClause(tokens, i) ||
+      isScheduleOrDateClause(tokens, i, false)
+    )) break;
+    if (UNQUOTED_REPO_TOKEN_RE.test(token.value)) names.add(token.lower);
+  }
+  return names;
+}
+
 export function parseExplicitRepos(request: string): RepoSelection {
   const tokens = tokenize(request);
   const fullNames = new Set<string>();
@@ -879,10 +932,13 @@ export function parseExplicitRepos(request: string): RepoSelection {
         continue;
       }
 
-      if (
-        (tok.kind === 'word' || tok.kind === 'quoted') &&
-        isStandaloneFullName(tok.value)
-      ) {
+      if ((tok.kind === 'word' || tok.kind === 'quoted') && isStandaloneFullName(tok.value)) {
+        const context = destinationContext(tokens, i);
+        if (context === 'unclear') return { kind: 'unclear' };
+        if (context === 'group') {
+          i += 1;
+          continue;
+        }
         fullNames.add(tok.value);
         i += 1;
         state = 'after_item';
@@ -1008,7 +1064,9 @@ export function parseExplicitRepos(request: string): RepoSelection {
       continue;
     }
 
-    if (tok.lower === 'gui' && classifyGui(tokens, i) === 'unclear') return { kind: 'unclear' };
+    if (tok.lower === 'gui' && classifyGui(tokens, i, sepWasComma && !hasRepoKeyword) === 'unclear') {
+      return { kind: 'unclear' };
+    }
 
     if (hasRepoKeyword) {
       if (isGenericKeywordFollower(tokens, i, pluralKeyword)) {
@@ -1099,6 +1157,6 @@ export function parseExplicitRepos(request: string): RepoSelection {
     return { kind: 'unclear' };
   }
 
-  if (!fullNames.size && !shortNames.size) return { kind: 'none' };
+  if (!fullNames.size && !shortNames.size) return { kind: 'none', implicitNames: implicitSourceNames(tokens) };
   return { kind: 'explicit', fullNames: [...fullNames], shortNames: [...shortNames] };
 }
