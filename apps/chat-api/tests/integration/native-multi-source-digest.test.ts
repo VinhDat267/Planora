@@ -722,6 +722,25 @@ describe.skipIf(!process.env.DATABASE_URL)(
       );
     });
 
+    it('keeps GUI in V1 previews and rejects the entire list when a target is outside scope', async () => {
+      const fx = await seedPersonalUser('gui-repo-preview');
+      const repos = ['acme/web', 'acme/gui', 'acme/mobile'];
+      await checkScheduleCreatePreview(fx, ['acme/secret'], 'Summarize GitHub repo GUI then send to Telegram', null);
+      await checkScheduleCreatePreview(
+        fx,
+        repos,
+        'Summarize GitHub repos web, GUI, and mobile then send to Telegram',
+        ['acme/gui', 'acme/mobile', 'acme/web'],
+      );
+      await checkScheduleCreatePreview(
+        fx,
+        repos,
+        'Summarize GitHub repos web, GUI, and forbidden then send to Telegram',
+        null,
+      );
+      await checkScheduleCreatePreview(fx, repos, 'Tom tat repo web, gui Telegram', ['acme/web']);
+    });
+
     it('preserves explicit targets after GitHub and distinguishes numeric repos from dates in V1 previews', async () => {
       const fx = await seedPersonalUser('explicit-targets');
       for (const [target, repo] of [

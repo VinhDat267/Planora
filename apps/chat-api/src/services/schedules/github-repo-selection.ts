@@ -1,4 +1,4 @@
-import { GITHUB_SERVICE, PERSONAL_OPT_IN_SERVICES, SERVICE_REGISTRY } from '@wap/tool-schemas';
+import { GITHUB_SERVICE, PERSONAL_OPT_IN_SERVICES, SERVICE_REGISTRY, getServiceMetadata } from '@wap/tool-schemas';
 
 const GITHUB_ID = GITHUB_SERVICE.id.toLowerCase();
 const SERVICE_IDS = new Set(
@@ -71,7 +71,6 @@ const GENERIC_REPO_FOLLOWERS = new Set([
   'and',
   'or',
   'gửi',
-  'gui',
   'mỗi',
   'moi',
   'hàng',
@@ -107,7 +106,8 @@ const GENERIC_REPO_FOLLOWERS = new Set([
   'với',
 ]);
 
-const UNCONDITIONAL_DELIVERY_WORDS = new Set(['rồi', 'then', 'gửi', 'gui']);
+const UNCONDITIONAL_DELIVERY_WORDS = new Set(['rồi', 'then', 'gửi']);
+const VI_DELIVERY_PREPOSITIONS = new Set(['qua', 'vao', 'den', 'toi', 'len', 've', 'cho', 'sang']);
 const VERB_DELIVERY_WORDS = new Set(['send', 'notify']);
 const POST_PREPOSITIONS = new Set(['to', 'on', 'in', 'into', 'via']);
 
@@ -409,6 +409,7 @@ const AMBIGUOUS_BARE_KEYWORDS = new Set([
   'monthly',
   'every',
   'via',
+  'then',
   'send',
   'notify',
   'check',
@@ -552,7 +553,12 @@ function isDeliveryOrTransitionClause(tokens: readonly Token[], i: number): bool
   const next = tokens[i + 1];
   if (!isWord(cur)) return false;
 
-  if (UNCONDITIONAL_DELIVERY_WORDS.has(cur.lower)) return true;
+  if (UNCONDITIONAL_DELIVERY_WORDS.has(cur.lower)) return !isListSeparator(next);
+  // "gui" can be a repository name. Require a messaging destination for unaccented "gửi".
+  if (cur.lower === 'gui') {
+    const destination = isWord(next) && VI_DELIVERY_PREPOSITIONS.has(next.lower) ? tokens[i + 2] : next;
+    return isWord(destination) && getServiceMetadata(destination.lower)?.ui.category === 'messaging';
+  }
   if (cur.lower === 'sau' && isWord(next, 'đó')) return true;
   if (cur.lower === 'bằng' && isWord(next, 'tiếng')) return true;
   if (cur.lower === 'post' && isWord(next) && POST_PREPOSITIONS.has(next.lower)) return true;
@@ -782,6 +788,7 @@ function isGenericKeywordFollower(
   if (!isWord(cur)) return false;
 
   if (GENERIC_REPO_FOLLOWERS.has(cur.lower)) return true;
+  if (cur.lower === 'gui') return isDeliveryOrTransitionClause(tokens, i);
   if (cur.lower === 'sau' && isWord(next, 'đó')) return true;
   if (cur.lower === 'bằng' && isWord(next, 'tiếng')) return true;
 

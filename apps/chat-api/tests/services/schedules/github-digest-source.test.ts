@@ -72,6 +72,19 @@ describe('Phase 5.3c D3.1: GitHub digest source params, verify & in-TX scope loc
     }
   }
 
+  it('resolves GUI before checking scope and never substitutes a sole unrelated repository', async () => {
+    const single = 'Summarize GitHub repo GUI then send to Telegram';
+    await checkSelection(['acme/secret'], single, null);
+    await checkSelection(['acme/gui', 'acme/secret'], single, ['acme/gui']);
+    await checkSelection(['acme/gui', 'other/gui'], single, null);
+
+    const list = 'Summarize GitHub repos web, GUI, and mobile then send to Telegram';
+    const repos = ['acme/web', 'acme/gui', 'acme/mobile'];
+    await checkSelection(repos, list, ['acme/gui', 'acme/mobile', 'acme/web']);
+    await checkSelection(['acme/web', 'acme/mobile'], list, null);
+    await checkSelection(['acme/web', 'acme/gui'], list, null);
+    await checkSelection(repos, 'Tom tat repo web, gui qua Telegram', ['acme/web']);
+  });
   describe('Task 2.2 scope-invariance, ambiguity, and cardinality invariants', () => {
     const clauseCollidingDecoys = [
       'acme/pr',

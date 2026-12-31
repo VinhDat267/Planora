@@ -2,6 +2,57 @@ import { describe, expect, it } from 'vitest';
 import { parseExplicitRepos } from '../../../src/services/schedules/github-repo-selection.js';
 
 describe('parseExplicitRepos (GitHub digest V1 single-pass syntax parser)', () => {
+  it('keeps GUI as a target across list boundaries and delivery transitions', () => {
+    for (const [request, name] of [
+      ['Summarize GitHub repo GUI then send to Telegram', 'GUI'],
+      ['Summarize repo gui via Telegram', 'gui'],
+      ['Tóm tắt repo GitHub GUI gửi Telegram', 'GUI'],
+    ] as const) {
+      expect(parseExplicitRepos(request), request).toEqual({
+        kind: 'explicit',
+        fullNames: [],
+        shortNames: [name],
+      });
+    }
+    for (const request of [
+      'Summarize GitHub repos web, GUI, and mobile then send to Telegram',
+      'Tóm tắt repo web và GUI và mobile rồi gửi Telegram',
+      'Summarize GitHub repos web & GUI & mobile via Telegram',
+    ]) {
+      expect(parseExplicitRepos(request), request).toEqual({
+        kind: 'explicit',
+        fullNames: [],
+        shortNames: ['web', 'GUI', 'mobile'],
+      });
+    }
+    expect(parseExplicitRepos('Summarize GitHub repos web, GUI, and forbidden then send to Telegram')).toEqual({
+      kind: 'explicit',
+      fullNames: [],
+      shortNames: ['web', 'GUI', 'forbidden'],
+    });
+  });
+
+  it('recognizes unaccented delivery phrases with a messaging destination', () => {
+    expect(parseExplicitRepos('Tom tat cac repo GitHub gui Telegram')).toEqual({ kind: 'none' });
+    for (const request of [
+      'Tom tat repo web và gui Telegram',
+      'Tom tat repo web, gui qua Slack',
+      'Tom tat repo web và gui vao Telegram',
+    ]) {
+      expect(parseExplicitRepos(request), request).toEqual({
+        kind: 'explicit',
+        fullNames: [],
+        shortNames: ['web'],
+      });
+    }
+  });
+
+  it('does not truncate a list at a transition word followed by another separator', () => {
+    expect(parseExplicitRepos('Summarize GitHub repos web, then, and forbidden then send to Telegram')).toEqual({
+      kind: 'unclear',
+    });
+  });
+
   describe('Round 12 acceptance table (A–H)', () => {
     it('A: parses daily.dev as explicit shortName', () => {
       expect(parseExplicitRepos('Summarize GitHub repos daily.dev then send to Telegram')).toEqual({
