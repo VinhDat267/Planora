@@ -1,11 +1,9 @@
 import type { CredentialRepo } from '../db/repositories/credential-repo.js';
 import {
   decryptCredentials,
-  GitHubAdapter,
   NotionAdapter,
   StepError,
   TelegramAdapter,
-  TrelloAdapter,
   type GmailAccessTokenProvider,
   createPersonalJiraAdapter,
   type PersonalJiraAdapterConfig,
@@ -13,6 +11,7 @@ import {
   type TelegramMessageFilter,
 } from '@wap/tool-adapters';
 import {
+  getServiceMetadata,
   isMyJiraTool,
   JIRA_LEGACY_SHARED_DISABLED,
   MYJIRA_TOOLS,
@@ -50,7 +49,6 @@ import type { TelegramMessageRepo } from '../db/repositories/telegram-message-re
 import type { NotionConnectionRepo } from '../db/repositories/notion-connection-repo.js';
 import { NotionOAuthError } from './notion/oauth-client.js';
 import type { NotionTokenManager } from './notion/token-manager.js';
-import { toTrelloStepError, trelloSignal } from './trello/failure.js';
 import type { JiraDispatchGuard, DispatchScope } from './jira/jira-dispatch-guard.js';
 import type { JiraLeaseManager } from './jira/jira-lease-manager.js';
 
@@ -80,9 +78,16 @@ export interface AdapterContext {
   binding?: GenericConnectionBinding;
 }
 
+export interface ServiceAdapterDelegate {
+  getAdapter: (context?: AdapterContext) => Promise<AdapterExecutor>;
+  clearPersonal?: (userId: string) => void;
+}
+
 export interface AdapterFactoryOptions {
   credentialRepo: CredentialRepo;
   encryptionKey: string;
+  /** Generic delegate map for native plugin services migrated out of AdapterFactory. */
+  serviceAdapters?: ReadonlyMap<string, ServiceAdapterDelegate>;
   /** Builds the Gmail adapter of one member; absent until GMAIL-02 wires the real and sandbox adapters. */
   createGmailAdapter?: (input: { userId: string; tokens: GmailAccessTokenProvider }) => AdapterExecutor;
   gmailTokens?: GmailTokenManager;
@@ -100,16 +105,6 @@ export interface AdapterFactoryOptions {
   mysheetsTokens?: GmailTokenManager;
   mysheetsOAuthClientId?: string;
   sheetsAppendLeaseStore?: SheetsAppendLeaseStore;
-  createTrelloAdapter?: (input: { userId: string; accessToken: string; allowedBoardIds: string[] }) => AdapterExecutor;
-  trelloTokens?: any;
-  trelloTeamRepo?: any;
-  trelloOAuthClient?: any;
-  trelloApiBaseUrl?: string;
-  createGitHubAdapter?: (input: { userId: string; accessToken: string; allowedRepos: string[] }) => AdapterExecutor;
-  githubTokens?: any;
-  githubTeamRepo?: any;
-  githubOAuthClient?: any;
-  githubApiBaseUrl?: string;
   telegramBot?: {
     botToken: string;
     botUsername: string;
@@ -135,6 +130,8 @@ export interface AdapterFactoryOptions {
     knownDatabases: Array<{ id: string; title: string; url?: string }>;
   }) => AdapterExecutor;
   serviceFetchFn?: typeof fetch;
+  /** Optional per-service API base URL override (e.g. sandbox loopback fixtures). */
+  serviceBaseUrls?: ReadonlyMap<string, string>;
   createPersonalJiraAdapter?: (input: PersonalJiraAdapterConfig) => AdapterExecutor;
   jiraTokens?: JiraAccessTokenProvider;
   jiraWorkspaceRepo?: any;
@@ -152,10 +149,6 @@ const gmailError = (category: 'AUTH_ERROR' | 'VALIDATION', message: string) =>
 const mycalendarError = (category: 'AUTH_ERROR' | 'VALIDATION', message: string) =>
   new StepError({ category, message, retryable: false });
 const mysheetsError = (category: 'AUTH_ERROR' | 'VALIDATION', message: string) =>
-  new StepError({ category, message, retryable: false });
-const trelloError = (category: 'AUTH_ERROR' | 'VALIDATION', message: string) =>
-  new StepError({ category, message, retryable: false });
-const githubError = (category: 'AUTH_ERROR' | 'VALIDATION', message: string) =>
   new StepError({ category, message, retryable: false });
 const telegramError = (category: 'AUTH_ERROR' | 'VALIDATION', message: string) =>
   new StepError({ category, message, retryable: false });
@@ -208,16 +201,13 @@ export class AdapterFactory {
       if (serviceName === 'gmail') this.options.gmailTokens?.clear(userId);
       if (serviceName === 'mycalendar') this.options.mycalendarTokens?.clear(userId);
       if (serviceName === 'mysheets') this.options.mysheetsTokens?.clear(userId);
-      if (serviceName === 'trello') this.options.trelloTokens?.clear?.(userId);
-      if (serviceName === 'github') this.options.githubTokens?.clear?.(userId);
+      this.options.serviceAdapters?.get(serviceName)?.clearPersonal?.(userId);
       if (serviceName === 'myjira') (this.options.jiraTokens as any)?.clear?.(userId);
       return;
     }
     this.personalCache.delete(`gmail:${userId}`);
     this.personalCache.delete(`mycalendar:${userId}`);
     this.personalCache.delete(`mysheets:${userId}`);
-    this.personalCache.delete(`trello:${userId}`);
-    this.personalCache.delete(`github:${userId}`);
     this.personalCache.delete(`telegram:${userId}`);
     this.personalCache.delete(`notion:${userId}`);
     this.personalCache.delete(`myjira:${userId}`);
@@ -230,8 +220,11 @@ export class AdapterFactory {
     this.options.gmailTokens?.clear(userId);
     this.options.mycalendarTokens?.clear(userId);
     this.options.mysheetsTokens?.clear(userId);
-    this.options.trelloTokens?.clear?.(userId);
-    this.options.githubTokens?.clear?.(userId);
+    if (this.options.serviceAdapters) {
+      for (const delegate of this.options.serviceAdapters.values()) {
+        delegate.clearPersonal?.(userId);
+      }
+    }
     (this.options.jiraTokens as any)?.clear?.(userId);
   }
 
@@ -247,13 +240,19 @@ export class AdapterFactory {
     if (serviceName === 'gmail') return this.gmailAdapter(context);
     if (serviceName === 'mycalendar') return this.mycalendarAdapter(context);
     if (serviceName === 'mysheets') return this.mysheetsAdapter(context);
-    if (serviceName === 'trello') {
-      return this.trelloAdapter(context).catch((error: unknown) => {
-        throw toTrelloStepError(error);
+    const delegated = this.options.serviceAdapters?.get(serviceName);
+    if (delegated) {
+      return delegated.getAdapter(context);
+    }
+    if (serviceName === 'telegram') return this.telegramAdapter(context);
+    if (getServiceMetadata(serviceName)?.supportsSharedFallback === false) {
+      throw new StepError({
+        category: 'AUTH_ERROR',
+        message: `Dịch vụ '${serviceName}' yêu cầu kết nối cá nhân hợp lệ.`,
+        retryable: false,
+        details: { requestSent: false },
       });
     }
-    if (serviceName === 'github') return this.githubAdapter(context);
-    if (serviceName === 'telegram') return this.telegramAdapter(context);
     if (serviceName === 'notion' && this.options.notionRepo && context?.userId && context.workspaceMode !== 'organization') {
       const hasPreviewed = context.phase === 'execution' && Boolean(context.connections?.notion);
       const active = await this.options.notionRepo.getActive(context.userId);
@@ -424,10 +423,18 @@ export class AdapterFactory {
     const adapterConfig = this.options.sheetsAppendLeaseStore
       ? { ...decrypted, appendLeaseStore: this.options.sheetsAppendLeaseStore }
       : decrypted;
+    const overrideBaseUrl = this.options.serviceBaseUrls?.get(serviceName);
+    const runtimeOpts =
+      this.options.serviceFetchFn || overrideBaseUrl
+        ? {
+            ...(this.options.serviceFetchFn ? { fetchFn: this.options.serviceFetchFn } : {}),
+            ...(overrideBaseUrl ? { baseUrl: overrideBaseUrl } : {}),
+          }
+        : undefined;
     const adapter = registration.transport.createAdapter(
       adapterConfig,
       normalizedScope,
-      this.options.serviceFetchFn ? { fetchFn: this.options.serviceFetchFn } : undefined,
+      runtimeOpts,
     );
 
     this.adapterCache.set(cacheKey, adapter);
@@ -596,214 +603,6 @@ export class AdapterFactory {
     });
     this.personalCache.set(key, { credentialId: record.id, adapter, scopeKey });
     return adapter;
-  }
-
-  /** Only the member's own active connection; at execution, credentialId match, team scope match and live membership match. */
-  private async trelloAdapter(context?: AdapterContext): Promise<AdapterExecutor> {
-    const userId = context?.userId;
-    if (!userId) throw trelloError('AUTH_ERROR', 'Trello cá nhân chỉ dùng được với kết nối của chính người dùng.');
-    const record = await this.credentialRepo.getPersonalCredentials('trello', userId);
-    if (!record || record.status !== 'active') throw trelloError('AUTH_ERROR', 'Trello chưa được kết nối hoặc cần kết nối lại.');
-
-    if (context?.phase === 'execution') {
-      const previewed = context.connections?.trello;
-      if (!previewed || !previewed.credentialId || record.id !== previewed.credentialId) {
-        throw trelloError('AUTH_ERROR', 'Kết nối Trello đã thay đổi, hãy lập lại kế hoạch.');
-      }
-    }
-
-    if (context?.workspaceMode === 'organization' && (!context.workspaceId || !String(context.workspaceId).trim())) {
-      throw trelloError('AUTH_ERROR', 'Không gian làm việc Tổ chức không hợp lệ.');
-    }
-    const scopeId =
-      context?.workspaceMode === 'personal' && context.userId
-        ? `personal:${context.userId}`
-        : context?.workspaceMode === 'organization' && context.workspaceId
-          ? context.workspaceId
-          : 'default';
-    let scope = this.options.trelloTeamRepo
-      ? scopeId === 'default'
-        ? await this.options.trelloTeamRepo.get(`personal:${userId}`)
-        : await this.options.trelloTeamRepo.get(scopeId)
-      : null;
-    if (scopeId === 'default' && (!scope || !scope.boards || scope.boards.length === 0) && this.options.trelloTeamRepo) {
-      scope = await this.options.trelloTeamRepo.get('default');
-    }
-    if (!scope || !scope.boards || scope.boards.length === 0) {
-      throw trelloError('AUTH_ERROR', 'Quản trị chưa chọn bảng Trello.');
-    }
-
-    const currentTeamBoardIds = new Set<string>(scope.boards.map((b: any) => String(b.boardId)));
-    if (context?.phase === 'execution') {
-      const previewed = context.connections?.trello;
-      if (previewed) {
-        const inTeamScope = previewed.boardIds.filter((id: string) => currentTeamBoardIds.has(id));
-        if (inTeamScope.length === 0) {
-          throw trelloError('AUTH_ERROR', 'Bảng Trello trong kế hoạch đã bị bỏ khỏi phạm vi nhóm.');
-        }
-      }
-    }
-
-    let refreshToken: string | undefined;
-    try {
-      const config = decryptCredentials(record.config, this.encryptionKey);
-      refreshToken = config.refreshToken;
-    } catch {
-      throw trelloError('AUTH_ERROR', 'Trello cần được kết nối lại.');
-    }
-
-    if (!refreshToken) {
-      throw trelloError('AUTH_ERROR', 'Trello cần được kết nối lại.');
-    }
-
-    if (!this.options.trelloTokens) {
-      throw trelloError('VALIDATION', 'Trello chưa sẵn sàng trên máy chủ này.');
-    }
-
-    const provider = this.options.trelloTokens.forConnection(userId, record.id, refreshToken);
-    const accessToken = await provider.getAccessToken({ signal: trelloSignal(10_000, context?.signal) });
-    let liveMemberBoardIds = currentTeamBoardIds;
-    if (this.options.trelloOAuthClient) {
-      const callerBoards = await this.options.trelloOAuthClient.boards(
-        accessToken,
-        scope.workspaceId,
-        trelloSignal(10_000, context?.signal)
-      );
-      liveMemberBoardIds = new Set<string>(callerBoards.filter((b: any) => b.member === true).map((b: any) => String(b.id)));
-    }
-
-    const previewedBoardIds: string[] = (context?.connections?.trello?.boardIds ?? Array.from(currentTeamBoardIds)) as string[];
-    const allowedBoardIds: string[] = previewedBoardIds.filter(
-      (id: string) => currentTeamBoardIds.has(id) && liveMemberBoardIds.has(id)
-    );
-
-    if (allowedBoardIds.length === 0) {
-      if (context?.phase === 'execution') {
-        throw trelloError('AUTH_ERROR', 'Bạn không còn là thành viên của bảng Trello trong kế hoạch.');
-      }
-      throw trelloError('AUTH_ERROR', 'Không có bảng Trello nào hợp lệ để thực thi.');
-    }
-
-    if (this.options.createTrelloAdapter) {
-      return this.options.createTrelloAdapter({ userId, accessToken, allowedBoardIds });
-    }
-
-    return new TrelloAdapter({
-      credentials: { accessToken },
-      allowedBoardIds,
-      baseUrl: this.options.trelloApiBaseUrl,
-    });
-  }
-
-  /** Only the member's own active connection; at execution, credentialId match, team scope match and live repo access match. */
-  private async githubAdapter(context?: AdapterContext): Promise<AdapterExecutor> {
-    const userId = context?.userId;
-    if (!userId) throw githubError('AUTH_ERROR', 'GitHub cá nhân chỉ dùng được với kết nối của chính người dùng.');
-    const record = await this.credentialRepo.getPersonalCredentials('github', userId);
-    if (!record || record.status !== 'active') throw githubError('AUTH_ERROR', 'GitHub chưa được kết nối hoặc cần kết nối lại.');
-
-    if (context?.phase === 'execution') {
-      const previewed = context.connections?.github;
-      if (!previewed || !previewed.credentialId || record.id !== previewed.credentialId) {
-        throw githubError('AUTH_ERROR', 'Kết nối GitHub đã thay đổi, hãy lập lại kế hoạch.');
-      }
-    }
-
-    const scopeId =
-      context?.workspaceMode === 'organization'
-        ? context.workspaceId ?? undefined
-        : context?.userId
-          ? `personal:${context.userId}`
-          : undefined;
-    const scope = this.options.githubTeamRepo && scopeId ? await this.options.githubTeamRepo.get(scopeId) : null;
-    if (!scope || !scope.repos || scope.repos.length === 0) {
-      throw githubError('AUTH_ERROR', 'Quản trị chưa chọn repository GitHub.');
-    }
-
-    const currentTeamRepos = new Set<string>(scope.repos.map((r: any) => String(r.fullName).toLowerCase()));
-    const canonicalTeamRepo = new Map<string, string>(
-      scope.repos.map((r: any) => [String(r.fullName).toLowerCase(), String(r.fullName)]),
-    );
-    if (context?.phase === 'execution') {
-      const previewed = context.connections?.github;
-      if (previewed) {
-        const inTeamScope = previewed.repos.filter((r: string) => currentTeamRepos.has(r.toLowerCase()));
-        if (
-          inTeamScope.length === 0 ||
-          (typeof context.repo === 'string' && !currentTeamRepos.has(context.repo.toLowerCase()))
-        ) {
-          throw githubError('AUTH_ERROR', 'Repository GitHub trong kế hoạch đã bị bỏ khỏi phạm vi nhóm.');
-        }
-      }
-    }
-
-    let accessTokenStored: string | undefined;
-    let refreshToken: string | undefined;
-    try {
-      const config = decryptCredentials(record.config, this.encryptionKey);
-      accessTokenStored = config.accessToken;
-      refreshToken = typeof config.refreshToken === 'string' ? config.refreshToken : undefined;
-    } catch {
-      throw githubError('AUTH_ERROR', 'GitHub cần được kết nối lại.');
-    }
-
-    if (!accessTokenStored) {
-      throw githubError('AUTH_ERROR', 'GitHub cần được kết nối lại.');
-    }
-
-    if (!this.options.githubTokens) {
-      throw githubError('VALIDATION', 'GitHub chưa sẵn sàng trên máy chủ này.');
-    }
-
-    const provider = this.options.githubTokens.forConnection(userId, record.id, {
-      accessToken: accessTokenStored,
-      refreshToken,
-    });
-    const accessToken = await provider.getAccessToken();
-
-    let liveMemberRepos: Set<string> = currentTeamRepos;
-    if (this.options.githubOAuthClient) {
-      const fetchRepos = (this.options.githubOAuthClient as any).repos ?? (this.options.githubOAuthClient as any).repositories;
-      const callerRepos: any[] = await fetchRepos.call(
-        this.options.githubOAuthClient,
-        accessToken,
-        AbortSignal.timeout(10_000),
-      );
-      liveMemberRepos = new Set<string>(
-        callerRepos
-          .filter((r: any) => r.member !== false)
-          .map((r: any) => String(r.fullName).toLowerCase()),
-      );
-    }
-
-    const previewedRepos: string[] = (
-      context?.connections?.github?.repos ?? scope.repos.map((r: any) => String(r.fullName))
-    ) as string[];
-    const allowedRepos: string[] = previewedRepos
-      .filter((r: string) => currentTeamRepos.has(r.toLowerCase()) && liveMemberRepos.has(r.toLowerCase()))
-      .map((r: string) => canonicalTeamRepo.get(r.toLowerCase()) ?? r);
-
-    if (
-      allowedRepos.length === 0 ||
-      (context?.phase === 'execution' &&
-        typeof context.repo === 'string' &&
-        !liveMemberRepos.has(context.repo.toLowerCase()))
-    ) {
-      if (context?.phase === 'execution') {
-        throw githubError('AUTH_ERROR', 'Bạn không còn quyền truy cập repository GitHub trong kế hoạch.');
-      }
-      throw githubError('AUTH_ERROR', 'Không có repository GitHub nào hợp lệ để thực thi.');
-    }
-
-    if (this.options.createGitHubAdapter) {
-      return this.options.createGitHubAdapter({ userId, accessToken, allowedRepos });
-    }
-
-    return new GitHubAdapter({
-      credentials: { token: accessToken },
-      allowedScope: { repos: allowedRepos },
-      baseUrl: this.options.githubApiBaseUrl,
-    });
   }
 
   /** Only the member's own active connection; at execution, credentialId match, selectedChats match and live group membership match. */

@@ -429,7 +429,31 @@ export function extractGenericDigestSourceDisplay(source: GenericDigestSourceEnt
   for (const [key, label] of SCOPE_FIELD_LABELS) {
     if (DIGEST_SECRET_KEY_RE.test(key)) continue;
     if (Object.hasOwn(params, key) && params[key] !== undefined && params[key] !== null) {
-      const formatted = formatDisplayValue(params[key]);
+      let formatted: string | null = null;
+      if (key === 'boardIds' && Array.isArray(params.boardIds)) {
+        const boardNameById = new Map<string, string>();
+        const rawEntries = meta.boardEntries;
+        if (Array.isArray(rawEntries)) {
+          for (const entry of rawEntries) {
+            if (!isRecord(entry)) continue;
+            const entryId = cleanText(entry.boardId ?? entry.id);
+            const entryName = cleanText(entry.boardName ?? entry.name);
+            if (entryId && entryName && entryName !== '[đã ẩn]') {
+              boardNameById.set(entryId, entryName);
+            }
+          }
+        }
+        const resolved = params.boardIds
+          .map((rawId) => {
+            const safeId = cleanText(rawId);
+            if (!safeId) return null;
+            return boardNameById.get(safeId) ?? safeId;
+          })
+          .filter((v): v is string => Boolean(v));
+        formatted = resolved.length > 0 ? resolved.join(', ') : null;
+      } else {
+        formatted = formatDisplayValue(params[key]);
+      }
       if (formatted) {
         scopes.push({ label, value: formatted });
         usedParamKeys.add(key);

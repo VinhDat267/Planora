@@ -35,6 +35,7 @@ export type GenericDigestAuthorityErrorCode =
   | 'WORKSPACE_MODE_UNSUPPORTED'
   | 'PARAMS_INVALID'
   | 'TARGET_INVALID'
+  | 'CONNECTION_UNAVAILABLE'
   | 'BINDING_REVOKED'
   | 'BINDING_CHANGED'
   | 'USER_INACTIVE'
@@ -543,7 +544,7 @@ export async function verifyGenericDigestSourceLive(
   if (!res.ok) {
     return {
       ok: false,
-      code: 'BINDING_REVOKED',
+      code: res.transient ? 'CONNECTION_UNAVAILABLE' : 'BINDING_REVOKED',
       legacyCode: 'REAUTHORIZATION_REQUIRED',
       reason: res.reason,
     };
@@ -653,7 +654,7 @@ export async function verifyGenericDigestDestinationLive(
   if (!destRes.ok) {
     return {
       ok: false,
-      code: 'BINDING_REVOKED',
+      code: destRes.transient ? 'CONNECTION_UNAVAILABLE' : 'BINDING_REVOKED',
       legacyCode: 'REAUTHORIZATION_REQUIRED',
       reason: destRes.reason,
     };
@@ -778,7 +779,12 @@ export async function verifyApprovedGenericDigestLive(
   if (!live.ok) {
     return {
       ok: false,
-      code: live.code === 'DIGEST_PREVIEW_CHANGED' ? 'CONFIG_INVALID' : 'BINDING_REVOKED',
+      code:
+        live.code === 'DIGEST_PREVIEW_CHANGED'
+          ? 'CONFIG_INVALID'
+          : live.transient
+            ? 'CONNECTION_UNAVAILABLE'
+            : 'BINDING_REVOKED',
       legacyCode: live.code,
       reason: live.reason,
     };

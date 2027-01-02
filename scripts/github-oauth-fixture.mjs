@@ -36,9 +36,12 @@ async function serveGitHubOAuthFixture({ redirectUri }) {
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://fixture');
     if (url.pathname === '/authorize') {
+      const requestedRedirect = url.searchParams.get('redirect_uri') ?? '';
+      const isNativeDedicated = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/connections\/native\/github\/[0-9a-f]{16}\/callback$/i.test(requestedRedirect);
+      const allowedRedirect = requestedRedirect === redirectUri || isNativeDedicated;
       if (
         url.searchParams.get('client_id') !== 'github-fixture-client' ||
-        url.searchParams.get('redirect_uri') !== redirectUri
+        !allowedRedirect
       ) {
         res.writeHead(400);
         res.end();
@@ -46,7 +49,7 @@ async function serveGitHubOAuthFixture({ redirectUri }) {
       }
       const code = 'gh-fixture-code-' + randomBytes(16).toString('hex');
       codes.add(code);
-      const back = new URL(redirectUri);
+      const back = new URL(requestedRedirect);
       back.searchParams.set('code', code);
       back.searchParams.set('state', url.searchParams.get('state') ?? '');
       res.writeHead(302, { Location: back.href });
@@ -64,10 +67,16 @@ async function serveGitHubOAuthFixture({ redirectUri }) {
 
     if (url.pathname === '/token' && req.method === 'POST') {
       let parsed = {};
-      try {
-        parsed = JSON.parse(body);
-      } catch {
-        return reply(400, { error: 'bad_request' });
+      const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+      if (contentType.includes('application/x-www-form-urlencoded')) {
+        const params = new URLSearchParams(body);
+        parsed = Object.fromEntries(params.entries());
+      } else {
+        try {
+          parsed = JSON.parse(body);
+        } catch {
+          return reply(400, { error: 'bad_request' });
+        }
       }
       if (
         parsed.client_id !== 'github-fixture-client' ||
@@ -87,6 +96,11 @@ async function serveGitHubOAuthFixture({ redirectUri }) {
     const token = req.headers.authorization?.replace(/^Bearer\s+/i, '') ?? '';
     if (!token || (token !== 'gho_admin_fixture_token' && !memberTokens.has(token))) {
       return reply(401, { message: 'Bad credentials' });
+    }
+
+    const userAgent = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'].trim() : '';
+    if (!userAgent) {
+      return reply(403, { message: 'Request forbidden: missing User-Agent header' });
     }
 
     if (url.pathname === '/user' && req.method === 'GET') {

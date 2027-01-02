@@ -1,0 +1,1137 @@
+{
+  "serviceId": "trello",
+  "serviceName": "Trello",
+  "scopeKey": "boards",
+  "routing": {
+    "keywords": [
+      "trello",
+      "card",
+      "cards",
+      "board",
+      "boards",
+      "list",
+      "lists",
+      "checklist",
+      "thẻ"
+    ],
+    "fallbackKeywords": [
+      "task",
+      "tasks",
+      "deadline",
+      "hạn chót",
+      "gán",
+      "label",
+      "labels",
+      "nhãn"
+    ],
+    "gatherRuleEntityKeys": [
+      "board",
+      "list",
+      "member",
+      "card",
+      "trello_label"
+    ],
+    "gatherRuleTools": [
+      "trello.search_boards",
+      "trello.search_lists",
+      "trello.search_members",
+      "trello.search_cards",
+      "trello.search_labels"
+    ]
+  },
+  "tools": [
+    {
+      "name": "trello.add_checklist",
+      "service": "trello",
+      "sideEffect": "write",
+      "riskLevel": "medium",
+      "description": "Thêm danh sách kiểm tra (checklist) và các mục con vào thẻ Trello.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cardId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID của thẻ Trello",
+            "x-resource": "card"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Tiêu đề của checklist (tối đa 512 ký tự)"
+          },
+          "items": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "description": "Danh sách các mục việc cần làm trong checklist (tối đa 100 mục, mỗi mục tối đa 512 ký tự)"
+          }
+        },
+        "required": [
+          "cardId",
+          "title"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ]
+      }
+    },
+    {
+      "name": "trello.add_comment",
+      "service": "trello",
+      "sideEffect": "write",
+      "riskLevel": "medium",
+      "description": "Thêm bình luận (comment) ghi chú hoặc cập nhật tiến độ vào thẻ Trello.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cardId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID của thẻ Trello cần bình luận",
+            "x-resource": "card"
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16384,
+            "description": "Nội dung bình luận (tối đa 16384 ký tự)"
+          }
+        },
+        "required": [
+          "cardId",
+          "text"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "cardId": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "cardId",
+          "text"
+        ]
+      }
+    },
+    {
+      "name": "trello.add_label",
+      "service": "trello",
+      "sideEffect": "write",
+      "riskLevel": "medium",
+      "description": "Gắn một nhãn (label) có sẵn của bảng vào thẻ Trello đã có, ví dụ để phân loại hoặc đánh dấu độ ưu tiên. Nhãn phải thuộc cùng bảng với thẻ.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cardId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID của thẻ Trello",
+            "x-resource": "card"
+          },
+          "labelId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID của nhãn (lấy từ trello.search_labels)",
+            "x-resource": "trello_label"
+          }
+        },
+        "required": [
+          "cardId",
+          "labelId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "labelId": {
+            "type": "string"
+          },
+          "idLabels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "labelId"
+        ]
+      }
+    },
+    {
+      "name": "trello.add_member",
+      "service": "trello",
+      "sideEffect": "write",
+      "riskLevel": "medium",
+      "description": "Gán thành viên vào một thẻ Trello đã có. Với thẻ sắp tạo trong cùng plan, dùng idMembers của trello.create_card thay cho tool này.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cardId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID của thẻ Trello",
+            "x-resource": "card"
+          },
+          "memberId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID của thành viên Trello cần gán",
+            "x-resource": "member"
+          }
+        },
+        "required": [
+          "cardId",
+          "memberId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "idMembers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "idMembers"
+        ]
+      }
+    },
+    {
+      "name": "trello.create_card",
+      "service": "trello",
+      "sideEffect": "write",
+      "riskLevel": "medium",
+      "description": "Tạo thẻ (card) mới trên một danh sách Trello xác định. Gán thành viên ngay khi tạo bằng idMembers, gắn nhãn bằng idLabels (lấy từ trello.search_labels).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "listId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID của danh sách Trello chứa thẻ mới",
+            "x-resource": "list"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Tiêu đề của thẻ (tối đa 512 ký tự)"
+          },
+          "desc": {
+            "type": "string",
+            "maxLength": 16384,
+            "description": "Mô tả chi tiết nội dung thẻ (tối đa 16384 ký tự)"
+          },
+          "due": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,3})?)?(?:Z|[+-]\\d{2}:\\d{2})$",
+            "description": "Hạn chót hoàn thành (ISO-8601 date-time có múi giờ, ví dụ 2026-10-02T17:00:00+07:00)"
+          },
+          "dueComplete": {
+            "type": "boolean",
+            "description": "Đánh dấu đã hoàn thành hạn chót (true) hoặc chưa hoàn thành (false)"
+          },
+          "idMembers": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "description": "Danh sách ID thành viên được gán vào thẻ",
+            "x-resource": "member"
+          },
+          "idLabels": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "description": "Danh sách ID nhãn (label) thuộc cùng bảng với danh sách chứa thẻ",
+            "x-resource": "trello_label"
+          }
+        },
+        "required": [
+          "listId",
+          "title"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "listId": {
+            "type": "string"
+          },
+          "dueComplete": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ]
+      }
+    },
+    {
+      "name": "trello.create_list",
+      "service": "trello",
+      "sideEffect": "write",
+      "riskLevel": "medium",
+      "description": "Tạo danh sách/cột (list) mới trên một bảng Trello.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "boardId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID của bảng Trello nơi cần tạo danh sách mới",
+            "x-resource": "board"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Tên của danh sách/cột mới (ví dụ: Sprint 15 - Cần làm; tối đa 512 ký tự)"
+          },
+          "pos": {
+            "type": "string",
+            "enum": [
+              "top",
+              "bottom"
+            ],
+            "description": "Vị trí cột mới trên bảng (top hoặc bottom, tùy chọn)"
+          }
+        },
+        "required": [
+          "boardId",
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "boardId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "boardId"
+        ]
+      }
+    },
+    {
+      "name": "trello.get_card",
+      "service": "trello",
+      "sideEffect": "read",
+      "riskLevel": "low",
+      "description": "Lấy thông tin chi tiết của một thẻ Trello bằng cardId.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cardId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID của thẻ Trello cần xem chi tiết"
+          }
+        },
+        "required": [
+          "cardId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "desc": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "listId": {
+            "type": "string"
+          },
+          "boardId": {
+            "type": "string"
+          },
+          "due": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dueComplete": {
+            "type": "boolean"
+          },
+          "idMembers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "checklists": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "state": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ]
+      }
+    },
+    {
+      "name": "trello.remove_label",
+      "service": "trello",
+      "sideEffect": "write",
+      "riskLevel": "medium",
+      "description": "Gỡ một nhãn (label) khỏi thẻ Trello. Không xóa nhãn khỏi bảng.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cardId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID của thẻ Trello",
+            "x-resource": "card"
+          },
+          "labelId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID của nhãn cần gỡ khỏi thẻ",
+            "x-resource": "trello_label"
+          }
+        },
+        "required": [
+          "cardId",
+          "labelId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "labelId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "labelId"
+        ]
+      }
+    },
+    {
+      "name": "trello.remove_member",
+      "service": "trello",
+      "sideEffect": "write",
+      "riskLevel": "medium",
+      "description": "Gỡ một thành viên khỏi thẻ Trello để điều phối lại người phụ trách.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cardId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID của thẻ Trello",
+            "x-resource": "card"
+          },
+          "memberId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID của thành viên Trello cần gỡ khỏi thẻ",
+            "x-resource": "member"
+          }
+        },
+        "required": [
+          "cardId",
+          "memberId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "idMembers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "idMembers"
+        ]
+      }
+    },
+    {
+      "name": "trello.search_boards",
+      "service": "trello",
+      "sideEffect": "read",
+      "riskLevel": "low",
+      "description": "Tìm kiếm bảng (boards) trên Trello theo từ khóa hoặc tên.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Từ khóa tên bảng cần tìm kiếm"
+          },
+          "limit": {
+            "type": "number",
+            "description": "Số lượng kết quả tối đa trả về (tối đa 10)",
+            "maximum": 10,
+            "default": 10
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name"
+          ]
+        }
+      }
+    },
+    {
+      "name": "trello.search_cards",
+      "service": "trello",
+      "sideEffect": "read",
+      "riskLevel": "low",
+      "description": "Tìm kiếm thẻ (cards) trong Trello theo từ khóa.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Từ khóa tìm kiếm card"
+          },
+          "boardId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID bảng Trello để thu hẹp phạm vi (tùy chọn)",
+            "x-resource": "board"
+          },
+          "listId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID danh sách Trello để thu hẹp phạm vi (tùy chọn)",
+            "x-resource": "list"
+          },
+          "limit": {
+            "type": "number",
+            "description": "Số lượng kết quả tối đa (tối đa 50)",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 10
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "listId": {
+              "type": "string"
+            },
+            "boardId": {
+              "type": "string"
+            },
+            "due": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "dueComplete": {
+              "type": "boolean"
+            },
+            "dateLastActivity": {
+              "type": "string"
+            },
+            "idMembers": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "labels": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "id",
+            "name"
+          ]
+        }
+      }
+    },
+    {
+      "name": "trello.search_labels",
+      "service": "trello",
+      "sideEffect": "read",
+      "riskLevel": "low",
+      "description": "Liệt kê hoặc tìm nhãn (labels) của một bảng Trello theo tên/màu để lấy labelId trước khi gắn nhãn cho thẻ.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "boardId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID của bảng Trello chứa nhãn (bắt buộc; tìm bảng trước)",
+            "x-resource": "board"
+          },
+          "query": {
+            "type": "string",
+            "maxLength": 512,
+            "description": "Từ khóa lọc theo tên hoặc màu nhãn (tùy chọn)"
+          },
+          "limit": {
+            "type": "number",
+            "description": "Số lượng kết quả tối đa (tối đa 10)",
+            "minimum": 1,
+            "maximum": 10,
+            "default": 10
+          }
+        },
+        "required": [
+          "boardId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "color": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "boardId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name"
+          ]
+        }
+      }
+    },
+    {
+      "name": "trello.search_lists",
+      "service": "trello",
+      "sideEffect": "read",
+      "riskLevel": "low",
+      "description": "Tìm kiếm hoặc liệt kê các danh sách (lists) trong một bảng Trello cụ thể.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "boardId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID của bảng Trello",
+            "x-resource": "board"
+          },
+          "query": {
+            "type": "string",
+            "description": "Từ khóa lọc tên danh sách (tùy chọn)"
+          },
+          "limit": {
+            "type": "number",
+            "description": "Số lượng kết quả tối đa trả về (tối đa 10)",
+            "maximum": 10,
+            "default": 10
+          }
+        },
+        "required": [
+          "boardId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "boardId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "boardId"
+          ]
+        }
+      }
+    },
+    {
+      "name": "trello.search_members",
+      "service": "trello",
+      "sideEffect": "read",
+      "riskLevel": "low",
+      "description": "Tìm kiếm thành viên Trello theo tên hoặc username để lấy memberId.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Tên hoặc username của thành viên cần tìm"
+          },
+          "boardId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID của bảng chứa thành viên (bắt buộc; tìm bảng trước)",
+            "x-resource": "board"
+          },
+          "limit": {
+            "type": "number",
+            "description": "Số lượng kết quả tối đa (tối đa 10)",
+            "maximum": 10,
+            "default": 10
+          }
+        },
+        "required": [
+          "query",
+          "boardId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "fullName": {
+              "type": "string"
+            },
+            "username": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "fullName"
+          ]
+        }
+      }
+    },
+    {
+      "name": "trello.set_card_due_complete",
+      "service": "trello",
+      "sideEffect": "write",
+      "riskLevel": "medium",
+      "description": "Đánh dấu hoàn thành (dueComplete = true) hoặc mở lại (dueComplete = false) hạn chót của một thẻ Trello mà không làm ẩn/lưu trữ thẻ.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cardId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID của thẻ Trello cần đánh dấu hoàn thành hạn chót",
+            "x-resource": "card"
+          },
+          "dueComplete": {
+            "type": "boolean",
+            "description": "true nếu đã hoàn thành đúng hạn, false nếu mở lại chưa hoàn thành"
+          }
+        },
+        "required": [
+          "cardId",
+          "dueComplete"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "dueComplete": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "dueComplete"
+        ]
+      }
+    },
+    {
+      "name": "trello.update_card",
+      "service": "trello",
+      "sideEffect": "write",
+      "riskLevel": "medium",
+      "description": "Cập nhật tiêu đề, mô tả, deadline, trạng thái hoặc di chuyển thẻ Trello sang danh sách khác trong cùng bảng. closed: true sẽ lưu trữ (archive) thẻ, thẻ biến khỏi bảng; chỉ dùng khi người dùng yêu cầu lưu trữ/đóng thẻ.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cardId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID của thẻ cần cập nhật",
+            "x-resource": "card"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Tiêu đề mới của thẻ (tùy chọn, tối đa 512 ký tự)"
+          },
+          "desc": {
+            "type": "string",
+            "maxLength": 16384,
+            "description": "Mô tả mới của thẻ (tùy chọn, tối đa 16384 ký tự)"
+          },
+          "due": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,3})?)?(?:Z|[+-]\\d{2}:\\d{2})$",
+            "description": "Hạn chót hoàn thành mới (ISO-8601 date-time có múi giờ, tùy chọn)"
+          },
+          "dueComplete": {
+            "type": "boolean",
+            "description": "Đánh dấu đã hoàn thành hạn chót (true) hoặc chưa hoàn thành (false)"
+          },
+          "closed": {
+            "type": "boolean",
+            "description": "true = lưu trữ (archive) thẻ, thẻ biến khỏi bảng; false = khôi phục thẻ đã lưu trữ"
+          },
+          "idList": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID danh sách mới (cùng bảng với thẻ) nếu muốn di chuyển thẻ",
+            "x-resource": "list"
+          }
+        },
+        "required": [
+          "cardId"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "listId": {
+            "type": "string"
+          },
+          "dueComplete": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ]
+      }
+    },
+    {
+      "name": "trello.update_checklist_item",
+      "service": "trello",
+      "sideEffect": "write",
+      "riskLevel": "medium",
+      "description": "Đánh dấu hoàn thành (complete) hoặc chưa hoàn thành (incomplete) một mục con trong checklist của thẻ Trello theo tên mục.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cardId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID của thẻ Trello chứa checklist",
+            "x-resource": "card"
+          },
+          "itemName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Tên mục công việc con trong checklist cần cập nhật trạng thái"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "complete",
+              "incomplete"
+            ],
+            "description": "Trạng thái mới của mục checklist: complete (đã xong) hoặc incomplete (chưa xong)"
+          },
+          "checkItemId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "ID của mục checklist (tùy chọn nếu đã biết)"
+          }
+        },
+        "required": [
+          "cardId",
+          "itemName",
+          "state"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "cardId": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "cardId",
+          "name",
+          "state"
+        ]
+      }
+    }
+  ]
+}

@@ -4,9 +4,34 @@ import { createHash, randomUUID } from 'node:crypto';
 import { encryptCredentials } from '../../../../packages/tool-adapters/src/crypto.js';
 import { hashPassword } from '../../../chat-api/src/db/repositories/user-repo.js';
 import { computeDigestConfigHash } from '../../../chat-api/src/services/schedules/github-digest-candidate.js';
+import {
+  canonicalizeJsonValue,
+  normalizeDigestRecurrence,
+  validateGenericDigestInput,
+} from '@wap/tool-schemas';
 import { certifyFixturePlan, fixtureConversation, fixtureMessage } from './persisted-artifacts.fixture.js';
 
+function computeGenericDigestHashForTest(config: Record<string, unknown>, recurrence: any): string {
+  const withoutHash = Object.fromEntries(
+    Object.entries(config).filter(([key]) => key !== 'configHash'),
+  );
+  const normalizedConfig = validateGenericDigestInput(withoutHash);
+  if (!normalizedConfig.ok) {
+    throw new Error(`Invalid generic digest config: ${normalizedConfig.error}`);
+  }
+  const normalizedRecurrence = normalizeDigestRecurrence(recurrence);
+  if (!normalizedRecurrence.ok) {
+    throw new Error(`Invalid generic digest recurrence: ${normalizedRecurrence.error}`);
+  }
+  const payload = canonicalizeJsonValue({
+    config: normalizedConfig.value,
+    recurrence: normalizedRecurrence.value,
+  });
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
 const enabled = process.env.SANDBOX_SCENARIO === 'schedule';
+const genericDigestCreateEnabled = process.env.GENERIC_DIGEST_CREATE_ENABLED === 'on';
 const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || '01234567890123456789012345678901';
 
 async function loginUser(page: Page, email: string, password: string, workspaceId?: string) {
@@ -78,12 +103,20 @@ test('GITHUB-DIGEST: [USER_FLOW_E2E] admin selects team repos, member connects f
       "INSERT INTO workspace_members(workspace_id, user_id, role, status) VALUES($1, $2, 'admin', 'active'), ($1, $3, 'member', 'active')",
       [workspaceId, adminId, memberId]
     );
+    const slackFixtureOrigin = process.env.SLACK_SANDBOX_API_BASE_URL;
     await db.query(
-      `INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status)
-       SELECT gen_random_uuid(), service, NULL, $1, config, status
-       FROM service_credentials
-       WHERE service = 'slack' AND user_id IS NULL AND workspace_id IS NULL`,
-      [workspaceId]
+      "INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status) VALUES($1, 'slack', NULL, $2, $3, 'active')",
+      [
+        randomUUID(),
+        workspaceId,
+        encryptCredentials(
+          {
+            botToken: 'xoxb-sandbox-slack-token',
+            allowedScope: { channels: ['C01GENERAL', 'C01ATITEST'] },
+          },
+          ENCRYPTION_KEY,
+        ),
+      ],
     );
 
     refusalConvId = (
@@ -145,9 +178,18 @@ test('GITHUB-DIGEST: [USER_FLOW_E2E] admin selects team repos, member connects f
     const connectFromChatBtn = page.locator('#github-connect');
     await expect(connectFromChatBtn).toBeVisible();
     const callbackResponsePromise = page.waitForResponse(
-      (res) => res.url().includes('/api/connections/github/callback') && res.request().method() === 'POST',
+      (res) =>
+        (res.url().includes('/api/connections/native/github/') || res.url().includes('/api/connections/github/callback')) &&
+        res.url().endsWith('/callback') &&
+        res.request().method() === 'POST',
     );
     await connectFromChatBtn.click();
+    const hostConfirm = page.getByRole('region', { name: 'Xác nhận máy chủ GitHub' });
+    await expect(hostConfirm).toBeVisible();
+    await expect(hostConfirm).toContainText('Authorize:');
+    await expect(hostConfirm).toContainText('Token:');
+    await expect(hostConfirm).toContainText('API:');
+    await hostConfirm.getByRole('button', { name: 'Tiếp tục tới GitHub' }).click();
     const callbackResponse = await callbackResponsePromise;
     expect(callbackResponse.status()).toBe(200);
 
@@ -173,49 +215,96 @@ test('GITHUB-DIGEST: [USER_FLOW_E2E] admin selects team repos, member connects f
     await expect(page.locator('[data-moment="schedule"]')).toBeVisible();
     const autoRadio = page.locator('#schedule-mode-auto-digest');
     await expect(autoRadio).toBeVisible();
-    await expect(autoRadio).toBeEnabled();
-    await autoRadio.click();
 
-    await expect(page.getByText(/Repo: owner\/repo · Kênh Slack: #general/)).toBeVisible();
-    await page.screenshot({ path: testInfo.outputPath('github-digest-slack-proposal.png'), fullPage: true });
+    if (genericDigestCreateEnabled) {
+      await expect(autoRadio).toBeEnabled();
+      await autoRadio.click();
 
-    const confirmAutoBtn = page.getByRole('button', { name: 'Xác nhận và bật tự gửi', exact: true });
-    await expect(confirmAutoBtn).toBeVisible();
-    await confirmAutoBtn.click();
+      const v1Preview = page.getByTestId('generic-digest-v1-preview');
+      await expect(v1Preview).toBeVisible();
+      await expect(v1Preview).toContainText('owner/repo');
+      await expect(v1Preview).toContainText('bob_octo');
+      await expect(v1Preview).toContainText('staleDays: 2');
+      await expect(v1Preview).toContainText('C01GENERAL');
+      await page.screenshot({ path: testInfo.outputPath('github-digest-slack-proposal.png'), fullPage: true });
 
-    await expect(page.getByRole('status').filter({ hasText: 'Đang bật' })).toBeVisible();
-    await expect(page.getByText('Tự gửi', { exact: true })).toBeVisible();
+      const confirmAutoBtn = page.getByRole('button', { name: 'Xác nhận và bật tự gửi', exact: true });
+      await expect(confirmAutoBtn).toBeVisible();
+      await confirmAutoBtn.click();
 
-    // C1-03: Verify (read-only SELECT, zero post-confirmation SQL mutation) that confirmProposal pinned the real UUID credentialId from the start
-    const schedRow = (
-      await db.query(
-        'SELECT id, recurrence, digest_config, digest_config_hash FROM schedules WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
-        [memberId],
-      )
-    ).rows[0];
-    expect(schedRow.digest_config.credentialId).toBe(memberCredRow.id);
-    expect(schedRow.digest_config_hash).toBe(
-      computeDigestConfigHash({
-        config: schedRow.digest_config,
-        recurrence: schedRow.recurrence,
-        userId: memberId,
-      }),
-    );
+      await expect(page.getByRole('status').filter({ hasText: 'Đang bật' })).toBeVisible();
+      await expect(page.getByText('Tự gửi', { exact: true })).toBeVisible();
 
-    // Run now and verify the digest is sent automatically without waiting for manual approval
-    await page.getByRole('button', { name: 'Chạy lượt này ngay' }).click();
-    await expect(page.getByRole('status').filter({ hasText: 'Đã gửi · 3 mục' })).toBeVisible();
-    await expect(page.getByText(/Bản tin GitHub tự động của Planora/)).toBeVisible();
+      // Verify V1 digest schedule pinned the real UUID credentialId and canonical SHA-256 configHash
+      const schedRow = (
+        await db.query(
+          'SELECT id, kind, recurrence, digest_config, digest_config_hash FROM schedules WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
+          [memberId],
+        )
+      ).rows[0];
+      expect(schedRow.kind).toBe('digest');
+      expect(schedRow.digest_config.version).toBe(1);
+      expect(schedRow.digest_config.sources[0]?.pluginId).toBe('github');
+      expect(schedRow.digest_config.sources[0]?.binding?.credentialId).toBe(memberCredRow.id);
+      expect(schedRow.digest_config_hash).toBe(
+        computeGenericDigestHashForTest(schedRow.digest_config, schedRow.recurrence),
+      );
 
-    // Verify on Tự động (/inbox) that the schedule shows "Tự gửi" and the latest run shows "Đã gửi" + destination (#general)
-    await page.goto('/inbox');
-    const scheduleRegion = page.getByRole('region', { name: 'Lịch chạy' });
-    await expect(scheduleRegion).toBeVisible();
-    await expect(scheduleRegion.getByText('Tự gửi')).toBeVisible();
+      if (slackFixtureOrigin) {
+        await fetch(`${slackFixtureOrigin}/_fixture/reset`, { method: 'POST' });
+      }
 
-    await scheduleRegion.getByRole('button', { name: 'Xem 10 lượt gần nhất' }).click();
-    await expect(scheduleRegion.getByText(/^Đã gửi/).first()).toBeVisible();
-    await expect(scheduleRegion.getByText('(#general)').first()).toBeVisible();
+      // Run now and verify the digest is sent automatically without waiting for manual approval
+      await page.getByRole('button', { name: 'Chạy lượt này ngay' }).click();
+      await expect(page.getByRole('status').filter({ hasText: /Đã tự gửi báo cáo/ })).toBeVisible();
+
+      if (slackFixtureOrigin) {
+        const fxState = (await (await fetch(`${slackFixtureOrigin}/_fixture/state`)).json()) as {
+          sendCalls: number;
+          posts: Array<{ channel: string; ts: string; externalId: string }>;
+        };
+        expect(fxState.sendCalls).toBe(1);
+        expect(fxState.posts).toHaveLength(1);
+        const runRow = (
+          await db.query(
+            'SELECT status, delivery FROM schedule_runs WHERE schedule_id = $1 ORDER BY created_at DESC LIMIT 1',
+            [schedRow.id],
+          )
+        ).rows[0];
+        expect(runRow?.status).toBe('digest_sent');
+        expect(runRow?.delivery?.externalId).toBe(fxState.posts[0]!.externalId);
+      }
+
+      // Verify on Tự động (/inbox) that the schedule shows "Tự gửi" and the latest run shows "Đã gửi" + destination (#general)
+      await page.goto('/inbox');
+      const scheduleRegion = page.getByRole('region', { name: 'Lịch chạy' });
+      await expect(scheduleRegion).toBeVisible();
+      await expect(scheduleRegion.getByText('Tự gửi', { exact: true })).toBeVisible();
+
+      await scheduleRegion.getByRole('button', { name: 'Xem 10 lượt gần nhất' }).click();
+      await expect(scheduleRegion.getByText(/Đã (?:tự )?gửi/).first()).toBeVisible();
+      await expect(scheduleRegion.getByText(/#general|C01GENERAL/).first()).toBeVisible();
+    } else {
+      // Flag OFF: migrated GitHub source must block new auto creation (zero legacy fallback).
+      await expect(autoRadio).toBeDisabled();
+      const manualRadio = page.locator('#schedule-mode-manual');
+      await expect(manualRadio).toBeChecked();
+      await page.screenshot({ path: testInfo.outputPath('github-digest-flag-off-blocked.png'), fullPage: true });
+
+      const confirmManualBtn = page.getByRole('button', { name: /Xác nhận/ });
+      await expect(confirmManualBtn).toBeVisible();
+      await confirmManualBtn.click();
+
+      await expect(page.getByRole('status').filter({ hasText: 'Đang bật' })).toBeVisible();
+      const schedRows = (
+        await db.query(
+          'SELECT id, kind FROM schedules WHERE user_id = $1 ORDER BY created_at DESC',
+          [memberId],
+        )
+      ).rows;
+      expect(schedRows).toHaveLength(1);
+      expect(schedRows[0]?.kind).toBe('plan');
+    }
 
     expect(externalRequests).toEqual([]);
   } finally {
@@ -465,6 +554,123 @@ test('GITHUB-DIGEST: [SEEDED_INTEGRATION] extended GitHub tools plan destination
     await page.screenshot({ path: testInfo.outputPath('github-digest-telegram-proposal.png'), fullPage: true });
 
     expect(externalRequests).toEqual([]);
+  } finally {
+    await db.end();
+  }
+});
+
+test('GITHUB-DIGEST: [SEEDED_LEGACY_REGRESSION] pre-existing github_digest schedule still runs and delivers regardless of V1 creation flag', async ({ page }) => {
+  test.skip(!enabled, 'requires schedule sandbox scenario with SCHEDULES_ENABLED=on');
+
+  const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+  const workspaceId = randomUUID();
+  const memberId = randomUUID();
+  const memberEmail = `github-legacy-${memberId}@example.test`;
+  const memberPassword = 'Member@12345678';
+  const credId = randomUUID();
+
+  try {
+    const adminId = (await db.query('SELECT id FROM users WHERE email = $1', [process.env.CHAT_ADMIN_EMAIL!])).rows[0].id as string;
+    await db.query(
+      "INSERT INTO users(id, email, password, name, status, role, email_verified) VALUES($1, $2, $3, 'GitHub Legacy User', 'active', 'member', true)",
+      [memberId, memberEmail, hashPassword(memberPassword)],
+    );
+    await db.query(
+      "INSERT INTO workspaces(id, name, invite_code, created_by) VALUES($1, 'ATI GitHub Legacy WS', $2, $3)",
+      [workspaceId, `GL-${workspaceId.slice(0, 8).toUpperCase()}`, adminId],
+    );
+    await db.query(
+      "INSERT INTO workspace_members(workspace_id, user_id, role, status) VALUES($1, $2, 'admin', 'active'), ($1, $3, 'member', 'active')",
+      [workspaceId, adminId, memberId],
+    );
+    await db.query(
+      "INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status) VALUES($1, 'slack', NULL, $2, $3, 'active')",
+      [
+        randomUUID(),
+        workspaceId,
+        encryptCredentials(
+          {
+            botToken: 'xoxb-sandbox-slack-token',
+            allowedScope: { channels: ['C_GENERAL', 'C_ATI_TEST'] },
+          },
+          ENCRYPTION_KEY,
+        ),
+      ],
+    );
+    await db.query(
+      "INSERT INTO service_credentials(id, service, user_id, workspace_id, config, status) VALUES($1, 'github', $2, NULL, $3, 'active')",
+      [
+        credId,
+        memberId,
+        encryptCredentials(
+          {
+            accessToken: 'gho_admin_fixture_token',
+            login: 'admin_octo',
+            githubUserId: '9001',
+            connectedAt: new Date().toISOString(),
+          },
+          ENCRYPTION_KEY,
+        ),
+      ],
+    );
+    await db.query('INSERT INTO github_team_scope(id, chosen_by) VALUES($1, $2)', [workspaceId, adminId]);
+    await db.query(
+      "INSERT INTO github_team_repos(scope_id, repo_id, full_name, name, position) VALUES($1, '100', 'owner/repo', 'repo', 1)",
+      [workspaceId],
+    );
+
+    const convId = (
+      await db.query(
+        "INSERT INTO conversations(user_id, workspace_id, workspace_mode) VALUES($1, $2, 'organization') RETURNING id",
+        [memberId, workspaceId],
+      )
+    ).rows[0].id as string;
+    const recurrence = { type: 'daily' as const, time: '08:00' };
+    const config = {
+      credentialId: credId,
+      githubUserId: '9001',
+      login: 'admin_octo',
+      repos: ['owner/repo'],
+      channelId: 'C_GENERAL',
+      channelName: 'general',
+      staleDays: 2,
+    };
+    const configHash = computeDigestConfigHash({ config, recurrence, userId: memberId });
+    const scheduleId = (
+      await db.query(
+        `INSERT INTO schedules(user_id, conv_id, workspace_id, workspace_mode, name, request, recurrence, services, status, kind, digest_config, digest_config_hash, digest_approved_at, next_run_at)
+         VALUES($1, $2, $3, 'organization', 'Bản tin GitHub cũ', 'Mỗi sáng 8 giờ, gửi bản tin GitHub repo owner/repo lên Slack #general', $4::jsonb, $5, 'active', 'github_digest', $6::jsonb, $7, now(), now() + interval '1 day')
+         RETURNING id`,
+        [memberId, convId, workspaceId, JSON.stringify(recurrence), ['github', 'slack'], JSON.stringify(config), configHash],
+      )
+    ).rows[0].id as string;
+    await fixtureMessage(db, convId, 'user', 'Mỗi sáng 8 giờ, gửi bản tin GitHub repo owner/repo lên Slack #general');
+    await fixtureMessage(db, convId, 'assistant', 'Đã bật lịch bản tin GitHub cũ.', {
+      type: 'schedule_state',
+      scheduleId,
+      status: 'active',
+    });
+
+    await loginUser(page, memberEmail, memberPassword, workspaceId);
+    await page.goto('/inbox');
+    const scheduleRegion = page.getByRole('region', { name: 'Lịch chạy' });
+    await expect(scheduleRegion).toBeVisible();
+    await expect(scheduleRegion.getByText('Bản tin GitHub cũ')).toBeVisible();
+    await scheduleRegion.getByRole('button', { name: /Chạy/ }).click();
+    await expect
+      .poll(async () => {
+        const r = (
+          await db.query(
+            'SELECT status FROM schedule_runs WHERE schedule_id = $1 ORDER BY created_at DESC LIMIT 1',
+            [scheduleId],
+          )
+        ).rows[0];
+        return r?.status;
+      })
+      .toBe('digest_sent');
+
+    const kindRow = (await db.query('SELECT kind FROM schedules WHERE id = $1', [scheduleId])).rows[0];
+    expect(kindRow?.kind).toBe('github_digest');
   } finally {
     await db.end();
   }

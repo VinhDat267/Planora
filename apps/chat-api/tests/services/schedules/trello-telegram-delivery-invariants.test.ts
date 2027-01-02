@@ -4,7 +4,8 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { encryptCredentials, StepError, TelegramAdapter } from '@wap/tool-adapters';
-import type { TelegramDigestConfig, TrelloDigestConfig } from '@wap/tool-schemas';
+import { TRELLO_SERVICE, type TelegramDigestConfig, type TrelloDigestConfig } from '@wap/tool-schemas';
+import { createTrelloServiceAdapterDelegate } from '../../../src/services/plugins/native/trello.js';
 import { createMigratedSchema } from '../../helpers/gmail-test-db.js';
 import { CredentialRepo } from '../../../src/db/repositories/credential-repo.js';
 import { TrelloTeamRepo } from '../../../src/db/repositories/trello-team-repo.js';
@@ -1011,10 +1012,19 @@ describe('Trello & Telegram Digest Delivery, Scope, Preflight & Recovery Invaria
     const factory = new AdapterFactory({
       credentialRepo: sOrg.credentials,
       encryptionKey: KEY,
-      trelloTeamRepo: teamRepo,
-      trelloTokens: {
-        forConnection: () => ({ getAccessToken: async () => 'at_fixture' }),
-      } as any,
+      serviceAdapters: new Map([
+        [
+          TRELLO_SERVICE.id,
+          createTrelloServiceAdapterDelegate({
+            credentialRepo: sOrg.credentials,
+            encryptionKey: KEY,
+            trelloTeamRepo: teamRepo,
+            trelloTokens: {
+              forConnection: () => ({ getAccessToken: async () => 'at_fixture' }),
+            } as any,
+          }),
+        ],
+      ]),
     });
     await expect(
       factory.getAdapterForService('trello', {
@@ -1023,7 +1033,10 @@ describe('Trello & Telegram Digest Delivery, Scope, Preflight & Recovery Invaria
         workspaceMode: 'organization',
         workspaceId: null,
       }),
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({
+      category: 'AUTH_ERROR',
+      message: 'Không gian làm việc Tổ chức không hợp lệ.',
+    });
     await expect(
       factory.getAdapterForService('slack', {
         userId: sOrg.owner.id,

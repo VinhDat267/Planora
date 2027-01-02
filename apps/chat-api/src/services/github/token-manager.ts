@@ -1,5 +1,6 @@
 import { StepError } from '@wap/tool-adapters';
 import type { CredentialRepo, PersonalSecretSession } from '../../db/repositories/credential-repo.js';
+import type { LeaseTokenManager } from '../plugins/token-manager.js';
 import { GitHubOAuthError, type GitHubOAuthClient } from './oauth-client.js';
 
 const REFRESH_SKEW_MS = 60_000;
@@ -9,6 +10,7 @@ export interface GitHubTokenManagerOptions {
   client: Pick<GitHubOAuthClient, 'refresh'>;
   credentials: Pick<CredentialRepo, 'rotatePersonalSecret' | 'markReconnectRequired'> &
     Partial<Pick<CredentialRepo, 'withPersonalSecretLock'>>;
+  leaseTokenManager?: Pick<LeaseTokenManager, 'access'>;
   clock?: () => number;
   refreshTimeoutMs?: number;
   onReconnectRequired?: (userId: string) => void;
@@ -83,7 +85,7 @@ export class GitHubTokenManager {
     userId: string,
     credentialId: string,
     secrets: GitHubConnectionSecrets | string
-  ): { getAccessToken(options?: { signal?: AbortSignal; forceRefresh?: boolean }): Promise<string> } {
+  ): { getAccessToken(options?: { signal?: AbortSignal; forceRefresh?: boolean; failedAccessTokenHash?: string }): Promise<string> } {
     const raw: GitHubConnectionSecrets =
       typeof secrets === 'string' ? { accessToken: secrets } : secrets;
     const normalized: GitHubConnectionSecrets = isNonExpiringGitHubToken(raw.accessToken)
@@ -123,7 +125,7 @@ export class GitHubTokenManager {
     userId: string,
     credentialId: string,
     secrets: GitHubConnectionSecrets,
-    options: { signal?: AbortSignal; forceRefresh?: boolean } = {}
+    options: { signal?: AbortSignal; forceRefresh?: boolean; failedAccessTokenHash?: string } = {}
   ): Promise<string> {
     if (options.signal?.aborted) throw this.failure('NETWORK');
     const key = `${userId}:${credentialId}`;
@@ -146,6 +148,44 @@ export class GitHubTokenManager {
         throw this.failure('AUTH_ERROR', 401);
       }
       return token;
+    }
+
+    if (this.options.leaseTokenManager) {
+      const generation = this.generation.get(userId) ?? 0;
+      const effectiveSignal = options.signal
+        ? AbortSignal.any([options.signal, AbortSignal.timeout(this.refreshTimeoutMs + LOCK_WAIT_SLACK_MS)])
+        : AbortSignal.timeout(this.refreshTimeoutMs + LOCK_WAIT_SLACK_MS);
+      try {
+        const managed = await this.options.leaseTokenManager.access({
+          scope: {
+            kind: 'native',
+            service: 'github',
+            userId,
+            workspaceId: null,
+            expectedCredentialId: credentialId,
+          },
+          signal: effectiveSignal,
+          refreshIfExpiryUnknown: true,
+          ...(options.forceRefresh ? { forceRefresh: true } : {}),
+          ...(options.failedAccessTokenHash ? { failedAccessTokenHash: options.failedAccessTokenHash } : {}),
+        });
+        if ((this.generation.get(userId) ?? 0) === generation) {
+          this.cache.set(key, {
+            accessToken: managed.accessToken,
+            ...(managed.tokenExpiresAt ? { expiresAt: managed.tokenExpiresAt.getTime() } : {}),
+          });
+        }
+        return managed.accessToken;
+      } catch (err) {
+        if ((this.generation.get(userId) ?? 0) === generation && err instanceof StepError && err.category === 'AUTH_ERROR') {
+          this.cache.delete(key);
+          this.refreshTokens.delete(key);
+          this.revokedConnections.add(key);
+          this.options.onReconnectRequired?.(userId);
+        }
+        if (err instanceof StepError) throw err;
+        throw this.failure('NETWORK');
+      }
     }
 
     if (

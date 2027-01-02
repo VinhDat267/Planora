@@ -131,4 +131,34 @@ describe('GitHub OAuth configuration', () => {
     expect(() => validateEnv({ ...github, GITHUB_OAUTH_TOKEN_URL: 'http://user:pass@127.0.0.1:4105/token' })).toThrow('GITHUB_OAUTH_TOKEN_URL');
     expect(() => validateEnv({ ...github, GITHUB_API_BASE_URL: 'http://127.0.0.1:4105/api#frag' })).toThrow('GITHUB_API_BASE_URL');
   });
+
+  it('F9: native callback origin follows validated GITHUB_OAUTH_REDIRECT_URI when APP_BASE_URL and SMTP are omitted in live mode', () => {
+    const derived = validateEnv({
+      ...live,
+      ...github,
+      GITHUB_OAUTH_REDIRECT_URI: 'https://ati.example/connections/github/callback',
+    });
+    expect(derived.NATIVE_OAUTH_BASE_URL).toBe('https://ati.example');
+    expect(derived.APP_BASE_URL).toBe('http://127.0.0.1:5174');
+
+    const explicit = validateEnv({
+      ...live,
+      ...github,
+      APP_BASE_URL: 'https://ati.example',
+      GITHUB_OAUTH_REDIRECT_URI: 'https://ati.example/connections/github/callback',
+    });
+    expect(explicit.NATIVE_OAUTH_BASE_URL).toBe('https://ati.example');
+
+    const fallbackDefault = validateEnv({ ...live });
+    expect(fallbackDefault.NATIVE_OAUTH_BASE_URL).toBe('http://127.0.0.1:5174');
+
+    expect(() =>
+      validateEnv({
+        ...live,
+        ...github,
+        APP_BASE_URL: 'https://other.example',
+        GITHUB_OAUTH_REDIRECT_URI: 'https://ati.example/connections/github/callback',
+      }),
+    ).toThrow(/origin mismatch/i);
+  });
 });

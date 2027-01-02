@@ -11,7 +11,7 @@ export interface GitHubAdapterConfig extends BaseAdapterConfig {
 const defaultApiBase = 'https://api.github.com';
 const sharedGitHubLimiter = new GlobalRateLimiter({ maxRequests: 5000, windowMs: 60 * 60 * 1000 });
 const repositoryPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-const SAFE_QUALIFIER_RE = /^(?:-?is:(?:open|closed|issue|pr|merged|unmerged|draft)|no:(?:assignee|label|milestone|review)|review:(?:none|required|approved|changes_requested)|draft:(?:true|false)|-?label:[A-Za-z0-9_.-]+|assignee:[A-Za-z0-9_-]+|author:[A-Za-z0-9_-]+|involves:[A-Za-z0-9_-]+|mentions:[A-Za-z0-9_-]+|head:[A-Za-z0-9_./-]+|base:[A-Za-z0-9_./-]+|(?:created|updated|closed|merged):(?:>=|<=|>|<)\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?)$/i;
+const SAFE_QUALIFIER_RE = /^(?:-?is:(?:open|closed|issue|pr|merged|unmerged|draft)|no:(?:assignee|label|milestone|review)|review:(?:none|required|approved|changes_requested)|draft:(?:true|false)|-?label:[A-Za-z0-9_.-]+|assignee:[A-Za-z0-9_-]+|author:[A-Za-z0-9_-]+|involves:[A-Za-z0-9_-]+|mentions:[A-Za-z0-9_-]+|head:[A-Za-z0-9_./-]+|base:[A-Za-z0-9_./-]+|(?:created|updated|closed|merged):(?:(?:>=|<=|>|<)\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?|\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?\.\.\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?))$/i;
 
 export function buildIssueSearchQuery(repo: string, rawQuery: string): { q: string; allowPullRequests: boolean } {
   const trimmed = rawQuery.trim();

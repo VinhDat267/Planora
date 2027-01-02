@@ -33,6 +33,7 @@ import {
   verifyApprovedGenericDigestLive,
   verifyApprovedGenericDigestScheduleRecord,
   verifyGenericDigestSourceLive,
+  type GenericDigestAuthorityErrorCode,
   type GenericDigestAuthorityScheduleRecord,
   type GenericDigestWorkspaceContextRecord,
   type VerifyGenericDigestLocalInTxFn,
@@ -59,6 +60,15 @@ const SAFE_UNCERTAIN_MESSAGES: Readonly<Record<GenericDigestUnknownReasonCode, s
 
 function safeUncertainReason(reasonCode: GenericDigestUnknownReasonCode): string {
   return SAFE_UNCERTAIN_MESSAGES[reasonCode] ?? SAFE_UNCERTAIN_MESSAGES.unknown;
+}
+
+function preDispatchStatus(
+  code: GenericDigestAuthorityErrorCode,
+  signal: AbortSignal,
+): 'interrupted' | 'digest_failed' | 'blocked' {
+  if (code === 'ABORTED' || signal.aborted) return 'interrupted';
+  if (code === 'CONNECTION_UNAVAILABLE') return 'digest_failed';
+  return 'blocked';
 }
 
 export type GenericDigestPluginSource =
@@ -160,6 +170,7 @@ interface UnlockedRunScheduleRow {
   schedule_id: string;
   schedule_version: number;
   trigger: 'scheduled' | 'manual' | 'replan';
+  due_at: string | Date;
   run_status: string;
   delivery_started_at: string | null;
   delivery_resolution: string | null;
@@ -507,6 +518,7 @@ export async function runGenericDigest(
             r.schedule_id,
             r.schedule_version,
             r.trigger,
+            r.due_at,
             r.status AS run_status,
             r.delivery_started_at::text AS delivery_started_at,
             r.delivery_resolution,
@@ -641,10 +653,7 @@ export async function runGenericDigest(
     signal,
   });
   if (!initialLive.ok) {
-    await stop(
-      initialLive.code === 'ABORTED' || signal.aborted ? 'interrupted' : 'blocked',
-      initialLive.reason,
-    );
+    await stop(preDispatchStatus(initialLive.code, signal), initialLive.reason);
   }
   const approved = initialLive as Extract<typeof initialLive, { ok: true }>;
   const approvedConfig = approved.config;
@@ -659,6 +668,29 @@ export async function runGenericDigest(
           extractGenericDigestCredentialIds(approvedConfig, expectedCredentialIds),
         )
       : null;
+
+  // Resolve the deterministic read window ONCE from scheduled due_at (never worker clock).
+  const currentDueAt = row.due_at instanceof Date ? row.due_at : new Date(row.due_at);
+  const prevScheduledRes = await pool.query<{ prev_due_at: string | Date | null }>(
+    `SELECT MAX(due_at) AS prev_due_at
+       FROM schedule_runs
+      WHERE schedule_id = $1
+        AND trigger = 'scheduled'
+        AND status = 'digest_sent'
+        AND due_at < $2`,
+    [scheduleId, currentDueAt],
+  );
+  const rawPrevDueAt = prevScheduledRes.rows[0]?.prev_due_at;
+  const previousScheduledDueAt = rawPrevDueAt
+    ? rawPrevDueAt instanceof Date
+      ? rawPrevDueAt
+      : new Date(rawPrevDueAt)
+    : null;
+  const readWindow = {
+    dueAt: currentDueAt,
+    recurrence: row.recurrence,
+    previousScheduledDueAt,
+  };
 
   // Step 2: Read sources strictly in `config.sources` order (zero TX open).
   const sourceResults: DigestSourceReadResult[] = [];
@@ -687,10 +719,7 @@ export async function runGenericDigest(
       signal,
     });
     if (!srcLive.ok) {
-      await stop(
-        srcLive.code === 'ABORTED' || signal.aborted ? 'interrupted' : 'blocked',
-        srcLive.reason,
-      );
+      await stop(preDispatchStatus(srcLive.code, signal), srcLive.reason);
     }
 
     const sourcePlugin = lookupPluginEntry(srcPluginLookup, entry.pluginId);
@@ -706,6 +735,7 @@ export async function runGenericDigest(
         workspaceMode,
         workspaceId,
         entry,
+        window: readWindow,
         signal,
       });
     } catch (err) {
@@ -850,10 +880,7 @@ export async function runGenericDigest(
       signal,
     });
     if (!liveBeforeAi.ok) {
-      await stop(
-        liveBeforeAi.code === 'ABORTED' || signal.aborted ? 'interrupted' : 'blocked',
-        liveBeforeAi.reason,
-      );
+      await stop(preDispatchStatus(liveBeforeAi.code, signal), liveBeforeAi.reason);
     }
     unionInto(
       expectedCredentialIds,
@@ -1104,10 +1131,7 @@ export async function runGenericDigest(
     signal,
   });
   if (!liveBeforeClaim.ok) {
-    await stop(
-      liveBeforeClaim.code === 'ABORTED' || signal.aborted ? 'interrupted' : 'blocked',
-      liveBeforeClaim.reason,
-    );
+    await stop(preDispatchStatus(liveBeforeClaim.code, signal), liveBeforeClaim.reason);
   }
   unionInto(
     expectedCredentialIds,

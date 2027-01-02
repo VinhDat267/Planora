@@ -125,7 +125,7 @@ describe('Task 8: GitHub auto_digest execution in ScheduleRunner on PostgreSQL',
             execute: async (tool: string, args: any) => {
               if (tool === 'github.search_issues') {
                 githubQueries.push(args.query);
-                if (args.query.includes('created:>=')) {
+                if (args.query.includes('created:') && args.query.includes('..')) {
                   return [{ id: '1', number: 12, title: 'Bug <!channel> & <https://evil.example>', state: 'open' }];
                 }
                 if (args.query.includes('is:pr')) {
@@ -169,8 +169,8 @@ describe('Task 8: GitHub auto_digest execution in ScheduleRunner on PostgreSQL',
     await runner.tick();
     await runner.stop();
 
-    // Verify SINCE = dueAt (2026-10-26T01:00:00Z) - 24h = 2026-10-25T01:00:00Z
-    expect(githubQueries.some((q) => q.includes('created:>=2026-10-25T01:00:00Z'))).toBe(true);
+    // Verify SINCE = dueAt (2026-10-26T01:00:00Z) - 24h = 2026-10-25T01:00:00Z, closed end = 2026-10-26T00:59:59Z
+    expect(githubQueries.some((q) => q.includes('created:2026-10-25T01:00:00Z..2026-10-26T00:59:59Z'))).toBe(true);
     expect(slackMessages).toHaveLength(1);
     expect(slackMessages[0]!.channel).toBe('C0123456789');
     expect(slackMessages[0]!.text).toContain('@octocat');
@@ -311,7 +311,7 @@ describe('Task 8: GitHub auto_digest execution in ScheduleRunner on PostgreSQL',
       getAdapter: async (serviceName) => ({
         execute: async (tool: string, args: any) => {
           if (serviceName === 'github' && tool === 'github.search_issues') {
-            if (args.query.includes('created:>=')) capturedNewIssueQueries.push(args.query);
+            if (args.query.includes('created:') && args.query.includes('..')) capturedNewIssueQueries.push(args.query);
             return [];
           }
           if (serviceName === 'slack' && tool === 'slack.search_channels') {
@@ -341,7 +341,13 @@ describe('Task 8: GitHub auto_digest execution in ScheduleRunner on PostgreSQL',
 
     // Manual run at 08:05 VN (2026-10-26T01:05:00Z)
     now = new Date('2026-10-26T01:05:00.000Z');
-    await serviceWithRunner.startRun({ userId: owner.id, scheduleId: schedule.id, trigger: 'manual', now });
+    const manualRun = await serviceWithRunner.startRun({ userId: owner.id, scheduleId: schedule.id, trigger: 'manual', now });
+    // startRun enqueues runner.planNow asynchronously; wait for it to finish before stopping the runner.
+    await vi.waitFor(async () => {
+      expect(capturedNewIssueQueries).toHaveLength(1);
+      const row = (await db.pool.query('SELECT status FROM schedule_runs WHERE id = $1', [manualRun.id])).rows[0];
+      expect(row?.status).toBe('digest_sent');
+    });
     await runner.stop();
 
     // Now run scheduled tick at 08:07 VN (2026-10-26T01:07:10Z)
@@ -357,8 +363,8 @@ describe('Task 8: GitHub auto_digest execution in ScheduleRunner on PostgreSQL',
     await runner2.stop();
 
     expect(capturedNewIssueQueries).toHaveLength(2);
-    // Scheduled run at 08:07 must use 08:07 - 24h (2026-10-25T01:07:00Z), NOT 08:05 (2026-10-26T01:05:00Z)
-    expect(capturedNewIssueQueries[1]).toContain('created:>=2026-10-25T01:07:00Z');
+    // Scheduled run at 08:07 must use 08:07 - 24h .. 08:06:59, NOT manual 08:05
+    expect(capturedNewIssueQueries[1]).toContain('created:2026-10-25T01:07:00Z..2026-10-26T01:06:59Z');
   });
 
   it('3. blocks run and pauses schedule without calling Slack when digest_config_hash is tampered in DB', async () => {
@@ -1911,7 +1917,7 @@ describe('Task 8: GitHub auto_digest execution in ScheduleRunner on PostgreSQL',
       getAdapter: async (serviceName) => ({
         execute: async (tool: string, args: any) => {
           if (serviceName === 'github' && tool === 'github.search_issues') {
-            if (args.query.includes('created:>=')) {
+            if (args.query.includes('created:') && args.query.includes('..')) {
               return Array.from({ length: 12 }, (_, idx) => ({
                 id: String(idx + 1),
                 number: idx + 1,

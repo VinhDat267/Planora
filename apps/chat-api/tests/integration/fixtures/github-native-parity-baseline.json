@@ -1,0 +1,658 @@
+{
+  "serviceId": "github",
+  "serviceName": "GitHub",
+  "scopeKey": "repos",
+  "routing": {
+    "keywords": [
+      "github",
+      "issue",
+      "issues",
+      "pull request",
+      "pull requests",
+      "pr",
+      "prs",
+      "repository",
+      "repositories",
+      "repo",
+      "mã nguồn",
+      "kho mã"
+    ],
+    "gatherRule": {
+      "entityKey": "repository",
+      "tool": "github.search_repos",
+      "nameField": "fullName"
+    }
+  },
+  "tools": [
+    {
+      "name": "github.add_comment",
+      "service": "github",
+      "sideEffect": "write",
+      "riskLevel": "medium",
+      "description": "Add a comment to an issue or pull request in one allowed GitHub repository after approval.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository owner/name within the configured allowlist",
+            "x-resource": "repository",
+            "x-resource-field": "fullName"
+          },
+          "issueNumber": {
+            "type": "number",
+            "description": "GitHub issue number",
+            "minimum": 1,
+            "x-resource": "issue",
+            "x-resource-field": "number"
+          },
+          "body": {
+            "type": "string"
+          }
+        },
+        "required": ["repo", "issueNumber", "body"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "issueNumber": { "type": "number" },
+          "body": { "type": "string" },
+          "repo": { "type": "string" },
+          "url": { "type": "string" }
+        },
+        "required": ["id", "issueNumber", "body", "repo", "url"]
+      }
+    },
+    {
+      "name": "github.add_label",
+      "service": "github",
+      "sideEffect": "write",
+      "riskLevel": "medium",
+      "description": "Add an existing label to an issue in one allowed GitHub repository after approval.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository owner/name within the configured allowlist",
+            "x-resource": "repository",
+            "x-resource-field": "fullName"
+          },
+          "issueNumber": {
+            "type": "number",
+            "description": "GitHub issue number",
+            "minimum": 1,
+            "x-resource": "issue",
+            "x-resource-field": "number"
+          },
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": ["repo", "issueNumber", "label"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "number": { "type": "number" },
+          "labels": { "type": "array", "items": { "type": "string" } },
+          "repo": { "type": "string" },
+          "url": { "type": "string" }
+        },
+        "required": ["number", "labels", "repo", "url"]
+      }
+    },
+    {
+      "name": "github.create_issue",
+      "service": "github",
+      "sideEffect": "write",
+      "riskLevel": "medium",
+      "description": "Create an issue in one allowed GitHub repository after approval.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository owner/name within the configured allowlist",
+            "x-resource": "repository",
+            "x-resource-field": "fullName"
+          },
+          "title": { "type": "string" },
+          "body": { "type": "string" },
+          "labels": { "type": "array", "items": { "type": "string" } },
+          "assignees": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["repo", "title"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "number": { "type": "number" },
+          "title": { "type": "string" },
+          "url": { "type": "string" },
+          "repo": { "type": "string" },
+          "state": { "type": "string" },
+          "author": { "type": "string" },
+          "labels": { "type": "array", "items": { "type": "string" } },
+          "assignees": { "type": "array", "items": { "type": "string" } },
+          "commentsCount": { "type": "number" },
+          "createdAt": { "type": "string" },
+          "updatedAt": { "type": "string" }
+        },
+        "required": ["id", "number", "title", "url", "repo"]
+      }
+    },
+    {
+      "name": "github.create_pull_request",
+      "service": "github",
+      "sideEffect": "write",
+      "riskLevel": "medium",
+      "description": "Create a pull request from head branch into base branch in one allowed GitHub repository after approval.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository owner/name within the configured allowlist",
+            "x-resource": "repository",
+            "x-resource-field": "fullName"
+          },
+          "title": { "type": "string" },
+          "head": { "type": "string", "description": "Source branch name (or user:branch)" },
+          "base": { "type": "string", "description": "Target base branch name (e.g. main)" },
+          "body": { "type": "string" },
+          "draft": { "type": "boolean" }
+        },
+        "required": ["repo", "title", "head", "base"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "number": { "type": "number" },
+          "title": { "type": "string" },
+          "url": { "type": "string" },
+          "repo": { "type": "string" },
+          "state": { "type": "string" },
+          "author": { "type": "string" },
+          "labels": { "type": "array", "items": { "type": "string" } },
+          "assignees": { "type": "array", "items": { "type": "string" } },
+          "commentsCount": { "type": "number" },
+          "createdAt": { "type": "string" },
+          "updatedAt": { "type": "string" },
+          "draft": { "type": "boolean" },
+          "headRef": { "type": "string" },
+          "baseRef": { "type": "string" }
+        },
+        "required": ["id", "number", "title", "url", "repo", "state"]
+      }
+    },
+    {
+      "name": "github.get_issue",
+      "service": "github",
+      "sideEffect": "read",
+      "riskLevel": "low",
+      "description": "Get an issue in one allowed GitHub repository.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository owner/name within the configured allowlist",
+            "x-resource": "repository",
+            "x-resource-field": "fullName"
+          },
+          "issueNumber": {
+            "type": "number",
+            "description": "GitHub issue number",
+            "minimum": 1,
+            "x-resource": "issue",
+            "x-resource-field": "number"
+          }
+        },
+        "required": ["repo", "issueNumber"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "number": { "type": "number" },
+          "title": { "type": "string" },
+          "url": { "type": "string" },
+          "repo": { "type": "string" },
+          "state": { "type": "string" },
+          "author": { "type": "string" },
+          "labels": { "type": "array", "items": { "type": "string" } },
+          "assignees": { "type": "array", "items": { "type": "string" } },
+          "commentsCount": { "type": "number" },
+          "createdAt": { "type": "string" },
+          "updatedAt": { "type": "string" },
+          "body": { "type": "string" }
+        },
+        "required": ["id", "number", "title", "url", "repo", "body", "labels"]
+      }
+    },
+    {
+      "name": "github.get_pull_request",
+      "service": "github",
+      "sideEffect": "read",
+      "riskLevel": "low",
+      "description": "Get pull request details in one allowed GitHub repository.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository owner/name within the configured allowlist",
+            "x-resource": "repository",
+            "x-resource-field": "fullName"
+          },
+          "issueNumber": {
+            "type": "number",
+            "description": "GitHub issue number",
+            "minimum": 1,
+            "x-resource": "issue",
+            "x-resource-field": "number"
+          }
+        },
+        "required": ["repo", "issueNumber"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "number": { "type": "number" },
+          "title": { "type": "string" },
+          "url": { "type": "string" },
+          "repo": { "type": "string" },
+          "state": { "type": "string" },
+          "author": { "type": "string" },
+          "labels": { "type": "array", "items": { "type": "string" } },
+          "assignees": { "type": "array", "items": { "type": "string" } },
+          "commentsCount": { "type": "number" },
+          "createdAt": { "type": "string" },
+          "updatedAt": { "type": "string" },
+          "body": { "type": "string" },
+          "isPullRequest": { "type": "boolean" },
+          "draft": { "type": "boolean" },
+          "merged": { "type": "boolean" },
+          "headRef": { "type": "string" },
+          "baseRef": { "type": "string" },
+          "requestedReviewers": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["id", "number", "title", "url", "repo", "body", "labels"]
+      }
+    },
+    {
+      "name": "github.list_comments",
+      "service": "github",
+      "sideEffect": "read",
+      "riskLevel": "low",
+      "description": "List comments on an issue or pull request in one allowed GitHub repository.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository owner/name within the configured allowlist",
+            "x-resource": "repository",
+            "x-resource-field": "fullName"
+          },
+          "issueNumber": {
+            "type": "number",
+            "description": "GitHub issue number",
+            "minimum": 1,
+            "x-resource": "issue",
+            "x-resource-field": "number"
+          },
+          "limit": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 10
+          }
+        },
+        "required": ["repo", "issueNumber"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "issueNumber": { "type": "number" },
+            "author": { "type": "string" },
+            "body": { "type": "string" },
+            "url": { "type": "string" },
+            "repo": { "type": "string" },
+            "createdAt": { "type": "string" },
+            "updatedAt": { "type": "string" }
+          },
+          "required": ["id", "issueNumber", "author", "body", "url", "repo"]
+        }
+      }
+    },
+    {
+      "name": "github.list_issues",
+      "service": "github",
+      "discovers": "issue",
+      "sideEffect": "read",
+      "riskLevel": "low",
+      "description": "List issues across allowed GitHub repositories or within one allowed repository.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository owner/name within the configured allowlist",
+            "x-resource": "repository",
+            "x-resource-field": "fullName"
+          },
+          "state": { "type": "string", "enum": ["open", "closed"] },
+          "query": { "type": "string" },
+          "limit": { "type": "number", "minimum": 1, "maximum": 50, "default": 10 }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "number": { "type": "number" },
+            "title": { "type": "string" },
+            "url": { "type": "string" },
+            "repo": { "type": "string" },
+            "state": { "type": "string" },
+            "author": { "type": "string" },
+            "labels": { "type": "array", "items": { "type": "string" } },
+            "assignees": { "type": "array", "items": { "type": "string" } },
+            "commentsCount": { "type": "number" },
+            "createdAt": { "type": "string" },
+            "updatedAt": { "type": "string" }
+          },
+          "required": ["id", "number", "title", "url", "repo"]
+        }
+      }
+    },
+    {
+      "name": "github.list_pull_requests",
+      "service": "github",
+      "discovers": "issue",
+      "sideEffect": "read",
+      "riskLevel": "low",
+      "observedFields": ["id", "number", "title", "url", "repo", "state", "author", "draft"],
+      "description": "List and filter pull requests (PRs) by state (open, closed, all) or keyword across allowed GitHub repositories or within one allowed repository.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository owner/name within the configured allowlist",
+            "x-resource": "repository",
+            "x-resource-field": "fullName"
+          },
+          "state": { "type": "string", "enum": ["open", "closed", "all"] },
+          "query": { "type": "string" },
+          "limit": { "type": "number", "minimum": 1, "maximum": 50, "default": 10 }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "number": { "type": "number" },
+            "title": { "type": "string" },
+            "url": { "type": "string" },
+            "repo": { "type": "string" },
+            "state": { "type": "string" },
+            "author": { "type": "string" },
+            "labels": { "type": "array", "items": { "type": "string" } },
+            "assignees": { "type": "array", "items": { "type": "string" } },
+            "commentsCount": { "type": "number" },
+            "createdAt": { "type": "string" },
+            "updatedAt": { "type": "string" },
+            "draft": { "type": "boolean" },
+            "requestedReviewers": { "type": "array", "items": { "type": "string" } },
+            "headRef": { "type": "string" },
+            "baseRef": { "type": "string" }
+          },
+          "required": ["id", "number", "title", "url", "repo", "state"]
+        }
+      }
+    },
+    {
+      "name": "github.request_reviewers",
+      "service": "github",
+      "sideEffect": "write",
+      "riskLevel": "medium",
+      "description": "Request one or more GitHub users to review a pull request in one allowed GitHub repository after approval.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository owner/name within the configured allowlist",
+            "x-resource": "repository",
+            "x-resource-field": "fullName"
+          },
+          "issueNumber": {
+            "type": "number",
+            "description": "GitHub issue number",
+            "minimum": 1,
+            "x-resource": "issue",
+            "x-resource-field": "number"
+          },
+          "reviewers": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 10,
+            "items": { "type": "string" }
+          }
+        },
+        "required": ["repo", "issueNumber", "reviewers"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "number": { "type": "number" },
+          "reviewers": { "type": "array", "items": { "type": "string" } },
+          "repo": { "type": "string" },
+          "url": { "type": "string" }
+        },
+        "required": ["number", "reviewers", "repo", "url"]
+      }
+    },
+    {
+      "name": "github.search_issues",
+      "service": "github",
+      "discovers": "issue",
+      "sideEffect": "read",
+      "riskLevel": "low",
+      "description": "Search issues within one allowed GitHub repository.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository owner/name within the configured allowlist",
+            "x-resource": "repository",
+            "x-resource-field": "fullName"
+          },
+          "query": { "type": "string" },
+          "limit": { "type": "number", "minimum": 1, "maximum": 20, "default": 10 }
+        },
+        "required": ["repo", "query"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "number": { "type": "number" },
+            "title": { "type": "string" },
+            "url": { "type": "string" },
+            "repo": { "type": "string" },
+            "state": { "type": "string" },
+            "author": { "type": "string" },
+            "labels": { "type": "array", "items": { "type": "string" } },
+            "assignees": { "type": "array", "items": { "type": "string" } },
+            "commentsCount": { "type": "number" },
+            "createdAt": { "type": "string" },
+            "updatedAt": { "type": "string" }
+          },
+          "required": ["id", "number", "title", "url", "repo"]
+        }
+      }
+    },
+    {
+      "name": "github.search_repos",
+      "service": "github",
+      "discovers": "repository",
+      "listable": true,
+      "sideEffect": "read",
+      "riskLevel": "low",
+      "description": "Search connected GitHub repositories by name, returning only allowed repositories.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string" },
+          "limit": { "type": "number", "minimum": 1, "maximum": 10, "default": 10 }
+        },
+        "required": ["query"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "name": { "type": "string" },
+            "fullName": { "type": "string" },
+            "url": { "type": "string" }
+          },
+          "required": ["id", "name", "fullName", "url"]
+        }
+      }
+    },
+    {
+      "name": "github.update_issue",
+      "service": "github",
+      "sideEffect": "write",
+      "riskLevel": "medium",
+      "description": "Update an issue (title, body, state open/closed, labels, or assignees) in one allowed GitHub repository after approval.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository owner/name within the configured allowlist",
+            "x-resource": "repository",
+            "x-resource-field": "fullName"
+          },
+          "issueNumber": {
+            "type": "number",
+            "description": "GitHub issue number",
+            "minimum": 1,
+            "x-resource": "issue",
+            "x-resource-field": "number"
+          },
+          "title": { "type": "string" },
+          "body": { "type": "string" },
+          "state": { "type": "string", "enum": ["open", "closed"] },
+          "labels": { "type": "array", "items": { "type": "string" } },
+          "assignees": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["repo", "issueNumber"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "number": { "type": "number" },
+          "title": { "type": "string" },
+          "url": { "type": "string" },
+          "repo": { "type": "string" },
+          "state": { "type": "string" },
+          "author": { "type": "string" },
+          "labels": { "type": "array", "items": { "type": "string" } },
+          "assignees": { "type": "array", "items": { "type": "string" } },
+          "commentsCount": { "type": "number" },
+          "createdAt": { "type": "string" },
+          "updatedAt": { "type": "string" }
+        },
+        "required": ["id", "number", "title", "url", "repo", "state"]
+      }
+    }
+  ],
+  "expectedAdapterOutputs": {
+    "github.search_repos": {
+      "requiredKeys": ["id", "name", "fullName", "url"],
+      "sample": { "id": "101", "name": "api", "fullName": "org-a/api", "url": "https://github.com/org-a/api" }
+    },
+    "github.list_issues": {
+      "requiredKeys": ["id", "number", "title", "url", "repo"],
+      "sample": { "id": "501", "number": 7, "title": "Fix auth race", "url": "https://github.com/org-a/api/issues/7", "repo": "org-a/api" }
+    },
+    "github.get_issue": {
+      "requiredKeys": ["id", "number", "title", "url", "repo", "body", "labels"],
+      "sample": { "id": "501", "number": 7, "title": "Fix auth race", "url": "https://github.com/org-a/api/issues/7", "repo": "org-a/api", "body": "Details", "labels": ["bug"] }
+    },
+    "github.list_pull_requests": {
+      "requiredKeys": ["id", "number", "title", "url", "repo", "state"],
+      "sample": { "id": "601", "number": 12, "title": "Add native runtime", "url": "https://github.com/org-a/api/pull/12", "repo": "org-a/api", "state": "open" }
+    },
+    "github.get_pull_request": {
+      "requiredKeys": ["id", "number", "title", "url", "repo", "body", "labels", "state", "isPullRequest"],
+      "sample": { "id": "601", "number": 12, "title": "Add native runtime", "url": "https://github.com/org-a/api/pull/12", "repo": "org-a/api", "body": "PR body", "labels": ["enhancement"], "state": "open", "isPullRequest": true }
+    },
+    "github.list_comments": {
+      "requiredKeys": ["id", "issueNumber", "author", "body", "url", "repo"],
+      "sample": { "id": "701", "issueNumber": 7, "author": "octo-test", "body": "Looks good", "url": "https://github.com/org-a/api/issues/7#issuecomment-701", "repo": "org-a/api" }
+    },
+    "github.create_issue": {
+      "requiredKeys": ["id", "number", "title", "url", "repo"],
+      "sample": { "id": "502", "number": 8, "title": "New issue", "url": "https://github.com/org-a/api/issues/8", "repo": "org-a/api" }
+    },
+    "github.update_issue": {
+      "requiredKeys": ["id", "number", "title", "url", "repo", "state", "labels", "assignees"],
+      "sample": { "id": "501", "number": 7, "title": "Updated", "url": "https://github.com/org-a/api/issues/7", "repo": "org-a/api", "state": "closed", "labels": ["bug"], "assignees": ["octo-test"] }
+    },
+    "github.add_comment": {
+      "requiredKeys": ["id", "issueNumber", "body", "repo", "url"],
+      "sample": { "id": "702", "issueNumber": 7, "body": "Done", "repo": "org-a/api", "url": "https://github.com/org-a/api/issues/7#issuecomment-702" }
+    },
+    "github.add_label": {
+      "requiredKeys": ["number", "labels", "repo", "url"],
+      "sample": { "number": 7, "labels": ["bug"], "repo": "org-a/api", "url": "https://github.com/org-a/api/issues/7" }
+    },
+    "github.create_pull_request": {
+      "requiredKeys": ["id", "number", "title", "url", "repo", "state", "headRef", "baseRef"],
+      "sample": { "id": "602", "number": 13, "title": "PR title", "url": "https://github.com/org-a/api/pull/13", "repo": "org-a/api", "state": "open", "headRef": "feat/x", "baseRef": "main" }
+    },
+    "github.request_reviewers": {
+      "requiredKeys": ["number", "reviewers", "repo", "url"],
+      "sample": { "number": 12, "reviewers": ["reviewer-test"], "repo": "org-a/api", "url": "https://github.com/org-a/api/pull/12" }
+    }
+  }
+}

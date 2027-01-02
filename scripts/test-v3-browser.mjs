@@ -75,6 +75,13 @@ export const scenarios = [
     executionMode: 'real_backend_sandbox',
   },
   {
+    name: 'native_digest',
+    sandboxScenario: 'schedule',
+    schedulesEnabled: true,
+    grep: 'NATIVE-DIGEST:',
+    executionMode: 'real_backend_sandbox',
+  },
+  {
     name: 'sheets_digest_v2_recovery',
     schedulesEnabled: true,
     grep: 'Browser UI E2E \\(Mocked API\\): Sheets Digest V2 Preview',
@@ -100,11 +107,14 @@ export const scenarios = [
 
 export function resolveActiveScenarios(passArgs = process.argv.slice(2), envVars = process.env) {
   if (passArgs.length > 0) {
-    const needsSchedule = passArgs.some((arg) =>
-      /sched-03|github-oauth-and-digest|telegram-oauth-and-digest|trello-oauth|sheets-digest-v2-recovery|TRELLO:|TRELLO-E2E:|TELEGRAM-E2E-1:|TELEGRAM-E2E-2:/.test(
-        arg
-      )
-    );
+    const needsNativeDigest = passArgs.some((arg) => /native-digest|NATIVE-DIGEST:/.test(arg));
+    const needsSchedule =
+      needsNativeDigest ||
+      passArgs.some((arg) =>
+        /sched-03|github-oauth-and-digest|telegram-oauth-and-digest|trello-oauth|sheets-digest-v2-recovery|TRELLO:|TRELLO-E2E:|TELEGRAM-E2E-1:|TELEGRAM-E2E-2:/.test(
+          arg
+        )
+      );
     const needsExternalOAuth = passArgs.some((arg) => /external-connectors-oauth|EXT-04:/.test(arg));
     const needsExternal =
       needsExternalOAuth || passArgs.some((arg) => /external-connectors|EXT-03:/.test(arg));
@@ -114,6 +124,16 @@ export function resolveActiveScenarios(passArgs = process.argv.slice(2), envVars
     const sandboxScenario =
       envVars.SANDBOX_SCENARIO ||
       (needsExternal ? 'external_connectors' : needsSchedule ? 'schedule' : undefined);
+    if (needsNativeDigest) {
+      return [
+        {
+          name: 'native_digest',
+          sandboxScenario,
+          schedulesEnabled,
+          passArgs,
+        },
+      ];
+    }
     if (needsExternalOAuth) {
       return [
         {
@@ -163,6 +183,9 @@ if (isMainModule) {
   const { startGmailBrowserFixture } = await import('./gmail-browser-fixture.mjs');
   const { startSlackOAuthFixture } = await import('./slack-oauth-fixture.mjs');
   const { startGitHubOAuthFixture } = await import('./github-oauth-fixture.mjs');
+  const { startTrelloOAuthFixture } = await import('./trello-oauth-fixture.mjs');
+  const { startSlackDigestFixture } = await import('./slack-digest-fixture.mjs');
+  const { startTelegramDigestFixture } = await import('./telegram-digest-fixture.mjs');
 
   assertBrowserV3Environment(process.env);
   if (!process.env.DATABASE_URL || !process.env.CHAT_ADMIN_EMAIL || !process.env.CHAT_ADMIN_PASSWORD) {
@@ -199,28 +222,84 @@ if (isMainModule) {
     if (activeTarget?.externalOAuthEnabled) {
       env.APP_BASE_URL = `http://127.0.0.1:${env.V3_WEB_PORT || 5174}`;
     }
-    let stopPassFixture;
+    const stopPassFixtures = [];
     try {
-      if (passArgs.some(arg => /github-oauth-and-digest/.test(arg))) {
-        const redirectUri = `http://127.0.0.1:${env.V3_WEB_PORT || 5174}/connections/github/callback`;
+      const webPort = env.V3_WEB_PORT || 5174;
+      if (passArgs.some((arg) => /github-oauth-and-digest|native-digest|NATIVE-DIGEST:/.test(arg))) {
+        const redirectUri = `http://127.0.0.1:${webPort}/connections/github/callback`;
         const fixture = await startGitHubOAuthFixture({ redirectUri });
-        stopPassFixture = fixture.stop;
+        const slackFixture = await startSlackDigestFixture();
+        stopPassFixtures.push(fixture.stop, slackFixture.stop);
         Object.assign(env, {
+          APP_BASE_URL: `http://127.0.0.1:${webPort}`,
           GITHUB_OAUTH_CLIENT_ID: 'github-fixture-client',
           GITHUB_OAUTH_CLIENT_SECRET: 'github-fixture-secret',
           GITHUB_OAUTH_REDIRECT_URI: redirectUri,
           GITHUB_OAUTH_AUTH_URL: `${fixture.origin}/authorize`,
           GITHUB_OAUTH_TOKEN_URL: `${fixture.origin}/token`,
           GITHUB_API_BASE_URL: fixture.origin,
+          SLACK_SANDBOX_API_BASE_URL: slackFixture.origin,
         });
       }
-      const result = spawnSync(process.execPath, [cli, 'test', '--config', 'apps/chat-web/playwright.config.ts', ...passArgs], {
-        env, stdio: 'inherit',
-      });
-      if (result.error) throw result.error;
-      process.exitCode = result.status ?? 0;
+      if (passArgs.some((arg) => /native-digest|NATIVE-DIGEST:/.test(arg))) {
+        const trelloRedirectUri = `http://127.0.0.1:${webPort}/connections/trello/callback`;
+        const trelloFixture = await startTrelloOAuthFixture({ redirectUri: trelloRedirectUri });
+        const telegramFixture = await startTelegramDigestFixture();
+        stopPassFixtures.push(trelloFixture.stop, telegramFixture.stop);
+        Object.assign(env, {
+          TRELLO_OAUTH_CLIENT_ID: 'trello-fixture-client',
+          TRELLO_OAUTH_CLIENT_SECRET: 'trello-fixture-secret',
+          TRELLO_OAUTH_REDIRECT_URI: trelloRedirectUri,
+          TRELLO_OAUTH_AUTH_URL: `${trelloFixture.origin}/authorize`,
+          TRELLO_OAUTH_TOKEN_URL: `${trelloFixture.origin}/oauth/token`,
+          TRELLO_API_BASE_URL: trelloFixture.origin,
+          TELEGRAM_BOT_TOKEN: '123456789:fixture_telegram_bot_token_12345',
+          TELEGRAM_BOT_USERNAME: 'planora_fixture_bot',
+          TELEGRAM_WEB_CALLBACK_URL: `http://127.0.0.1:${webPort}/connections/telegram/callback`,
+          TELEGRAM_API_BASE_URL: telegramFixture.origin,
+        });
+      }
+      const hasExplicitGrep = passArgs.some(
+        (arg) =>
+          arg === '--grep' ||
+          arg === '-g' ||
+          arg.startsWith('--grep=') ||
+          arg.startsWith('-g='),
+      );
+      if (
+        activeTarget?.name === 'native_digest' &&
+        !hasExplicitGrep &&
+        !process.env.GENERIC_DIGEST_CREATE_ENABLED
+      ) {
+        const pass1 = spawnSync(
+          process.execPath,
+          [cli, 'test', '--config', 'apps/chat-web/playwright.config.ts', ...passArgs, '--grep', 'NATIVE-DIGEST:'],
+          { env: { ...env, GENERIC_DIGEST_CREATE_ENABLED: 'on' }, stdio: 'inherit' },
+        );
+        if (pass1.error) throw pass1.error;
+        if (pass1.status !== 0) {
+          process.exitCode = pass1.status ?? 1;
+        } else {
+          process.stdout.write('Running v3 browser rollback drill pass 2 (GENERIC_DIGEST_CREATE_ENABLED=off)\n');
+          const pass2 = spawnSync(
+            process.execPath,
+            [cli, 'test', '--config', 'apps/chat-web/playwright.config.ts', ...passArgs, '--grep', 'NATIVE-DIGEST-ROLLBACK-OFF:'],
+            { env: { ...env, GENERIC_DIGEST_CREATE_ENABLED: 'off' }, stdio: 'inherit' },
+          );
+          if (pass2.error) throw pass2.error;
+          process.exitCode = pass2.status ?? 0;
+        }
+      } else {
+        const result = spawnSync(process.execPath, [cli, 'test', '--config', 'apps/chat-web/playwright.config.ts', ...passArgs], {
+          env, stdio: 'inherit',
+        });
+        if (result.error) throw result.error;
+        process.exitCode = result.status ?? 0;
+      }
     } finally {
-      await stopPassFixture?.();
+      for (const stopFn of stopPassFixtures.reverse()) {
+        await stopFn?.();
+      }
     }
     process.exit(process.exitCode ?? 0);
   }
@@ -252,6 +331,7 @@ if (isMainModule) {
     if (scenario.name === 'answer') env.PLANNER_SEARCH_MODE = 'llm';
     if (scenario.name === 'auth02') env.AUTH_SIGNUP_ENABLED = 'true';
     let stopFixture;
+    const stopExtraFixtures = [];
     try {
       if (['slack_oauth','slack_read','slack_write','slack_assistant'].includes(scenario.name)) {
         if(['slack_oauth','slack_assistant'].includes(scenario.name))delete env.SANDBOX_SCENARIO;
@@ -298,29 +378,79 @@ if (isMainModule) {
           GOOGLE_OAUTH_JWKS_URL: `${fixture.origin}/jwks`,
         });
       }
-      if (scenario.name === 'schedule') {
-        const redirectUri = `http://127.0.0.1:${env.V3_WEB_PORT || 5174}/connections/github/callback`;
+      if (scenario.name === 'schedule' || scenario.name === 'native_digest') {
+        const webPort = env.V3_WEB_PORT || 5174;
+        const redirectUri = `http://127.0.0.1:${webPort}/connections/github/callback`;
         const fixture = await startGitHubOAuthFixture({ redirectUri });
+        const slackFixture = await startSlackDigestFixture();
         stopFixture = fixture.stop;
+        stopExtraFixtures.push(slackFixture.stop);
         Object.assign(env, {
+          APP_BASE_URL: `http://127.0.0.1:${webPort}`,
           GITHUB_OAUTH_CLIENT_ID: 'github-fixture-client',
           GITHUB_OAUTH_CLIENT_SECRET: 'github-fixture-secret',
           GITHUB_OAUTH_REDIRECT_URI: redirectUri,
           GITHUB_OAUTH_AUTH_URL: `${fixture.origin}/authorize`,
           GITHUB_OAUTH_TOKEN_URL: `${fixture.origin}/token`,
           GITHUB_API_BASE_URL: fixture.origin,
+          SLACK_SANDBOX_API_BASE_URL: slackFixture.origin,
         });
+        if (scenario.name === 'native_digest') {
+          const trelloRedirectUri = `http://127.0.0.1:${webPort}/connections/trello/callback`;
+          const trelloFixture = await startTrelloOAuthFixture({ redirectUri: trelloRedirectUri });
+          const telegramFixture = await startTelegramDigestFixture();
+          stopExtraFixtures.push(trelloFixture.stop, telegramFixture.stop);
+          Object.assign(env, {
+            TRELLO_OAUTH_CLIENT_ID: 'trello-fixture-client',
+            TRELLO_OAUTH_CLIENT_SECRET: 'trello-fixture-secret',
+            TRELLO_OAUTH_REDIRECT_URI: trelloRedirectUri,
+            TRELLO_OAUTH_AUTH_URL: `${trelloFixture.origin}/authorize`,
+            TRELLO_OAUTH_TOKEN_URL: `${trelloFixture.origin}/oauth/token`,
+            TRELLO_API_BASE_URL: trelloFixture.origin,
+            TELEGRAM_BOT_TOKEN: '123456789:fixture_telegram_bot_token_12345',
+            TELEGRAM_BOT_USERNAME: 'planora_fixture_bot',
+            TELEGRAM_WEB_CALLBACK_URL: `http://127.0.0.1:${webPort}/connections/telegram/callback`,
+            TELEGRAM_API_BASE_URL: telegramFixture.origin,
+          });
+        }
       }
-      const grepPattern = process.env.GREP ?? scenario.grep;
-      const result = spawnSync(process.execPath, [cli, 'test', '--config', 'apps/chat-web/playwright.config.ts', '--grep', grepPattern], {
-        env, stdio: 'inherit',
-      });
-      if (result.error) throw result.error;
-      if (result.status !== 0) {
-        process.exitCode = result.status ?? 1;
-        break;
+      if (scenario.name === 'native_digest' && !process.env.GREP) {
+        const pass1 = spawnSync(
+          process.execPath,
+          [cli, 'test', '--config', 'apps/chat-web/playwright.config.ts', '--grep', 'NATIVE-DIGEST:'],
+          { env: { ...env, GENERIC_DIGEST_CREATE_ENABLED: 'on' }, stdio: 'inherit' },
+        );
+        if (pass1.error) throw pass1.error;
+        if (pass1.status !== 0) {
+          process.exitCode = pass1.status ?? 1;
+          break;
+        }
+        process.stdout.write('Running v3 browser rollback drill pass 2 (GENERIC_DIGEST_CREATE_ENABLED=off)\n');
+        const pass2 = spawnSync(
+          process.execPath,
+          [cli, 'test', '--config', 'apps/chat-web/playwright.config.ts', '--grep', 'NATIVE-DIGEST-ROLLBACK-OFF:'],
+          { env: { ...env, GENERIC_DIGEST_CREATE_ENABLED: 'off' }, stdio: 'inherit' },
+        );
+        if (pass2.error) throw pass2.error;
+        if (pass2.status !== 0) {
+          process.exitCode = pass2.status ?? 1;
+          break;
+        }
+      } else {
+        const grepPattern = process.env.GREP ?? scenario.grep;
+        const result = spawnSync(process.execPath, [cli, 'test', '--config', 'apps/chat-web/playwright.config.ts', '--grep', grepPattern], {
+          env, stdio: 'inherit',
+        });
+        if (result.error) throw result.error;
+        if (result.status !== 0) {
+          process.exitCode = result.status ?? 1;
+          break;
+        }
       }
     } finally {
+      for (const stopFn of stopExtraFixtures.reverse()) {
+        await stopFn?.();
+      }
       await stopFixture?.();
     }
   }

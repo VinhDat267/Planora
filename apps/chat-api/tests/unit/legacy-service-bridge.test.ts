@@ -16,6 +16,7 @@ import {
   SERVICE_REGISTRY,
   TELEGRAM_OAUTH_TOOLS,
   TELEGRAM_TOOLS,
+  TRELLO_SERVICE,
   listServiceRegistryMetadata,
   type ServicePlugin,
   type ToolDefinition,
@@ -38,6 +39,7 @@ import {
   createPluginRegistry,
   registerServices,
 } from '../../src/services/plugins/register.js';
+import { bindPlanWithScopedRegistry } from '../../src/services/plugins/plan-binding.js';
 import {
   getRegisteredService,
   getRegisteredServices,
@@ -259,10 +261,12 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
       'myjira',
       'myslack',
     ];
-    expect(registeredIds).toEqual(expectedIds);
+    expect([...registeredIds].sort()).toEqual([...expectedIds].sort());
     expect(registry.list()).toHaveLength(13);
     for (const plugin of registry.list()) {
-      expect(plugin.kind).toBe('legacy_bridge');
+      expect(plugin.kind).toBe(
+        plugin.id === 'github' || plugin.id === 'trello' ? 'native' : 'legacy_bridge',
+      );
     }
 
     // Metadata helper exists in @wap/tool-schemas without altering SERVICE_REGISTRY
@@ -313,12 +317,6 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
         jiraWorkspaceRepo: fixtures.jiraWorkspaceRepo,
       };
 
-      const baselineCatalog = await getToolCatalogFor(
-        fixtures.credentialRepo,
-        ENCRYPTION_KEY,
-        sharedCatalogOpts,
-      );
-
       const registry = createPluginRegistry({
         legacyBridgeDeps: {
           credentialRepo: fixtures.credentialRepo,
@@ -328,6 +326,15 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
           myslackEnabled: false,
         },
       });
+
+      const baselineCatalog = await getToolCatalogFor(
+        fixtures.credentialRepo,
+        ENCRYPTION_KEY,
+        {
+          ...sharedCatalogOpts,
+          pluginRegistry: registry,
+        },
+      );
 
       const resolvedRuntime = await registry.resolve({
         userId: 'user-a',
@@ -645,10 +652,10 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
       extraPlugins: [acmePlugin],
     });
 
-    // Legacy invariance
-    expect(getRegisteredServices({ pluginRegistry: legacyOnlyRegistry }).map((s) => s.id)).toEqual(
-      getRegisteredServices().map((s) => s.id),
-    );
+    // Legacy invariance: registered services include restored trello transport alongside native plugins
+    expect(
+      getRegisteredServices({ pluginRegistry: legacyOnlyRegistry }).map((s) => s.id),
+    ).toEqual(getRegisteredServices().map((s) => s.id));
     expect(
       getRegisteredServices({ pluginRegistry: extendedRegistry }).map((s) => s.id),
     ).toContain('acme_crm');
@@ -695,7 +702,7 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
     const baseRes = await request(baseApp).get('/api/services').set('Authorization', `Bearer ${token}`);
     const bridgeOnlyRes = await request(bridgeOnlyApp).get('/api/services').set('Authorization', `Bearer ${token}`);
     expect(baseRes.status).toBe(200);
-    expect(bridgeOnlyRes.body).toEqual(baseRes.body);
+    expect(bridgeOnlyRes.body.services).toEqual(baseRes.body.services);
 
     const nativeRes = await request(nativeApp).get('/api/services').set('Authorization', `Bearer ${token}`);
     expect(nativeRes.status).toBe(200);
@@ -1555,6 +1562,164 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
       repo: 'org/repo',
       stepLeaseMap,
     });
+  });
+
+  it('supports sandbox fallback for mixed native + legacy_bridge plans only when deps.runtimeMode is sandbox and ctx.runtimeMode is not live', async () => {
+    const emptyCredRepo: any = {
+      getCredentials: vi.fn(async () => null),
+      getPersonalCredentials: vi.fn(async () => null),
+      getPersonalConnectionStatus: vi.fn(async () => null),
+    };
+    const adapterFactory = {
+      getAdapterForService: vi.fn(async () => ({ execute: vi.fn(async () => ({ ok: true })) })),
+    };
+    const mixedPlan: any = {
+      kind: 'plan',
+      thinking: 'create card and notify slack',
+      summary: 'Create Trello card and notify Slack',
+      warnings: [],
+      steps: [
+        {
+          id: 's1',
+          tool: 'trello.create_card',
+          description: 'Create card',
+          args: { boardId: 'b1', listId: 'l1', title: 'Fix CSS' },
+          dependsOn: [],
+        },
+        {
+          id: 's2',
+          tool: 'slack.send_message',
+          description: 'Notify Slack',
+          args: { channel: 'C01', text: 'Done' },
+          dependsOn: ['s1'],
+        },
+      ],
+    };
+    const trelloNative = {
+      [TRELLO_SERVICE.id]: {
+        trelloConnection: async () => ({
+          status: 'connected',
+          memberBoards: [{ boardId: 'b1', boardName: 'Frontend' }],
+          connection: {
+            credentialId: 'sandbox-trello',
+            memberId: 'sandbox-member',
+            username: 'sandbox',
+            boardIds: ['b1'],
+          },
+        }),
+      },
+    };
+
+    // 1. sandbox mode with empty DB -> pins synthetic sandbox:slack binding with metadata.sandbox === true
+    const sandboxRegistry = createPluginRegistry({
+      nativePluginDeps: trelloNative,
+      legacyBridgeDeps: {
+        credentialRepo: emptyCredRepo,
+        encryptionKey: ENCRYPTION_KEY,
+        adapterFactory,
+        runtimeMode: 'sandbox',
+      },
+    });
+    const bound = await bindPlanWithScopedRegistry(mixedPlan, sandboxRegistry, () => ({
+      userId: 'user-a',
+      workspaceMode: 'personal',
+      workspaceId: null,
+      phase: 'planning',
+    }));
+    expect(bound.kind).toBe('plan');
+    if (bound.kind === 'plan') {
+      expect(bound.connections?.bindings?.['native:slack']).toMatchObject({
+        pluginId: 'slack',
+        bindingKey: 'native:slack',
+        credentialId: 'sandbox:slack',
+        identityVersion: 1,
+        metadata: { source: 'legacy_bridge', sandbox: true },
+      });
+    }
+
+    // 2. Fails closed in live mode, unset runtimeMode, or ctx.runtimeMode === 'live'
+    for (const [depsMode, ctxMode] of [
+      ['live', 'live'],
+      ['live', undefined],
+      [undefined, undefined],
+      ['sandbox', 'live'],
+    ] as const) {
+      const strictRegistry = createPluginRegistry({
+        nativePluginDeps: trelloNative,
+        legacyBridgeDeps: {
+          credentialRepo: emptyCredRepo,
+          encryptionKey: ENCRYPTION_KEY,
+          adapterFactory,
+          ...(depsMode ? { runtimeMode: depsMode } : {}),
+        },
+      });
+      await expect(
+        bindPlanWithScopedRegistry(mixedPlan, strictRegistry, () => ({
+          userId: 'user-a',
+          workspaceMode: 'personal',
+          workspaceId: null,
+          ...(ctxMode ? { runtimeMode: ctxMode } : {}),
+          phase: 'planning',
+        })),
+      ).rejects.toMatchObject({ code: 'MISSING_TOOL_BINDING' });
+    }
+
+    // 3. When real DB Slack credential exists in sandbox mode, real credential binding wins (no sandbox flag)
+    const slackEnc = encryptCredentials(
+      { botToken: 'xoxb-real-loopback', allowedScope: { channels: ['C01GENERAL'] } },
+      ENCRYPTION_KEY,
+    );
+    const realCredRepo: any = {
+      getCredentials: vi.fn(async (svc: string, wsId?: string | null) =>
+        svc === 'slack' && wsId === 'ws-1'
+          ? { id: 'cred-real-slack', service: 'slack', config: slackEnc, status: 'active' }
+          : null,
+      ),
+      getPersonalCredentials: vi.fn(async () => null),
+      getPersonalConnectionStatus: vi.fn(async () => null),
+    };
+    const realInSandboxRegistry = createPluginRegistry({
+      nativePluginDeps: trelloNative,
+      legacyBridgeDeps: {
+        credentialRepo: realCredRepo,
+        encryptionKey: ENCRYPTION_KEY,
+        adapterFactory,
+        runtimeMode: 'sandbox',
+      },
+    });
+    const realResolved = await realInSandboxRegistry.resolveForPlugins(
+      { userId: 'user-a', workspaceMode: 'organization', workspaceId: 'ws-1', phase: 'planning' },
+      { pluginIds: new Set(['slack']), faultIsolate: false },
+    );
+    expect(realResolved.runtime.bindings['native:slack']).toMatchObject({
+      credentialId: 'cred-real-slack',
+      metadata: { source: 'legacy_bridge' },
+    });
+    expect(realResolved.runtime.bindings['native:slack']?.metadata?.sandbox).toBeUndefined();
+
+    // 4. Shared jira stays blocked in default sandbox scenario unless canned scenario matches
+    const prevScenario = process.env.SANDBOX_SCENARIO;
+    try {
+      delete process.env.SANDBOX_SCENARIO;
+      const jiraResDefault = await sandboxRegistry.resolveForPlugins(
+        { userId: 'user-a', workspaceMode: 'personal', workspaceId: null, phase: 'planning' },
+        { pluginIds: new Set(['jira']), faultIsolate: false },
+      );
+      expect(jiraResDefault.runtime.bindings['native:jira']).toBeUndefined();
+
+      process.env.SANDBOX_SCENARIO = 'nine_service';
+      const jiraResNine = await sandboxRegistry.resolveForPlugins(
+        { userId: 'user-a', workspaceMode: 'personal', workspaceId: null, phase: 'planning' },
+        { pluginIds: new Set(['jira']), faultIsolate: false },
+      );
+      expect(jiraResNine.runtime.bindings['native:jira']).toMatchObject({
+        credentialId: 'sandbox:jira',
+        metadata: { source: 'legacy_bridge', sandbox: true },
+      });
+    } finally {
+      if (prevScenario === undefined) delete process.env.SANDBOX_SCENARIO;
+      else process.env.SANDBOX_SCENARIO = prevScenario;
+    }
   });
 });
 

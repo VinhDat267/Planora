@@ -37,6 +37,7 @@ import type { ServiceTransport } from '../services/transports/types.js';
 import { isAdmin } from '../auth/jwt.js';
 import type { NotionConnectionRepo } from '../db/repositories/notion-connection-repo.js';
 import { createNotionConnectionLookup } from '../services/notion/connection-reference.js';
+import { filterGitHubMemberRepos } from '../services/github/repository-identity.js';
 import { createTrelloTransport } from '../services/transports/trello.js';
 
 export interface ServicesRoutesOptions {
@@ -557,6 +558,7 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
             | 'reconnect_required'
             | 'not_connected'
             | 'needs_membership'
+            | 'temporarily_unavailable'
             | undefined = effectiveIsPersonalOAuth ? 'not_connected' : undefined;
           let personalAllowedScope: string[] | undefined;
           let username: string | undefined;
@@ -694,7 +696,6 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
                   if (!teamScope?.repos?.length) {
                     personalStatus = 'scope_required';
                   } else {
-                    personalAllowedScope = teamScope.repos.map((r) => r.fullName);
                     const fetchRepos = options.githubOAuthClient?.repos ?? options.githubOAuthClient?.repositories;
                     if (
                       options.githubOAuthClient &&
@@ -704,6 +705,8 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
                       personalRecord &&
                       dec?.accessToken
                     ) {
+                      personalStatus = 'temporarily_unavailable';
+                      personalAllowedScope = [];
                       try {
                         const tokenProvider = options.githubTokens.forConnection(userId, personalRecord.id, {
                           accessToken: dec.accessToken,
@@ -718,22 +721,25 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
                           AbortSignal.timeout(10_000),
                         );
                         if (Array.isArray(callerRepos)) {
-                          const accessibleRepos = teamScope.repos.filter((tr) =>
-                            callerRepos.some(
-                              (cr: any) =>
-                                cr.member !== false &&
-                                ((typeof cr.fullName === 'string' &&
-                                  cr.fullName.toLowerCase() === tr.fullName.toLowerCase()) ||
-                                  (typeof cr.full_name === 'string' &&
-                                    cr.full_name.toLowerCase() === tr.fullName.toLowerCase()) ||
-                                  (cr.id !== undefined && String(cr.id) === String(tr.repoId)) ||
-                                  (cr.repoId !== undefined && String(cr.repoId) === String(tr.repoId))),
-                            ),
-                          );
+                          const normalizedLive = callerRepos.map((cr: any) => ({
+                            id:
+                              cr?.id !== undefined && cr?.id !== null && String(cr.id).trim() !== ''
+                                ? cr.id
+                                : cr?.repoId ?? null,
+                            fullName:
+                              typeof cr?.fullName === 'string' && cr.fullName.trim() !== ''
+                                ? cr.fullName
+                                : typeof cr?.full_name === 'string'
+                                  ? cr.full_name
+                                  : null,
+                            member: cr?.member,
+                          }));
+                          const accessibleRepos = filterGitHubMemberRepos(teamScope.repos, normalizedLive);
                           if (accessibleRepos.length === 0) {
                             personalStatus = 'needs_membership';
                             personalAllowedScope = [];
                           } else {
+                            personalStatus = 'connected';
                             personalAllowedScope = accessibleRepos.map((r) => r.fullName);
                           }
                         }
@@ -748,6 +754,8 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
                           personalAllowedScope = [];
                         }
                       }
+                    } else {
+                      personalAllowedScope = teamScope.repos.map((r) => r.fullName);
                     }
                   }
                 } else if (id === 'telegram' && dec) {
@@ -771,16 +779,22 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
           }
 
           const personalConnected = effectiveIsPersonalOAuth && personalStatus === 'connected';
-          const effectiveConfigured = effectiveIsPersonalOAuth ? personalConnected : configured;
+          const personalTemporarilyUnavailable =
+            effectiveIsPersonalOAuth && personalStatus === 'temporarily_unavailable';
+          const effectiveConfigured = effectiveIsPersonalOAuth
+            ? personalConnected || personalTemporarilyUnavailable
+            : configured;
           const effectiveConnected = effectiveIsPersonalOAuth
             ? personalConnected
             : configured && check?.connectionStatus === 'healthy';
           const effectiveConnectionStatus = effectiveIsPersonalOAuth
             ? personalConnected
               ? 'healthy'
-              : personalStatus === 'needs_membership'
-                ? 'needs_scope'
-                : 'unconfigured'
+              : personalTemporarilyUnavailable
+                ? 'unhealthy'
+                : personalStatus === 'needs_membership'
+                  ? 'needs_scope'
+                  : 'unconfigured'
             : configured
               ? check?.connectionStatus ?? 'unchecked'
               : 'unconfigured';
@@ -949,9 +963,10 @@ export function createServicesRoutes(options: ServicesRoutesOptions = {}): Route
           const auth = plugin.auth;
           const scopes = auth && 'scopes' in auth && Array.isArray(auth.scopes) ? auth.scopes : [];
           const scopeKey =
-            auth && 'scopeKey' in auth && typeof auth.scopeKey === 'string' && auth.scopeKey
+            plugin.routing?.scopeKey ??
+            (auth && 'scopeKey' in auth && typeof auth.scopeKey === 'string' && auth.scopeKey
               ? auth.scopeKey
-              : 'resources';
+              : 'resources');
           const scopeLabel =
             auth && 'scopeLabel' in auth && typeof auth.scopeLabel === 'string' && auth.scopeLabel
               ? auth.scopeLabel

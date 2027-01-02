@@ -175,9 +175,28 @@ describe('CI Browser Scenario Selector (TRELLO-AUDIT-13 / AUTO-09)', () => {
     }
   });
 
-  it('XSVC-B (TRELLO-AUDIT-13 ∩ GAS-12 ∩ EXT-03 ∩ EXT-04): preserves all 27 scenario groups including external_connectors, external_connectors_oauth, and sheets_digest_v2_recovery alongside Trello/Telegram groups', async () => {
+  it('XSVC-B (TRELLO-AUDIT-13 ∩ GAS-12 ∩ EXT-03 ∩ EXT-04): preserves all 28 scenario groups including native_digest, external_connectors, external_connectors_oauth, and sheets_digest_v2_recovery alongside Trello/Telegram groups', async () => {
     const mod = await loadBrowserScenarioModule();
-    expect(mod.scenarios).toHaveLength(27);
+    expect(mod.scenarios).toHaveLength(28);
+
+    const nativeDigest = mod.scenarios.find((s) => s.name === 'native_digest');
+    expect(nativeDigest).toMatchObject({
+      name: 'native_digest',
+      sandboxScenario: 'schedule',
+      schedulesEnabled: true,
+      grep: 'NATIVE-DIGEST:',
+      executionMode: 'real_backend_sandbox',
+    });
+    const cliNativeDigest = mod.resolveActiveScenarios!(
+      ['apps/chat-web/tests/browser/native-digest.spec.ts'],
+      {}
+    );
+    expect(cliNativeDigest).toHaveLength(1);
+    expect(cliNativeDigest[0]).toMatchObject({
+      name: 'native_digest',
+      sandboxScenario: 'schedule',
+      schedulesEnabled: true,
+    });
 
     const sheetsRecovery = mod.scenarios.find((s) => s.name === 'sheets_digest_v2_recovery');
     expect(sheetsRecovery).toBeDefined();

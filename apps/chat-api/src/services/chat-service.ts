@@ -30,8 +30,10 @@ import {
 import {
   JIRA_LEGACY_SHARED_DISABLED,
   JIRA_LLM_EGRESS_DISABLED_IN_G2A,
+  JIRA_WRITE_SCOPE_REQUIRED,
   MYJIRA_TOOLS,
   MYJIRA_SERVICE,
+  MYSHEETS_TOOLS,
   NOTION_OAUTH_TOOLS,
   type CalendarDigestCandidate,
   type DeferredExternalReportTarget,
@@ -43,6 +45,8 @@ import {
   type PlanResponse,
   type PlanStep,
   type PluginKind,
+  type RefusalCause,
+  type RefusalResourceBlock,
   type ScheduleProposalMetadata,
   type ScheduleResponse,
   type ScheduleView,
@@ -53,6 +57,7 @@ import {
   type WorkspaceMode,
 } from '@wap/tool-schemas';
 import { filterPermittedWorkflowDefaults } from './workflow-context-guard.js';
+import { effectiveTrelloScopeMode, trelloLookupScopeId } from './trello/scope-mode.js';
 import {
   extractLiveExternalReportAuthority,
   validateReportEvidenceBinding,
@@ -561,6 +566,7 @@ export class ChatService {
         kind: 'refusal',
         reason: `${JIRA_LEGACY_SHARED_DISABLED}: Dịch vụ Jira dùng chung (jira) đã ngừng hoạt động; hãy dùng kết nối Jira OAuth cá nhân (myjira).`,
         unavailableServices: [{ id: 'myjira', name: 'Jira' }],
+        refusalCause: 'policy_restricted',
       };
     }
 
@@ -639,6 +645,8 @@ export class ChatService {
             reason: `Lịch "${calId}" không nằm trong danh sách lịch Google Calendar bạn đã cho phép Planora sử dụng.`,
             suggestion: 'Hãy chọn thêm lịch này trong phần Cài đặt hoặc chọn một trong các lịch đã được cấp quyền.',
             unavailableServices: [{ id: 'mycalendar', name: 'Google Calendar của bạn' }],
+            refusalCause: 'resource_permission',
+            blockedResource: { serviceId: 'mycalendar', resourceId: calId, issue: 'out_of_scope' },
           };
         }
         mycalConn = {
@@ -890,6 +898,34 @@ export class ChatService {
         unavailableServices.push({ id: 'mysheets', name: 'Google Sheets của bạn' });
         reasons.push('Google Sheets của bạn chưa được kết nối hoặc chưa chọn bảng tính.');
       } else {
+        const recordSheetTarget = (
+          targets: Map<string, 'read' | 'write'>,
+          id: string,
+          access: 'read' | 'write',
+        ) => {
+          const prev = targets.get(id);
+          if (!prev || access === 'write') {
+            targets.set(id, prev === 'write' ? 'write' : access);
+          }
+        };
+        const mysheetsStepAccess = (step: PlanStep): 'read' | 'write' =>
+          MYSHEETS_TOOLS.some((tool) => tool.name === step.tool && tool.sideEffect === 'write')
+            ? 'write'
+            : 'read';
+        const buildSheetRequirements = (
+          targets: Map<string, 'read' | 'write'>,
+          complete: boolean,
+        ) => {
+          if (complete && targets.size <= 1) return undefined;
+          return {
+            complete,
+            targets: [...targets.entries()].map(([resourceId, requiredAccess]) => ({
+              resourceId,
+              requiredAccess,
+            })),
+          };
+        };
+
         const allowedSet = new Set(mysheets.allowedSpreadsheets);
         const forbiddenStep = bound.steps.find((step) => {
           if (!step.tool.startsWith('mysheets.')) return false;
@@ -898,11 +934,46 @@ export class ChatService {
         });
         if (forbiddenStep) {
           const sId = String(forbiddenStep.args.spreadsheetId);
+          const oosTargets = new Map<string, 'read' | 'write'>();
+          let oosComplete = true;
+          for (const step of bound.steps) {
+            if (
+              !step.tool.startsWith('mysheets.') ||
+              !step.args ||
+              !Object.hasOwn(step.args, 'spreadsheetId') ||
+              step.args.spreadsheetId === undefined
+            ) {
+              continue;
+            }
+            const access = mysheetsStepAccess(step);
+            const rawId = step.args.spreadsheetId;
+            if (typeof rawId === 'string' && rawId.trim()) {
+              recordSheetTarget(oosTargets, rawId.trim(), access);
+            } else {
+              // Avoid calling the provider outside scope solely to build a refusal notice.
+              oosComplete = false;
+            }
+          }
+          // A later write to the same spreadsheet takes precedence over an initial read.
+          const requiresWrite = bound.steps.some((step) =>
+            step.args?.spreadsheetId === sId &&
+            MYSHEETS_TOOLS.some((tool) => tool.name === step.tool && tool.sideEffect === 'write'),
+          );
+          const primaryAccess = oosTargets.get(sId.trim()) ?? (requiresWrite ? 'write' : 'read');
+          const sheetRequirements = buildSheetRequirements(oosTargets, oosComplete);
           return {
             kind: 'refusal',
             reason: `Bảng tính "${sId}" không nằm trong danh sách bảng tính Google Sheets bạn đã cho phép Planora sử dụng.`,
             suggestion: 'Hãy chọn thêm bảng tính này bằng Google Picker hoặc chọn một trong các bảng tính đã được cấp quyền.',
             unavailableServices: [{ id: 'mysheets', name: 'Google Sheets của bạn' }],
+            refusalCause: 'resource_permission',
+            blockedResource: {
+              serviceId: 'mysheets',
+              resourceId: sId,
+              issue: 'out_of_scope',
+              requiredAccess: primaryAccess,
+              ...(sheetRequirements ? { sheetRequirements } : {}),
+            },
           };
         }
 
@@ -945,6 +1016,7 @@ export class ChatService {
         } : undefined;
 
         let readOnlyAppendInfo: { step: PlanStep; sheet: PersonalSpreadsheetItem } | null = null;
+        const resolvedRefTargets = new Map<string, PersonalSpreadsheetItem | null>();
         for (const step of bound.steps) {
           if (
             step.tool !== 'mysheets.append_rows' &&
@@ -954,25 +1026,74 @@ export class ChatService {
           ) {
             continue;
           }
-          const target = await resolveTargetSpreadsheetAsync(
-            step.args?.spreadsheetId,
-            bound.steps,
-            mysheets.selectedSpreadsheets ?? [],
-            lookup
-          );
+          const rawId = step.args?.spreadsheetId;
+          const refKey =
+            rawId && typeof rawId === 'object' && '$ref' in rawId && typeof (rawId as any).$ref === 'string'
+              ? ((rawId as any).$ref as string)
+              : null;
+          const target =
+            refKey !== null && resolvedRefTargets.has(refKey)
+              ? resolvedRefTargets.get(refKey)!
+              : await resolveTargetSpreadsheetAsync(
+                  rawId,
+                  bound.steps,
+                  mysheets.selectedSpreadsheets ?? [],
+                  lookup,
+                );
           signal?.throwIfAborted();
+          if (refKey !== null) {
+            resolvedRefTargets.set(refKey, target);
+          }
           if (target && target.canEdit === false) {
             readOnlyAppendInfo = { step, sheet: target };
             break;
           }
         }
         if (readOnlyAppendInfo) {
+          const roTargets = new Map<string, 'read' | 'write'>();
+          let roComplete = true;
+          for (const step of bound.steps) {
+            if (
+              !step.tool.startsWith('mysheets.') ||
+              !step.args ||
+              !Object.hasOwn(step.args, 'spreadsheetId') ||
+              step.args.spreadsheetId === undefined
+            ) {
+              continue;
+            }
+            const access = mysheetsStepAccess(step);
+            const rawId = step.args.spreadsheetId;
+            if (typeof rawId === 'string' && rawId.trim()) {
+              recordSheetTarget(roTargets, rawId.trim(), access);
+            } else {
+              const refKey =
+                rawId && typeof rawId === 'object' && '$ref' in rawId && typeof (rawId as any).$ref === 'string'
+                  ? ((rawId as any).$ref as string)
+                  : null;
+              const cached = refKey !== null ? resolvedRefTargets.get(refKey) : undefined;
+              if (cached?.id) {
+                recordSheetTarget(roTargets, cached.id, access);
+              } else {
+                roComplete = false;
+              }
+            }
+          }
+          recordSheetTarget(roTargets, readOnlyAppendInfo.sheet.id, 'write');
+          const sheetRequirements = buildSheetRequirements(roTargets, roComplete);
           const title = readOnlyAppendInfo.sheet.title;
           return {
             kind: 'refusal',
             reason: `Bảng tính "${title}" chỉ cho xem, Planora không thêm dòng được.`,
             suggestion: 'Hãy chọn bảng tính bạn có quyền chỉnh sửa, hoặc cấp quyền chỉnh sửa cho tài khoản Google của bạn rồi chọn lại.',
             unavailableServices: [{ id: 'mysheets', name: 'Google Sheets của bạn' }],
+            refusalCause: 'resource_permission',
+            blockedResource: {
+              serviceId: 'mysheets',
+              resourceId: readOnlyAppendInfo.sheet.id,
+              issue: 'read_only',
+              requiredAccess: 'write',
+              ...(sheetRequirements ? { sheetRequirements } : {}),
+            },
           };
         }
 
@@ -985,7 +1106,23 @@ export class ChatService {
     }
 
     if (usesTrello && this.trelloConnection) {
-      const trello = await this.trelloConnection(userId, scopeId);
+      const convForTrello = await getConversationRow();
+      const trelloActor = convForTrello ? this.actorForConversation(convForTrello, userId) : null;
+      const trelloScopeId = trelloActor
+        ? trelloLookupScopeId(
+            {
+              workspaceMode: trelloActor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
+              ...(trelloActor.rawWorkspaceMode !== undefined
+                ? { rawWorkspaceMode: trelloActor.rawWorkspaceMode }
+                : {}),
+              workspaceId: trelloActor.workspaceId ?? null,
+            },
+            userId,
+          )
+        : scopeId;
+      const trello = trelloScopeId
+        ? await this.trelloConnection(userId, trelloScopeId)
+        : { status: 'needs_scope' as const };
       if (!trello || trello.status === 'not_connected' || trello.status === 'reconnect_required') {
         unavailableServices.push({ id: 'trello', name: 'Trello' });
         reasons.push('Tài khoản của bạn chưa Kết nối Trello hoặc cần kết nối lại.');
@@ -1136,10 +1273,24 @@ export class ChatService {
                 );
               } else if (this.getAdapter) {
                 const convForTrello = await getConversationRow();
-                const trelloWorkspaceMode =
-                  convForTrello?.workspace_mode ?? (scopeId !== 'default' ? 'organization' : 'legacy');
+                const precheckActor = convForTrello ? this.actorForConversation(convForTrello, userId) : null;
+                const trelloWorkspaceMode: WorkspaceMode = precheckActor
+                  ? effectiveTrelloScopeMode({
+                      workspaceMode: precheckActor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
+                      ...(precheckActor.rawWorkspaceMode !== undefined
+                        ? { rawWorkspaceMode: precheckActor.rawWorkspaceMode }
+                        : {}),
+                    })
+                  : scopeId === 'default'
+                    ? 'legacy'
+                    : scopeId.startsWith('personal:')
+                      ? 'personal'
+                      : 'organization';
                 const trelloWorkspaceId =
-                  convForTrello?.workspace_id ?? (scopeId !== 'default' ? scopeId : null);
+                  trelloWorkspaceMode === 'organization'
+                    ? (precheckActor?.workspaceId ??
+                        (scopeId !== 'default' && !scopeId.startsWith('personal:') ? scopeId : null))
+                    : null;
                 const adapter = await this.getAdapter('trello', {
                   userId,
                   phase: 'planning',
@@ -1268,10 +1419,15 @@ export class ChatService {
         unavailableServices.push({ id: 'github', name: 'GitHub' });
         reasons.push('Tài khoản của bạn chưa Kết nối GitHub hoặc cần kết nối lại.');
       } else if (github.status === 'unavailable') {
+        const mergedUnavailable = unavailableServices.some((item) => item.id === 'github')
+          ? unavailableServices
+          : [...unavailableServices, { id: 'github', name: 'GitHub' }];
         return {
           kind: 'refusal',
           reason: 'GitHub tạm thời không phản hồi.',
           suggestion: 'Kết nối GitHub của bạn vẫn còn hiệu lực. Hãy thử lại sau ít phút.',
+          unavailableServices: mergedUnavailable,
+          refusalCause: 'service_unavailable',
         };
       } else if (github.status === 'needs_scope') {
         return {
@@ -1420,6 +1576,7 @@ export class ChatService {
           reason: 'Bạn chưa chọn cuộc trò chuyện hoặc nhóm Telegram nào được phép sử dụng.',
           suggestion: 'Hãy chọn ít nhất một cuộc trò chuyện hoặc nhóm Telegram trong trang Kết nối dịch vụ.',
           unavailableServices: [{ id: 'telegram', name: 'Telegram' }],
+          refusalCause: 'service_unavailable',
         };
       } else {
         if (telegram.selectedChats) {
@@ -1540,6 +1697,8 @@ export class ChatService {
             reason: `Cuộc trò chuyện Telegram (${forbiddenChatId}) không nằm trong phạm vi bạn đã chọn.`,
             suggestion: 'Hãy chọn thêm cuộc trò chuyện hoặc nhóm này trong trang Kết nối dịch vụ, rồi thử lại.',
             unavailableServices: [{ id: 'telegram', name: 'Telegram' }],
+            refusalCause: 'resource_permission',
+            blockedResource: { serviceId: 'telegram', resourceId: forbiddenChatId, issue: 'out_of_scope' },
           };
         }
         telegramConn = {
@@ -1557,8 +1716,13 @@ export class ChatService {
       const usesPersonalOnlyNotion = bound.steps.some((step) => PERSONAL_NOTION_TOOL_NAMES.has(step.tool));
       if (isOrgConv) {
         if (usesPersonalOnlyNotion) {
-          unavailableServices.push({ id: 'notion', name: 'Notion' });
-          reasons.push('Công cụ Notion cá nhân chỉ khả dụng ở Không gian cá nhân.');
+          return {
+            kind: 'refusal',
+            reason: 'Công cụ Notion cá nhân chỉ khả dụng ở Không gian cá nhân.',
+            suggestion: 'Hãy chuyển sang Không gian cá nhân hoặc dùng kết nối Notion dùng chung của nhóm.',
+            unavailableServices: [{ id: 'notion', name: 'Notion' }],
+            refusalCause: 'policy_restricted',
+          };
         }
       } else {
         const notion = await this.notionConnection?.(userId);
@@ -1576,6 +1740,7 @@ export class ChatService {
             reason: 'Bạn chưa chọn database Notion nào được phép sử dụng.',
             suggestion: 'Hãy chọn ít nhất một database Notion trong trang Kết nối dịch vụ.',
             unavailableServices: [{ id: 'notion', name: 'Notion' }],
+            refusalCause: 'service_unavailable',
           };
         } else {
           const selectedDbs: Array<{ id: string; title: string; url?: string }> = Array.isArray(notion.selectedDatabases)
@@ -1706,6 +1871,8 @@ export class ChatService {
               reason: `Database Notion (${forbiddenDbId}) không nằm trong phạm vi bạn đã chọn.`,
               suggestion: 'Hãy chọn thêm database này trong trang Kết nối dịch vụ, rồi thử lại.',
               unavailableServices: [{ id: 'notion', name: 'Notion' }],
+              refusalCause: 'resource_permission',
+              blockedResource: { serviceId: 'notion', resourceId: forbiddenDbId, issue: 'out_of_scope' },
             };
           }
 
@@ -1724,13 +1891,23 @@ export class ChatService {
 
     if (usesMyJira) {
       if (!this.jiraBinder) {
-        unavailableServices.push({ id: 'myjira', name: 'Jira' });
-        reasons.push('Tính năng Jira chưa được kích hoạt trên hệ thống.');
+        return {
+          kind: 'refusal',
+          reason: 'Tính năng Jira chưa được kích hoạt trên hệ thống.',
+          suggestion: 'Hãy liên hệ quản trị viên để kích hoạt tính năng Jira trong không gian làm việc.',
+          unavailableServices: [{ id: 'myjira', name: 'Jira' }],
+          refusalCause: 'policy_restricted',
+        };
       } else {
         const conv = await getConversationRow();
         if (!conv) {
-          unavailableServices.push({ id: 'myjira', name: 'Jira' });
-          reasons.push('Hội thoại không tồn tại.');
+          return {
+            kind: 'refusal',
+            reason: 'Hội thoại không tồn tại.',
+            suggestion: 'Hãy mở một hội thoại hợp lệ trong không gian làm việc tổ chức và thử lại.',
+            unavailableServices: [{ id: 'myjira', name: 'Jira' }],
+            refusalCause: 'policy_restricted',
+          };
         } else {
           try {
             myjiraConn = await this.jiraBinder.bindPlan(
@@ -1741,11 +1918,14 @@ export class ChatService {
             );
           } catch (err: any) {
             if (err instanceof JiraBindingError) {
+              const jiraClassification = classifyJiraBindingError(err.code);
               return {
                 kind: 'refusal',
                 reason: err.message,
                 suggestion: err.suggestion ?? 'Hãy kiểm tra lại quyền truy cập Jira của bạn và gửi lại yêu cầu.',
                 unavailableServices: [{ id: 'myjira', name: 'Jira' }],
+                refusalCause: jiraClassification.refusalCause,
+                ...(jiraClassification.blockedResource ? { blockedResource: jiraClassification.blockedResource } : {}),
               };
             }
             throw err;
@@ -1761,6 +1941,7 @@ export class ChatService {
         // Gmail alone keeps the sentence it had before MyCalendar.
         suggestion: `Hãy kết nối ${unavailableServices.length === 1 && unavailableServices[0]!.id === 'gmail' ? 'Gmail' : 'dịch vụ'} ở mục "Của riêng bạn" trong trang Kết nối dịch vụ, rồi gửi lại yêu cầu.`,
         unavailableServices,
+        refusalCause: 'service_unavailable',
       };
     }
 
@@ -3021,12 +3202,22 @@ export class ChatService {
         : actor?.workspaceMode === 'personal'
           ? `personal:${userId}`
           : 'default';
+    const trelloScopeId = actor
+      ? trelloLookupScopeId(
+          {
+            workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
+            ...(actor.rawWorkspaceMode !== undefined ? { rawWorkspaceMode: actor.rawWorkspaceMode } : {}),
+            workspaceId: actor.workspaceId ?? null,
+          },
+          userId,
+        )
+      : scopeId;
     const githubScopeId = scopeId !== 'default' ? scopeId : `personal:${userId}`;
     const [gmail, mycalendar, mysheets, trello, github, telegram, notion, myjiraCaps] = await Promise.all([
       this.gmailConnection?.(userId).catch(() => null),
       this.mycalendarConnection?.(userId).catch(() => null),
       this.mysheetsConnection?.(userId).catch(() => null),
-      this.trelloConnection?.(userId, scopeId).catch(() => null),
+      trelloScopeId ? this.trelloConnection?.(userId, trelloScopeId).catch(() => null) : Promise.resolve(null),
       this.githubConnection?.(userId, githubScopeId).catch(() => null),
       this.telegramConnection?.(userId).catch(() => null),
       this.notionConnection?.(userId).catch(() => null),
@@ -3097,6 +3288,7 @@ export class ChatService {
         suggestion:
           'Bạn vẫn có thể kết nối Jira OAuth 3LO và quản lý/tra cứu danh sách site & project trực tiếp tại trang Cài đặt > Kết nối dịch vụ > Jira.',
         unavailableServices: [{ id: 'myjira', name: 'Jira' }],
+        refusalCause: 'policy_restricted',
       };
       const prepared = await this.prepareResponse(
         { conversationId, userId, correlation },
@@ -3409,10 +3601,41 @@ export class ChatService {
   }
 }
 
+function classifyJiraBindingError(code: string): {
+  refusalCause: RefusalCause;
+  blockedResource?: RefusalResourceBlock;
+} {
+  if (code === 'ACCOUNT_DISCONNECTED' || code === 'GRANT_REVOKED') {
+    return { refusalCause: 'service_unavailable' };
+  }
+  if (code === JIRA_WRITE_SCOPE_REQUIRED) {
+    return {
+      refusalCause: 'resource_permission',
+      blockedResource: { serviceId: 'myjira', issue: 'missing_write_scope' },
+    };
+  }
+  if (
+    code === 'SITE_GRANT_MISSING' ||
+    code === 'PROJECT_NOT_SELECTED' ||
+    code === 'SITE_NOT_FOUND' ||
+    code === 'SITE_DEACTIVATED' ||
+    code === 'ISSUE_MOVED' ||
+    code === 'INVALID_SITE_ID'
+  ) {
+    return {
+      refusalCause: 'resource_permission',
+      blockedResource: { serviceId: 'myjira', issue: 'out_of_scope' },
+    };
+  }
+  return { refusalCause: 'policy_restricted' };
+}
+
 function refusalOf(response: Extract<PlannerResponse, { kind: 'refusal' }>) {
   return {
     reason: response.reason,
     suggestion: response.suggestion,
     ...(response.unavailableServices ? { unavailableServices: response.unavailableServices } : {}),
+    ...(response.refusalCause ? { refusalCause: response.refusalCause } : {}),
+    ...(response.blockedResource ? { blockedResource: response.blockedResource } : {}),
   };
 }

@@ -365,6 +365,31 @@ describe('Plugin OAuth callback routing, Trap 1 issValues preservation, and Plug
         state: 'NAT_STATE',
       },
     });
+    cleanup();
+    navigate.mockReset();
+
+    // Native Trello dedicated callback navigates to /settings#trello
+    responseExtra = { pluginId: 'trello', username: 'trello-pilot', returnTo: '/settings#trello' };
+    window.history.replaceState(
+      {},
+      '',
+      `/connections/native/trello/${ISSUER_KEY}/callback?code=TR_CODE&state=TR_STATE`,
+    );
+    mountCallback();
+    await waitFor(() =>
+      expect(navigate).toHaveBeenCalledWith('/settings#trello', true),
+    );
+    expect(callbacks[2]).toMatchObject({
+      url: `/api/connections/native/trello/${ISSUER_KEY}/callback`,
+      method: 'POST',
+      body: {
+        codeValues: ['TR_CODE'],
+        stateValues: ['TR_STATE'],
+        issValues: [],
+        code: 'TR_CODE',
+        state: 'TR_STATE',
+      },
+    });
   });
 
   it.each([

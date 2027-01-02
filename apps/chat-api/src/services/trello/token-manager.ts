@@ -1,19 +1,16 @@
 import { StepError } from '@wap/tool-adapters';
-import type { CredentialRepo, PersonalSecretSession } from '../../db/repositories/credential-repo.js';
+import type { CredentialRepo } from '../../db/repositories/credential-repo.js';
+import type { LeaseTokenManager } from '../plugins/token-manager.js';
 import { TrelloOAuthError, type TrelloOAuthClient } from './oauth-client.js';
 
 const REFRESH_SKEW_MS = 60_000;
-/** Extra time a waiter gives the lock holder beyond its own refresh timeout. */
 const LOCK_WAIT_SLACK_MS = 5_000;
 
 export interface TrelloTokenManagerOptions {
   client: Pick<TrelloOAuthClient, 'refresh'>;
-  /**
-   * `withPersonalSecretLock` (real CredentialRepo) turns on the cross-process
-   * refresh lock; test doubles without it keep the in-process behaviour.
-   */
-  credentials: Pick<CredentialRepo, 'rotatePersonalSecret' | 'markReconnectRequired'> &
-    Partial<Pick<CredentialRepo, 'withPersonalSecretLock'>>;
+  credentials: Pick<CredentialRepo, 'rotatePersonalSecret' | 'markReconnectRequired'>;
+  /** Unified DB-lease refresh owner (replaces Trello's legacy advisory-lock refresh path). */
+  leaseTokenManager?: Pick<LeaseTokenManager, 'access'>;
   clock?: () => number;
   refreshTimeoutMs?: number;
   onReconnectRequired?: (userId: string) => void;
@@ -28,31 +25,17 @@ type RefreshResult =
   | { kind: 'token'; entry: Cached; refreshToken: string }
   | { kind: 'lost_grant'; marked: boolean };
 
-/** Where a refresh reads and writes the stored secret. */
-interface SecretStore {
-  read?: PersonalSecretSession['read'];
-  rotate(next: {
-    previousRefreshToken: string;
-    nextRefreshToken: string;
-    nextAccessToken?: string;
-    nextAccessTokenExpiresAt?: number;
-  }): Promise<'rotated' | 'mismatch' | 'missing'>;
-  markReconnectRequired(): Promise<boolean>;
-}
-
 /**
  * Manages personal Trello OAuth access/refresh tokens.
  *
- * - In one process, concurrent callers for the same `(userId, credentialId)` share
- *   one in-flight refresh (`inflight`).
- * - Across processes, refreshes of one credential are serialized by a PostgreSQL
- *   advisory lock (`CredentialRepo.withPersonalSecretLock`). Under the lock the
- *   manager re-reads the row: if another instance already rotated, it adopts the
- *   stored refresh token and, when still valid, the stored access token, so the
- *   single-use refresh token is never sent twice. Rotation is still a
- *   compare-and-swap, and a disconnect/reconnect (row gone or new id) makes the
- *   in-flight refresh fail closed rather than resurrect the old grant.
- * - Lock or database failures are transient (NETWORK), never "reconnect".
+ * - In production (DB-backed), ALL refreshes are delegated exclusively to
+ *   `LeaseTokenManager.access` (single cross-process refresh owner via 30s DB
+ *   leases; supports refresh-only legacy Trello grants without a stored
+ *   `accessToken` and preserves `memberId`/`username`/`connectedAt`).
+ * - Pure in-memory unit-test doubles without `leaseTokenManager` retain the
+ *   in-process `inflight` + `rotatePersonalSecret` path.
+ * - Transient failures (429, 5xx, network, abort) never revoke the grant or
+ *   mark `reconnect_required`.
  */
 export class TrelloTokenManager {
   private cache = new Map<string, Cached>();
@@ -85,15 +68,19 @@ export class TrelloTokenManager {
     userId: string,
     credentialId: string,
     initialRefreshToken: string
-  ): { getAccessToken(options?: { signal?: AbortSignal; forceRefresh?: boolean }): Promise<string> } {
+  ): {
+    getAccessToken(options?: {
+      signal?: AbortSignal;
+      forceRefresh?: boolean;
+      failedAccessTokenHash?: string;
+    }): Promise<string>;
+  } {
     const key = `${userId}:${credentialId}`;
     if (!this.refreshTokens.has(key)) {
       this.refreshTokens.set(key, initialRefreshToken);
     }
     return {
       getAccessToken: (options) => {
-        // clear() prunes refresh tokens; a handle created earlier re-seeds its own
-        // (the locked refresh re-reads the stored token anyway).
         if (!this.refreshTokens.has(key)) this.refreshTokens.set(key, initialRefreshToken);
         return this.getAccessToken(userId, credentialId, options);
       },
@@ -117,13 +104,58 @@ export class TrelloTokenManager {
   private async getAccessToken(
     userId: string,
     credentialId: string,
-    options: { signal?: AbortSignal; forceRefresh?: boolean } = {}
+    options: { signal?: AbortSignal; forceRefresh?: boolean; failedAccessTokenHash?: string } = {}
   ): Promise<string> {
     if (options.signal?.aborted) throw this.failure('NETWORK');
     const key = `${userId}:${credentialId}`;
 
     if (this.revokedConnections.has(key)) {
       throw this.failure('AUTH_ERROR', 400);
+    }
+
+    if (this.options.leaseTokenManager) {
+      const generation = this.generation.get(userId) ?? 0;
+      const effectiveSignal = options.signal
+        ? AbortSignal.any([options.signal, AbortSignal.timeout(this.refreshTimeoutMs + LOCK_WAIT_SLACK_MS)])
+        : AbortSignal.timeout(this.refreshTimeoutMs + LOCK_WAIT_SLACK_MS);
+      try {
+        const managed = await this.options.leaseTokenManager.access({
+          scope: {
+            kind: 'native',
+            service: 'trello',
+            userId,
+            workspaceId: null,
+            expectedCredentialId: credentialId,
+          },
+          signal: effectiveSignal,
+          ...(options.forceRefresh ? { forceRefresh: true } : {}),
+          ...(options.failedAccessTokenHash ? { failedAccessTokenHash: options.failedAccessTokenHash } : {}),
+        });
+        if ((this.generation.get(userId) ?? 0) === generation) {
+          this.cache.set(key, {
+            accessToken: managed.accessToken,
+            ...(managed.tokenExpiresAt ? { expiresAt: managed.tokenExpiresAt.getTime() } : { expiresAt: this.clock() + 3600_000 }),
+          });
+        }
+        return managed.accessToken;
+      } catch (err) {
+        if ((this.generation.get(userId) ?? 0) === generation && err instanceof StepError && err.category === 'AUTH_ERROR') {
+          this.cache.delete(key);
+          this.refreshTokens.delete(key);
+          this.revokedConnections.add(key);
+          this.options.onReconnectRequired?.(userId);
+        }
+        if (err instanceof StepError) {
+          if (err.code === 'CREDENTIAL_RESOLUTION_FAILED' && err.category === 'SERVER_ERROR') {
+            throw err;
+          }
+          if (err.statusCode === 429) throw this.failure('RATE_LIMIT', 429);
+          if (err.category === 'SERVER_ERROR') throw this.failure('SERVER_ERROR', err.statusCode);
+          if (err.category === 'AUTH_ERROR') throw this.failure('AUTH_ERROR', err.statusCode ?? 400);
+          throw this.failure('NETWORK', err.statusCode);
+        }
+        throw this.failure('NETWORK');
+      }
     }
 
     const cached = this.cache.get(key);
@@ -133,7 +165,7 @@ export class TrelloTokenManager {
 
     let shared = this.inflight.get(key);
     if (!shared) {
-      shared = this.refresh(userId, credentialId, key, Boolean(options.forceRefresh));
+      shared = this.refreshInMemory(userId, credentialId, key);
       this.inflight.set(key, shared);
       const settle = () => {
         if (this.inflight.get(key) === shared) this.inflight.delete(key);
@@ -144,39 +176,59 @@ export class TrelloTokenManager {
     return (await this.wait(shared, options.signal)).accessToken;
   }
 
-  private async refresh(userId: string, credentialId: string, key: string, forceRefresh: boolean): Promise<Cached> {
+  private async refreshInMemory(userId: string, credentialId: string, key: string): Promise<Cached> {
     if (this.revokedConnections.has(key)) {
       throw this.failure('AUTH_ERROR', 400);
     }
 
     const credentials = this.options.credentials;
     const generation = this.generation.get(userId) ?? 0;
-    const initialRefreshToken = this.refreshTokens.get(key);
+    const currentRefreshToken = this.refreshTokens.get(key);
+    if (!currentRefreshToken) throw this.failure('AUTH_ERROR', 400);
+
     let result: RefreshResult;
+    let tokens: { accessToken: string; refreshToken?: string; expiresInSeconds: number };
     try {
-      const run = (store: SecretStore) => this.refreshWith(initialRefreshToken, forceRefresh, store);
-      if (credentials.withPersonalSecretLock) {
-        result = await credentials.withPersonalSecretLock(
-          { service: 'trello', userId, credentialId, lockTimeoutMs: this.refreshTimeoutMs + LOCK_WAIT_SLACK_MS },
-          run
-        );
+      tokens = await this.options.client.refresh(
+        currentRefreshToken,
+        AbortSignal.timeout(this.refreshTimeoutMs)
+      );
+      if (typeof tokens.refreshToken !== 'string' || !tokens.refreshToken.trim()) {
+        const marked = await credentials.markReconnectRequired('trello', userId, credentialId);
+        result = { kind: 'lost_grant', marked };
       } else {
-        result = await run({
-          rotate: (next) =>
-            credentials.rotatePersonalSecret({
-              service: 'trello',
-              userId,
-              credentialId,
-              previousRefreshToken: next.previousRefreshToken,
-              nextRefreshToken: next.nextRefreshToken,
-            }),
-          markReconnectRequired: () => credentials.markReconnectRequired('trello', userId, credentialId),
+        const nextRefreshToken = tokens.refreshToken;
+        const expiresAt = this.clock() + tokens.expiresInSeconds * 1000;
+        const rotateResult = await credentials.rotatePersonalSecret({
+          service: 'trello',
+          userId,
+          credentialId,
+          previousRefreshToken: currentRefreshToken,
+          nextRefreshToken,
         });
+        if (rotateResult !== 'rotated') {
+          const marked = await credentials.markReconnectRequired('trello', userId, credentialId);
+          result = { kind: 'lost_grant', marked };
+        } else {
+          result = {
+            kind: 'token',
+            refreshToken: nextRefreshToken,
+            entry: { accessToken: tokens.accessToken, expiresAt },
+          };
+        }
       }
     } catch (error) {
       if (error instanceof StepError) throw error;
-      // A lock, SQL or commit failure does not establish that the grant is invalid.
-      throw this.failure('NETWORK');
+      if (error instanceof TrelloOAuthError && error.kind === 'invalid_grant') {
+        const marked = await credentials.markReconnectRequired('trello', userId, credentialId);
+        result = { kind: 'lost_grant', marked };
+      } else if (error instanceof TrelloOAuthError && error.status === 429) {
+        throw this.failure('RATE_LIMIT', 429);
+      } else if (error instanceof TrelloOAuthError && error.kind !== 'network') {
+        throw this.failure('SERVER_ERROR', error.status);
+      } else {
+        throw this.failure('NETWORK');
+      }
     }
 
     if ((this.generation.get(userId) ?? 0) === generation) {
@@ -192,76 +244,6 @@ export class TrelloTokenManager {
     }
     if (result.kind === 'lost_grant') throw this.failure('AUTH_ERROR', 400);
     return result.entry;
-  }
-
-  private async refreshWith(
-    initialRefreshToken: string | undefined,
-    forceRefresh: boolean,
-    store: SecretStore
-  ): Promise<RefreshResult> {
-    let currentRefreshToken = initialRefreshToken;
-    if (store.read) {
-      const stored = await store.read();
-      if (!stored || stored.status !== 'active' || !stored.refreshToken) {
-        return { kind: 'lost_grant', marked: await store.markReconnectRequired() };
-      }
-      currentRefreshToken = stored.refreshToken;
-      if (
-        !forceRefresh &&
-        stored.accessToken &&
-        stored.accessTokenExpiresAt !== undefined &&
-        stored.accessTokenExpiresAt - this.clock() > REFRESH_SKEW_MS
-      ) {
-        return {
-          kind: 'token',
-          refreshToken: currentRefreshToken,
-          entry: { accessToken: stored.accessToken, expiresAt: stored.accessTokenExpiresAt },
-        };
-      }
-    }
-
-    if (!currentRefreshToken) throw this.failure('AUTH_ERROR', 400);
-
-    let tokens: { accessToken: string; refreshToken?: string; expiresInSeconds: number };
-    try {
-      tokens = await this.options.client.refresh(
-        currentRefreshToken,
-        AbortSignal.timeout(this.refreshTimeoutMs)
-      );
-    } catch (error) {
-      if (error instanceof TrelloOAuthError && error.kind === 'invalid_grant') {
-        return { kind: 'lost_grant', marked: await store.markReconnectRequired() };
-      }
-      if (error instanceof TrelloOAuthError && error.status === 429) {
-        throw this.failure('RATE_LIMIT', 429);
-      }
-      if (error instanceof TrelloOAuthError && error.kind !== 'network') {
-        throw this.failure('SERVER_ERROR', error.status);
-      }
-      throw this.failure('NETWORK');
-    }
-
-    if (typeof tokens.refreshToken !== 'string' || !tokens.refreshToken.trim()) {
-      return { kind: 'lost_grant', marked: await store.markReconnectRequired() };
-    }
-
-    const nextRefreshToken = tokens.refreshToken;
-    const expiresAt = this.clock() + tokens.expiresInSeconds * 1000;
-    const rotateResult = await store.rotate({
-      previousRefreshToken: currentRefreshToken,
-      nextRefreshToken,
-      nextAccessToken: tokens.accessToken,
-      nextAccessTokenExpiresAt: expiresAt,
-    });
-    if (rotateResult !== 'rotated') {
-      return { kind: 'lost_grant', marked: await store.markReconnectRequired() };
-    }
-
-    return {
-      kind: 'token',
-      refreshToken: nextRefreshToken,
-      entry: { accessToken: tokens.accessToken, expiresAt },
-    };
   }
 
   private wait<T>(shared: Promise<T>, signal?: AbortSignal): Promise<T> {

@@ -1048,7 +1048,9 @@ export function RequestMoment({
                             ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                             : readiness.status === 'needs_reauth'
                             ? 'bg-rose-50 text-rose-700 border-rose-200'
-                            : readiness.status === 'needs_resource' || readiness.status === 'needs_admin'
+                            : readiness.status === 'needs_resource' ||
+                              readiness.status === 'needs_admin' ||
+                              readiness.status === 'temporarily_unavailable'
                             ? 'bg-amber-50 text-amber-800 border-amber-200'
                             : 'bg-neutral-100 text-neutral-700 border-neutral-200'
                         }`}
@@ -1061,6 +1063,8 @@ export function RequestMoment({
                           ? 'Chọn phạm vi'
                           : readiness.status === 'needs_admin'
                           ? 'Cần cấp quyền bảng'
+                          : readiness.status === 'temporarily_unavailable'
+                          ? 'GitHub tạm thời gián đoạn'
                           : `Thiếu ${formatServiceList(readiness.missingServices)}`}
                       </span>
                     </div>
@@ -1154,7 +1158,9 @@ export function RequestMoment({
                                 ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                                 : pbReadiness.status === 'needs_reauth'
                                 ? 'bg-rose-50 text-rose-700 border-rose-200'
-                                : pbReadiness.status === 'needs_resource' || pbReadiness.status === 'needs_admin'
+                                : pbReadiness.status === 'needs_resource' ||
+                                  pbReadiness.status === 'needs_admin' ||
+                                  pbReadiness.status === 'temporarily_unavailable'
                                 ? 'bg-amber-50 text-amber-800 border-amber-200'
                                 : 'bg-neutral-100 text-neutral-600 border-neutral-200'
                             }`}
@@ -1167,6 +1173,8 @@ export function RequestMoment({
                               ? 'Chọn phạm vi'
                               : pbReadiness.status === 'needs_admin'
                               ? 'Cần cấp quyền bảng'
+                              : pbReadiness.status === 'temporarily_unavailable'
+                              ? 'GitHub tạm thời gián đoạn'
                               : 'Cần kết nối lại'}
                           </span>
                         </div>

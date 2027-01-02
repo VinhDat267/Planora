@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { GitHubAdapter } from '../src/index.js';
+import { buildIssueSearchQuery, GitHubAdapter } from '../src/index.js';
 
 const repo = 'team/project';
 const allowedScope = { repos: [repo] };
@@ -652,5 +652,44 @@ describe('GitHub adapter', () => {
         reviewers: Array.from({ length: 11 }, (_, i) => `u${i}`),
       }),
     ).rejects.toMatchObject({ category: 'VALIDATION' });
+  });
+
+  it('preserves closed created start..end range with a single pinned repo qualifier and neutralizes injected range tokens', async () => {
+    const rawQuery = 'is:issue created:2026-12-14T01:00:00Z..2026-12-21T00:59:59Z';
+    const built = buildIssueSearchQuery(repo, rawQuery);
+    expect(built).toEqual({
+      q: 'repo:team/project is:issue created:2026-12-14T01:00:00Z..2026-12-21T00:59:59Z',
+      allowPullRequests: false,
+    });
+    expect(built.q.match(/\brepo:/g)).toHaveLength(1);
+
+    // Date-only closed range is also allowed
+    expect(buildIssueSearchQuery(repo, 'is:issue created:2026-12-14..2026-12-21').q).toBe(
+      'repo:team/project is:issue created:2026-12-14..2026-12-21',
+    );
+
+    // Malformed / injected range tokens must be neutralized into plain keywords, never emitted as qualifiers
+    const injected = buildIssueSearchQuery(repo, 'is:issue created:2026-12-14..repo:evil/x');
+    expect(injected.q).not.toContain('repo:evil/x');
+    expect(injected.q.match(/\brepo:/g)).toHaveLength(1);
+    const missingEnd = buildIssueSearchQuery(repo, 'is:issue created:2026-12-14..');
+    expect(missingEnd.q).not.toContain('created:');
+    const missingStart = buildIssueSearchQuery(repo, 'is:issue created:..2026-12-21');
+    expect(missingStart.q).not.toContain('created:');
+
+    const fetchFn = vi.fn(async (_url: string) =>
+      json({
+        items: [{ ...issue, number: 40, repository_url: 'https://api.github.com/repos/team/project' }],
+      }),
+    );
+    const adapter = new GitHubAdapter({ credentials: { token: 'test' }, allowedScope, fetchFn: fetchFn as typeof fetch });
+    const res = await adapter.execute('github.search_issues', { repo, query: rawQuery, limit: 20 });
+    expect(res).toHaveLength(1);
+    const url = new URL(fetchFn.mock.calls[0]![0]);
+    expect(url.pathname).toBe('/search/issues');
+    expect(url.searchParams.get('q')).toBe(
+      'repo:team/project is:issue created:2026-12-14T01:00:00Z..2026-12-21T00:59:59Z',
+    );
+    expect(url.searchParams.get('q')?.match(/\brepo:/g)).toHaveLength(1);
   });
 });

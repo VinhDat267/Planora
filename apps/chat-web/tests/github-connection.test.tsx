@@ -249,13 +249,176 @@ describe('Task 9: GitHub OAuth connection UI and chat moments', () => {
 
       expect(await screen.findByText('Đã kết nối @octocat')).toBeInTheDocument();
     });
+
+    it('R4-02: initial 502 shows alert and retry button without fake not_connected or OAuth, locks while retrying, and recovers on 200', async () => {
+      type Status = Awaited<ReturnType<typeof apiClient.getGitHubConnection>>;
+      let resolveRetry!: (value: Status) => void;
+      const retryPromise = new Promise<Status>((resolve) => { resolveRetry = resolve; });
+
+      setActiveWorkspaceId('team-ws-1');
+      const statusSpy = vi.spyOn(apiClient, 'getGitHubConnection')
+        .mockRejectedValueOnce(
+          Object.assign(
+            new Error('Không kiểm tra được trạng thái kết nối GitHub lúc này. Vui lòng thử lại.'),
+            { status: 502, code: 'GITHUB_UPSTREAM_UNAVAILABLE' },
+          ),
+        )
+        .mockReturnValueOnce(retryPromise);
+      const nativeOAuthSpy = vi.spyOn(apiClient, 'startNativeOAuth');
+      const legacyOAuthSpy = vi.spyOn(apiClient, 'startGitHubConnection');
+      const refreshSpy = vi.fn().mockResolvedValue(undefined);
+
+      const view = render(<GitHubConnection user={adminUser} refresh={refreshSpy} />);
+      try {
+        expect(await screen.findByRole('alert')).toHaveTextContent(
+          'Không kiểm tra được trạng thái kết nối GitHub lúc này. Vui lòng thử lại.',
+        );
+        expect(screen.queryByText('Chưa kết nối')).not.toBeInTheDocument();
+        expect(screen.queryByText('Đã kết nối')).not.toBeInTheDocument();
+        expect(document.getElementById('github-connect')).toBeNull();
+        expect(document.getElementById('github-edit-scope')).toBeNull();
+        expect(document.getElementById('github-disconnect')).toBeNull();
+        expect(document.getElementById('github-scope')).toBeNull();
+        expect(statusSpy).toHaveBeenCalledWith('team-ws-1');
+
+        const retryBtn = screen.getByRole('button', { name: 'Kiểm tra lại GitHub' });
+        expect(retryBtn).toBeEnabled();
+        fireEvent.click(retryBtn);
+
+        // In-flight retry locks button and does NOT show OAuth or fake not_connected
+        expect(screen.getByRole('button', { name: 'Kiểm tra lại GitHub' })).toBeDisabled();
+        expect(screen.queryByText('Chưa kết nối')).not.toBeInTheDocument();
+        expect(document.getElementById('github-connect')).toBeNull();
+        expect(statusSpy).toHaveBeenCalledTimes(2);
+        expect(statusSpy).toHaveBeenLastCalledWith('team-ws-1');
+
+        await act(async () => {
+          resolveRetry({
+            status: 'connected',
+            login: 'octocat',
+            repos: [{ repoId: 'r-1', fullName: 'nhom/ati', name: 'ati', accessible: true }],
+          });
+        });
+
+        expect(await screen.findByText('nhom/ati')).toBeVisible();
+        expect(screen.getByText('Đã kết nối')).toBeVisible();
+        expect(screen.getByText(/octocat/)).toBeVisible();
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Kiểm tra lại GitHub' })).not.toBeInTheDocument();
+        expect(document.getElementById('github-disconnect')).not.toBeNull();
+        expect(refreshSpy).toHaveBeenCalledTimes(1);
+        expect(nativeOAuthSpy).not.toHaveBeenCalled();
+        expect(legacyOAuthSpy).not.toHaveBeenCalled();
+      } finally {
+        view.unmount();
+        setActiveWorkspaceId('personal');
+      }
+    });
+
+    it('R4-02: 502 after previously connected clears stale repos and actions until retry succeeds', async () => {
+      const oldRepo = { repoId: 'r-1', fullName: 'nhom/old', name: 'old', accessible: true };
+      const newRepo = { repoId: 'r-2', fullName: 'nhom/new', name: 'new', accessible: true };
+      setActiveWorkspaceId('personal');
+
+      const statusSpy = vi.spyOn(apiClient, 'getGitHubConnection')
+        .mockResolvedValueOnce({ status: 'connected', login: 'octocat', repos: [oldRepo] })
+        .mockRejectedValueOnce(
+          Object.assign(
+            new Error('GitHub tạm thời gián đoạn.'),
+            { status: 502, code: 'GITHUB_UPSTREAM_UNAVAILABLE' },
+          ),
+        )
+        .mockResolvedValueOnce({ status: 'connected', login: 'octocat', repos: [newRepo] });
+      vi.spyOn(apiClient, 'getGitHubCandidateRepos').mockResolvedValue({ repos: [oldRepo, newRepo] });
+      vi.spyOn(apiClient, 'saveGitHubScope').mockResolvedValue({
+        chosenBy: adminUser.id,
+        updatedAt: '2026-12-26T00:00:00Z',
+        repos: [newRepo],
+      });
+
+      render(<GitHubConnection user={adminUser} refresh={vi.fn().mockResolvedValue(undefined)} />);
+      expect(await screen.findByText('nhom/old')).toBeVisible();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Đổi repository' }));
+      const newCheckbox = await screen.findByRole('checkbox', { name: /nhom\/new/i });
+      fireEvent.click(newCheckbox);
+      fireEvent.click(screen.getByRole('button', { name: 'Lưu repository được dùng' }));
+
+      // Post-save fetchStatus returned 502 -> stale green badge, stale repos, scope/disconnect/OAuth actions MUST all disappear
+      expect(await screen.findByRole('alert')).toHaveTextContent('GitHub tạm thời gián đoạn.');
+      expect(screen.queryByText('nhom/old')).not.toBeInTheDocument();
+      expect(screen.queryByText('Đã kết nối')).not.toBeInTheDocument();
+      expect(screen.queryByText('Chưa kết nối')).not.toBeInTheDocument();
+      expect(document.getElementById('github-connect')).toBeNull();
+      expect(document.getElementById('github-edit-scope')).toBeNull();
+      expect(document.getElementById('github-disconnect')).toBeNull();
+      expect(document.getElementById('github-scope')).toBeNull();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Kiểm tra lại GitHub' }));
+      expect(await screen.findByText('nhom/new')).toBeVisible();
+      expect(screen.getByText('Đã kết nối')).toBeVisible();
+      expect(statusSpy).toHaveBeenCalledTimes(3);
+    });
+
+    it('R4-02: late 502 error from previous workspace A cannot overwrite connected status of workspace B', async () => {
+      type Status = Awaited<ReturnType<typeof apiClient.getGitHubConnection>>;
+      let rejectPersonal!: (reason?: unknown) => void;
+      const personalPromise = new Promise<Status>((_, reject) => { rejectPersonal = reject; });
+      const teamRepo = { repoId: 'r-team', fullName: 'nhom/team', name: 'team', accessible: true };
+
+      setActiveWorkspaceId('personal');
+      vi.spyOn(apiClient, 'getGitHubConnection')
+        .mockReturnValueOnce(personalPromise)
+        .mockResolvedValueOnce({ status: 'connected', login: 'team-octo', repos: [teamRepo] });
+
+      const view = render(<GitHubConnection user={adminUser} />);
+      try {
+        act(() => setActiveWorkspaceId('team-workspace'));
+        expect(await screen.findByText('nhom/team')).toBeVisible();
+        expect(screen.getByText('Đã kết nối')).toBeVisible();
+
+        // Late 502 from workspace A arrives after workspace B already succeeded
+        await act(async () => {
+          rejectPersonal(Object.assign(new Error('Upstream 502 workspace A'), { status: 502 }));
+          await Promise.resolve();
+        });
+
+        expect(screen.getByText('nhom/team')).toBeVisible();
+        expect(screen.getByText('Đã kết nối')).toBeVisible();
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Kiểm tra lại GitHub' })).not.toBeInTheDocument();
+      } finally {
+        view.unmount();
+        setActiveWorkspaceId('personal');
+      }
+    });
+
+    it('R4-02 control: genuine reconnect_required still shows reconnect badge and enabled #github-connect button', async () => {
+      vi.spyOn(apiClient, 'getGitHubConnection').mockResolvedValue({
+        status: 'reconnect_required',
+        login: 'octocat',
+        repos: [],
+      });
+
+      render(<GitHubConnection user={memberUser} refresh={vi.fn()} />);
+
+      expect(await screen.findByText('Cần kết nối lại')).toBeVisible();
+      const connectBtn = screen.getByRole('button', { name: 'Kết nối GitHub' });
+      expect(connectBtn).toHaveAttribute('id', 'github-connect');
+      expect(connectBtn).toBeEnabled();
+      expect(screen.queryByRole('button', { name: 'Kiểm tra lại GitHub' })).not.toBeInTheDocument();
+    });
   });
 
   describe('2. Chat refusal with GitHub', () => {
-    it('refusal with unavailableServices github renders #github-connect calling startGitHubConnection with returnTo and enables resend when connected', async () => {
-      const startSpy = vi.spyOn(apiClient, 'startGitHubConnection').mockResolvedValue({
-        url: 'https://github.com/login/oauth/authorize?state=xyz',
-      });
+    it('refusal with unavailableServices github renders #github-connect calling startNativeOAuth with returnTo and enables resend when connected', async () => {
+      const nativeSpy = vi.spyOn(apiClient, 'startNativeOAuth').mockResolvedValue({
+        authorizationUrl: 'https://github.com/login/oauth/authorize?state=xyz',
+        state: 'xyz',
+        issuerVerificationMode: 'dedicated_redirect_uri',
+        redirectUri: 'http://127.0.0.1:5174/connections/native/github/0123456789abcdef/callback',
+      } as any);
+      const startSpy = vi.spyOn(apiClient, 'startGitHubConnection');
       const assignMock = vi.fn();
       vi.stubGlobal('location', { ...window.location, assign: assignMock, protocol: 'http:', hostname: 'localhost' });
       const onResendSpy = vi.fn();
@@ -277,10 +440,11 @@ describe('Task 9: GitHub OAuth connection UI and chat moments', () => {
 
       fireEvent.click(connectBtn);
       await waitFor(() => {
-        expect(startSpy).toHaveBeenCalledWith({
+        expect(nativeSpy).toHaveBeenCalledWith('github', {
           returnTo: '/c/11111111-2222-3333-4444-555555555555',
         });
       });
+      expect(startSpy).not.toHaveBeenCalled();
 
       unmount();
 

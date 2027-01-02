@@ -30,7 +30,7 @@ const exceptions = [
   { file: 'apps/chat-api/src/routes/connections/telegram.ts', pattern: /^telegram(?:\.[A-Za-z_][\w]*)?$/, reason: 'Personal Telegram 1-click pairing names that service.' },
   { file: 'apps/chat-api/src/routes/connections/notion.ts', pattern: /^notion(?:\.[A-Za-z_][\w]*)?$/, reason: 'Personal Notion OAuth names that service.' },
   { file: 'apps/chat-api/src/routes/services-routes.ts', pattern: /^(?:trello|github|telegram|notion|jira)(?:\.[A-Za-z_][\w]*)?$/, reason: 'Personal OAuth services are managed outside shared service config.' },
-  { file: 'apps/chat-api/src/services/adapter-factory.ts', pattern: /^(?:trello|github|telegram|notion|jira)(?:\.[A-Za-z_][\w]*)?$/, reason: 'Personal OAuth adapter construction names those services.' },
+  { file: 'apps/chat-api/src/services/adapter-factory.ts', pattern: /^(?:telegram|notion|jira)(?:\.[A-Za-z_][\w]*)?$/, reason: 'Personal OAuth adapter construction names those services.' },
   { file: 'apps/chat-api/src/services/chat-service.ts', pattern: /^(?:trello|sheets|calendar|github|telegram|notion|jira|slack)(?:\.[A-Za-z_][\w]*)?$/, reason: 'Personal OAuth and digest candidate evaluation names those services.' },
   { file: 'apps/chat-web/src/services/job-readiness.ts', pattern: /^(?:trello|slack|github|sheets|calendar|jira|notion|telegram)(?:\.[A-Za-z_][\w]*)?$/, reason: 'FLOW-04 Core production jobs readiness definition names those services.' },
   { file: 'apps/chat-api/src/services/schedules/sheets-digest-candidate.ts', pattern: /^(?:sheets|slack|telegram)(?:\.[A-Za-z_][\w]*)?$/, reason: 'Sheets digest candidate checks sheets read source and slack/telegram destination.' },
@@ -53,11 +53,12 @@ const exceptions = [
   { file: 'apps/chat-api/src/services/schedules/slack-digest-candidate.ts', pattern: /^(?:slack|telegram)(?:\.[A-Za-z_][\w]*)?$/, reason: 'Scheduled multi-source Slack digest candidate validates read sources and resolves target Slack channel.' },
   { file: 'apps/chat-api/src/services/schedules/slack-digest-runner.ts', pattern: /^(?:trello|slack|telegram)(?:\.[A-Za-z_][\w]*)?$/, reason: 'Scheduled multi-source Slack digest runner verifies workspace Slack credential, resolves mentions, and posts Block Kit digests.' },
   { file: 'apps/chat-api/src/services/slack/slack-mention-resolver.ts', pattern: /^slack\.search_users$/, reason: 'Best-effort workspace member directory lookup via slack.search_users for safe assignee mentions.' },
-  { file: 'apps/chat-api/src/services/schedules/schedule-service.ts', pattern: /^(?:sheets|calendar|github|slack|telegram|trello|notion|jira)(?:\.[A-Za-z_][\w]*)?$/, reason: 'Digest schedule confirmation checks service kind.' },
+  { file: 'apps/chat-api/src/services/schedules/legacy-digest-policy.ts', pattern: /^(?:github|trello|sheets|calendar|slack|telegram|notion|jira|gmail)$/, reason: 'Legacy digest kind classification and lookup loader extracted out of schedule-service.ts.' },
+  { file: 'apps/chat-api/src/services/schedules/schedule-service.ts', pattern: /^(?:sheets|calendar|slack|telegram|notion|jira)(?:\.[A-Za-z_][\w]*)?$/, reason: 'Digest schedule confirmation checks service kind.' },
   { file: 'apps/chat-api/src/services/schedules/run-state.ts', pattern: /^slack$/, reason: 'Identifies the immutable destination of a previously dispatched Slack digest.' },
   { file: 'apps/chat-api/src/services/schedules/schedule-runner.ts', pattern: /^slack$/, reason: 'Identifies a Slack dispatch snapshot for startup recovery after the schedule kind changed.' },
   { file: 'apps/chat-api/src/services/schedules/digest-scope-guard.ts', pattern: /^(?:github|slack|telegram|trello|jira)$/, reason: 'PR-R1-C1 + myjira_digest + slack_digest live digest scope guard maps digest kinds to pinned credentials and verifies jira_grant_sites product type in SQL.' },
-  { file: 'apps/chat-api/src/services/registered-services.ts', pattern: /^(?:trello|github|telegram|notion|jira)(?:\.[A-Za-z_][\w]*)?$/, reason: 'Personal OAuth registration names those services.' },
+  { file: 'apps/chat-api/src/services/registered-services.ts', pattern: /^(?:telegram|notion|jira)(?:\.[A-Za-z_][\w]*)?$/, reason: 'Personal OAuth registration names those services.' },
   { file: 'apps/chat-api/src/services/jira/jira-oauth-client.ts', pattern: /^jira$/, reason: 'Jira-specific OAuth client filters accessible Jira resources returned by Atlassian.' },
   { file: 'apps/chat-api/src/services/jira/jira-lease-manager.ts', pattern: /^jira$/, reason: 'Jira-specific authorization lease checks grant-site product type in SQL.' },
   { file: 'apps/chat-api/src/services/jira/jira-policy-service.ts', pattern: /^jira$/, reason: 'Jira-specific source revalidation checks grant-site product type in SQL.' },
@@ -131,4 +132,19 @@ it('contains no service-specific core branches beyond exact documented exception
       .map(value => file + ': ' + value);
   });
   expect(violations).toEqual([]);
+});
+it('keeps native pilot literal counts at zero in core files', () => {
+  const count = (file: string, id: string) => literals(readFileSync(join(root, file), 'utf8'), [id]).length;
+  expect(count('apps/chat-api/src/services/registered-services.ts', 'github')).toBe(0);
+  expect(count('apps/chat-api/src/services/registered-services.ts', 'trello')).toBe(0);
+  expect(count('apps/chat-api/src/services/adapter-factory.ts', 'github')).toBe(0);
+  expect(count('apps/chat-api/src/services/adapter-factory.ts', 'trello')).toBe(0);
+  const scheduleServiceSource = readFileSync(
+    join(root, 'apps/chat-api/src/services/schedules/schedule-service.ts'),
+    'utf8',
+  );
+  expect(count('apps/chat-api/src/services/schedules/schedule-service.ts', 'github')).toBe(0);
+  expect(count('apps/chat-api/src/services/schedules/schedule-service.ts', 'trello')).toBe(0);
+  expect(scheduleServiceSource).not.toMatch(/\bisLegacyGithubDigestService\b/);
+  expect(scheduleServiceSource).not.toMatch(/\bisLegacyTrelloDigestService\b/);
 });

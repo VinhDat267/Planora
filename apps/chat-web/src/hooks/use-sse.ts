@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { fetchEventSource } from '@microsoft/fetch-event-source';
+import { normalizeRefusalResourceBlock } from '../services/refusal-resource';
 import { useChatStore } from '../store/chat-store';
 import type { GatherStep, StepState, PlanStatus } from '../types';
 import { authStorage } from '../services/auth-storage';
@@ -309,18 +310,29 @@ export function handleSSEEvent(
         prev ? { ...prev, isGathering: false } : null
       );
       store.setPlanStatus('rejected');
-      store.addMessage({
-        id: `refusal_${Date.now()}`,
-        role: 'assistant',
-        metadata: { type: 'refusal',
-          reason: typeof data.reason === 'string' ? data.reason : undefined,
-          suggestion: typeof data.suggestion === 'string' ? data.suggestion : undefined,
-          unavailableServices: Array.isArray(data.unavailableServices) ? data.unavailableServices.filter((row: any) => row && typeof row.id === 'string' && row.id.trim() && typeof row.name === 'string' && row.name.trim()) : undefined,
-          requestId: data.requestId, replyToMessageId: data.replyToMessageId },
-        content: `Từ chối yêu cầu: ${data.reason || 'Yêu cầu không được hỗ trợ'}${
-          data.suggestion ? `\nGợi ý: ${data.suggestion}` : ''
-        }`,
-      });
+      {
+        const refusalCause =
+          data.refusalCause === 'service_unavailable' ||
+          data.refusalCause === 'resource_permission' ||
+          data.refusalCause === 'policy_restricted'
+            ? data.refusalCause
+            : undefined;
+        const blockedResource = normalizeRefusalResourceBlock(data.blockedResource);
+        store.addMessage({
+          id: `refusal_${Date.now()}`,
+          role: 'assistant',
+          metadata: { type: 'refusal',
+            reason: typeof data.reason === 'string' ? data.reason : undefined,
+            suggestion: typeof data.suggestion === 'string' ? data.suggestion : undefined,
+            unavailableServices: Array.isArray(data.unavailableServices) ? data.unavailableServices.filter((row: any) => row && typeof row.id === 'string' && row.id.trim() && typeof row.name === 'string' && row.name.trim()) : undefined,
+            ...(refusalCause ? { refusalCause } : {}),
+            ...(blockedResource ? { blockedResource } : {}),
+            requestId: data.requestId, replyToMessageId: data.replyToMessageId },
+          content: `Từ chối yêu cầu: ${data.reason || 'Yêu cầu không được hỗ trợ'}${
+            data.suggestion ? `\nGợi ý: ${data.suggestion}` : ''
+          }`,
+        });
+      }
       break;
 
     case 'error':

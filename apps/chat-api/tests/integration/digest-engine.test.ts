@@ -382,6 +382,11 @@ describe('Phase 5.2 T6: shared approved V1 generic digest authority', () => {
           workspaceMode: live.workspaceMode,
           workspaceId: live.workspaceId,
           entry,
+          window: {
+            dueAt: new Date(),
+            recurrence: schedule.recurrence,
+            previousScheduledDueAt: null,
+          },
           signal: new AbortController().signal,
         }),
       );

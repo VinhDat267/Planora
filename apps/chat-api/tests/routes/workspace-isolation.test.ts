@@ -18,6 +18,8 @@ import { AdapterFactory } from '../../src/services/adapter-factory.js';
 import { SSEManager } from '../../src/sse/sse-manager.js';
 import { TrelloTokenManager } from '../../src/services/trello/token-manager.js';
 import { getToolCatalogFor } from '../../src/services/registered-services.js';
+import { createPluginRegistry } from '../../src/services/plugins/register.js';
+import { TRELLO_SERVICE } from '@wap/tool-schemas';
 import { createTrelloConnectionLookup } from '../../src/services/trello/connection-reference.js';
 import { createMigratedSchema } from '../helpers/gmail-test-db.js';
 
@@ -607,13 +609,21 @@ describe('Task 4: Workspace Isolation (Services, Trello, Conversations, Schedule
         } as any,
       });
 
+      const pluginRegistry = createPluginRegistry({
+        nativePluginDeps: {
+          [TRELLO_SERVICE.id]: {
+            trelloConnection: trelloLookup,
+          },
+        },
+      });
+
       // 1. Personal tool catalog for Alice includes slack & trello, NOT notion
       const personalCatalog = await getToolCatalogFor(credentials, key, {
         userId: alice.id,
         workspaceMode: 'personal',
         workspaceId: null,
         gmailEnabled: false,
-        trelloConnection: trelloLookup,
+        pluginRegistry,
       });
       const personalServices = new Set(personalCatalog.map((t) => t.service));
       expect(personalServices.has('slack')).toBe(true);
@@ -626,7 +636,7 @@ describe('Task 4: Workspace Isolation (Services, Trello, Conversations, Schedule
         workspaceMode: 'organization',
         workspaceId: orgA.id,
         gmailEnabled: false,
-        trelloConnection: trelloLookup,
+        pluginRegistry,
       });
       const orgAServices = new Set(orgACatalog.map((t) => t.service));
       expect(orgAServices.has('notion')).toBe(true);
@@ -639,7 +649,7 @@ describe('Task 4: Workspace Isolation (Services, Trello, Conversations, Schedule
         workspaceMode: 'organization',
         workspaceId: orgB.id,
         gmailEnabled: false,
-        trelloConnection: trelloLookup,
+        pluginRegistry,
       });
       expect(orgBCatalog).toHaveLength(0);
     });

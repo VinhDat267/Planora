@@ -5,6 +5,7 @@ import { apiClient } from '../../services/api-client';
 import { trelloSessionOwner, redirectToTrello } from '../../services/trello-connection';
 import { getActiveWorkspaceId, getActiveWorkspaceSummary, subscribeWorkspace } from '../../services/workspace-storage';
 import { CockpitDialog } from '../../components/CockpitDialog';
+import { NativeOAuthHostConfirm } from '../../components/NativeOAuthHostConfirm';
 import { ServiceLogo } from '../../components/ServiceLogo';
 import {
   CARD_CONTAINER_CLASS,
@@ -50,6 +51,12 @@ export function TrelloConnection({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [confirm, setConfirm] = useState(false);
+  const [pendingNativeRedirect, setPendingNativeRedirect] = useState<{
+    authorizationUrl: string;
+    hosts: { authorizeHost: string; tokenHost: string; apiHost: string };
+    ownerKey: string;
+    owns: () => boolean;
+  } | null>(null);
 
   // Admin scope selection state
   const [workspaces, setWorkspaces] = useState<Array<{ id: string; name: string }>>([]);
@@ -93,6 +100,7 @@ export function TrelloConnection({
     setStatusStale(false);
     setError('');
     setConfirm(false);
+    setPendingNativeRedirect(null);
     setEditingScope(false);
     setWorkspaces([]);
     setLoadingWorkspaces(false);
@@ -300,14 +308,48 @@ export function TrelloConnection({
   const connect = async () => {
     if (pending.current) return;
     const owns = trelloSessionOwner();
+    const startOwnerKey = activeOwnerKeyRef.current;
+    const startGen = scopeGenerationRef.current;
     pending.current = true;
     setBusy(true);
     setError('');
     try {
+      if (typeof apiClient.startNativeOAuth === 'function') {
+        try {
+          const native = await apiClient.startNativeOAuth('trello', { returnTo: '/settings#trello' });
+          if (
+            mounted.current &&
+            owns() &&
+            scopeGenerationRef.current === startGen &&
+            activeOwnerKeyRef.current === startOwnerKey
+          ) {
+            if (native.hosts) {
+              setPendingNativeRedirect({
+                authorizationUrl: native.authorizationUrl,
+                hosts: native.hosts,
+                ownerKey: startOwnerKey,
+                owns,
+              });
+              return;
+            }
+            redirectToTrello(native.authorizationUrl);
+          }
+          return;
+        } catch (err: any) {
+          if (err?.status !== 404) throw err;
+        }
+      }
       const result = await apiClient.startTrelloConnection();
-      if (mounted.current && owns()) redirectToTrello(result.url);
+      if (
+        mounted.current &&
+        owns() &&
+        scopeGenerationRef.current === startGen &&
+        activeOwnerKeyRef.current === startOwnerKey
+      ) {
+        redirectToTrello(result.url);
+      }
     } catch {
-      if (mounted.current && owns())
+      if (mounted.current && owns() && scopeGenerationRef.current === startGen)
         setError('Không thể cập nhật kết nối Trello. Hãy kiểm tra mạng và thử lại.');
     } finally {
       pending.current = false;
@@ -725,6 +767,28 @@ export function TrelloConnection({
         </div>
       )}
 
+      {pendingNativeRedirect && (
+        <NativeOAuthHostConfirm
+          serviceLabel="Trello"
+          hosts={pendingNativeRedirect.hosts}
+          confirmClassName={button}
+          cancelClassName={secondary}
+          onConfirm={() => {
+            const pendingState = pendingNativeRedirect;
+            setPendingNativeRedirect(null);
+            if (
+              !mounted.current ||
+              !pendingState.owns() ||
+              activeOwnerKeyRef.current !== pendingState.ownerKey ||
+              getActiveWorkspaceId() !== workspaceScopeId
+            ) {
+              return;
+            }
+            redirectToTrello(pendingState.authorizationUrl);
+          }}
+          onCancel={() => setPendingNativeRedirect(null)}
+        />
+      )}
       {busy && (
         <p role="status" className="text-xs text-[#6A5F56]">
           Đang xử lý…

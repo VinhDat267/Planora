@@ -733,6 +733,11 @@ describe('Sheets Digest Candidate, Schedule Confirmation & SheetsDigestRunner', 
 
     const sseEvents: Array<{ convId: string; event: string; payload: any }> = [];
     let shouldHangUntilAbort = false;
+    let adapterCalls = 0;
+    let resolveAdapterEntered!: () => void;
+    const adapterEntered = new Promise<void>((resolve) => {
+      resolveAdapterEntered = resolve;
+    });
 
     const digestRunner = new SheetsDigestRunner({
       repo: scheduleRepo,
@@ -743,6 +748,11 @@ describe('Sheets Digest Candidate, Schedule Confirmation & SheetsDigestRunner', 
       createAdapter: async (serviceId) => ({
         execute: async (_tool, _args, ctx) => {
           if (shouldHangUntilAbort) {
+            adapterCalls += 1;
+            resolveAdapterEntered();
+            if (ctx?.signal?.aborted) {
+              throw new Error('aborted');
+            }
             await new Promise<never>((_, reject) => {
               ctx?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
             });
@@ -791,7 +801,7 @@ describe('Sheets Digest Candidate, Schedule Confirmation & SheetsDigestRunner', 
     await runner.tick();
     expect(sseEvents.some((e) => e.event === 'message_complete')).toBe(true);
 
-    // 2. Stopping mid-run marks run as 'interrupted' instead of 'digest_failed'
+    // 2. Stopping mid-run (after adapter starts) marks run as 'interrupted' deterministically
     shouldHangUntilAbort = true;
     const manualRun = await service.startRun({
       userId: alice.id,
@@ -800,12 +810,50 @@ describe('Sheets Digest Candidate, Schedule Confirmation & SheetsDigestRunner', 
       now: new Date('2026-11-02T01:02:00Z'),
     });
     const runPromise = runner.planNow(manualRun.id);
-    await new Promise((r) => setTimeout(r, 30));
+    await adapterEntered;
     await runner.stop();
     await runPromise;
 
     const dbRun = (await db.pool.query('SELECT status, error FROM schedule_runs WHERE id = $1', [manualRun.id])).rows[0];
     expect(dbRun.status).toBe('interrupted');
+    expect(adapterCalls).toBe(1);
+
+    // 3. Stopping immediately after planNow (before executeDigestRun sets this.current)
+    // must still finish promptly as 'interrupted' with 0 adapter calls instead of hanging until planTimeoutMs.
+    adapterCalls = 0;
+    const runner2 = new ScheduleRunner({
+      pool: db.pool,
+      timeZone: TZ,
+      planTimeoutMs: 60_000,
+      planRun: vi.fn() as any,
+      recordState: (client, row, now) => service.recordState(client, row, now),
+      sheetsDigestRunner: digestRunner,
+      emit: (convId, event, payload) => sseEvents.push({ convId, event, payload }),
+      now: () => new Date('2026-11-02T01:03:00Z'),
+    });
+    const service2 = new ScheduleService({
+      pool: db.pool,
+      timeZone: TZ,
+      credentialRepo,
+      encryptionKey: ENC_KEY,
+      mysheetsEnabled: true,
+      emitV2: true,
+    });
+    const earlyManualRun = await service2.startRun({
+      userId: alice.id,
+      scheduleId: change.schedule.id,
+      trigger: 'manual',
+      now: new Date('2026-11-02T01:03:00Z'),
+    });
+    const earlyRunPromise = runner2.planNow(earlyManualRun.id);
+    const stopPromise = runner2.stop();
+    await Promise.all([earlyRunPromise, stopPromise]);
+
+    const earlyDbRun = (
+      await db.pool.query('SELECT status, error FROM schedule_runs WHERE id = $1', [earlyManualRun.id])
+    ).rows[0];
+    expect(earlyDbRun.status).toBe('interrupted');
+    expect(adapterCalls).toBe(0);
   });
 
   it('supports sheets_digest delivery via Gmail with explicit mysheets source and refuses silent fallback from unconfigured shared sheets (F-09)', async () => {

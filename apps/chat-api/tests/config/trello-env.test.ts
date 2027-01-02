@@ -156,4 +156,34 @@ describe('Trello OAuth configuration', () => {
       })
     ).toThrow(/origin mismatch/i);
   });
+
+  it('F9: native callback origin follows validated TRELLO_OAUTH_REDIRECT_URI and enforces matching origin with GitHub', () => {
+    const derivedTrello = validateEnv({
+      ...live,
+      ...trello,
+      TRELLO_OAUTH_REDIRECT_URI: 'https://ati.example/connections/trello/callback',
+    });
+    expect(derivedTrello.NATIVE_OAUTH_BASE_URL).toBe('https://ati.example');
+
+    const bothSameOrigin = validateEnv({
+      ...live,
+      ...trello,
+      TRELLO_OAUTH_REDIRECT_URI: 'https://ati.example/connections/trello/callback',
+      GITHUB_OAUTH_CLIENT_ID: 'gh-client',
+      GITHUB_OAUTH_CLIENT_SECRET: 'gh-secret',
+      GITHUB_OAUTH_REDIRECT_URI: 'https://ati.example/connections/github/callback',
+    });
+    expect(bothSameOrigin.NATIVE_OAUTH_BASE_URL).toBe('https://ati.example');
+
+    expect(() =>
+      validateEnv({
+        ...live,
+        ...trello,
+        TRELLO_OAUTH_REDIRECT_URI: 'https://trello-web.example/connections/trello/callback',
+        GITHUB_OAUTH_CLIENT_ID: 'gh-client',
+        GITHUB_OAUTH_CLIENT_SECRET: 'gh-secret',
+        GITHUB_OAUTH_REDIRECT_URI: 'https://gh-web.example/connections/github/callback',
+      }),
+    ).toThrow(/origin mismatch/i);
+  });
 });

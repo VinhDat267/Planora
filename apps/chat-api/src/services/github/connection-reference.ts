@@ -4,6 +4,7 @@ import type { CredentialRepo } from '../../db/repositories/credential-repo.js';
 import type { GitHubTeamRepo, GitHubTeamRepoItem } from '../../db/repositories/github-team-repo.js';
 import type { GitHubTokenManager } from './token-manager.js';
 import { GitHubOAuthError, type GitHubOAuthClient } from './oauth-client.js';
+import { filterGitHubMemberRepos } from './repository-identity.js';
 
 export type GitHubLookupStatus =
   | 'not_connected'
@@ -78,19 +79,7 @@ export function createGitHubConnectionLookup(deps: {
         liveAccessToken,
         AbortSignal.timeout(10_000),
       );
-      const memberFullNames = new Set(
-        callerRepos
-          .filter((r: any) => r.member !== false)
-          .map((r: any) => String(r.fullName).toLowerCase()),
-      );
-      const memberIds = new Set(
-        callerRepos
-          .filter((r: any) => r.member !== false)
-          .map((r: any) => String(r.id)),
-      );
-      const memberRepos = scope.repos.filter(
-        (r) => memberFullNames.has(r.fullName.toLowerCase()) || memberIds.has(String(r.repoId)),
-      );
+      const memberRepos = filterGitHubMemberRepos(scope.repos, callerRepos);
 
       if (memberRepos.length === 0) {
         return { status: 'needs_membership', teamRepos, memberRepos: [] };

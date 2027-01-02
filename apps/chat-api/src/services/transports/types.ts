@@ -19,7 +19,7 @@ export interface ServiceTransport {
   createAdapter: (
     config: CredentialConfig,
     allowedScope: AllowedScope,
-    runtime?: { fetchFn?: typeof fetch },
+    runtime?: { fetchFn?: typeof fetch; baseUrl?: string },
   ) => Adapter;
   checkConnection: (config: CredentialConfig, fetchFn: typeof fetch, signal: AbortSignal) => Promise<boolean>;
   /** Optional read-only discovery used by Settings to pick scope entries. */

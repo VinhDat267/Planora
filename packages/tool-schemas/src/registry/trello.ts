@@ -1,6 +1,6 @@
 import type { ServiceDefinition } from '../types.js';
 
-export const TRELLO_SERVICE: ServiceDefinition = {
+export const TRELLO_SERVICE = {
     id: 'trello', name: 'Trello', description: 'Task and project management',
     scopes: ['read:boards', 'write:cards', 'write:checklists'], scopeKey: 'boards', scopeLabel: 'Board ID',
     credentialFields: [],
@@ -24,4 +24,4 @@ export const TRELLO_SERVICE: ServiceDefinition = {
       { entityKey: 'trello_label', tool: 'trello.search_labels', pattern: /(?<![\p{L}\p{N}_])(?:nhãn|label)\s+["']?([\p{L}\p{N}_-]+(?:\s+[\p{L}\p{N}_-]+)?)["']?\s+(?:cho|vào|lên|khỏi|to|on|from)\s+(?:thẻ|card)(?![\p{L}\p{N}_])/iu,
         requires: { entityKey: 'board', argument: 'boardId', searchTool: 'trello.search_boards', question: 'Nhãn này thuộc board nào?', context: 'Cần chọn board trước khi tra cứu nhãn.' } },
     ]
-  };
+  } as const satisfies ServiceDefinition;

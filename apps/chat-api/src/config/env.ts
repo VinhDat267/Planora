@@ -155,9 +155,13 @@ export interface EnvConfig {
   EXTERNAL_CONNECTORS_ENABLED: boolean;
   /** Default `off`; External OAuth2+PKCE is active only when BOTH `EXTERNAL_CONNECTORS_ENABLED` AND `EXTERNAL_OAUTH_ENABLED` are `true`. */
   EXTERNAL_OAUTH_ENABLED: boolean;
+  /** Sandbox-only loopback override for V1 Slack destination HTTP calls; forbidden in live mode. */
+  SLACK_SANDBOX_API_BASE_URL?: string;
   /** False only in live without SMTP: signup and every email route answer 503 (AUTH-02b). Sandbox uses the outbox. */
   EMAIL_ENABLED: boolean;
   APP_BASE_URL: string;
+  /** Derived web origin for native OAuth dedicated callbacks (prefers explicit APP_BASE_URL, else validated GitHub/Trello redirect origin). */
+  NATIVE_OAUTH_BASE_URL: string;
   SMTP_HOST: string;
   SMTP_PORT: number;
   SMTP_USER: string;
@@ -306,6 +310,32 @@ export function validateEnv(env: Record<string, string | undefined> = process.en
     throw new Error('EXTERNAL_OAUTH_ENABLED must be on or off');
   }
   const EXTERNAL_OAUTH_ENABLED = env.EXTERNAL_OAUTH_ENABLED === 'on';
+  let SLACK_SANDBOX_API_BASE_URL: string | undefined;
+  const rawSlackSandboxUrl = env.SLACK_SANDBOX_API_BASE_URL?.trim();
+  if (rawSlackSandboxUrl) {
+    if (isLive) {
+      throw new Error('SLACK_SANDBOX_API_BASE_URL is only allowed in sandbox mode');
+    }
+    try {
+      const parsed = new URL(rawSlackSandboxUrl);
+      const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname);
+      if (
+        !['http:', 'https:'].includes(parsed.protocol) ||
+        !loopback ||
+        parsed.username ||
+        parsed.password ||
+        parsed.search ||
+        parsed.hash
+      ) {
+        throw new Error();
+      }
+      SLACK_SANDBOX_API_BASE_URL = parsed.href.replace(/\/+$/, '');
+    } catch {
+      throw new Error(
+        'SLACK_SANDBOX_API_BASE_URL must be a loopback HTTP/HTTPS URL without credentials, query, or hash',
+      );
+    }
+  }
   const TRELLO_OAUTH = trelloOAuth(env, isLive);
   const GITHUB_OAUTH = githubOAuth(env, isLive);
   const TELEGRAM_BOT = telegramBotConfig(env, isLive);
@@ -363,6 +393,11 @@ export function validateEnv(env: Record<string, string | undefined> = process.en
     }
   }
 
+  const NATIVE_OAUTH_BASE_URL = resolveNativeOAuthOrigin(
+    { APP_BASE_URL, GITHUB_OAUTH, TRELLO_OAUTH },
+    Boolean(env.APP_BASE_URL?.trim()),
+  );
+
   return {
     MYSLACK_OAUTH: slackOAuthEnv(env, isLive),
     DATABASE_URL,
@@ -398,14 +433,30 @@ export function validateEnv(env: Record<string, string | undefined> = process.en
     GENERIC_DIGEST_CREATE_ENABLED,
     EXTERNAL_CONNECTORS_ENABLED,
     EXTERNAL_OAUTH_ENABLED,
+    SLACK_SANDBOX_API_BASE_URL,
     EMAIL_ENABLED,
     APP_BASE_URL,
+    NATIVE_OAUTH_BASE_URL,
     SMTP_HOST: env.SMTP_HOST || '',
     SMTP_PORT,
     SMTP_USER: env.SMTP_USER || '',
     SMTP_PASSWORD: env.SMTP_PASSWORD || '',
     MAIL_FROM,
   };
+}
+
+export function resolveNativeOAuthOrigin(
+  env: Pick<EnvConfig, 'APP_BASE_URL' | 'GITHUB_OAUTH' | 'TRELLO_OAUTH'>,
+  appBaseExplicit: boolean,
+): string {
+  if (appBaseExplicit) {
+    return env.APP_BASE_URL;
+  }
+  const providerRedirect = env.GITHUB_OAUTH?.redirectUri ?? env.TRELLO_OAUTH?.redirectUri;
+  if (providerRedirect) {
+    return new URL(providerRedirect).origin;
+  }
+  return env.APP_BASE_URL;
 }
 
 /** Google revoke affects every client of a project, including disabled services' existing grants. */
@@ -733,11 +784,11 @@ function telegramBotConfig(env: Record<string, string | undefined>, isLive: bool
       return undefined;
     }
     try {
-      const url = new URL(rawApiBase);
-      if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.hash) throw new Error();
-      endpoints.apiBaseUrl = url.href.replace(/\/$/, '');
+      endpoints.apiBaseUrl = parseSandboxLoopbackUrl(rawApiBase);
     } catch {
-      throw new Error('TELEGRAM_API_BASE_URL must be an HTTP(S) endpoint without credentials or fragment');
+      throw new Error(
+        'TELEGRAM_API_BASE_URL must be a loopback HTTP(S) endpoint without credentials, query, or fragment in sandbox mode',
+      );
     }
 
     const rawDeepLinkBase = env.TELEGRAM_DEEPLINK_BASE_URL?.trim();
@@ -745,7 +796,7 @@ function telegramBotConfig(env: Record<string, string | undefined>, isLive: bool
       try {
         const url = new URL(rawDeepLinkBase);
         if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.hash) throw new Error();
-        endpoints.deepLinkBaseUrl = url.href.replace(/\/$/, '');
+        endpoints.deepLinkBaseUrl = url.href.replace(/\/+$/, '');
       } catch {
         throw new Error('TELEGRAM_DEEPLINK_BASE_URL must be an HTTP(S) endpoint without credentials or fragment');
       }
@@ -758,6 +809,40 @@ function telegramBotConfig(env: Record<string, string | undefined>, isLive: bool
     callbackUrl,
     ...endpoints,
   };
+}
+
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
+
+function parseSandboxLoopbackUrl(rawUrl: string): string {
+  const url = new URL(rawUrl);
+  if (
+    !['https:', 'http:'].includes(url.protocol) ||
+    !LOOPBACK_HOSTNAMES.has(url.hostname) ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    rawUrl.includes('?') ||
+    rawUrl.includes('#')
+  ) {
+    throw new Error();
+  }
+  return url.href.replace(/\/+$/, '');
+}
+
+export function isValidatedSandboxTelegramLoopback(
+  runtimeMode: 'live' | 'sandbox',
+  telegramBot?: TelegramBotConfig,
+): boolean {
+  if (runtimeMode !== 'sandbox' || !telegramBot?.apiBaseUrl) {
+    return false;
+  }
+  try {
+    parseSandboxLoopbackUrl(telegramBot.apiBaseUrl);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function jiraOAuth(env: Record<string, string | undefined>, isLive: boolean): JiraOAuthConfig | undefined {

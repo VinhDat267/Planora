@@ -404,6 +404,171 @@ export function hasNonLegacyPlugins(registry?: PluginRegistry): boolean {
   });
 }
 
+function validateLegacyNativeStepConnection(
+  step: PlanStep,
+  planJson: unknown,
+  runtime: MergedPluginRuntime,
+): PlanBindingValidationResult {
+  if (planHasPluginBindingsOrExternalSteps(planJson) || step.tool.startsWith('ext.') || !isKnownLegacyTool(step.tool)) {
+    return {
+      valid: false,
+      code: 'MISSING_STEP_POLICY',
+      reason: `Step '${step.id}' (${step.tool}) is missing pinned stepPolicy`,
+    };
+  }
+  const connections =
+    isPlainObject(planJson) && isPlainObject(planJson.connections)
+      ? planJson.connections
+      : undefined;
+  const prefix = getToolServicePrefix(step.tool);
+  const legacyConn =
+    connections && Object.hasOwn(connections, prefix) ? connections[prefix] : undefined;
+  if (!isPlainObject(legacyConn) || typeof legacyConn.credentialId !== 'string' || !legacyConn.credentialId.trim()) {
+    return {
+      valid: false,
+      code: 'MISSING_STEP_POLICY',
+      reason: `Step '${step.id}' (${step.tool}) is missing pinned stepPolicy or legacy connection binding`,
+    };
+  }
+
+  const liveBindingKey = Object.hasOwn(runtime.toolBindings, step.tool)
+    ? runtime.toolBindings[step.tool]
+    : undefined;
+  const liveBinding =
+    typeof liveBindingKey === 'string' && Object.hasOwn(runtime.bindings, liveBindingKey)
+      ? runtime.bindings[liveBindingKey]
+      : undefined;
+  if (!isPlainObject(liveBinding)) {
+    return {
+      valid: false,
+      code: 'BINDING_UNAVAILABLE',
+      reason: `Binding for '${step.tool}' is no longer active in plugin runtime`,
+    };
+  }
+
+  if (legacyConn.credentialId !== liveBinding.credentialId) {
+    return {
+      valid: false,
+      code: 'CREDENTIAL_CHANGED',
+      reason: `Credential for '${prefix}' changed since plan preview`,
+    };
+  }
+
+  const liveMeta = isPlainObject(liveBinding.metadata) ? liveBinding.metadata : undefined;
+  const identityKeys = new Set<string>(['accountId', 'userId', 'login', 'memberId', 'username']);
+  if (liveMeta) {
+    for (const key of Object.keys(liveMeta)) {
+      if (key.endsWith('UserId')) {
+        identityKeys.add(key);
+      }
+    }
+  }
+  for (const key of identityKeys) {
+    const legacyVal = Object.hasOwn(legacyConn, key) ? legacyConn[key] : undefined;
+    const liveVal = liveMeta && Object.hasOwn(liveMeta, key) ? liveMeta[key] : undefined;
+    if (
+      typeof legacyVal === 'string' &&
+      legacyVal.trim().length > 0 &&
+      typeof liveVal === 'string' &&
+      liveVal.trim().length > 0 &&
+      legacyVal.trim() !== liveVal.trim()
+    ) {
+      return {
+        valid: false,
+        code: 'IDENTITY_VERSION_CHANGED',
+        reason: `Account identity for '${prefix}' changed since plan preview`,
+      };
+    }
+  }
+
+  if (
+    typeof legacyConn.trelloWorkspaceId === 'string' &&
+    legacyConn.trelloWorkspaceId.trim().length > 0 &&
+    typeof liveMeta?.trelloWorkspaceId === 'string' &&
+    liveMeta.trelloWorkspaceId.trim().length > 0 &&
+    legacyConn.trelloWorkspaceId.trim() !== liveMeta.trelloWorkspaceId.trim()
+  ) {
+    return {
+      valid: false,
+      code: 'SCOPE_CHANGED',
+      reason: `Workspace scope for '${prefix}' changed since plan preview`,
+    };
+  }
+
+  if (Array.isArray(liveMeta?.boardIds)) {
+    const legacyBoards = Array.isArray(legacyConn.boardIds)
+      ? legacyConn.boardIds.filter(
+          (b): b is string => typeof b === 'string' && b.trim().length > 0,
+        )
+      : [];
+    const liveBoardSet = new Set<string>(
+      liveMeta.boardIds
+        .filter((b): b is string => typeof b === 'string' && b.trim().length > 0)
+        .map((b) => b.trim()),
+    );
+    const legacyBoardSet = new Set<string>(legacyBoards.map((b) => b.trim()));
+    if (legacyBoards.length === 0 || !legacyBoards.some((b) => liveBoardSet.has(b.trim()))) {
+      return {
+        valid: false,
+        code: 'SCOPE_CHANGED',
+        reason: `Allowed scope for '${prefix}' no longer includes any approved board`,
+      };
+    }
+    const targetBoardId =
+      typeof (step as any).boardId === 'string' && (step as any).boardId.trim()
+        ? (step as any).boardId.trim()
+        : isPlainObject(step.args) &&
+            typeof step.args.boardId === 'string' &&
+            step.args.boardId.trim() &&
+            !step.args.boardId.startsWith('$')
+          ? step.args.boardId.trim()
+          : undefined;
+    if (targetBoardId && (!legacyBoardSet.has(targetBoardId) || !liveBoardSet.has(targetBoardId))) {
+      return {
+        valid: false,
+        code: 'SCOPE_CHANGED',
+        reason: `Board '${targetBoardId}' is outside approved or active scope`,
+      };
+    }
+  }
+
+  if (Array.isArray(liveMeta?.repos)) {
+    const legacyRepos = Array.isArray(legacyConn.repos)
+      ? legacyConn.repos.filter(
+          (r): r is string => typeof r === 'string' && r.trim().length > 0,
+        )
+      : [];
+    const liveSet = new Set<string>(
+      liveMeta.repos
+        .filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+        .map((r) => r.toLowerCase()),
+    );
+    const legacySet = new Set<string>(legacyRepos.map((r) => r.toLowerCase()));
+    if (legacyRepos.length === 0 || !legacyRepos.some((r) => liveSet.has(r.toLowerCase()))) {
+      return {
+        valid: false,
+        code: 'SCOPE_CHANGED',
+        reason: `Allowed scope for '${prefix}' no longer includes any approved repository`,
+      };
+    }
+    const targetRepo =
+      typeof (step as any).repo === 'string' && (step as any).repo.trim()
+        ? (step as any).repo.trim()
+        : isPlainObject(step.args) && typeof step.args.repo === 'string' && !step.args.repo.startsWith('$')
+          ? step.args.repo.trim()
+          : undefined;
+    if (targetRepo && (!legacySet.has(targetRepo.toLowerCase()) || !liveSet.has(targetRepo.toLowerCase()))) {
+      return {
+        valid: false,
+        code: 'SCOPE_CHANGED',
+        reason: `Repository '${targetRepo}' is outside approved or active scope`,
+      };
+    }
+  }
+
+  return { valid: true };
+}
+
 function hasUnsafeOwnKeys(obj: Record<string, unknown>): string | null {
   for (const key of Object.getOwnPropertyNames(obj)) {
     if (isUnsafeObjectKey(key)) {
@@ -708,7 +873,17 @@ export function revalidateStepBinding(
       Boolean(options?.legacyBridgePluginIds?.has(getToolServicePrefix(step.tool))));
 
   if (!hasPinnedPolicy) {
-    if (isExternal || isNonLegacy || isUnpinnedMixedPlanLegacyStep) {
+    if (isExternal || isUnpinnedMixedPlanLegacyStep) {
+      return {
+        valid: false,
+        code: 'MISSING_STEP_POLICY',
+        reason: `Step '${step.id}' (${step.tool}) is missing pinned stepPolicy`,
+      };
+    }
+    if (isNonLegacy) {
+      if (runtimeKind === 'native') {
+        return validateLegacyNativeStepConnection(step, planJson, runtime);
+      }
       return {
         valid: false,
         code: 'MISSING_STEP_POLICY',
@@ -1699,7 +1874,7 @@ export async function resolveAndValidateExecutionPlugins(
         };
       }
 
-      if (isKnownLegacyTool(step.tool)) {
+      if (isKnownLegacyTool(step.tool) && !hasNonLegacyPluginForToolPrefix(registry, step.tool)) {
         continue;
       }
 

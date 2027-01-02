@@ -391,5 +391,31 @@ describe('Trello connection routes', () => {
         boards: [],
       });
     });
+
+    it('rejects stale legacy /callback after disconnect and respects options.cookiePath', async () => {
+      const app = build({ cookiePath: '/custom/trello/cookie' });
+      const startRes = await request(app)
+        .post('/api/connections/trello/start')
+        .set('Authorization', bearer(alice))
+        .send({});
+      expect(startRes.status).toBe(200);
+      const setCookie = startRes.headers['set-cookie']?.[0] ?? '';
+      expect(setCookie).toContain('Path=/custom/trello/cookie');
+
+      const state = new URL(startRes.body.url).searchParams.get('state')!;
+
+      const delRes = await request(app)
+        .delete('/api/connections/trello')
+        .set('Authorization', bearer(alice));
+      expect(delRes.status).toBe(200);
+
+      const cbRes = await request(app)
+        .post('/api/connections/trello/callback')
+        .set('Authorization', bearer(alice))
+        .set('Cookie', [setCookie])
+        .send({ state, code: 'valid-code' });
+      expect([400, 409]).toContain(cbRes.status);
+      expect(await credentials.getPersonalConnectionStatus('trello', alice.id)).toBeNull();
+    });
   });
 });

@@ -9,6 +9,7 @@ import {
   lockDigestRunWithContext,
 } from './digest-locks.js';
 import type { RunToPlan } from './schedule-runner.js';
+import { readGitHubDigestSections } from './github-digest-source.js';
 import { buildSlackMarkdownDigestBlocks } from '../slack/slack-digest-blocks.js';
 
 export const GITHUB_DELIVERY_UNKNOWN =
@@ -447,60 +448,31 @@ export function createGithubDigestRunner(options: GithubDigestRunnerOptions): Ru
     const sinceDate = lastSentRes.rowCount
       ? new Date(lastSentRes.rows[0].due_at)
       : new Date(run.dueAt.getTime() - fallbackWindowMs);
-    const sinceIso = toUtcIsoSeconds(sinceDate);
-
     const staleDays = Math.min(14, Math.max(1, config.staleDays || 2));
-    const staleBeforeDate = new Date(run.dueAt.getTime() - staleDays * 24 * 3600_000);
-    const staleIso = toUtcIsoSeconds(staleBeforeDate);
 
-    // 3. Read 3 sections from GitHub (up to 20 per repo to disclose '+' / truncation truthfully)
-    const newIssues: Array<{ repo: string; number: number; title: string }> = [];
-    const stalePrs: Array<{ repo: string; number: number; title: string }> = [];
-    const unassignedIssues: Array<{ repo: string; number: number; title: string }> = [];
+    // 3. Read 3 sections from GitHub using the shared pure reader helper
+    let newIssues: Array<{ repo: string; number: number; title: string }> = [];
+    let stalePrs: Array<{ repo: string; number: number; title: string }> = [];
+    let unassignedIssues: Array<{ repo: string; number: number; title: string }> = [];
     let newHitCap = false;
     let staleHitCap = false;
     let unassignedHitCap = false;
 
     try {
-      for (const repo of config.repos) {
-        signal.throwIfAborted();
-        const [newRes, prRes, unassignedRes] = await Promise.all([
-          githubAdapter.execute(
-            'github.search_issues',
-            { repo, query: `is:issue created:>=${sinceIso}`, limit: 20 },
-            { signal, repo },
-          ),
-          githubAdapter.execute(
-            'github.search_issues',
-            { repo, query: `is:pr is:open draft:false review:none created:<=${staleIso}`, limit: 20 },
-            { signal, repo },
-          ),
-          githubAdapter.execute(
-            'github.search_issues',
-            { repo, query: 'is:issue is:open no:assignee', limit: 20 },
-            { signal, repo },
-          ),
-        ]);
-
-        if (Array.isArray(newRes)) {
-          if (newRes.length >= 20) newHitCap = true;
-          for (const item of newRes.slice(0, 20)) {
-            newIssues.push({ repo, number: Number(item.number), title: String(item.title ?? '') });
-          }
-        }
-        if (Array.isArray(prRes)) {
-          if (prRes.length >= 20) staleHitCap = true;
-          for (const item of prRes.slice(0, 20)) {
-            stalePrs.push({ repo, number: Number(item.number), title: String(item.title ?? '') });
-          }
-        }
-        if (Array.isArray(unassignedRes)) {
-          if (unassignedRes.length >= 20) unassignedHitCap = true;
-          for (const item of unassignedRes.slice(0, 20)) {
-            unassignedIssues.push({ repo, number: Number(item.number), title: String(item.title ?? '') });
-          }
-        }
-      }
+      const snap = await readGitHubDigestSections({
+        adapter: githubAdapter,
+        repos: config.repos,
+        staleDays,
+        sinceDate,
+        dueAt: run.dueAt,
+        signal,
+      });
+      newIssues = snap.newIssues;
+      stalePrs = snap.stalePrs;
+      unassignedIssues = snap.unassignedIssues;
+      newHitCap = snap.newHitCap;
+      staleHitCap = snap.staleHitCap;
+      unassignedHitCap = snap.unassignedHitCap;
     } catch (err: any) {
       if (err?.category === 'AUTH_ERROR') {
         const msg = err.message || 'Không có quyền đọc repository GitHub.';

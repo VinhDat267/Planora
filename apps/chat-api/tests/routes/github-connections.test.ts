@@ -202,6 +202,51 @@ describe('GitHub connection routes', () => {
     expect(dec.login).toBe('alice_octo');
     expect(dec.githubUserId).toBe('98765');
     expect(dec.accessToken).toBe('gho_fake_access_token');
+    expect(dec.accessTokenExpiresAt).toBeUndefined();
+    expect(dec.tokenExpiresAt).toBeUndefined();
+  });
+
+  it('F5: legacy callback persists accessTokenExpiresAt (ms) and tokenExpiresAt (ISO) when expires_in is returned', async () => {
+    const expiringFetch: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      if (url === 'https://github.com/login/oauth/access_token') {
+        return new Response(
+          JSON.stringify({
+            access_token: 'ghu_expiring_access_token',
+            refresh_token: 'ghr_expiring_refresh_token',
+            expires_in: 28800,
+            token_type: 'bearer',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return fakeFetch(input, init);
+    };
+
+    const app = build({ fetchFn: expiringFetch });
+    const startRes = await request(app)
+      .post('/api/connections/github/start')
+      .set('Authorization', bearer(alice))
+      .send({});
+    expect(startRes.status).toBe(200);
+    const authUrl = new URL(startRes.body.url);
+    const state = authUrl.searchParams.get('state')!;
+    const cookie = (startRes.headers['set-cookie'] as unknown as string[])[0]!.split(';')[0]!;
+
+    const cbRes = await request(app)
+      .post('/api/connections/github/callback')
+      .set('Authorization', bearer(alice))
+      .set('Cookie', cookie)
+      .send({ code: 'expiring-code', state });
+    expect(cbRes.status).toBe(200);
+
+    const stored = await credentials.getPersonalConnectionStatus('github', alice.id);
+    expect(stored?.status).toBe('active');
+    const dec = decryptCredentials(stored!.config, key);
+    expect(dec.accessToken).toBe('ghu_expiring_access_token');
+    expect(dec.refreshToken).toBe('ghr_expiring_refresh_token');
+    expect(dec.accessTokenExpiresAt).toBe(now + 28800 * 1000);
+    expect(dec.tokenExpiresAt).toBe(new Date(now + 28800 * 1000).toISOString());
   });
 
   it('DELETE /api/connections/github deletes only the caller connection and marks reconnect_required when token is revoked (401)', async () => {
@@ -270,5 +315,178 @@ describe('GitHub connection routes', () => {
 
     const stored = await credentials.getPersonalConnectionStatus('github', alice.id);
     expect(stored?.status).toBe('active');
+  });
+
+  it('rejects stale legacy /callback after disconnect and never resurrects revoked credential', async () => {
+    const app = build();
+    const startRes = await request(app)
+      .post('/api/connections/github/start')
+      .set('Authorization', bearer(alice))
+      .send({});
+    expect(startRes.status).toBe(200);
+    const authUrl = new URL(startRes.body.url);
+    const state = authUrl.searchParams.get('state')!;
+    const setCookie = startRes.headers['set-cookie']?.[0];
+    expect(setCookie).toBeTruthy();
+
+    // User disconnects BEFORE legacy callback completes
+    const delRes = await request(app)
+      .delete('/api/connections/github')
+      .set('Authorization', bearer(alice));
+    expect(delRes.status).toBe(200);
+
+    // Replay stale legacy callback
+    const cbRes = await request(app)
+      .post('/api/connections/github/callback')
+      .set('Authorization', bearer(alice))
+      .set('Cookie', [setCookie!])
+      .send({ state, code: 'valid-code' });
+    expect([400, 409]).toContain(cbRes.status);
+    expect(await credentials.getPersonalConnectionStatus('github', alice.id)).toBeNull();
+  });
+
+  it('maps INVALID_SESSION to 401 and WORKSPACE_ACCESS_DENIED to 403 on legacy callback', async () => {
+    let forcedCode: 'INVALID_SESSION' | 'WORKSPACE_ACCESS_DENIED' = 'INVALID_SESSION';
+    const fakeCredRepo = Object.create(credentials);
+    fakeCredRepo.getNativeGrantEpoch = async () => 0;
+    fakeCredRepo.saveNativeOAuthGrantAtomic = async () => ({ ok: false, code: forcedCode });
+
+    const app = build({}, { credentialRepo: fakeCredRepo });
+    const startRes1 = await request(app)
+      .post('/api/connections/github/start')
+      .set('Authorization', bearer(alice))
+      .send({});
+    const state1 = new URL(startRes1.body.url).searchParams.get('state')!;
+    const cookie1 = startRes1.headers['set-cookie']?.[0]!;
+
+    const res401 = await request(app)
+      .post('/api/connections/github/callback')
+      .set('Authorization', bearer(alice))
+      .set('Cookie', [cookie1])
+      .send({ state: state1, code: 'valid-code' });
+    expect(res401.status).toBe(401);
+
+    forcedCode = 'WORKSPACE_ACCESS_DENIED';
+    const startRes2 = await request(app)
+      .post('/api/connections/github/start')
+      .set('Authorization', bearer(alice))
+      .send({});
+    const state2 = new URL(startRes2.body.url).searchParams.get('state')!;
+    const cookie2 = startRes2.headers['set-cookie']?.[0]!;
+
+    const res403 = await request(app)
+      .post('/api/connections/github/callback')
+      .set('Authorization', bearer(alice))
+      .set('Cookie', [cookie2])
+      .send({ state: state2, code: 'valid-code' });
+    expect(res403.status).toBe(403);
+  });
+
+  it('P2-02: GitHub status matches runtime repository identity across drift, case-only, partial, and multi-workspace scopes', async () => {
+    const app = build();
+    await credentials.saveCredentials(
+      'github',
+      encryptCredentials({ accessToken: 'gho_alice', login: 'alice_octo', githubUserId: '1' }, key),
+      alice.id,
+    );
+    await teamRepo.replace({
+      scopeId: workspaceId,
+      chosenBy: alice.id,
+      repos: [{ repoId: '101', fullName: 'nhom/ati', name: 'ati' }],
+    });
+
+    const driftCases: Array<{ label: string; live: any[] }> = [
+      { label: 'swapped ID', live: [{ id: 999, name: 'ati', full_name: 'nhom/ati', private: true }] },
+      { label: 'renamed slug', live: [{ id: 101, name: 'new', full_name: 'nhom/new', private: true }] },
+      {
+        label: 'split across two rows',
+        live: [
+          { id: 999, name: 'ati', full_name: 'nhom/ati', private: true },
+          { id: 101, name: 'new', full_name: 'nhom/new', private: true },
+        ],
+      },
+      { label: 'missing ID', live: [{ name: 'ati', full_name: 'nhom/ati', private: true }] },
+    ];
+
+    for (const drift of driftCases) {
+      fakeReposResponse = { status: 200, body: drift.live };
+      const connection = await request(app)
+        .get('/api/connections/github')
+        .set('Authorization', bearer(alice))
+        .set('x-workspace-id', workspaceId);
+      expect(connection.status, drift.label).toBe(200);
+      expect(connection.body.status, drift.label).toBe('needs_membership');
+      expect(connection.body.repos[0]?.accessible, drift.label).toBe(false);
+    }
+
+    // Case-only name change with matching ID stays connected
+    fakeReposResponse = {
+      status: 200,
+      body: [{ id: 101, name: 'ATI', full_name: 'NHOM/ATI', private: true }],
+    };
+    const caseRes = await request(app)
+      .get('/api/connections/github')
+      .set('Authorization', bearer(alice))
+      .set('x-workspace-id', workspaceId);
+    expect(caseRes.status).toBe(200);
+    expect(caseRes.body.status).toBe('connected');
+    expect(caseRes.body.repos[0]?.accessible).toBe(true);
+
+    // Two scoped repos where one has swapped ID: keeps only the valid repo accessible
+    await teamRepo.replace({
+      scopeId: workspaceId,
+      chosenBy: alice.id,
+      repos: [
+        { repoId: '101', fullName: 'nhom/ati', name: 'ati' },
+        { repoId: '102', fullName: 'nhom/valid', name: 'valid' },
+      ],
+    });
+    fakeReposResponse = {
+      status: 200,
+      body: [
+        { id: 999, name: 'ati', full_name: 'nhom/ati', private: true },
+        { id: 102, name: 'valid', full_name: 'nhom/valid', private: true },
+      ],
+    };
+    const partialRes = await request(app)
+      .get('/api/connections/github')
+      .set('Authorization', bearer(alice))
+      .set('x-workspace-id', workspaceId);
+    expect(partialRes.status).toBe(200);
+    expect(partialRes.body.status).toBe('connected');
+    expect(partialRes.body.repos).toEqual([
+      { repoId: '101', fullName: 'nhom/ati', name: 'ati', accessible: false },
+      { repoId: '102', fullName: 'nhom/valid', name: 'valid', accessible: true },
+    ]);
+
+    // Same slug across two workspaces with different repoIds: only matching workspace is connected
+    const wsOther = await workspaceRepo.create(alice.id, 'Other GitHub WS');
+    await teamRepo.replace({
+      scopeId: workspaceId,
+      chosenBy: alice.id,
+      repos: [{ repoId: '101', fullName: 'nhom/ati', name: 'ati' }],
+    });
+    await teamRepo.replace({
+      scopeId: wsOther.id,
+      chosenBy: alice.id,
+      repos: [{ repoId: '202', fullName: 'nhom/ati', name: 'ati' }],
+    });
+    fakeReposResponse = {
+      status: 200,
+      body: [{ id: 101, name: 'ati', full_name: 'nhom/ati', private: true }],
+    };
+    const wsMatch = await request(app)
+      .get('/api/connections/github')
+      .set('Authorization', bearer(alice))
+      .set('x-workspace-id', workspaceId);
+    expect(wsMatch.body.status).toBe('connected');
+    expect(wsMatch.body.repos[0]?.accessible).toBe(true);
+
+    const wsMismatch = await request(app)
+      .get('/api/connections/github')
+      .set('Authorization', bearer(alice))
+      .set('x-workspace-id', wsOther.id);
+    expect(wsMismatch.body.status).toBe('needs_membership');
+    expect(wsMismatch.body.repos[0]?.accessible).toBe(false);
   });
 });

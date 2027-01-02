@@ -1077,6 +1077,19 @@ export function createSandboxProvider(scenario?: string) {
       if (text.startsWith('Tạm dừng')) return JSON.stringify({ kind: 'schedule', action: 'pause', summary: 'Tạm dừng lịch họp hằng ngày.' });
       if (text.startsWith('Chạy tiếp')) return JSON.stringify({ kind: 'schedule', action: 'resume', summary: 'Chạy tiếp lịch họp hằng ngày.' });
       if (text.startsWith('Hủy lịch')) return JSON.stringify({ kind: 'schedule', action: 'cancel', summary: 'Hủy lịch họp hằng ngày.' });
+      if (/github/i.test(text) && /trello/i.test(text)) {
+        const isTelegram = /telegram/i.test(text);
+        return JSON.stringify({
+          kind: 'schedule',
+          action: 'create',
+          name: isTelegram ? 'Rollback Drill V1' : 'Native Multi Slack',
+          request: text,
+          recurrence: { type: 'daily', time: '08:00' },
+          summary: isTelegram
+            ? 'Mỗi sáng 8 giờ, gửi bản tin GitHub và Trello qua Telegram.'
+            : 'Mỗi sáng 8 giờ, gửi bản tin GitHub và Trello lên Slack #general.',
+        });
+      }
       if (/trello/i.test(text)) return JSON.stringify({
         kind: 'schedule',
         action: 'create',
