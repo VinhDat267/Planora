@@ -464,6 +464,55 @@ export const EXPECTED_NATIVE_IDS: ReadonlySet<string> = new Set<string>([
     { run: true, mode: 'two_sha', ids: 'notion' },
   );
 
+  // Existing native OAuth helper modules map to their owning builtin ID; shared native helpers fall back to 6A.2 compat set
+  assert.deepEqual(
+    resolvePhase6CompatMeta({
+      changedFiles: ['apps/chat-api/src/services/plugins/native/github-oauth.ts'],
+      baseHasCompat: true,
+      baseHasOwners: true,
+      baseOwnersContent: basePilots,
+      headOwnersContent: basePilots,
+    }),
+    { run: true, mode: 'two_sha', ids: 'github' },
+  );
+  assert.throws(
+    () =>
+      resolvePhase6CompatMeta({
+        changedFiles: ['apps/chat-api/src/services/plugins/native/notion-oauth.ts'],
+        baseHasCompat: true,
+        baseHasOwners: true,
+        baseOwnersContent: basePilots,
+        headOwnersContent: basePilots,
+      }),
+    /EXPECTED_NATIVE_IDS/,
+  );
+  assert.deepEqual(
+    resolvePhase6CompatMeta({
+      changedFiles: ['apps/chat-api/src/services/plugins/native/oauth-http-adapter.ts'],
+      baseHasCompat: true,
+      baseHasOwners: true,
+      baseOwnersContent: basePilots,
+      headOwnersContent: basePilots,
+    }),
+    { run: true, mode: 'two_sha', ids: 'notion,sheets,calendar,slack,gmail' },
+  );
+
+  // Mixed PR touching both a core compatibility file and an already-native factory keeps full 6A.2 compat IDs + the factory
+  const withTelegram = ownersTemplate(['github', 'trello', 'telegram']);
+  assert.deepEqual(
+    resolvePhase6CompatMeta({
+      changedFiles: [
+        'apps/chat-api/src/services/plugins/native/telegram.ts',
+        'apps/chat-api/src/services/plugins/plan-binding.ts',
+      ],
+      baseHasCompat: true,
+      baseHasOwners: true,
+      baseOwnersContent: withTelegram,
+      headOwnersContent: withTelegram,
+    }),
+    { run: true, mode: 'two_sha', ids: 'telegram,notion,sheets,calendar,slack,gmail' },
+  );
+
   // Expanded triggers (server.ts, tool-schemas, planner, db/v3) -> 6A.2 compat IDs
   for (const file of [
     'apps/chat-api/src/server.ts',

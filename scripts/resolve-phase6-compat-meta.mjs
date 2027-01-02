@@ -91,17 +91,27 @@ export function resolvePhase6CompatMeta(input) {
 
   const headIds = parseExpectedNativeIds(headOwnersContent);
   const compat6A2Ids = parse6A2CompatIds(headOwnersContent);
+  const effectiveCompat6A2Ids =
+    compat6A2Ids.length > 0 ? [...compat6A2Ids] : ['notion', 'sheets', 'calendar', 'slack', 'gmail'];
 
-  const changedFactories = [
-    ...new Set(
-      changedFiles
-        .map(
-          (f) =>
-            f.match(/^apps\/chat-api\/src\/services\/plugins\/native\/([a-z0-9_-]+)\.ts$/)?.[1],
-        )
-        .filter(Boolean),
-    ),
-  ].sort();
+  const builtinIdsByLongestFirst = [...ALL_BUILTIN_IDS].sort((a, b) => b.length - a.length);
+  const changedFactorySet = new Set();
+  const changedNativeStems = [];
+  let hasSharedNativeHelper = false;
+  for (const file of changedFiles) {
+    const stem = file.match(/^apps\/chat-api\/src\/services\/plugins\/native\/([a-z0-9_-]+)\.ts$/)?.[1];
+    if (!stem) continue;
+    changedNativeStems.push(stem);
+    const matchedBuiltin = builtinIdsByLongestFirst.find(
+      (id) => stem === id || stem.startsWith(`${id}-`),
+    );
+    if (matchedBuiltin) {
+      changedFactorySet.add(matchedBuiltin);
+    } else {
+      hasSharedNativeHelper = true;
+    }
+  }
+  const changedFactories = [...changedFactorySet].sort();
 
   let added = [];
   if (baseHasOwners) {
@@ -114,11 +124,18 @@ export function resolvePhase6CompatMeta(input) {
         `Native factory changed without EXPECTED_NATIVE_IDS update: ${unownedFactories.join(', ')}`,
       );
     }
-  } else if (changedFactories.length > 0) {
+  } else if (changedNativeStems.length > 0) {
     throw new Error(
-      `Phase 6A.1 must not modify native factories: ${changedFactories.join(', ')}`,
+      `Phase 6A.1 must not modify native factories: ${[...new Set(changedNativeStems)].sort().join(', ')}`,
     );
   }
+
+  const hasNonFactoryTrigger = changedFiles.some(
+    (f) =>
+      !/^apps\/chat-api\/src\/services\/plugins\/native\//.test(f) &&
+      f !== 'apps/chat-api/tests/helpers/phase6-owners.ts' &&
+      PHASE6_TRIGGER_PATTERNS.some((re) => re.test(f)),
+  );
 
   const mode = baseHasCompat ? 'two_sha' : 'infra_drill';
   let ids = [];
@@ -135,11 +152,14 @@ export function resolvePhase6CompatMeta(input) {
     // 6C: exercise all 13 built-in IDs
     ids = [...ALL_BUILTIN_IDS];
   } else if (changedFactories.length > 0) {
-    // Post-6B bugfix PR touching an already-migrated native factory
-    ids = ensureActiveControlForJira(changedFactories);
+    // Post-6B bugfix PR touching an already-migrated native factory; preserve full 6A.2 compat set if core files also changed
+    ids =
+      hasSharedNativeHelper || hasNonFactoryTrigger
+        ? [...new Set([...changedFactories, ...effectiveCompat6A2Ids])]
+        : ensureActiveControlForJira(changedFactories);
   } else {
     // 6A.2 compatibility PR (or core plugin/execution compatibility change)
-    ids = compat6A2Ids.length > 0 ? [...compat6A2Ids] : ['notion', 'sheets', 'calendar', 'slack', 'gmail'];
+    ids = effectiveCompat6A2Ids;
   }
 
   if (ids.length === 0) {
