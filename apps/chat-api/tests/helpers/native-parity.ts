@@ -6,6 +6,7 @@ import { encryptCredentials } from '@wap/tool-adapters';
 import type {
   DigestDestinationCapability,
   GenericConnectionBinding,
+  PlanResponse,
   PluginKind,
   PluginRuntimeContext,
   ServicePlugin,
@@ -16,6 +17,9 @@ import {
   registerServices,
   type CreatePluginRegistryOptions,
 } from '../../src/services/plugins/register.js';
+import { createPluginAwareGatherSearch, type GatherSearchRequest } from '../../src/services/plugins/gather-dispatch.js';
+import { resolveAndValidateExecutionPlugins } from '../../src/services/plugins/plan-binding.js';
+import { ToolOwnershipConflictError } from '../../src/services/plugins/tool-ownership.js';
 import { PHASE6_BASE_SHA } from './phase6-owners.js';
 
 export const PHASE6_FIXTURE_ENCRYPTION_KEY =
@@ -1041,4 +1045,311 @@ export function buildPhase6BaselineDocument(
     toolDefinitions: sortedToolDefinitions,
     scenarios: compactScenarios,
   };
+}
+
+export type BehaviorBranchCalled =
+  | 'none'
+  | 'native_plugin'
+  | 'legacy_gather'
+  | 'blocked_conflict'
+  | 'blocked_denied'
+  | 'blocked_error';
+
+export type BehaviorOutputShape =
+  | 'none'
+  | 'array'
+  | 'paginated_object'
+  | 'object'
+  | 'primitive'
+  | 'error';
+
+export interface BehaviorSnapshot {
+  caseId: string;
+  phase: 'catalog' | 'planning' | 'execution';
+  workspaceMode: 'personal' | 'organization' | 'legacy';
+  runtimeMode: 'sandbox' | 'live';
+  visibleTools: string[];
+  ownersByTool: Record<string, { pluginId: string; kind: PluginKind }>;
+  resolverStatus: {
+    resolvedPluginIds: string[];
+    errorsByPlugin: Record<string, string>;
+    toolConflicts: Record<string, string[]>;
+  };
+  branchCalled: BehaviorBranchCalled;
+  outputShape: BehaviorOutputShape;
+  nextPageToken: string | null;
+  policyCheck: {
+    ok: boolean;
+    skipped?: boolean;
+    code?: string;
+  };
+  counts: {
+    legacyLookupCalls: number;
+    adapterCalls: number;
+    transportCalls: number;
+    reads: number;
+    writes: number;
+  };
+  receiptStatus: 'none' | 'completed' | 'unknown' | 'reconciliation_required' | 'blocked';
+}
+
+export interface CaptureBehaviorOptions {
+  serviceFilter?: string;
+  planToValidate?: PlanResponse;
+  catalogProbe?: () => Promise<ToolDefinition[]>;
+  gatherProbe?: {
+    tool: string;
+    args: Record<string, unknown>;
+    legacyGatherResult?: unknown;
+    legacyGatherImpl?: (request: GatherSearchRequest) => Promise<unknown>;
+  };
+}
+
+function classifyOutputShape(value: unknown): {
+  outputShape: BehaviorOutputShape;
+  nextPageToken: string | null;
+} {
+  if (value === undefined) {
+    return { outputShape: 'none', nextPageToken: null };
+  }
+  if (Array.isArray(value)) {
+    return { outputShape: 'array', nextPageToken: null };
+  }
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const token =
+      typeof record.nextPageToken === 'string' && record.nextPageToken.length > 0
+        ? record.nextPageToken
+        : typeof record.nextCursor === 'string' && record.nextCursor.length > 0
+          ? record.nextCursor
+          : null;
+    if (token !== null || Object.hasOwn(record, 'nextPageToken') || Object.hasOwn(record, 'nextCursor')) {
+      return { outputShape: 'paginated_object', nextPageToken: token };
+    }
+    return { outputShape: 'object', nextPageToken: null };
+  }
+  return { outputShape: 'primitive', nextPageToken: null };
+}
+
+/**
+ * Captures runtime behavior (visible tools, resolver fault isolation, Gather dispatch branch,
+ * output shape, policy validation, and call counters) separately from static `captureRuntime`.
+ */
+export async function captureBehavior(
+  registry: PluginRegistry,
+  ctx: PluginRuntimeContext,
+  caseId: string,
+  options: CaptureBehaviorOptions = {},
+): Promise<BehaviorSnapshot> {
+  const phase = ctx.phase ?? 'planning';
+  const runtimeMode = ctx.runtimeMode ?? 'live';
+
+  const scoped = await registry.resolveForPlugins(ctx, { faultIsolate: true });
+
+  const resolvedPluginIds = [...scoped.resolvedPluginIds].sort((a, b) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  const errorsByPlugin: Record<string, string> = {};
+  for (const [id, err] of [...scoped.errorsByPlugin.entries()].sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  )) {
+    errorsByPlugin[id] = err.message;
+  }
+  const toolConflicts: Record<string, string[]> = {};
+  for (const [toolName, claimants] of [...scoped.toolConflicts.entries()].sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  )) {
+    toolConflicts[toolName] = [...claimants].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  }
+
+  const rawVisibleTools = options.catalogProbe
+    ? await options.catalogProbe()
+    : scoped.runtime.tools.filter((tool) =>
+        options.serviceFilter
+          ? scoped.runtime.pluginByTool.get(tool.name)?.id === options.serviceFilter
+          : true,
+      );
+
+  const visibleTools = [...new Set(rawVisibleTools.map((t) => t.name))].sort((a, b) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+
+  const ownersByTool: Record<string, { pluginId: string; kind: PluginKind }> = {};
+  for (const toolName of visibleTools) {
+    const plugin = scoped.runtime.pluginByTool.get(toolName);
+    const kind = scoped.runtime.pluginKindByTool.get(toolName);
+    if (plugin && kind) {
+      ownersByTool[toolName] = { pluginId: plugin.id, kind };
+    }
+  }
+
+  let branchCalled: BehaviorBranchCalled = 'none';
+  let outputShape: BehaviorOutputShape = 'none';
+  let nextPageToken: string | null = null;
+  const counts = {
+    legacyLookupCalls: 0,
+    adapterCalls: 0,
+    transportCalls: 0,
+    reads: 0,
+    writes: 0,
+  };
+
+  if (options.gatherProbe) {
+    const gather = createPluginAwareGatherSearch({
+      pluginRegistry: registry,
+      hasWorkspaceRepo: ctx.workspaceMode !== 'legacy',
+      runtimeMode,
+      legacyGather: async (req) => {
+        counts.legacyLookupCalls += 1;
+        counts.reads += 1;
+        branchCalled = 'legacy_gather';
+        if (options.gatherProbe!.legacyGatherImpl) {
+          return options.gatherProbe!.legacyGatherImpl(req);
+        }
+        return options.gatherProbe!.legacyGatherResult ?? { items: [] };
+      },
+    });
+
+    try {
+      const output = await gather({
+        tool: options.gatherProbe.tool,
+        args: options.gatherProbe.args,
+        signal: ctx.signal,
+        actor: ctx.userId
+          ? {
+              userId: ctx.userId,
+              workspaceId: ctx.workspaceId ?? null,
+              workspaceMode: ctx.workspaceMode,
+              ...(ctx.rawWorkspaceMode !== undefined
+                ? { rawWorkspaceMode: ctx.rawWorkspaceMode }
+                : {}),
+            }
+          : undefined,
+      });
+      if (branchCalled === 'none') {
+        branchCalled = 'native_plugin';
+        counts.adapterCalls += 1;
+        counts.reads += 1;
+      }
+      const classified = classifyOutputShape(output);
+      outputShape = classified.outputShape;
+      nextPageToken = classified.nextPageToken;
+    } catch (err) {
+      outputShape = 'error';
+      nextPageToken = null;
+      if (err instanceof ToolOwnershipConflictError) {
+        branchCalled = 'blocked_conflict';
+      } else {
+        branchCalled = 'blocked_error';
+      }
+    }
+  }
+
+  let policyCheck: BehaviorSnapshot['policyCheck'] = { ok: true };
+  let receiptStatus: BehaviorSnapshot['receiptStatus'] = 'none';
+  if (options.planToValidate) {
+    const check = await resolveAndValidateExecutionPlugins(
+      registry,
+      options.planToValidate,
+      () => ctx,
+    );
+    if (check.ok) {
+      policyCheck = { ok: true, skipped: check.skipped };
+      receiptStatus = 'completed';
+    } else {
+      policyCheck = { ok: false, code: check.code };
+      receiptStatus = 'blocked';
+    }
+  }
+
+  return {
+    caseId,
+    phase,
+    workspaceMode: ctx.workspaceMode,
+    runtimeMode,
+    visibleTools,
+    ownersByTool,
+    resolverStatus: {
+      resolvedPluginIds,
+      errorsByPlugin,
+      toolConflicts,
+    },
+    branchCalled,
+    outputShape,
+    nextPageToken,
+    policyCheck,
+    counts,
+    receiptStatus,
+  };
+}
+
+/**
+ * Compares two `BehaviorSnapshot` DTOs captured at the same phase across control and candidate.
+ */
+export function compareBehavior(
+  before: BehaviorSnapshot,
+  after: BehaviorSnapshot,
+  migratedIds: ReadonlySet<string> = new Set(),
+): string[] {
+  const diffs: string[] = [];
+
+  if (before.phase !== after.phase) {
+    diffs.push(`phase: "${before.phase}" -> "${after.phase}"`);
+  }
+  if (before.workspaceMode !== after.workspaceMode) {
+    diffs.push(`workspaceMode: "${before.workspaceMode}" -> "${after.workspaceMode}"`);
+  }
+  if (before.runtimeMode !== after.runtimeMode) {
+    diffs.push(`runtimeMode: "${before.runtimeMode}" -> "${after.runtimeMode}"`);
+  }
+
+  diffJsonValues(before.visibleTools, after.visibleTools, 'visibleTools', diffs);
+
+  const allOwnerTools = Array.from(
+    new Set([...Object.keys(before.ownersByTool), ...Object.keys(after.ownersByTool)]),
+  ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const toolName of allOwnerTools) {
+    const bo = before.ownersByTool[toolName];
+    const ao = after.ownersByTool[toolName];
+    if (!bo) {
+      diffs.push(`ownersByTool.extra:${toolName}`);
+      continue;
+    }
+    if (!ao) {
+      diffs.push(`ownersByTool.missing:${toolName}`);
+      continue;
+    }
+    if (bo.pluginId !== ao.pluginId) {
+      diffs.push(`ownersByTool.${toolName}.pluginId: "${bo.pluginId}" -> "${ao.pluginId}"`);
+    }
+    if (bo.kind !== ao.kind) {
+      const allowedTransition =
+        bo.pluginId === ao.pluginId &&
+        migratedIds.has(bo.pluginId) &&
+        bo.kind === 'legacy_bridge' &&
+        ao.kind === 'native';
+      if (!allowedTransition) {
+        diffs.push(`ownersByTool.${toolName}.kind: "${bo.kind}" -> "${ao.kind}"`);
+      }
+    }
+  }
+
+  if (before.branchCalled !== after.branchCalled) {
+    diffs.push(`branchCalled: "${before.branchCalled}" -> "${after.branchCalled}"`);
+  }
+  if (before.outputShape !== after.outputShape) {
+    diffs.push(`outputShape: "${before.outputShape}" -> "${after.outputShape}"`);
+  }
+  if (before.nextPageToken !== after.nextPageToken) {
+    diffs.push(
+      `nextPageToken: ${JSON.stringify(before.nextPageToken)} -> ${JSON.stringify(after.nextPageToken)}`,
+    );
+  }
+  diffJsonValues(before.policyCheck, after.policyCheck, 'policyCheck', diffs);
+  diffJsonValues(before.counts, after.counts, 'counts', diffs);
+  if (before.receiptStatus !== after.receiptStatus) {
+    diffs.push(`receiptStatus: "${before.receiptStatus}" -> "${after.receiptStatus}"`);
+  }
+
+  return diffs;
 }

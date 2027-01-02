@@ -1,0 +1,850 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createGmailToolAdapter, GMAIL_SEARCH_PAGE_TOOL } from '@wap/tool-adapters';
+import type {
+  PlanResponse,
+  PluginRuntimeContext,
+  ServicePlugin,
+  ToolDefinition,
+} from '@wap/tool-schemas';
+import { PluginRegistry } from '../../src/services/plugins/registry.js';
+import {
+  bindPlanWithScopedRegistry,
+  resolveAndValidateExecutionPlugins,
+} from '../../src/services/plugins/plan-binding.js';
+import { createPluginAwareGatherSearch } from '../../src/services/plugins/gather-dispatch.js';
+import { runtimeToolCatalogWithMetadata } from '../../src/config/gmail-tools-runtime.js';
+import { createDemoPlugin, DEMO_PLUGIN_TOOLS } from './fixtures/demo-plugin.js';
+import { PHASE6_BUILTIN_IDS } from '../helpers/phase6-owners.js';
+import {
+  PHASE6_FIXTURE_ENCRYPTION_KEY,
+  PHASE6_FIXTURE_IDS,
+  buildPhase6BaseRegistry,
+  captureBehavior,
+  compareBehavior,
+  compareCatalogs,
+  createPhase6BaseFixtures,
+  type BehaviorSnapshot,
+} from '../helpers/native-parity.js';
+
+function cloneWithSimulatedKind(
+  sourceRegistry: PluginRegistry,
+  overrideKinds: ReadonlyMap<string, 'native' | 'legacy_bridge'>,
+  overrideResolvers?: ReadonlyMap<string, ServicePlugin['resolveRuntime']>,
+): PluginRegistry {
+  const reg = new PluginRegistry();
+  for (const plugin of sourceRegistry.list()) {
+    const kind = overrideKinds.get(plugin.id) ?? plugin.kind;
+    const resolveRuntime = overrideResolvers?.get(plugin.id) ?? plugin.resolveRuntime;
+    reg.register({
+      ...plugin,
+      kind,
+      resolveRuntime,
+    });
+  }
+  return reg;
+}
+
+describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () => {
+  describe('P1-01: pre-migration pure-legacy plans vs simulated native kind flip', () => {
+    const preMigrationCases: Array<{
+      id: string;
+      tool: string;
+      args: Record<string, unknown>;
+      workspaceMode: 'personal' | 'organization' | 'legacy';
+      workspaceId: string | null;
+    }> = [
+      {
+        id: 'notion',
+        tool: 'notion.create_page',
+        args: { databaseId: PHASE6_FIXTURE_IDS.notionDbOrg, title: 'Sprint Note' },
+        workspaceMode: 'organization',
+        workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
+      },
+      {
+        id: 'sheets',
+        tool: 'sheets.append_rows',
+        args: { spreadsheetId: '1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms', range: 'A1:B2', values: [['a', 'b']] },
+        workspaceMode: 'organization',
+        workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
+      },
+      {
+        id: 'calendar',
+        tool: 'calendar.create_event',
+        args: { calendarId: 'team@group.calendar.google.com', summary: 'Standup', start: '2027-01-03T09:00:00Z', end: '2027-01-03T09:30:00Z' },
+        workspaceMode: 'organization',
+        workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
+      },
+      {
+        id: 'slack',
+        tool: 'slack.send_message',
+        args: { channel: 'C01234567', text: 'Status update' },
+        workspaceMode: 'organization',
+        workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
+      },
+    ];
+
+    it('detects MISSING_STEP_POLICY regression on all 4 pure-legacy plans when kind flips without compatibility handling', async () => {
+      for (const tc of preMigrationCases) {
+        const fixtures = createPhase6BaseFixtures();
+        const controlRegistry = buildPhase6BaseRegistry(fixtures);
+        const simulatedNativeRegistry = cloneWithSimulatedKind(
+          controlRegistry,
+          new Map([[tc.id, 'native']]),
+        );
+
+        const rawPlan: PlanResponse = {
+          kind: 'plan',
+          thinking: `Pre-migration ${tc.id} plan`,
+          summary: `Execute ${tc.tool}`,
+          warnings: [],
+          steps: [
+            {
+              id: 's1',
+              tool: tc.tool,
+              description: `Run ${tc.tool}`,
+              args: tc.args as any,
+              dependsOn: [],
+            },
+          ],
+        };
+
+        const planCtx: PluginRuntimeContext = {
+          userId: PHASE6_FIXTURE_IDS.userA,
+          workspaceMode: tc.workspaceMode,
+          workspaceId: tc.workspaceId,
+          phase: 'planning',
+          runtimeMode: 'live',
+        };
+        const execCtx: PluginRuntimeContext = {
+          ...planCtx,
+          phase: 'execution',
+        };
+
+        // Plan created on base (before migration): stays pure-legacy without stepPolicies
+        const preMigrationPlan = await bindPlanWithScopedRegistry(
+          rawPlan,
+          controlRegistry,
+          () => planCtx,
+        );
+        expect(preMigrationPlan.connections?.stepPolicies).toBeUndefined();
+
+        // Control: base evaluates pre-migration plan cleanly
+        const controlBehavior = await captureBehavior(
+          controlRegistry,
+          execCtx,
+          `p1-01:${tc.id}:control`,
+          { planToValidate: preMigrationPlan },
+        );
+        expect(controlBehavior.policyCheck.ok).toBe(true);
+
+        // Simulated broken candidate: flipping kind alone causes MISSING_STEP_POLICY on stored plan
+        const brokenBehavior = await captureBehavior(
+          simulatedNativeRegistry,
+          execCtx,
+          `p1-01:${tc.id}:simulated`,
+          { planToValidate: preMigrationPlan },
+        );
+        expect(brokenBehavior.policyCheck).toMatchObject({
+          ok: false,
+          code: 'MISSING_STEP_POLICY',
+        });
+
+        // Newly bound plan created AFTER kind flip passes on the simulated registry
+        const newlyBoundPlan = await bindPlanWithScopedRegistry(
+          rawPlan,
+          simulatedNativeRegistry,
+          () => planCtx,
+        );
+        expect(newlyBoundPlan.connections?.stepPolicies?.s1?.pluginId).toBe(tc.id);
+        const freshCheck = await resolveAndValidateExecutionPlugins(
+          simulatedNativeRegistry,
+          newlyBoundPlan,
+          () => execCtx,
+        );
+        expect(freshCheck.ok).toBe(true);
+
+        // Comparator MUST detect the compatibility regression between control and broken candidate
+        const diffs = compareBehavior(controlBehavior, brokenBehavior);
+        expect(diffs.some((d) => d.includes('policyCheck.ok'))).toBe(true);
+        expect(diffs.some((d) => d.includes('MISSING_STEP_POLICY'))).toBe(true);
+      }
+    });
+  });
+
+  describe('P1-02: dual-authority catalog leak and legacyGather fallback when native Notion denies or throws', () => {
+    it('detects leaked catalog tools, legacyGather fallback, and duplicate lookups on simulated native Notion', async () => {
+      const fixtures = createPhase6BaseFixtures();
+      let legacyLookupCount = 0;
+      const countingNotionConnection = async (uid: string) => {
+        legacyLookupCount += 1;
+        return fixtures.notionConnection(uid);
+      };
+      const baseWithCounter = buildPhase6BaseRegistry({
+        ...fixtures,
+        notionConnection: countingNotionConnection,
+      });
+
+      const ctx: PluginRuntimeContext = {
+        userId: PHASE6_FIXTURE_IDS.userA,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        phase: 'planning',
+        runtimeMode: 'live',
+      };
+
+      // 1. Simulated native returns null while legacy lookup still reports connected
+      const nativeNullReg = cloneWithSimulatedKind(
+        baseWithCounter,
+        new Map([['notion', 'native']]),
+        new Map([['notion', async () => null]]),
+      );
+
+      let legacyGatherCalls = 0;
+      const gatherOnNull = createPluginAwareGatherSearch({
+        pluginRegistry: nativeNullReg,
+        hasWorkspaceRepo: true,
+        runtimeMode: 'live',
+        legacyGather: async () => {
+          legacyGatherCalls += 1;
+          return { databases: [{ id: PHASE6_FIXTURE_IDS.notionDbPersonal }] };
+        },
+      });
+
+      const catalogOnNull = await runtimeToolCatalogWithMetadata(
+        'live',
+        fixtures.credentialRepo,
+        PHASE6_FIXTURE_ENCRYPTION_KEY,
+        {
+          userId: PHASE6_FIXTURE_IDS.userA,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          gmailEnabled: false,
+          notionEnabled: true,
+          notionConnection: countingNotionConnection,
+          pluginRegistry: nativeNullReg,
+        },
+      );
+      const leakedNotionTools = catalogOnNull.tools.filter((t) => t.service === 'notion');
+      await gatherOnNull({
+        tool: 'notion.search_databases',
+        args: { query: 'sprint' },
+        actor: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'personal', workspaceId: null },
+      });
+
+      // Evidence on base dd2b4512: catalog still exposes 11 Notion tools and Gather falls back once
+      expect(leakedNotionTools).toHaveLength(11);
+      expect(legacyGatherCalls).toBe(1);
+
+      // Capture comparator detects divergence from expected denied snapshot (0 tools, 0 fallback calls)
+      const expectedDeniedSnapshot: BehaviorSnapshot = {
+        caseId: 'p1-02:notion-denied',
+        phase: 'planning',
+        workspaceMode: 'personal',
+        runtimeMode: 'live',
+        visibleTools: [],
+        ownersByTool: {},
+        resolverStatus: { resolvedPluginIds: ['notion'], errorsByPlugin: {}, toolConflicts: {} },
+        branchCalled: 'blocked_denied',
+        outputShape: 'error',
+        nextPageToken: null,
+        policyCheck: { ok: false, code: 'TOOL_UNAVAILABLE' },
+        counts: { legacyLookupCalls: 0, adapterCalls: 0, transportCalls: 0, reads: 0, writes: 0 },
+        receiptStatus: 'blocked',
+      };
+      const simulatedNullSnapshot = await captureBehavior(
+        nativeNullReg,
+        ctx,
+        'p1-02:notion-denied',
+        {
+          serviceFilter: 'notion',
+          catalogProbe: async () => catalogOnNull.tools.filter((t) => t.service === 'notion'),
+          gatherProbe: {
+            tool: 'notion.search_databases',
+            args: { query: 'sprint' },
+            legacyGatherResult: { databases: [] },
+          },
+        },
+      );
+      const nullDiffs = compareBehavior(expectedDeniedSnapshot, simulatedNullSnapshot);
+      expect(nullDiffs.some((d) => d.includes('visibleTools'))).toBe(true);
+      expect(nullDiffs.some((d) => d.includes('branchCalled'))).toBe(true);
+
+      // 2. Simulated native throws while legacy lookup reports connected
+      const nativeThrowReg = cloneWithSimulatedKind(
+        baseWithCounter,
+        new Map([['notion', 'native']]),
+        new Map([
+          [
+            'notion',
+            async () => {
+              throw new Error('NOTION_NATIVE_BACKEND_DOWN');
+            },
+          ],
+        ]),
+      );
+      const simulatedThrowSnapshot = await captureBehavior(
+        nativeThrowReg,
+        ctx,
+        'p1-02:notion-throw',
+        {
+          serviceFilter: 'notion',
+          gatherProbe: {
+            tool: 'notion.search_databases',
+            args: { query: 'sprint' },
+            legacyGatherResult: { databases: [] },
+          },
+        },
+      );
+      expect(simulatedThrowSnapshot.resolverStatus.errorsByPlugin.notion).toContain(
+        'NOTION_NATIVE_BACKEND_DOWN',
+      );
+      expect(simulatedThrowSnapshot.branchCalled).toBe('legacy_gather');
+      expect(simulatedThrowSnapshot.counts.legacyLookupCalls).toBe(1);
+
+      // 3. Valid connected case: legacy path + simulated native path double-invokes notionConnection
+      legacyLookupCount = 0;
+      const nativeValidReg = cloneWithSimulatedKind(baseWithCounter, new Map([['notion', 'native']]));
+      await runtimeToolCatalogWithMetadata(
+        'live',
+        fixtures.credentialRepo,
+        PHASE6_FIXTURE_ENCRYPTION_KEY,
+        {
+          userId: PHASE6_FIXTURE_IDS.userA,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          gmailEnabled: false,
+          notionEnabled: true,
+          notionConnection: countingNotionConnection,
+          pluginRegistry: nativeValidReg,
+        },
+      );
+      expect(legacyLookupCount).toBe(2);
+    });
+  });
+
+  describe('P1-03: Gmail empty page pagination token loss in simulated native Gather', () => {
+    it('detects paginated_object -> array outputShape and lost nextPageToken via real createGmailToolAdapter', async () => {
+      const fetchCalls: string[] = [];
+      const fakeFetch: typeof fetch = async (input) => {
+        const url = String(input);
+        fetchCalls.push(url);
+        if (url.includes('/threads?') && !url.includes('pageToken=NEXT')) {
+          return new Response(
+            JSON.stringify({ threads: [], nextPageToken: 'NEXT' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/threads?') && url.includes('pageToken=NEXT')) {
+          return new Response(
+            JSON.stringify({ threads: [{ id: 'thread-page-2' }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/threads/thread-page-2')) {
+          return new Response(
+            JSON.stringify({
+              id: 'thread-page-2',
+              messages: [
+                {
+                  id: 'msg-2',
+                  internalDate: String(Date.parse('2027-01-02T00:00:00Z')),
+                  snippet: 'Second page result',
+                  payload: {
+                    headers: [
+                      { name: 'Subject', value: 'Follow-up' },
+                      { name: 'From', value: 'bob@example.test' },
+                      { name: 'Date', value: 'Sat, 02 Jan 2027 00:00:00 +0000' },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ error: 'unexpected url' }), { status: 404 });
+      };
+
+      const gmailAdapter = createGmailToolAdapter({
+        tokens: { getAccessToken: async () => 'fixture-access-token' },
+        baseUrl: 'https://gmail.fixture.test',
+        fetchFn: fakeFetch,
+      });
+
+      const fixtures = createPhase6BaseFixtures();
+      const baseRegistry = buildPhase6BaseRegistry(fixtures);
+      const nativeGmailRegistry = cloneWithSimulatedKind(
+        baseRegistry,
+        new Map([['gmail', 'native']]),
+        new Map([
+          [
+            'gmail',
+            async (ctx) => {
+              const orig = await baseRegistry.get('gmail')!.resolveRuntime(ctx);
+              if (!orig) return null;
+              return {
+                ...orig,
+                createAdapter: async () => gmailAdapter,
+              };
+            },
+          ],
+        ]),
+      );
+
+      const ctx: PluginRuntimeContext = {
+        userId: PHASE6_FIXTURE_IDS.userA,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        phase: 'planning',
+        runtimeMode: 'live',
+      };
+
+      // Control (legacy Gather rewrites gmail.search_threads -> GMAIL_SEARCH_PAGE_TOOL)
+      const controlSnap = await captureBehavior(baseRegistry, ctx, 'p1-03:gmail-empty-page', {
+        serviceFilter: 'gmail',
+        gatherProbe: {
+          tool: 'gmail.search_threads',
+          args: { query: 'from:bob@example.test' },
+          legacyGatherImpl: async ({ tool, args, signal }) =>
+            gmailAdapter.execute(
+              tool === 'gmail.search_threads' ? GMAIL_SEARCH_PAGE_TOOL : tool,
+              args,
+              { signal },
+            ),
+        },
+      });
+      expect(controlSnap.outputShape).toBe('paginated_object');
+      expect(controlSnap.nextPageToken).toBe('NEXT');
+
+      // Simulated broken native Gather (calls gmail.search_threads directly -> returns [] and drops token)
+      const simulatedSnap = await captureBehavior(
+        nativeGmailRegistry,
+        ctx,
+        'p1-03:gmail-empty-page',
+        {
+          serviceFilter: 'gmail',
+          gatherProbe: {
+            tool: 'gmail.search_threads',
+            args: { query: 'from:bob@example.test' },
+          },
+        },
+      );
+      expect(simulatedSnap.outputShape).toBe('array');
+      expect(simulatedSnap.nextPageToken).toBeNull();
+
+      // Comparator catches both shape loss and token loss
+      const diffs = compareBehavior(controlSnap, simulatedSnap);
+      expect(diffs.some((d) => d.includes('outputShape'))).toBe(true);
+      expect(diffs.some((d) => d.includes('nextPageToken'))).toBe(true);
+
+      // Page 2 with pageToken=NEXT returns thread data without nextPageToken
+      const page2 = await gmailAdapter.execute(GMAIL_SEARCH_PAGE_TOOL, {
+        query: 'from:bob@example.test',
+        pageToken: 'NEXT',
+      });
+      expect(page2.threads).toHaveLength(1);
+      expect(page2.nextPageToken).toBeUndefined();
+      expect(fetchCalls.some((u) => u.includes('pageToken=NEXT'))).toBe(true);
+    });
+  });
+
+  describe('R3-P1-02 (6A.1b measurement): schema mutation detection separated from 6A.2 runtime blocking', () => {
+    it('detects title.maxLength drift in compareCatalogs alongside riskLevel, hash, and key-order controls', async () => {
+      const baseDispatch = DEMO_PLUGIN_TOOLS.find((t) => t.name === 'demo.dispatch_item')!;
+      const baseTool: ToolDefinition = structuredClone(baseDispatch);
+      baseTool.inputSchema.properties.title.maxLength = 100;
+
+      const schemaMutatedTool: ToolDefinition = structuredClone(baseTool);
+      schemaMutatedTool.inputSchema.properties.title.maxLength = 20; // 'Test' remains valid!
+
+      const riskMutatedTool: ToolDefinition = { ...structuredClone(baseTool), riskLevel: 'low' };
+
+      const reorderedKeysTool: ToolDefinition = {
+        outputSchema: { required: ['itemId'], properties: { dispatched: { type: 'boolean' }, itemId: { type: 'string' } }, type: 'object' },
+        inputSchema: {
+          additionalProperties: false,
+          required: ['projectId', 'title'],
+          properties: {
+            title: { maxLength: 100, minLength: 1, type: 'string' },
+            projectId: { minLength: 1, type: 'string' },
+          },
+          type: 'object',
+        },
+        riskLevel: baseTool.riskLevel,
+        sideEffect: baseTool.sideEffect,
+        description: baseTool.description,
+        service: baseTool.service,
+        name: baseTool.name,
+      };
+
+      // 1. Measurement gate (6A.1b): compareCatalogs catches schema drift & risk drift, ignores key reordering
+      expect(compareCatalogs([baseTool], [schemaMutatedTool])).toContain(
+        'demo.dispatch_item.inputSchema.properties.title.maxLength: 100 -> 20',
+      );
+      expect(compareCatalogs([baseTool], [riskMutatedTool])).toContain(
+        'demo.dispatch_item.riskLevel: "high" -> "low"',
+      );
+      expect(compareCatalogs([baseTool], [reorderedKeysTool])).toEqual([]);
+
+      // 2. Runtime controls: explicit hash mismatch & riskLevel mismatch block, reordered keys pass,
+      // while unhashed schema mutation currently passes on dd2b4512 (proving why 6A.2 A4b is needed)
+      const makeDemoReg = (tool: ToolDefinition, approvedHash?: string) => {
+        const baseDemo = createDemoPlugin();
+        const reg = new PluginRegistry();
+        reg.register({
+          ...baseDemo,
+          resolveRuntime: async (ctx) => {
+            const rt = await baseDemo.resolveRuntime(ctx);
+            if (!rt) return null;
+            return {
+              ...rt,
+              tools: [DEMO_PLUGIN_TOOLS[0]!, tool],
+              ...(approvedHash
+                ? { approvedDefinitionHashes: { 'demo.dispatch_item': approvedHash } }
+                : {}),
+            };
+          },
+        });
+        return reg;
+      };
+
+      const ctx: PluginRuntimeContext = {
+        userId: PHASE6_FIXTURE_IDS.userA,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        phase: 'planning',
+        runtimeMode: 'live',
+      };
+      const execCtx: PluginRuntimeContext = { ...ctx, phase: 'execution' };
+      const plan: PlanResponse = {
+        kind: 'plan',
+        thinking: 'Dispatch demo item',
+        summary: 'Dispatch item',
+        warnings: [],
+        steps: [
+          {
+            id: 's1',
+            tool: 'demo.dispatch_item',
+            description: 'Dispatch',
+            args: { projectId: 'proj-alpha', title: 'Test' },
+            dependsOn: [],
+          },
+        ],
+      };
+
+      // Unhashed baseline -> schema mutation passes runtime today (measurement caught it; 6A.2 will enforce runtime block)
+      const boundUnhashed = await bindPlanWithScopedRegistry(plan, makeDemoReg(baseTool), () => ctx);
+      const unhashedSchemaExec = await resolveAndValidateExecutionPlugins(
+        makeDemoReg(schemaMutatedTool),
+        boundUnhashed,
+        () => execCtx,
+      );
+      expect(unhashedSchemaExec.ok).toBe(true);
+
+      // Risk mutation blocks at runtime
+      const riskExec = await resolveAndValidateExecutionPlugins(
+        makeDemoReg(riskMutatedTool),
+        boundUnhashed,
+        () => execCtx,
+      );
+      expect(riskExec).toMatchObject({ ok: false, code: 'RISK_LEVEL_MISMATCH' });
+
+      // Key reordering passes at runtime
+      const reorderedExec = await resolveAndValidateExecutionPlugins(
+        makeDemoReg(reorderedKeysTool),
+        boundUnhashed,
+        () => execCtx,
+      );
+      expect(reorderedExec.ok).toBe(true);
+
+      // Explicit hash drift blocks with DEFINITION_HASH_MISMATCH
+      const boundHashed = await bindPlanWithScopedRegistry(
+        plan,
+        makeDemoReg(baseTool, 'a'.repeat(64)),
+        () => ctx,
+      );
+      const hashDriftExec = await resolveAndValidateExecutionPlugins(
+        makeDemoReg(schemaMutatedTool, 'b'.repeat(64)),
+        boundHashed,
+        () => execCtx,
+      );
+      expect(hashDriftExec).toMatchObject({ ok: false, code: 'DEFINITION_HASH_MISMATCH' });
+    });
+  });
+
+  describe('5-axis behavior matrix covering all 13 built-in IDs and negative cases', () => {
+    it('covers all 13 built-in IDs across supported phases or retired/sandbox proof', async () => {
+      const fixtures = createPhase6BaseFixtures();
+      const liveRegistry = buildPhase6BaseRegistry(fixtures, { runtimeMode: 'live' });
+
+      const orgPlanningCtx: PluginRuntimeContext = {
+        userId: PHASE6_FIXTURE_IDS.userA,
+        workspaceMode: 'organization',
+        workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
+        phase: 'planning',
+        runtimeMode: 'live',
+        isFeatureEnabled: (f) => f === 'jiraPlanningAllowed' || f === 'jiraContext',
+      };
+      const personalPlanningCtx: PluginRuntimeContext = {
+        userId: PHASE6_FIXTURE_IDS.userA,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        phase: 'planning',
+        runtimeMode: 'live',
+      };
+
+      const orgSnap = await captureBehavior(liveRegistry, orgPlanningCtx, 'axis:all13:org-planning');
+      const personalSnap = await captureBehavior(
+        liveRegistry,
+        personalPlanningCtx,
+        'axis:all13:personal-planning',
+      );
+
+      const seenToolsByService = new Map<string, number>();
+      for (const snap of [orgSnap, personalSnap]) {
+        for (const [, owner] of Object.entries(snap.ownersByTool)) {
+          seenToolsByService.set(owner.pluginId, (seenToolsByService.get(owner.pluginId) ?? 0) + 1);
+        }
+      }
+
+      for (const id of PHASE6_BUILTIN_IDS) {
+        if (id === 'jira') {
+          // Retired in live (0 tools), available only in canned sandbox scenario
+          expect(seenToolsByService.get('jira') ?? 0).toBe(0);
+          process.env.SANDBOX_SCENARIO = 'four_service';
+          try {
+            const sandboxReg = buildPhase6BaseRegistry(fixtures, { runtimeMode: 'sandbox' });
+            const jiraSandboxSnap = await captureBehavior(
+              sandboxReg,
+              {
+                userId: PHASE6_FIXTURE_IDS.userA,
+                workspaceMode: 'legacy',
+                workspaceId: null,
+                phase: 'planning',
+                runtimeMode: 'sandbox',
+              },
+              'axis:jira:sandbox-four-service',
+              { serviceFilter: 'jira' },
+            );
+            expect(jiraSandboxSnap.visibleTools.length).toBeGreaterThan(0);
+          } finally {
+            delete process.env.SANDBOX_SCENARIO;
+          }
+        } else {
+          expect(
+            seenToolsByService.get(id) ?? 0,
+            `Expected valid planning tools for built-in ID '${id}'`,
+          ).toBeGreaterThan(0);
+        }
+      }
+    });
+
+    it('enforces user isolation, workspace normalization, feature flags, phase extended tools, revoke, fault isolation, and mixed-plan guards', async () => {
+      const fixtures = createPhase6BaseFixtures();
+      const registry = buildPhase6BaseRegistry(fixtures, {
+        runtimeMode: 'live',
+        enableMySheetsDriveWriteTools: false,
+        myslackWritesEnabled: false,
+      });
+
+      // 1. User B receives 0 personal tools
+      const userBSnap = await captureBehavior(
+        registry,
+        {
+          userId: PHASE6_FIXTURE_IDS.userB,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          phase: 'planning',
+          runtimeMode: 'live',
+        },
+        'axis:user:unauthorized-b',
+      );
+      expect(userBSnap.visibleTools).toEqual([]);
+
+      // 2. Workspace axis: organization without workspaceId blocks org-scoped services (myjira, sheets, calendar, github, trello)
+      const missingWsSnap = await captureBehavior(
+        registry,
+        {
+          userId: PHASE6_FIXTURE_IDS.userA,
+          workspaceMode: 'organization',
+          workspaceId: null,
+          phase: 'planning',
+          runtimeMode: 'live',
+        },
+        'axis:workspace:missing-org-id',
+      );
+      expect(missingWsSnap.visibleTools.filter((t) => t.startsWith('myjira.'))).toEqual([]);
+      expect(missingWsSnap.visibleTools.filter((t) => t.startsWith('sheets.'))).toEqual([]);
+      expect(missingWsSnap.visibleTools.filter((t) => t.startsWith('github.'))).toEqual([]);
+
+      // Normalized legacy (workspaceMode='personal', rawWorkspaceMode='legacy') stays scoped cleanly
+      const normalizedLegacySnap = await captureBehavior(
+        registry,
+        {
+          userId: PHASE6_FIXTURE_IDS.userA,
+          workspaceMode: 'personal',
+          rawWorkspaceMode: 'legacy',
+          workspaceId: null,
+          phase: 'planning',
+          runtimeMode: 'live',
+        },
+        'axis:workspace:normalized-legacy',
+      );
+      expect(normalizedLegacySnap.visibleTools.some((t) => t.startsWith('trello.'))).toBe(true);
+      expect(normalizedLegacySnap.visibleTools.some((t) => t.startsWith('sheets.'))).toBe(false);
+
+      // 3. Runtime flags: Drive writes OFF and myslack writes OFF exclude write tools
+      expect(normalizedLegacySnap.visibleTools).not.toContain('mysheets.create_doc');
+      expect(normalizedLegacySnap.visibleTools).not.toContain('myslack.chat_post_message');
+      expect(normalizedLegacySnap.visibleTools).toContain('mysheets.list_drive_files');
+
+      // 4. Phase axis: extended tools appear in planning/execution, NOT in catalog
+      const orgCatalogSnap = await captureBehavior(
+        registry,
+        {
+          userId: PHASE6_FIXTURE_IDS.userA,
+          workspaceMode: 'organization',
+          workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
+          phase: 'catalog',
+          runtimeMode: 'live',
+        },
+        'axis:phase:org-catalog',
+      );
+      const orgPlanningSnap = await captureBehavior(
+        registry,
+        {
+          userId: PHASE6_FIXTURE_IDS.userA,
+          workspaceMode: 'organization',
+          workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
+          phase: 'planning',
+          runtimeMode: 'live',
+        },
+        'axis:phase:org-planning',
+      );
+      expect(orgCatalogSnap.visibleTools).not.toContain('slack.read_messages');
+      expect(orgPlanningSnap.visibleTools).toContain('slack.read_messages');
+      expect(orgCatalogSnap.visibleTools).not.toContain('sheets.update_rows');
+      expect(orgPlanningSnap.visibleTools).toContain('sheets.update_rows');
+
+      // 5. Revoke between preview and dispatch + mixed plan missing policy -> blocked
+      let revoked = false;
+      const revocableRegistry = buildPhase6BaseRegistry({
+        ...fixtures,
+        githubConnection: async (uid, scopeId) =>
+          revoked ? { status: 'disconnected' } : fixtures.githubConnection(uid, scopeId),
+      });
+      const mixedPlan: PlanResponse = {
+        kind: 'plan',
+        thinking: 'Mixed GitHub + Slack',
+        summary: 'List issues then notify Slack',
+        warnings: [],
+        steps: [
+          { id: 's1', tool: 'github.list_issues', description: 'List', args: { repo: 'acme/platform' }, dependsOn: [] },
+          { id: 's2', tool: 'slack.send_message', description: 'Notify', args: { channel: 'C01234567', text: 'ok' }, dependsOn: ['s1'] },
+        ],
+      };
+      const orgPlanCtx: PluginRuntimeContext = {
+        userId: PHASE6_FIXTURE_IDS.userA,
+        workspaceMode: 'organization',
+        workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
+        phase: 'planning',
+        runtimeMode: 'live',
+      };
+      const boundMixed = await bindPlanWithScopedRegistry(mixedPlan, revocableRegistry, () => orgPlanCtx);
+      revoked = true;
+      const revokedSnap = await captureBehavior(
+        revocableRegistry,
+        { ...orgPlanCtx, phase: 'execution' },
+        'axis:revoke:between-preview-and-dispatch',
+        { planToValidate: boundMixed },
+      );
+      expect(revokedSnap.policyCheck).toMatchObject({ ok: false, code: 'TOOL_UNAVAILABLE' });
+
+      // 6. Fault isolation: throwing plugin error is separated from empty result; healthy plugins survive
+      const throwingReg = new PluginRegistry();
+      throwingReg.register({
+        id: 'failing_svc',
+        kind: 'native',
+        displayName: 'Failing',
+        description: 'Throws',
+        ui: { category: 'ops', iconKey: 'failing', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => {
+          throw new Error('BACKEND_TIMEOUT');
+        },
+      });
+      throwingReg.register({
+        id: 'empty_svc',
+        kind: 'native',
+        displayName: 'Empty',
+        description: 'Returns null',
+        ui: { category: 'ops', iconKey: 'empty', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => null,
+      });
+      throwingReg.register(createDemoPlugin());
+
+      const isolatedSnap = await captureBehavior(
+        throwingReg,
+        {
+          userId: PHASE6_FIXTURE_IDS.userA,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          phase: 'planning',
+          runtimeMode: 'live',
+        },
+        'axis:negative:fault-isolation',
+      );
+      expect(isolatedSnap.resolverStatus.errorsByPlugin.failing_svc).toContain('BACKEND_TIMEOUT');
+      expect(isolatedSnap.resolverStatus.errorsByPlugin.empty_svc).toBeUndefined();
+      expect(isolatedSnap.resolverStatus.resolvedPluginIds).toContain('empty_svc');
+      expect(isolatedSnap.visibleTools).toContain('demo.list_items');
+
+      // 7. Conflicting owner: duplicate tool detected as toolConflict with 0 adapter calls
+      const conflictReg = new PluginRegistry();
+      const adapterSpy = vi.fn(async () => ({ items: [] }));
+      conflictReg.register(createDemoPlugin({ onExecute: adapterSpy }));
+      conflictReg.register({
+        id: 'mirror_demo',
+        kind: 'native',
+        displayName: 'Mirror Demo',
+        description: 'Conflicting owner',
+        ui: { category: 'ops', iconKey: 'mirror', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => ({
+          pluginId: 'mirror_demo',
+          tools: [DEMO_PLUGIN_TOOLS[0]!],
+          bindings: {
+            'native:mirror_demo': {
+              pluginId: 'mirror_demo',
+              bindingKey: 'native:mirror_demo',
+              credentialId: 'cred-mirror',
+              identityVersion: 1,
+            },
+          },
+          toolBindings: { 'demo.list_items': 'native:mirror_demo' },
+          createAdapter: async () => ({ execute: adapterSpy }),
+        }),
+      });
+      const conflictSnap = await captureBehavior(
+        conflictReg,
+        {
+          userId: PHASE6_FIXTURE_IDS.userA,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          phase: 'planning',
+          runtimeMode: 'live',
+        },
+        'axis:negative:duplicate-owner',
+        {
+          gatherProbe: {
+            tool: 'demo.list_items',
+            args: { projectId: 'proj-alpha' },
+          },
+        },
+      );
+      expect(conflictSnap.resolverStatus.toolConflicts['demo.list_items']).toEqual(
+        expect.arrayContaining(['demo', 'mirror_demo']),
+      );
+      expect(conflictSnap.branchCalled).toBe('blocked_conflict');
+      expect(adapterSpy).not.toHaveBeenCalled();
+    });
+  });
+});
