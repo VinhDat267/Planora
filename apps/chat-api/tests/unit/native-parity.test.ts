@@ -18,6 +18,7 @@ import {
 } from '../helpers/phase6-owners.js';
 import {
   PHASE6_FIXTURE_IDS,
+  PHASE6_RUNTIME_MATRIX,
   buildPhase6BaseRegistry,
   captureRuntime,
   compareCatalogs,
@@ -471,6 +472,43 @@ describe('Phase 6A.1a (A1): native ownership and catalog/runtime parity', () => 
   });
 
   describe('base fixtures for all 13 built-in IDs', () => {
+    it('exports PHASE6_RUNTIME_MATRIX with 9 canonical keys matching all 13 baseline JSON scenarios without fingerprint drift', async () => {
+      const expectedKeys = [
+        'personal_catalog',
+        'personal_planning',
+        'personal_execution',
+        'organization_catalog',
+        'organization_planning',
+        'organization_execution',
+        'legacy_catalog',
+        'legacy_planning',
+        'legacy_execution',
+      ];
+      expect(PHASE6_RUNTIME_MATRIX).toHaveLength(9);
+      expect(PHASE6_RUNTIME_MATRIX.map((entry) => entry.key)).toEqual(expectedKeys);
+
+      const fixtures = createPhase6BaseFixtures();
+      const registry = buildPhase6BaseRegistry(fixtures);
+      const migratedSinceBase = new Set(
+        [...EXPECTED_NATIVE_IDS].filter((id) => id !== 'github' && id !== 'trello'),
+      );
+
+      for (const entry of PHASE6_RUNTIME_MATRIX) {
+        const fullSnap = await captureRuntime(registry, entry.ctx);
+        for (const serviceId of PHASE6_BUILTIN_IDS) {
+          const baseline = loadPhase6BaselineFixture(serviceId);
+          expect(Object.keys(baseline.scenarios)).toContain(entry.key);
+          const actualSlice = sliceSnapshotForService(fullSnap, serviceId);
+          const diffs = compareRuntime(baseline.scenarios[entry.key]!, actualSlice, migratedSinceBase);
+          expect(
+            diffs.filter((d) => d.includes('authConfigHash') || d.includes('scopeHash')),
+            `Fingerprint drift for ${serviceId} (${entry.key})`,
+          ).toEqual([]);
+          expect(diffs, `Parity drift for ${serviceId} (${entry.key})`).toEqual([]);
+        }
+      }
+    });
+
     it('stores secret-free base fixtures for every built-in ID and matches live deterministic capture', async () => {
       const secretPatterns = [
         /xoxb-/i,
@@ -485,20 +523,8 @@ describe('Phase 6A.1a (A1): native ownership and catalog/runtime parity', () => 
       const registry = buildPhase6BaseRegistry(fixtures);
       expect(validateBuiltinRegistryOwnership(registry, EXPECTED_NATIVE_IDS)).toEqual([]);
 
-      const matrix: Array<{ key: string; ctx: PluginRuntimeContext }> = [
-        { key: 'personal_catalog', ctx: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'personal', workspaceId: null, phase: 'catalog', runtimeMode: 'live' } },
-        { key: 'personal_planning', ctx: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'personal', workspaceId: null, phase: 'planning', runtimeMode: 'live' } },
-        { key: 'personal_execution', ctx: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'personal', workspaceId: null, phase: 'execution', runtimeMode: 'live' } },
-        { key: 'organization_catalog', ctx: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'organization', workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg, phase: 'catalog', runtimeMode: 'live', isFeatureEnabled: (f) => f === 'jiraPlanningAllowed' || f === 'jiraContext' } },
-        { key: 'organization_planning', ctx: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'organization', workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg, phase: 'planning', runtimeMode: 'live', isFeatureEnabled: (f) => f === 'jiraPlanningAllowed' || f === 'jiraContext' } },
-        { key: 'organization_execution', ctx: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'organization', workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg, phase: 'execution', runtimeMode: 'live', isFeatureEnabled: (f) => f === 'jiraPlanningAllowed' || f === 'jiraContext' } },
-        { key: 'legacy_catalog', ctx: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'legacy', workspaceId: null, phase: 'catalog', runtimeMode: 'live' } },
-        { key: 'legacy_planning', ctx: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'legacy', workspaceId: null, phase: 'planning', runtimeMode: 'live' } },
-        { key: 'legacy_execution', ctx: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'legacy', workspaceId: null, phase: 'execution', runtimeMode: 'live' } },
-      ];
-
       const fullCaptures = new Map<string, ParitySnapshot>();
-      for (const entry of matrix) {
+      for (const entry of PHASE6_RUNTIME_MATRIX) {
         fullCaptures.set(entry.key, await captureRuntime(registry, entry.ctx));
       }
 
@@ -519,7 +545,7 @@ describe('Phase 6A.1a (A1): native ownership and catalog/runtime parity', () => 
         expect(baseline.baseSha).toBe(PHASE6_BASE_SHA);
         expect(baseline.serviceId).toBe(serviceId);
 
-        for (const entry of matrix) {
+        for (const entry of PHASE6_RUNTIME_MATRIX) {
           const actualSlice = sliceSnapshotForService(fullCaptures.get(entry.key)!, serviceId);
           const expectedSlice = baseline.scenarios[entry.key];
           expect(expectedSlice, `Missing scenario ${entry.key} in ${serviceId}.json`).toBeDefined();

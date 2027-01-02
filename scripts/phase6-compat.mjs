@@ -180,8 +180,8 @@ async function withSchema(adminPool, prefix, serviceId, work) {
 }
 
 export async function runPhase6Compat(env = process.env) {
-  assertPhase6TestDb(env);
-  await verifyPhase6Server(env);
+  assertPhase6TestDb(env, { checkDotEnv: true });
+  await verifyPhase6Server(env, { checkDotEnv: true });
 
   if (typeof env.PHASE6_BASE_DIR !== 'string' || env.PHASE6_BASE_DIR.trim().length === 0) {
     throw new Error('Missing PHASE6_BASE_DIR environment variable');
@@ -232,9 +232,9 @@ export async function runPhase6Compat(env = process.env) {
         `${scenario} pendingPlan for ${serviceId} expected one of [${allowedPendingLabels.join(', ')}], got '${verified.a4Labels.pendingPlan}'`,
       );
     }
-    if (seeded.state.mixedPlan && !allowedPendingLabels.includes(verified.a4Labels.mixedPlan)) {
+    if (seeded.state.mixedPlan && verified.a4Labels.mixedPlan !== 'resumed') {
       throw new Error(
-        `${scenario} mixedPlan for ${serviceId} expected one of [${allowedPendingLabels.join(', ')}], got '${verified.a4Labels.mixedPlan}'`,
+        `${scenario} mixedPlan for ${serviceId} expected 'resumed', got '${verified.a4Labels.mixedPlan}'`,
       );
     }
     if (seeded.state.scheduleRunId) {
@@ -254,90 +254,57 @@ export async function runPhase6Compat(env = process.env) {
   const fixture = await startLoopbackFixtureServer();
   const reports = [];
 
+  const runDirectionalScenario = async (scenario, serviceId, seedDir, verifyDir) => {
+    const prefix = scenario.toLowerCase();
+    return withSchema(adminPool, prefix, serviceId, async (schema) => {
+      const seeded = await runCompatChild(
+        seedDir,
+        'seed',
+        serviceId,
+        schema,
+        { scenario, mode, fixtureUrl: fixture.url },
+        env,
+      );
+      const verified = await runCompatChild(
+        verifyDir,
+        'verify',
+        serviceId,
+        schema,
+        { scenario, mode, fixtureUrl: fixture.url, state: seeded.state },
+        env,
+      );
+      const restarted = await runCompatChild(
+        verifyDir,
+        'restart',
+        serviceId,
+        schema,
+        { scenario, mode, fixtureUrl: fixture.url, state: seeded.state },
+        env,
+      );
+      assertR1R2Invariants(scenario, serviceId, seeded, verified, restarted);
+      return {
+        scenario,
+        serviceId,
+        mode,
+        baseSha,
+        headSha,
+        lockedService: seeded.lockedService,
+        beforeStatus: seeded.planStatuses,
+        afterStatus: restarted.planStatuses,
+        a4Labels: verified.a4Labels,
+        writeCount: fixture.countForScenario(scenario, serviceId),
+      };
+    });
+  };
+
   try {
     for (const serviceId of ids) {
       // R1: base seed -> candidate verify -> candidate restart
-      const r1Report = await withSchema(adminPool, 'r1', serviceId, async (schema) => {
-        const seeded = await runCompatChild(
-          baseDir,
-          'seed',
-          serviceId,
-          schema,
-          { scenario: 'R1', mode, fixtureUrl: fixture.url },
-          env,
-        );
-        const verified = await runCompatChild(
-          headDir,
-          'verify',
-          serviceId,
-          schema,
-          { scenario: 'R1', mode, fixtureUrl: fixture.url, state: seeded.state },
-          env,
-        );
-        const restarted = await runCompatChild(
-          headDir,
-          'restart',
-          serviceId,
-          schema,
-          { scenario: 'R1', mode, fixtureUrl: fixture.url, state: seeded.state },
-          env,
-        );
-        assertR1R2Invariants('R1', serviceId, seeded, verified, restarted);
-        return {
-          scenario: 'R1',
-          serviceId,
-          mode,
-          baseSha,
-          headSha,
-          lockedService: seeded.lockedService,
-          beforeStatus: seeded.planStatuses,
-          afterStatus: restarted.planStatuses,
-          a4Labels: verified.a4Labels,
-          writeCount: fixture.countForScenario('R1', serviceId),
-        };
-      });
+      const r1Report = await runDirectionalScenario('R1', serviceId, baseDir, headDir);
       reports.push(r1Report);
 
       // R2: candidate seed -> base verify -> base restart
-      const r2Report = await withSchema(adminPool, 'r2', serviceId, async (schema) => {
-        const seeded = await runCompatChild(
-          headDir,
-          'seed',
-          serviceId,
-          schema,
-          { scenario: 'R2', mode, fixtureUrl: fixture.url },
-          env,
-        );
-        const verified = await runCompatChild(
-          baseDir,
-          'verify',
-          serviceId,
-          schema,
-          { scenario: 'R2', mode, fixtureUrl: fixture.url, state: seeded.state },
-          env,
-        );
-        const restarted = await runCompatChild(
-          baseDir,
-          'restart',
-          serviceId,
-          schema,
-          { scenario: 'R2', mode, fixtureUrl: fixture.url, state: seeded.state },
-          env,
-        );
-        assertR1R2Invariants('R2', serviceId, seeded, verified, restarted);
-        return {
-          scenario: 'R2',
-          serviceId,
-          mode,
-          baseSha,
-          headSha,
-          lockedService: seeded.lockedService,
-          beforeStatus: seeded.planStatuses,
-          afterStatus: restarted.planStatuses,
-          a4Labels: verified.a4Labels,
-          writeCount: fixture.countForScenario('R2', serviceId),
-        };
-      });
+      const r2Report = await runDirectionalScenario('R2', serviceId, headDir, baseDir);
       reports.push(r2Report);
 
       // R3 positive control (separate schema): base approves & executes equivalent pending plan exactly once

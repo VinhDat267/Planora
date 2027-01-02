@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import { encryptCredentials } from '@wap/tool-adapters';
 import type {
   DigestDestinationCapability,
   GenericConnectionBinding,
@@ -20,44 +19,22 @@ import {
 import { createPluginAwareGatherSearch, type GatherSearchRequest } from '../../src/services/plugins/gather-dispatch.js';
 import { resolveAndValidateExecutionPlugins } from '../../src/services/plugins/plan-binding.js';
 import { ToolOwnershipConflictError } from '../../src/services/plugins/tool-ownership.js';
-import { PHASE6_BASE_SHA } from './phase6-owners.js';
+import {
+  PHASE6_FIXTURE_ENCRYPTION_KEY,
+  PHASE6_FIXTURE_IDS,
+  PHASE6_RUNTIME_MATRIX,
+  createPhase6EncryptedPayloads,
+} from './phase6-fixtures.js';
 
-export const PHASE6_FIXTURE_ENCRYPTION_KEY =
-  '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+export {
+  PHASE6_FIXTURE_ENCRYPTION_KEY,
+  PHASE6_FIXTURE_IDS,
+  PHASE6_RUNTIME_MATRIX,
+};
 
 export const PHASE6_BASELINE_FIXTURES_DIR = fileURLToPath(
   new URL('../integration/fixtures/phase6', import.meta.url),
 );
-
-/**
- * Stable synthetic UUIDs shared between deterministic in-memory unit baselines
- * and real PostgreSQL 16 integration tests so snapshots match byte-for-byte.
- */
-export const PHASE6_FIXTURE_IDS = Object.freeze({
-  userA: '10000000-0000-4000-8000-000000000001',
-  userB: '10000000-0000-4000-8000-000000000002',
-  workspaceOrg: '20000000-0000-4000-8000-000000000001',
-  notionDbOrg: '00000000-0000-4000-8000-000000000001',
-  notionDbPersonal: '00000000-0000-4000-8000-000000000002',
-  credOrgSlack: '30000000-0000-4000-8000-000000000001',
-  credLegacySlack: '30000000-0000-4000-8000-000000000002',
-  credPersonalSlack: '30000000-0000-4000-8000-000000000003',
-  credOrgCalendar: '30000000-0000-4000-8000-000000000004',
-  credLegacyCalendar: '30000000-0000-4000-8000-000000000005',
-  credOrgSheets: '30000000-0000-4000-8000-000000000006',
-  credLegacySheets: '30000000-0000-4000-8000-000000000007',
-  credOrgNotion: '30000000-0000-4000-8000-000000000008',
-  credLegacyNotion: '30000000-0000-4000-8000-000000000009',
-  credPersonalNotionShared: '30000000-0000-4000-8000-000000000010',
-  credPersonalNotionOAuth: '30000000-0000-4000-8000-000000000011',
-  credGmail: '30000000-0000-4000-8000-000000000012',
-  credMyCalendar: '30000000-0000-4000-8000-000000000013',
-  credMySheets: '30000000-0000-4000-8000-000000000014',
-  credGitHub: '30000000-0000-4000-8000-000000000015',
-  credTrello: '30000000-0000-4000-8000-000000000016',
-  credTelegram: '30000000-0000-4000-8000-000000000017',
-  credMySlack: '30000000-0000-4000-8000-000000000018',
-});
 
 export interface ParityPluginCapabilities {
   digestSource: boolean;
@@ -483,38 +460,7 @@ export function compareRuntime(
   diffs.push(...compareCatalogs(Object.values(before.tools), Object.values(after.tools)));
 
   // Tool ownership & binding key parity
-  const allOwnerTools = Array.from(
-    new Set([...Object.keys(before.owners), ...Object.keys(after.owners)]),
-  ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-
-  for (const toolName of allOwnerTools) {
-    const bo = before.owners[toolName];
-    const ao = after.owners[toolName];
-    if (!bo) {
-      diffs.push(`owners.extra:${toolName}`);
-      continue;
-    }
-    if (!ao) {
-      diffs.push(`owners.missing:${toolName}`);
-      continue;
-    }
-    if (bo.pluginId !== ao.pluginId) {
-      diffs.push(`owners.${toolName}.pluginId: "${bo.pluginId}" -> "${ao.pluginId}"`);
-    }
-    if (bo.bindingKey !== ao.bindingKey) {
-      diffs.push(`owners.${toolName}.bindingKey: "${bo.bindingKey}" -> "${ao.bindingKey}"`);
-    }
-    if (bo.kind !== ao.kind) {
-      const allowedTransition =
-        bo.pluginId === ao.pluginId &&
-        migratedIds.has(bo.pluginId) &&
-        bo.kind === 'legacy_bridge' &&
-        ao.kind === 'native';
-      if (!allowedTransition) {
-        diffs.push(`owners.${toolName}.kind: "${bo.kind}" -> "${ao.kind}"`);
-      }
-    }
-  }
+  diffToolOwners(before.owners, after.owners, 'owners', migratedIds, diffs, true);
 
   // Bindings parity
   const allBindingKeys = Array.from(
@@ -583,6 +529,48 @@ export function compareRuntime(
   );
 
   return diffs;
+}
+
+function diffToolOwners(
+  beforeOwners: Readonly<Record<string, { pluginId: string; kind: PluginKind; bindingKey?: string }>>,
+  afterOwners: Readonly<Record<string, { pluginId: string; kind: PluginKind; bindingKey?: string }>>,
+  prefix: string,
+  migratedIds: ReadonlySet<string>,
+  diffs: string[],
+  compareBindingKey: boolean,
+): void {
+  const allOwnerTools = Array.from(
+    new Set([...Object.keys(beforeOwners), ...Object.keys(afterOwners)]),
+  ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  for (const toolName of allOwnerTools) {
+    const bo = beforeOwners[toolName];
+    const ao = afterOwners[toolName];
+    if (!bo) {
+      diffs.push(`${prefix}.extra:${toolName}`);
+      continue;
+    }
+    if (!ao) {
+      diffs.push(`${prefix}.missing:${toolName}`);
+      continue;
+    }
+    if (bo.pluginId !== ao.pluginId) {
+      diffs.push(`${prefix}.${toolName}.pluginId: "${bo.pluginId}" -> "${ao.pluginId}"`);
+    }
+    if (compareBindingKey && bo.bindingKey !== ao.bindingKey) {
+      diffs.push(`${prefix}.${toolName}.bindingKey: "${bo.bindingKey}" -> "${ao.bindingKey}"`);
+    }
+    if (bo.kind !== ao.kind) {
+      const allowedTransition =
+        bo.pluginId === ao.pluginId &&
+        migratedIds.has(bo.pluginId) &&
+        bo.kind === 'legacy_bridge' &&
+        ao.kind === 'native';
+      if (!allowedTransition) {
+        diffs.push(`${prefix}.${toolName}.kind: "${bo.kind}" -> "${ao.kind}"`);
+      }
+    }
+  }
 }
 
 function diffHashMap(
@@ -724,76 +712,18 @@ export function createPhase6BaseFixtures(): Phase6BaseFixtures {
   const userId = PHASE6_FIXTURE_IDS.userA;
   const otherUserId = PHASE6_FIXTURE_IDS.userB;
   const workspaceId = PHASE6_FIXTURE_IDS.workspaceOrg;
-  const dbOrg = PHASE6_FIXTURE_IDS.notionDbOrg;
   const dbPersonal = PHASE6_FIXTURE_IDS.notionDbPersonal;
 
-  const saCalendarEnc = encryptCredentials(
-    {
-      clientEmail: 'cal-fixture@sa.example.test',
-      privateKey: 'fixture-sa-calendar-pem-placeholder',
-      allowedScope: { calendars: ['team@group.calendar.google.com'] },
-    },
-    encryptionKey,
-  );
-  const saSheetsEnc = encryptCredentials(
-    {
-      clientEmail: 'sheets-fixture@sa.example.test',
-      privateKey: 'fixture-sa-sheets-pem-placeholder',
-      allowedScope: { spreadsheets: ['1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms'] },
-    },
-    encryptionKey,
-  );
-  const slackEnc = encryptCredentials(
-    {
-      botToken: 'fixture-slack-bot-placeholder',
-      allowedScope: { channels: ['C01234567'] },
-    },
-    encryptionKey,
-  );
-  const orgNotionEnc = encryptCredentials(
-    {
-      token: 'fixture-notion-org-placeholder',
-      allowedScope: { databases: [dbOrg] },
-    },
-    encryptionKey,
-  );
-  const personalNotionEnc = encryptCredentials(
-    {
-      token: 'fixture-notion-personal-placeholder',
-      allowedScope: { databases: [dbPersonal] },
-    },
-    encryptionKey,
-  );
-  const gmailEnc = encryptCredentials(
-    {
-      refreshToken: 'fixture-gmail-refresh-placeholder',
-      email: 'alice@example.test',
-      oauthClientId: 'gmail-client-fixture',
-    },
-    encryptionKey,
-  );
-  const mycalendarEnc = encryptCredentials(
-    {
-      refreshToken: 'fixture-mycal-refresh-placeholder',
-      email: 'alice@example.test',
-      oauthClientId: 'mycal-client-fixture',
-      selectedCalendars: [{ id: 'primary', summary: 'Primary' }],
-      allowedScope: { calendars: ['primary'] },
-    },
-    encryptionKey,
-  );
-  const mysheetsEnc = encryptCredentials(
-    {
-      refreshToken: 'fixture-mysheets-refresh-placeholder',
-      email: 'alice@example.test',
-      oauthClientId: 'mysheets-client-fixture',
-      selectedSpreadsheets: [
-        { id: '1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms', title: 'Sheet A', canEdit: true },
-      ],
-      allowedScope: { spreadsheets: ['1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms'] },
-    },
-    encryptionKey,
-  );
+  const {
+    saCalendarEnc,
+    saSheetsEnc,
+    slackEnc,
+    orgNotionEnc,
+    personalNotionEnc,
+    gmailEnc,
+    mycalendarEnc,
+    mysheetsEnc,
+  } = createPhase6EncryptedPayloads(encryptionKey);
 
   const credentialRepo = {
     getCredentials: async (service: string, scopeId?: string | null) => {
@@ -1011,51 +941,6 @@ export function buildPhase6BaseRegistry(
     },
     ...overrides?.extraOptions,
   });
-}
-
-export function buildPhase6BaselineDocument(
-  serviceId: string,
-  expectedInitialKind: PluginKind,
-  scenarios: Record<string, ParitySnapshot>,
-): Phase6ServiceBaselineFile {
-  const toolDefinitions: Record<string, ToolDefinition> = {};
-  const compactScenarios: Record<string, CompactParityScenarioDto> = {};
-
-  for (const [key, snap] of Object.entries(scenarios)) {
-    const toolNames = Object.keys(snap.tools).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    const toolOverrides: Record<string, ToolDefinition> = {};
-    for (const toolName of toolNames) {
-      const def = snap.tools[toolName]!;
-      if (!Object.hasOwn(toolDefinitions, toolName)) {
-        toolDefinitions[toolName] = def;
-      } else if (stableJsonStringify(toolDefinitions[toolName]) !== stableJsonStringify(def)) {
-        toolOverrides[toolName] = def;
-      }
-    }
-    compactScenarios[key] = {
-      plugins: snap.plugins,
-      toolNames,
-      ...(Object.keys(toolOverrides).length > 0 ? { toolOverrides } : {}),
-      owners: snap.owners,
-      bindings: snap.bindings,
-      terminalOnlyTools: snap.terminalOnlyTools,
-      approvedDefinitionHashes: snap.approvedDefinitionHashes,
-    };
-  }
-
-  const sortedToolDefinitions: Record<string, ToolDefinition> = {};
-  for (const name of Object.keys(toolDefinitions).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
-    sortedToolDefinitions[name] = toolDefinitions[name]!;
-  }
-
-  return {
-    schemaVersion: 1,
-    baseSha: PHASE6_BASE_SHA,
-    serviceId,
-    expectedInitialKind,
-    toolDefinitions: sortedToolDefinitions,
-    scenarios: compactScenarios,
-  };
 }
 
 export type BehaviorBranchCalled =
@@ -1316,34 +1201,7 @@ export function compareBehavior(
 
   diffJsonValues(before.visibleTools, after.visibleTools, 'visibleTools', diffs);
 
-  const allOwnerTools = Array.from(
-    new Set([...Object.keys(before.ownersByTool), ...Object.keys(after.ownersByTool)]),
-  ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  for (const toolName of allOwnerTools) {
-    const bo = before.ownersByTool[toolName];
-    const ao = after.ownersByTool[toolName];
-    if (!bo) {
-      diffs.push(`ownersByTool.extra:${toolName}`);
-      continue;
-    }
-    if (!ao) {
-      diffs.push(`ownersByTool.missing:${toolName}`);
-      continue;
-    }
-    if (bo.pluginId !== ao.pluginId) {
-      diffs.push(`ownersByTool.${toolName}.pluginId: "${bo.pluginId}" -> "${ao.pluginId}"`);
-    }
-    if (bo.kind !== ao.kind) {
-      const allowedTransition =
-        bo.pluginId === ao.pluginId &&
-        migratedIds.has(bo.pluginId) &&
-        bo.kind === 'legacy_bridge' &&
-        ao.kind === 'native';
-      if (!allowedTransition) {
-        diffs.push(`ownersByTool.${toolName}.kind: "${bo.kind}" -> "${ao.kind}"`);
-      }
-    }
-  }
+  diffToolOwners(before.ownersByTool, after.ownersByTool, 'ownersByTool', migratedIds, diffs, false);
 
   if (before.branchCalled !== after.branchCalled) {
     diffs.push(`branchCalled: "${before.branchCalled}" -> "${after.branchCalled}"`);

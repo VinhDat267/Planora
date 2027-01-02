@@ -3,7 +3,6 @@ import { readdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
-import { encryptCredentials } from '@wap/tool-adapters';
 import type {
   DigestDestinationCapability,
   PlanResponse,
@@ -30,7 +29,8 @@ import { PHASE6_BUILTIN_IDS } from './phase6-owners.js';
 import {
   PHASE6_FIXTURE_ENCRYPTION_KEY,
   PHASE6_FIXTURE_IDS,
-} from './native-parity.js';
+  seedPhase6PostgresWorkspaceAndCredentials,
+} from './phase6-fixtures.js';
 
 export type CompatAction = 'seed' | 'verify' | 'restart' | 'reapprove';
 export type CompatScenario = 'R1' | 'R2' | 'R3' | 'R3_CONTROL';
@@ -212,8 +212,6 @@ export const COMPAT_SAMPLE_STEPS: Record<string, ServiceSampleStep> = {
     workspaceMode: 'personal',
   },
 };
-
-const SAMPLE_STEPS = COMPAT_SAMPLE_STEPS;
 
 export function validateCompatAction(raw: string): CompatAction {
   if (!VALID_ACTIONS.has(raw as CompatAction)) {
@@ -443,7 +441,7 @@ function buildCompatRegistry(
         uid === userA
           ? { connected: true, credentialId: PHASE6_FIXTURE_IDS.credMySlack, identityVersion: 3 }
           : { connected: false },
-      createMySlackAdapter: (execCtx) => makeFixtureAdapter(serviceId, execCtx),
+      createMySlackAdapter: (execCtx) => makeFixtureAdapter('myslack', execCtx),
     },
   });
 
@@ -454,7 +452,7 @@ function runtimeCtxForService(
   serviceId: string,
   phase: 'planning' | 'execution',
 ): PluginRuntimeContext {
-  const sample = SAMPLE_STEPS[serviceId]!;
+  const sample = COMPAT_SAMPLE_STEPS[serviceId]!;
   return {
     userId: PHASE6_FIXTURE_IDS.userA,
     workspaceMode: sample.workspaceMode,
@@ -525,9 +523,10 @@ async function waitForPlanTerminalStatus(
   planRepo: PlanRepo,
   planId: string,
   timeoutMs = 10_000,
+  signal?: AbortSignal,
 ): Promise<string> {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  while (Date.now() < deadline && !signal?.aborted) {
     const row = await planRepo.getPlan(planId);
     if (
       row &&
@@ -537,7 +536,18 @@ async function waitForPlanTerminalStatus(
     ) {
       return row.status;
     }
-    await new Promise((r) => setTimeout(r, 25));
+    if (signal?.aborted) break;
+    await new Promise<void>((resolveSleep) => {
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolveSleep();
+      }, 25);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolveSleep();
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
   }
   const latest = await planRepo.getPlan(planId);
   return latest?.status ?? 'missing';
@@ -552,164 +562,17 @@ async function runSeed(
   await runCheckoutMigrations(pool);
   const currentSchema = await assertCurrentSchema(pool, schema);
 
-  const encKey = PHASE6_FIXTURE_ENCRYPTION_KEY;
-  const { userA, userB, workspaceOrg, notionDbOrg, notionDbPersonal } = PHASE6_FIXTURE_IDS;
-
-  await pool.query(
-    `INSERT INTO users (id, email, password, name, role, status)
-     VALUES
-       ($1, 'compat-owner@example.test', 'pbkdf2:synthetic_hash', 'Compat Owner', 'admin', 'active'),
-       ($2, 'compat-other@example.test', 'pbkdf2:synthetic_hash', 'Compat Other', 'member', 'active')`,
-    [userA, userB],
-  );
-  await pool.query(
-    `INSERT INTO workspaces (id, name, invite_code, require_approval, created_by)
-     VALUES ($1, 'Compat Org', 'ATI-CMP6-0001', true, $2)`,
-    [workspaceOrg, userA],
-  );
-  await pool.query(
-    `INSERT INTO workspace_members (workspace_id, user_id, role, status)
-     VALUES ($1, $2, 'admin', 'active')`,
-    [workspaceOrg, userA],
-  );
-
-  // Seed active credentials (plus 1 revoked credential for userB to verify revoked isolation)
-  const credPayloads: Array<[string, string, string | null, string | null, string, string]> = [
-    [
-      PHASE6_FIXTURE_IDS.credOrgSlack,
-      'slack',
-      null,
-      workspaceOrg,
-      encryptCredentials({ botToken: 'fixture-slack-bot', allowedScope: { channels: ['C01234567'] } }, encKey),
-      'active',
-    ],
-    [
-      PHASE6_FIXTURE_IDS.credOrgCalendar,
-      'calendar',
-      null,
-      workspaceOrg,
-      encryptCredentials(
-        {
-          clientEmail: 'cal@sa.example.test',
-          privateKey: 'fixture-sa-key',
-          allowedScope: { calendars: ['team@group.calendar.google.com'] },
-        },
-        encKey,
-      ),
-      'active',
-    ],
-    [
-      PHASE6_FIXTURE_IDS.credOrgSheets,
-      'sheets',
-      null,
-      workspaceOrg,
-      encryptCredentials(
-        {
-          clientEmail: 'sheets@sa.example.test',
-          privateKey: 'fixture-sa-key',
-          allowedScope: { spreadsheets: ['1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms'] },
-        },
-        encKey,
-      ),
-      'active',
-    ],
-    [
-      PHASE6_FIXTURE_IDS.credOrgNotion,
-      'notion',
-      null,
-      workspaceOrg,
-      encryptCredentials({ token: 'fixture-notion-org', allowedScope: { databases: [notionDbOrg] } }, encKey),
-      'active',
-    ],
-    [
-      PHASE6_FIXTURE_IDS.credGmail,
-      'gmail',
-      userA,
-      null,
-      encryptCredentials(
-        { refreshToken: 'fixture-gmail-rt', email: 'alice@example.test', oauthClientId: 'gmail-client-fixture' },
-        encKey,
-      ),
-      'active',
-    ],
-    [
-      PHASE6_FIXTURE_IDS.credMyCalendar,
-      'mycalendar',
-      userA,
-      null,
-      encryptCredentials(
-        {
-          refreshToken: 'fixture-mycal-rt',
-          email: 'alice@example.test',
-          oauthClientId: 'mycal-client-fixture',
-          selectedCalendars: [{ id: 'alice@example.test', summary: 'Alice Personal' }],
-          allowedScope: { calendars: ['alice@example.test'] },
-        },
-        encKey,
-      ),
-      'active',
-    ],
-    [
-      PHASE6_FIXTURE_IDS.credMySheets,
-      'mysheets',
-      userA,
-      null,
-      encryptCredentials(
-        {
-          refreshToken: 'fixture-mysheets-rt',
-          email: 'alice@example.test',
-          oauthClientId: 'mysheets-client-fixture',
-          selectedSpreadsheets: [
-            { id: '1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms', title: 'Sheet A', canEdit: true },
-          ],
-          allowedScope: { spreadsheets: ['1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms'] },
-        },
-        encKey,
-      ),
-      'active',
-    ],
-    // Revoked personal credential for userB
-    [
-      '30000000-0000-4000-8000-000000000099',
-      'gmail',
-      userB,
-      null,
-      encryptCredentials({ refreshToken: 'revoked-rt', email: 'bob@example.test' }, encKey),
-      'reconnect_required',
-    ],
-  ];
-
-  for (const [id, svc, uid, wsId, config, status] of credPayloads) {
-    await pool.query(
-      `INSERT INTO service_credentials (id, service, user_id, workspace_id, config, status)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
-      [id, svc, uid, wsId, config, status],
-    );
-  }
-
-  const githubTeamRepo = new GitHubTeamRepo(pool);
-  const trelloTeamRepo = new TrelloTeamRepo(pool);
-  for (const scopeId of [workspaceOrg, `personal:${userA}`]) {
-    await githubTeamRepo.replace({
-      scopeId,
-      chosenBy: userA,
-      repos: [{ repoId: '101', fullName: 'acme/platform', name: 'platform' }],
-    });
-  }
-  for (const scopeId of [workspaceOrg, `personal:${userA}`, 'default']) {
-    await trelloTeamRepo.replace({
-      scopeId,
-      chosenBy: userA,
-      workspaceId: 'trello-ws-1',
-      workspaceName: 'Acme Trello',
-      boards: [{ boardId: 'board-1', boardName: 'Sprint Board' }],
-    });
-  }
+  const { userA, userB, workspaceOrg } = PHASE6_FIXTURE_IDS;
+  await seedPhase6PostgresWorkspaceAndCredentials(pool, {
+    mycalendarId: 'alice@example.test',
+    includePersonalSharedRows: false,
+    includeRevokedUserBCredential: true,
+  });
 
   const { registry } = buildCompatRegistry(pool, serviceId, input.scenario, input.fixtureUrl);
   const planRepo = new PlanRepo(pool);
   const stepRepo = new StepRepo(pool);
-  const sample = SAMPLE_STEPS[serviceId]!;
+  const sample = COMPAT_SAMPLE_STEPS[serviceId]!;
   const lockedService = sample.lockedInLive === true;
 
   const state: CompatSeededState = {
@@ -1034,8 +897,64 @@ async function runVerify(
     const row = await planRepo.getPlan(ref.id);
     planStatuses[label] = row?.status ?? null;
     if (!row) throw new Error(`Missing seeded plan ${label}`);
+    if (row.plan_hash !== ref.planHash) {
+      throw new Error(
+        `Plan hash mismatch for ${label}: expected ${ref.planHash}, got ${String(row.plan_hash)}`,
+      );
+    }
     const check = await resolveAndValidateExecutionPlugins(registry, row.plan_json, buildExecCtx);
     a4Labels[label] = classifyA4Check(check);
+  }
+
+  // Cross-actor & revoked-credential isolation verification:
+  // (i) personal-mode lookup for otherUserId must expose 0 tools (blocks revoked userB gmail & userA personal creds)
+  const otherPersonalResolved = await registry.resolveForPlugins(
+    {
+      userId: state.otherUserId,
+      workspaceMode: 'personal',
+      workspaceId: null,
+      phase: 'execution',
+      runtimeMode: 'live',
+      actorId: state.otherUserId,
+    },
+    { pluginIds: new Set([serviceId, 'gmail']), faultIsolate: true },
+  );
+  if (otherPersonalResolved.runtime.tools.length !== 0) {
+    throw new Error(
+      `Cross-actor personal isolation violation for '${serviceId}': otherUserId received ${otherPersonalResolved.runtime.tools.length} tools`,
+    );
+  }
+
+  // (ii) otherUserId must be denied approval on userA's seeded pendingPlan without mutating DB status
+  if (state.pendingPlan) {
+    const execSvcForOther = new ExecutionService({
+      runtimeMode: 'live',
+      planRepo,
+      stepRepo,
+      convRepo,
+      credentialRepo,
+      workspaceRepo,
+      pool,
+      adapterFactory,
+      pluginRegistry: registry,
+      enforceReportGrounding: false,
+    });
+    const otherApproveRes = await execSvcForOther.approveAndStart(
+      state.pendingPlan.id,
+      state.otherUserId,
+      { planHash: state.pendingPlan.planHash },
+    );
+    if (otherApproveRes.success !== false || (otherApproveRes.status !== 403 && otherApproveRes.status !== 404)) {
+      throw new Error(
+        `Cross-actor approval guard failed for '${serviceId}': expected 403/404, got ${JSON.stringify(otherApproveRes)}`,
+      );
+    }
+    const pendingAfterOther = await planRepo.getPlan(state.pendingPlan.id);
+    if (pendingAfterOther?.status !== 'pending') {
+      throw new Error(
+        `Cross-actor approval mutated pendingPlan status for '${serviceId}': got '${pendingAfterOther?.status ?? 'missing'}'`,
+      );
+    }
   }
 
   if (state.completedPlan) {
@@ -1181,19 +1100,10 @@ async function runReapprove(
   const convRepo = new ConversationRepo(pool);
   const workspaceRepo = new WorkspaceRepo(pool);
 
-  const doneResolvers = new Map<string, () => void>();
-  const donePromises = new Map<string, Promise<void>>();
-  const ensureDonePromise = (planId: string): Promise<void> => {
-    let p = donePromises.get(planId);
-    if (!p) {
-      p = new Promise<void>((res) => {
-        doneResolvers.set(planId, res);
-      });
-      donePromises.set(planId, p);
-    }
-    return p;
-  };
-  const r3Done = ensureDonePromise(state.r3Plan.id);
+  let resolveR3Done!: () => void;
+  const r3Done = new Promise<void>((res) => {
+    resolveR3Done = res;
+  });
 
   const execSvc = new ExecutionService({
     runtimeMode: 'live',
@@ -1208,8 +1118,8 @@ async function runReapprove(
     enforceReportGrounding: false,
     sseManager: {
       emitEvent: (_convId, eventName, data) => {
-        if (eventName === 'exec_done' && typeof data?.planId === 'string') {
-          doneResolvers.get(data.planId)?.();
+        if (eventName === 'exec_done' && data?.planId === state.r3Plan?.id) {
+          resolveR3Done();
         }
       },
     },
@@ -1221,10 +1131,20 @@ async function runReapprove(
   });
 
   if (approveRes.success) {
-    await Promise.race([
-      r3Done,
-      waitForPlanTerminalStatus(planRepo, state.r3Plan.id, 10_000),
-    ]);
+    const pollAbort = new AbortController();
+    try {
+      await Promise.race([
+        r3Done,
+        waitForPlanTerminalStatus(planRepo, state.r3Plan.id, 10_000, pollAbort.signal),
+      ]);
+    } finally {
+      pollAbort.abort();
+    }
+    const activeRun = (execSvc as unknown as { activeRuns?: Map<string, Promise<unknown>> })
+      .activeRuns?.get(state.r3Plan.id);
+    if (activeRun) {
+      await activeRun.catch(() => {});
+    }
   }
 
   const afterRow = await planRepo.getPlan(state.r3Plan.id);

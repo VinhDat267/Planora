@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { encryptCredentials } from '@wap/tool-adapters';
-import type { DigestDestinationCapability, PluginRuntimeContext } from '@wap/tool-schemas';
+import type { DigestDestinationCapability } from '@wap/tool-schemas';
 import {
   createIsolatedTestSchema,
   type IsolatedTestContext,
@@ -18,6 +17,10 @@ import {
 import {
   PHASE6_FIXTURE_ENCRYPTION_KEY,
   PHASE6_FIXTURE_IDS,
+  PHASE6_RUNTIME_MATRIX,
+  seedPhase6PostgresWorkspaceAndCredentials,
+} from '../helpers/phase6-fixtures.js';
+import {
   captureRuntime,
   compareRuntime,
   loadPhase6BaselineFixture,
@@ -33,140 +36,15 @@ describe('Phase 6A.1a integration: PostgreSQL 16 native ownership and catalog/ru
     await db.runAllMigrations();
 
     const encKey = PHASE6_FIXTURE_ENCRYPTION_KEY;
-    const { userA, userB, workspaceOrg, notionDbOrg, notionDbPersonal } = PHASE6_FIXTURE_IDS;
+    const { userA, workspaceOrg, notionDbPersonal } = PHASE6_FIXTURE_IDS;
 
-    await db.pool.query(
-      `INSERT INTO users (id, email, password, name, role, status)
-       VALUES
-         ($1, 'phase6-user-a@example.test', 'pbkdf2:synthetic_hash', 'Phase6 User A', 'admin', 'active'),
-         ($2, 'phase6-user-b@example.test', 'pbkdf2:synthetic_hash', 'Phase6 User B', 'member', 'active')`,
-      [userA, userB],
-    );
-
-    await db.pool.query(
-      `INSERT INTO workspaces (id, name, invite_code, require_approval, created_by)
-       VALUES ($1, 'Phase6 Org', 'ATI-PH60-0001', true, $2)`,
-      [workspaceOrg, userA],
-    );
-
-    await db.pool.query(
-      `INSERT INTO workspace_members (workspace_id, user_id, role, status)
-       VALUES ($1, $2, 'admin', 'active')`,
-      [workspaceOrg, userA],
-    );
-
-    const saCalendarEnc = encryptCredentials(
-      {
-        clientEmail: 'cal-fixture@sa.example.test',
-        privateKey: 'fixture-sa-calendar-pem-placeholder',
-        allowedScope: { calendars: ['team@group.calendar.google.com'] },
-      },
-      encKey,
-    );
-    const saSheetsEnc = encryptCredentials(
-      {
-        clientEmail: 'sheets-fixture@sa.example.test',
-        privateKey: 'fixture-sa-sheets-pem-placeholder',
-        allowedScope: { spreadsheets: ['1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms'] },
-      },
-      encKey,
-    );
-    const slackEnc = encryptCredentials(
-      {
-        botToken: 'fixture-slack-bot-placeholder',
-        allowedScope: { channels: ['C01234567'] },
-      },
-      encKey,
-    );
-    const orgNotionEnc = encryptCredentials(
-      {
-        token: 'fixture-notion-org-placeholder',
-        allowedScope: { databases: [notionDbOrg] },
-      },
-      encKey,
-    );
-    const personalNotionEnc = encryptCredentials(
-      {
-        token: 'fixture-notion-personal-placeholder',
-        allowedScope: { databases: [notionDbPersonal] },
-      },
-      encKey,
-    );
-    const gmailEnc = encryptCredentials(
-      {
-        refreshToken: 'fixture-gmail-refresh-placeholder',
-        email: 'alice@example.test',
-        oauthClientId: 'gmail-client-fixture',
-      },
-      encKey,
-    );
-    const mycalendarEnc = encryptCredentials(
-      {
-        refreshToken: 'fixture-mycal-refresh-placeholder',
-        email: 'alice@example.test',
-        oauthClientId: 'mycal-client-fixture',
-        selectedCalendars: [{ id: 'primary', summary: 'Primary' }],
-        allowedScope: { calendars: ['primary'] },
-      },
-      encKey,
-    );
-    const mysheetsEnc = encryptCredentials(
-      {
-        refreshToken: 'fixture-mysheets-refresh-placeholder',
-        email: 'alice@example.test',
-        oauthClientId: 'mysheets-client-fixture',
-        selectedSpreadsheets: [
-          { id: '1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms', title: 'Sheet A', canEdit: true },
-        ],
-        allowedScope: { spreadsheets: ['1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms'] },
-      },
-      encKey,
-    );
-
-    const credRows: Array<[string, string, string | null, string | null, string]> = [
-      [PHASE6_FIXTURE_IDS.credOrgSlack, 'slack', null, workspaceOrg, slackEnc],
-      [PHASE6_FIXTURE_IDS.credLegacySlack, 'slack', null, null, slackEnc],
-      [PHASE6_FIXTURE_IDS.credPersonalSlack, 'slack', userA, null, slackEnc],
-      [PHASE6_FIXTURE_IDS.credOrgCalendar, 'calendar', null, workspaceOrg, saCalendarEnc],
-      [PHASE6_FIXTURE_IDS.credLegacyCalendar, 'calendar', null, null, saCalendarEnc],
-      [PHASE6_FIXTURE_IDS.credOrgSheets, 'sheets', null, workspaceOrg, saSheetsEnc],
-      [PHASE6_FIXTURE_IDS.credLegacySheets, 'sheets', null, null, saSheetsEnc],
-      [PHASE6_FIXTURE_IDS.credOrgNotion, 'notion', null, workspaceOrg, orgNotionEnc],
-      [PHASE6_FIXTURE_IDS.credLegacyNotion, 'notion', null, null, orgNotionEnc],
-      [PHASE6_FIXTURE_IDS.credPersonalNotionShared, 'notion', userA, null, personalNotionEnc],
-      [PHASE6_FIXTURE_IDS.credGmail, 'gmail', userA, null, gmailEnc],
-      [PHASE6_FIXTURE_IDS.credMyCalendar, 'mycalendar', userA, null, mycalendarEnc],
-      [PHASE6_FIXTURE_IDS.credMySheets, 'mysheets', userA, null, mysheetsEnc],
-    ];
-
-    for (const [id, service, uid, wsId, config] of credRows) {
-      await db.pool.query(
-        `INSERT INTO service_credentials (id, service, user_id, workspace_id, config, status)
-         VALUES ($1, $2, $3, $4, $5, 'active')`,
-        [id, service, uid, wsId, config],
-      );
-    }
+    await seedPhase6PostgresWorkspaceAndCredentials(db.pool, {
+      includePersonalSharedRows: true,
+    });
 
     const credentialRepo = new CredentialRepo(db.pool);
     const githubTeamRepo = new GitHubTeamRepo(db.pool);
     const trelloTeamRepo = new TrelloTeamRepo(db.pool);
-
-    for (const scopeId of [workspaceOrg, `personal:${userA}`]) {
-      await githubTeamRepo.replace({
-        scopeId,
-        chosenBy: userA,
-        repos: [{ repoId: '101', fullName: 'acme/platform', name: 'platform' }],
-      });
-    }
-    for (const scopeId of [workspaceOrg, `personal:${userA}`, 'default']) {
-      await trelloTeamRepo.replace({
-        scopeId,
-        chosenBy: userA,
-        workspaceId: 'trello-ws-1',
-        workspaceName: 'Acme Trello',
-        boards: [{ boardId: 'board-1', boardName: 'Sprint Board' }],
-      });
-    }
 
     const noopDeliver = async () => ({
       externalId: 'fixture-delivery-1',
@@ -286,23 +164,11 @@ describe('Phase 6A.1a integration: PostgreSQL 16 native ownership and catalog/ru
   it('matches all 13 built-in service baselines across workspace modes and phases on PostgreSQL 16', async () => {
     expect(validateBuiltinRegistryOwnership(registry, EXPECTED_NATIVE_IDS)).toEqual([]);
 
-    const matrix: Array<{ key: string; ctx: PluginRuntimeContext }> = [
-      { key: 'personal_catalog', ctx: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'personal', workspaceId: null, phase: 'catalog', runtimeMode: 'live' } },
-      { key: 'personal_planning', ctx: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'personal', workspaceId: null, phase: 'planning', runtimeMode: 'live' } },
-      { key: 'personal_execution', ctx: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'personal', workspaceId: null, phase: 'execution', runtimeMode: 'live' } },
-      { key: 'organization_catalog', ctx: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'organization', workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg, phase: 'catalog', runtimeMode: 'live', isFeatureEnabled: (f) => f === 'jiraPlanningAllowed' || f === 'jiraContext' } },
-      { key: 'organization_planning', ctx: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'organization', workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg, phase: 'planning', runtimeMode: 'live', isFeatureEnabled: (f) => f === 'jiraPlanningAllowed' || f === 'jiraContext' } },
-      { key: 'organization_execution', ctx: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'organization', workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg, phase: 'execution', runtimeMode: 'live', isFeatureEnabled: (f) => f === 'jiraPlanningAllowed' || f === 'jiraContext' } },
-      { key: 'legacy_catalog', ctx: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'legacy', workspaceId: null, phase: 'catalog', runtimeMode: 'live' } },
-      { key: 'legacy_planning', ctx: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'legacy', workspaceId: null, phase: 'planning', runtimeMode: 'live' } },
-      { key: 'legacy_execution', ctx: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'legacy', workspaceId: null, phase: 'execution', runtimeMode: 'live' } },
-    ];
-
     const migratedSinceBase = new Set(
       [...EXPECTED_NATIVE_IDS].filter((id) => id !== 'github' && id !== 'trello'),
     );
 
-    for (const entry of matrix) {
+    for (const entry of PHASE6_RUNTIME_MATRIX) {
       const fullSnap = await captureRuntime(registry, entry.ctx);
       for (const serviceId of PHASE6_BUILTIN_IDS) {
         const baseline = loadPhase6BaselineFixture(serviceId);
