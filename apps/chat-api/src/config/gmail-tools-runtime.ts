@@ -181,7 +181,7 @@ export async function runtimeToolCatalogWithMetadata(
             t.service === 'telegram' ||
             t.service === 'notion' ||
             t.service === 'myjira' ||
-            nonLegacyPluginIds.has(t.service) ||
+            nativeOwnedIds.has(t.service) ||
             (nonLegacyPluginIds.has('external') && t.name.startsWith('ext.')))
       ),
     ];

@@ -287,66 +287,85 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       [convId, ownerId, workspaceId],
     );
 
-    let savedPlanId = '';
-    let savedPlanHash = '';
-    const chat = new ChatService({
-      pluginRegistry: registry,
-      msgRepo: {
-        createMessage: async (_c: string, role: string, content: string, metadata?: any) => {
-          if (metadata?.planId) savedPlanId = metadata.planId;
-          if (metadata?.planHash) savedPlanHash = metadata.planHash;
-          return { id: randomUUID(), role, content, metadata };
-        },
-        listMessages: async () => [],
-      } as any,
-      convRepo,
-      planRepo,
-      workspaceRepo,
-      planner: {
-        processMessage: async (): Promise<PlanResponse> => ({
-          kind: 'plan',
-          thinking: 'Refund via CRM + Billing',
-          summary: 'Search CRM then refund',
-          warnings: [],
-          steps: [
-            { id: 'step_1', tool: 'ext.crm.search', description: 'CRM', args: { customerId: 'c1' }, dependsOn: [] },
-            { id: 'step_2', tool: 'ext.billing.refund', description: 'Refund', args: { invoiceId: { $ref: 'step_1.output.invoiceId' }, amount: 25 }, dependsOn: ['step_1'] },
-          ],
-        }),
-      } as any,
-      eventEmitter: { emit: () => {} },
-      enforceJiraG2AContainment: false,
-    });
+    const createPendingExtPlan = async () => {
+      let planId = '';
+      let planHash = '';
+      const chat = new ChatService({
+        pluginRegistry: registry,
+        msgRepo: {
+          createMessage: async (_c: string, role: string, content: string, metadata?: any) => {
+            if (metadata?.planId) planId = metadata.planId;
+            if (metadata?.planHash) planHash = metadata.planHash;
+            return { id: randomUUID(), role, content, metadata };
+          },
+          listMessages: async () => [],
+        } as any,
+        convRepo,
+        planRepo,
+        workspaceRepo,
+        planner: {
+          processMessage: async (): Promise<PlanResponse> => ({
+            kind: 'plan',
+            thinking: 'Refund via CRM + Billing',
+            summary: 'Search CRM then refund',
+            warnings: [],
+            steps: [
+              { id: 'step_1', tool: 'ext.crm.search', description: 'CRM', args: { customerId: 'c1' }, dependsOn: [] },
+              { id: 'step_2', tool: 'ext.billing.refund', description: 'Refund', args: { invoiceId: { $ref: 'step_1.output.invoiceId' }, amount: 25 }, dependsOn: ['step_1'] },
+            ],
+          }),
+        } as any,
+        eventEmitter: { emit: () => {} },
+        enforceJiraG2AContainment: false,
+      });
 
-    await chat.handleUserMessage({ conversationId: convId, userId: ownerId, content: 'refund c1' });
-    await vi.waitFor(() => expect(savedPlanId).not.toBe(''));
+      await chat.handleUserMessage({ conversationId: convId, userId: ownerId, content: 'refund c1' });
+      await vi.waitFor(() => expect(planId).not.toBe(''));
+      return { planId, planHash };
+    };
 
-    // 1. Missing pluginRegistry -> 409
-    const noRegExec = makeExecService(undefined);
-    expect((await noRegExec.approveAndStart(savedPlanId, ownerId, { planHash: savedPlanHash })).status).toBe(409);
-
-    // 2. Credential version bumped -> 409
-    state.billingIdentityVersion = 2;
     const exec = makeExecService(registry);
-    expect((await exec.approveAndStart(savedPlanId, ownerId, { planHash: savedPlanHash })).status).toBe(409);
+
+    // 1. Missing pluginRegistry (non-permanent) -> 409, plan remains pending
+    const firstPlan = await createPendingExtPlan();
+    const noRegExec = makeExecService(undefined);
+    expect((await noRegExec.approveAndStart(firstPlan.planId, ownerId, { planHash: firstPlan.planHash })).status).toBe(409);
+    expect((await planRepo.getPlan(firstPlan.planId))?.status).toBe('pending');
+    expect(await stepRepo.listSteps(firstPlan.planId)).toHaveLength(0);
+
+    // 2. Credential version bumped -> 409 + permanently superseded (A4a)
+    state.billingIdentityVersion = 2;
+    const verDriftRes = await exec.approveAndStart(firstPlan.planId, ownerId, { planHash: firstPlan.planHash });
+    expect(verDriftRes).toMatchObject({ success: false, status: 409, repreviewRequired: true, superseded: true });
+    expect((await planRepo.getPlan(firstPlan.planId))?.status).toBe('superseded');
+    expect(await stepRepo.listSteps(firstPlan.planId)).toHaveLength(0);
     state.billingIdentityVersion = 1;
 
-    // 3. Slug renamed & reused by another connector UUID -> 409
+    // 3. Slug renamed & reused by another connector UUID -> 409 + permanently superseded
+    const slugPlan = await createPendingExtPlan();
     state.crmOwnerKey = KEY_B;
-    expect((await exec.approveAndStart(savedPlanId, ownerId, { planHash: savedPlanHash })).status).toBe(409);
+    const slugRes = await exec.approveAndStart(slugPlan.planId, ownerId, { planHash: slugPlan.planHash });
+    expect(slugRes).toMatchObject({ success: false, status: 409, repreviewRequired: true, superseded: true });
+    expect((await planRepo.getPlan(slugPlan.planId))?.status).toBe('superseded');
+    expect(await stepRepo.listSteps(slugPlan.planId)).toHaveLength(0);
     state.crmOwnerKey = KEY_A;
 
-    // 4. Policy sideEffect changed -> 409
+    // 4. Policy sideEffect changed -> 409 + permanently superseded
+    const sideEffectPlan = await createPendingExtPlan();
     state.billingSideEffect = 'read';
-    expect((await exec.approveAndStart(savedPlanId, ownerId, { planHash: savedPlanHash })).status).toBe(409);
+    const sideEffectRes = await exec.approveAndStart(sideEffectPlan.planId, ownerId, { planHash: sideEffectPlan.planHash });
+    expect(sideEffectRes).toMatchObject({ success: false, status: 409, repreviewRequired: true, superseded: true });
+    expect((await planRepo.getPlan(sideEffectPlan.planId))?.status).toBe('superseded');
+    expect(await stepRepo.listSteps(sideEffectPlan.planId)).toHaveLength(0);
     state.billingSideEffect = 'write';
 
-    // 5. approvedDefinitionHash changed -> 409
+    // 5. approvedDefinitionHash changed -> 409 + permanently superseded
+    const hashPlan = await createPendingExtPlan();
     state.billingDefHash = '0'.repeat(64);
-    expect((await exec.approveAndStart(savedPlanId, ownerId, { planHash: savedPlanHash })).status).toBe(409);
-
-    expect((await planRepo.getPlan(savedPlanId))?.status).toBe('pending');
-    expect(await stepRepo.listSteps(savedPlanId)).toHaveLength(0);
+    const hashRes = await exec.approveAndStart(hashPlan.planId, ownerId, { planHash: hashPlan.planHash });
+    expect(hashRes).toMatchObject({ success: false, status: 409, repreviewRequired: true, superseded: true });
+    expect((await planRepo.getPlan(hashPlan.planId))?.status).toBe('superseded');
+    expect(await stepRepo.listSteps(hashPlan.planId)).toHaveLength(0);
   });
 
   it('revalidates before EVERY step: mid-plan credential revocation between step 1 and step 2 blocks step 2 pre-dispatch and blocks retry/continue', async () => {
@@ -1794,38 +1813,58 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       { service: 'slack', tool: 'slack.send_message', args: { channel: 'C1', text: 'Done' } },
     ]);
 
-    // 2. Preview with credential A, rotate Slack credential A -> B, approve with old planHash -> 409 & 0 dispatches
+    // 2. Preview with credential A, rotate Slack credential A -> B, approve with old planHash -> 409, superseded & 0 dispatches
     dispatches.length = 0;
     const second = await createMixedPlan();
     activeSlackCred = credB;
     const rotatedRes = await execService.approveAndStart(second.planId, ownerId, { planHash: second.planHash });
-    expect(rotatedRes.success).toBe(false);
-    expect(rotatedRes.status).toBe(409);
+    expect(rotatedRes).toMatchObject({
+      success: false,
+      status: 409,
+      code: 'CREDENTIAL_CHANGED',
+      repreviewRequired: true,
+      superseded: true,
+    });
     expect(dispatches).toEqual([]);
-    expect((await planRepo.getPlan(second.planId))?.status).toBe('pending');
+    expect((await planRepo.getPlan(second.planId))?.status).toBe('superseded');
 
-    // 3. In-place token rotation & scope drift on same credential id ('cred-slack-A') -> 409 & 0 dispatches
+    // 3. In-place token rotation & scope drift on same credential id ('cred-slack-A') -> 409, superseded & 0 dispatches
+    activeSlackCred = credA;
+    const third = await createMixedPlan();
     activeSlackCred = {
       id: 'cred-slack-A',
       service: 'slack',
       config: encryptCredentials({ botToken: 'xoxb-secret-A-rotated-inplace', allowedScope: { channels: ['C1'] } }, encKey),
       status: 'active',
     };
-    const authDriftedRes = await execService.approveAndStart(second.planId, ownerId, { planHash: second.planHash });
-    expect(authDriftedRes.success).toBe(false);
-    expect(authDriftedRes.status).toBe(409);
+    const authDriftedRes = await execService.approveAndStart(third.planId, ownerId, { planHash: third.planHash });
+    expect(authDriftedRes).toMatchObject({
+      success: false,
+      status: 409,
+      code: 'AUTH_CONFIG_CHANGED',
+      repreviewRequired: true,
+      superseded: true,
+    });
+    expect((await planRepo.getPlan(third.planId))?.status).toBe('superseded');
 
+    activeSlackCred = credA;
+    const fourth = await createMixedPlan();
     activeSlackCred = {
       id: 'cred-slack-A',
       service: 'slack',
       config: encryptCredentials({ botToken: 'xoxb-secret-A', allowedScope: { channels: ['C2'] } }, encKey),
       status: 'active',
     };
-    const scopeDriftedRes = await execService.approveAndStart(second.planId, ownerId, { planHash: second.planHash });
-    expect(scopeDriftedRes.success).toBe(false);
-    expect(scopeDriftedRes.status).toBe(409);
+    const scopeDriftedRes = await execService.approveAndStart(fourth.planId, ownerId, { planHash: fourth.planHash });
+    expect(scopeDriftedRes).toMatchObject({
+      success: false,
+      status: 409,
+      code: 'SCOPE_CHANGED',
+      repreviewRequired: true,
+      superseded: true,
+    });
     expect(dispatches).toEqual([]);
-    expect((await planRepo.getPlan(second.planId))?.status).toBe('pending');
+    expect((await planRepo.getPlan(fourth.planId))?.status).toBe('superseded');
   });
 
   it('P1-05 (PG16 two-connection TOCTOU): blocks cross-session credential swap and same-ID token mutation between revalidateStepBinding and AdapterFactory with 0 Slack HTTP calls', async () => {
@@ -3169,6 +3208,12 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       requestedBy: ownerId,
     });
     expect(await planRepo.supersedePendingForRepreview(executed.row.id, executed.planHash, ownerId)).toBe(false);
+
+    // 4. Expired pending plan cannot be superseded on PG16
+    const expired = await createPendingSlackPlan();
+    await pool.query(`UPDATE plans SET expires_at = now() - interval '1 minute' WHERE id = $1`, [expired.row.id]);
+    expect(await planRepo.supersedePendingForRepreview(expired.row.id, expired.planHash, ownerId)).toBe(false);
+    expect((await planRepo.getPlan(expired.row.id))?.status).toBe('pending');
   });
 
   it('Phase 6A.2 A4b (R3-P1-02): pins native definition hash on PostgreSQL 16, blocks schema drift with supersede, and verifies read-before-write on legacy_bridge', async () => {

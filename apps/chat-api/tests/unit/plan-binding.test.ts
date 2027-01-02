@@ -1,11 +1,23 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
-import type {
-  GenericConnectionBinding,
-  PlanResponse,
-  PluginRuntimeContext,
-  ServicePlugin,
-  ToolDefinition,
+import {
+  ALL_TOOLS,
+  GITHUB_OAUTH_TOOLS,
+  GMAIL_TOOLS,
+  MYCALENDAR_TOOLS,
+  MYJIRA_TOOLS,
+  MYSHEETS_TOOLS,
+  MYSLACK_DECLARED_TOOLS,
+  NOTION_OAUTH_TOOLS,
+  SHEETS_EXTENDED_TOOLS,
+  SLACK_EXTENDED_TOOLS,
+  TELEGRAM_OAUTH_TOOLS,
+  TRELLO_OAUTH_TOOLS,
+  type GenericConnectionBinding,
+  type PlanResponse,
+  type PluginRuntimeContext,
+  type ServicePlugin,
+  type ToolDefinition,
 } from '@wap/tool-schemas';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
 import {
@@ -1901,6 +1913,46 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
     });
     expect(toA4Outcome(narrowedCheck)).toBe('repreview_required');
 
+    // 3b. Legacy connection with bumped numeric identityVersion -> IDENTITY_VERSION_CHANGED + requiresRepreview
+    const identityBumpedNotion: PlanResponse = {
+      ...validLegacyConnNotion,
+      connections: {
+        notion: {
+          ...validLegacyConnNotion.connections!.notion!,
+          identityVersion: 1,
+        },
+      },
+    };
+    expect(revalidateStepBinding(notionStep, identityBumpedNotion, rt)).toMatchObject({
+      valid: false,
+      code: 'IDENTITY_VERSION_CHANGED',
+      requiresRepreview: true,
+    });
+
+    // 3c. Legacy connection scope narrowed on an indirect / $ref target -> SCOPE_CHANGED + requiresRepreview
+    const refTargetStep = {
+      id: 's1',
+      tool: 'notion.create_page',
+      description: 'Create page via ref',
+      args: { databaseId: { $ref: 's0.output.id' }, title: 'A' },
+      dependsOn: [],
+    };
+    const narrowedRefPlan: PlanResponse = {
+      ...validLegacyConnNotion,
+      connections: {
+        notion: {
+          ...validLegacyConnNotion.connections!.notion!,
+          databaseIds: ['db-1', 'db-2'],
+        },
+      },
+      steps: [refTargetStep],
+    };
+    expect(revalidateStepBinding(refTargetStep, narrowedRefPlan, rt)).toMatchObject({
+      valid: false,
+      code: 'SCOPE_CHANGED',
+      requiresRepreview: true,
+    });
+
     // 4. Pinned step -> 'pinned' -> resumed
     const pinnedNotion = bindPlanToRuntime(pureLegacyNotion, rt);
     expect(classifyStoredStep(notionStep, pinnedNotion, rt)).toBe('pinned');
@@ -2129,8 +2181,9 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
       requiresRepreview: true,
     });
 
-    // 6. Both missing when requireNativeDefinitionHash is enforced -> blocked (missing === missing does NOT prove equality)
-    const liveUnhashedRt = await makeReg(toolA, 'native', false).resolve(execCtx);
+    // 6. Both missing when requireNativeDefinitionHash is enforced (direct & via resolveAndValidateExecutionPlugins) -> blocked
+    const liveUnhashedReg = makeReg(toolA, 'native', false);
+    const liveUnhashedRt = await liveUnhashedReg.resolve(execCtx);
     expect(
       revalidateStepBinding(pinnedWithoutHash.steps[0]!, pinnedWithoutHash, liveUnhashedRt, {
         requireNativeDefinitionHash: true,
@@ -2140,6 +2193,50 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
       code: 'DEFINITION_HASH_MISMATCH',
       requiresRepreview: true,
     });
+    expect(
+      await resolveAndValidateExecutionPlugins(liveUnhashedReg, pinnedWithoutHash, () => execCtx, undefined, {
+        requireNativeDefinitionHash: true,
+      }),
+    ).toMatchObject({
+      ok: false,
+      code: 'DEFINITION_HASH_MISMATCH',
+      requiresRepreview: true,
+    });
+
+    // 6b. Exact parity with computeExpectedNativeDefinitionHash across ALL 123 built-in tools (including MYSLACK_DECLARED_TOOLS metadata)
+    const allBuiltInTools: ToolDefinition[] = [
+      ...ALL_TOOLS,
+      ...GITHUB_OAUTH_TOOLS,
+      ...TRELLO_OAUTH_TOOLS,
+      ...TELEGRAM_OAUTH_TOOLS,
+      ...NOTION_OAUTH_TOOLS,
+      ...SLACK_EXTENDED_TOOLS,
+      ...SHEETS_EXTENDED_TOOLS,
+      ...GMAIL_TOOLS,
+      ...MYCALENDAR_TOOLS,
+      ...MYSHEETS_TOOLS,
+      ...MYJIRA_TOOLS,
+      ...(MYSLACK_DECLARED_TOOLS as unknown as ToolDefinition[]),
+    ];
+    for (const builtInTool of allBuiltInTools) {
+      expect(
+        nativeDefinitionHash(builtInTool),
+        `nativeDefinitionHash diverged from computeExpectedNativeDefinitionHash on ${builtInTool.name}`,
+      ).toBe(computeExpectedNativeDefinitionHash(builtInTool));
+    }
+    const sampleMySlack = MYSLACK_DECLARED_TOOLS[0]!;
+    expect(
+      nativeDefinitionHash({
+        ...(sampleMySlack as unknown as ToolDefinition),
+        method: 'chat.delete',
+      } as unknown as ToolDefinition),
+    ).not.toBe(nativeDefinitionHash(sampleMySlack as unknown as ToolDefinition));
+    expect(
+      nativeDefinitionHash({
+        ...(sampleMySlack as unknown as ToolDefinition),
+        userScopes: ['admin:write'],
+      } as unknown as ToolDefinition),
+    ).not.toBe(nativeDefinitionHash(sampleMySlack as unknown as ToolDefinition));
 
     // 7. Conflicting runtime.approvedDefinitionHashes vs binding.definitionHashes on native plugin is rejected by PluginRegistry
     const conflictReg = new PluginRegistry();

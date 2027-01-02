@@ -3,7 +3,24 @@ import { canonicalJson, sha256Hex } from '../external/policy.js';
 
 export const NATIVE_DEFINITION_HASH_VERSION = 'native-v1' as const;
 
+const EXTENDED_TOOL_DEFINITION_KEYS = [
+  'discovers',
+  'listable',
+  'observedFields',
+  'searchOutputSchema',
+  'examples',
+  // Server-side metadata declared on specialized built-in tool definitions (e.g. SlackToolDefinition)
+  'method',
+  'family',
+  'userScopes',
+  'hasUnknownScopes',
+  'planTier',
+  'isProbeRequired',
+  'requiresBinding',
+] as const;
+
 function projectCanonicalToolDefinition(tool: ToolDefinition): Record<string, unknown> {
+  const raw = tool as unknown as Record<string, unknown>;
   const projected: Record<string, unknown> = {
     name: tool.name,
     service: tool.service,
@@ -13,11 +30,11 @@ function projectCanonicalToolDefinition(tool: ToolDefinition): Record<string, un
     inputSchema: tool.inputSchema,
     outputSchema: tool.outputSchema,
   };
-  if (tool.discovers !== undefined) projected.discovers = tool.discovers;
-  if (tool.listable !== undefined) projected.listable = tool.listable;
-  if (tool.observedFields !== undefined) projected.observedFields = tool.observedFields;
-  if (tool.searchOutputSchema !== undefined) projected.searchOutputSchema = tool.searchOutputSchema;
-  if (tool.examples !== undefined) projected.examples = tool.examples;
+  for (const key of EXTENDED_TOOL_DEFINITION_KEYS) {
+    if (Object.hasOwn(raw, key) && raw[key] !== undefined) {
+      projected[key] = raw[key];
+    }
+  }
   return projected;
 }
 

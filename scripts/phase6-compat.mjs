@@ -225,16 +225,22 @@ export async function runPhase6Compat(env = process.env) {
         `${scenario} unknownPlan for ${serviceId} expected 'reconcile_only', got '${verified.a4Labels.unknownPlan}'`,
       );
     }
-    const allowedPendingLabels =
-      mode === 'infra_drill' ? ['resumed'] : ['resumed', 'repreview_required'];
-    if (!allowedPendingLabels.includes(verified.a4Labels.pendingPlan)) {
+    const expectedPendingLabels =
+      mode === 'infra_drill'
+        ? ['resumed']
+        : scenario === 'R1' && verified.simulatedNativeKind === true
+          ? ['repreview_required']
+          : scenario === 'R2' && verified.simulatedNativeKind !== true
+            ? ['resumed']
+            : ['resumed', 'repreview_required'];
+    if (!expectedPendingLabels.includes(verified.a4Labels.pendingPlan)) {
       throw new Error(
-        `${scenario} pendingPlan for ${serviceId} expected one of [${allowedPendingLabels.join(', ')}], got '${verified.a4Labels.pendingPlan}'`,
+        `${scenario} pendingPlan for ${serviceId} expected one of [${expectedPendingLabels.join(', ')}], got '${verified.a4Labels.pendingPlan}'`,
       );
     }
     if (seeded.state.mixedPlan && verified.a4Labels.mixedPlan !== 'resumed') {
       throw new Error(
-        `${scenario} mixedPlan for ${serviceId} expected 'resumed', got '${verified.a4Labels.mixedPlan}'`,
+        `${scenario} mixedPlan for ${serviceId} expected 'resumed' (guards against rejecting valid pinned plans), got '${verified.a4Labels.mixedPlan}'`,
       );
     }
     if (seeded.state.scheduleRunId) {
@@ -375,10 +381,14 @@ export async function runPhase6Compat(env = process.env) {
           if (
             verified.planStatuses.r3Plan !== 'superseded' ||
             verified.approvalResult?.success !== false ||
-            verified.approvalResult?.status !== 409
+            verified.approvalResult?.status !== 409 ||
+            (mode === 'two_sha' &&
+              (verified.approvalResult?.repreviewRequired !== true ||
+                verified.approvalResult?.superseded !== true)) ||
+            fixture.countForPlan(seeded.state.r3Plan.id) !== 0
           ) {
             throw new Error(
-              `R3 candidate did not persist 'superseded' with HTTP 409 for ${serviceId}: status='${verified.planStatuses.r3Plan}', approval=${JSON.stringify(verified.approvalResult)}`,
+              `R3 candidate did not persist 'superseded' with HTTP 409 and 0 writes for ${serviceId}: status='${verified.planStatuses.r3Plan}', approval=${JSON.stringify(verified.approvalResult)}, writes=${fixture.countForPlan(seeded.state.r3Plan.id)}`,
             );
           }
           const reapproved = await runCompatChild(

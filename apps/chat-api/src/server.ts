@@ -1298,9 +1298,11 @@ async function bootstrap() {
       jiraWorkspaceRepo: jiraWorkspaceRepo ?? undefined,
       phase: 'planning',
       isFeatureEnabled: (flag: string) =>
-        flag === 'jiraContext' || flag === 'jiraPlanningAllowed'
-          ? Boolean(actor?.jiraContext)
-          : false,
+        flag === 'jiraPlanningAllowed'
+          ? jiraPlanningAllowed
+          : flag === 'jiraContext'
+            ? actor?.jiraContext === true
+            : false,
       pluginRegistry,
     });
 

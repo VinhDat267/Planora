@@ -299,6 +299,7 @@ export interface ResolveExecutionPluginsOptions extends Pick<
   | 'expectedRequiresApprovalByStepId'
   | 'completedStepIds'
   | 'enforceAllStepArgsResolved'
+  | 'requireNativeDefinitionHash'
 > {
   computeExpectedRequiresApprovalByStepId?: (
     runtime: MergedPluginRuntime,
@@ -500,6 +501,19 @@ function validateLegacyNativeStepConnection(
     };
   }
 
+  if (
+    typeof legacyConn.identityVersion === 'number' &&
+    typeof liveBinding.identityVersion === 'number' &&
+    legacyConn.identityVersion !== liveBinding.identityVersion
+  ) {
+    return {
+      valid: false,
+      code: 'IDENTITY_VERSION_CHANGED',
+      reason: `Account identityVersion for '${prefix}' changed since plan preview`,
+      requiresRepreview: true,
+    };
+  }
+
   const liveMeta = isPlainObject(liveBinding.metadata) ? liveBinding.metadata : undefined;
   const identityKeys = new Set<string>([
     'accountId',
@@ -584,11 +598,20 @@ function validateLegacyNativeStepConnection(
             !step.args.boardId.startsWith('$')
           ? step.args.boardId.trim()
           : undefined;
-    if (targetBoardId && (!legacyBoardSet.has(targetBoardId) || !liveBoardSet.has(targetBoardId))) {
+    if (targetBoardId) {
+      if (!legacyBoardSet.has(targetBoardId) || !liveBoardSet.has(targetBoardId)) {
+        return {
+          valid: false,
+          code: 'SCOPE_CHANGED',
+          reason: `Board '${targetBoardId}' is outside approved or active scope`,
+          requiresRepreview: true,
+        };
+      }
+    } else if (!legacyBoards.every((b) => liveBoardSet.has(b.trim()))) {
       return {
         valid: false,
         code: 'SCOPE_CHANGED',
-        reason: `Board '${targetBoardId}' is outside approved or active scope`,
+        reason: `Allowed scope for '${prefix}' narrowed since plan preview`,
         requiresRepreview: true,
       };
     }
@@ -621,11 +644,20 @@ function validateLegacyNativeStepConnection(
         : isPlainObject(step.args) && typeof step.args.repo === 'string' && !step.args.repo.startsWith('$')
           ? step.args.repo.trim()
           : undefined;
-    if (targetRepo && (!legacySet.has(targetRepo.toLowerCase()) || !liveSet.has(targetRepo.toLowerCase()))) {
+    if (targetRepo) {
+      if (!legacySet.has(targetRepo.toLowerCase()) || !liveSet.has(targetRepo.toLowerCase())) {
+        return {
+          valid: false,
+          code: 'SCOPE_CHANGED',
+          reason: `Repository '${targetRepo}' is outside approved or active scope`,
+          requiresRepreview: true,
+        };
+      }
+    } else if (!legacyRepos.every((r) => liveSet.has(r.toLowerCase()))) {
       return {
         valid: false,
         code: 'SCOPE_CHANGED',
-        reason: `Repository '${targetRepo}' is outside approved or active scope`,
+        reason: `Allowed scope for '${prefix}' narrowed since plan preview`,
         requiresRepreview: true,
       };
     }
@@ -672,11 +704,20 @@ function validateLegacyNativeStepConnection(
         : typeof rawArgTarget === 'string' && rawArgTarget.trim() && !rawArgTarget.startsWith('$')
           ? rawArgTarget.trim()
           : undefined;
-    if (targetVal && (!legacySet.has(targetVal) || !liveSet.has(targetVal))) {
+    if (targetVal) {
+      if (!legacySet.has(targetVal) || !liveSet.has(targetVal)) {
+        return {
+          valid: false,
+          code: 'SCOPE_CHANGED',
+          reason: `Target ${check.label} '${targetVal}' is outside approved or active scope`,
+          requiresRepreview: true,
+        };
+      }
+    } else if (!legacyValues.every((v) => liveSet.has(v))) {
       return {
         valid: false,
         code: 'SCOPE_CHANGED',
-        reason: `Target ${check.label} '${targetVal}' is outside approved or active scope`,
+        reason: `Allowed scope for '${prefix}' narrowed since plan preview`,
         requiresRepreview: true,
       };
     }
@@ -2103,6 +2144,9 @@ export async function resolveAndValidateExecutionPlugins(
       : {}),
     ...(options?.enforceAllStepArgsResolved !== undefined
       ? { enforceAllStepArgsResolved: options.enforceAllStepArgsResolved }
+      : {}),
+    ...(options?.requireNativeDefinitionHash !== undefined
+      ? { requireNativeDefinitionHash: options.requireNativeDefinitionHash }
       : {}),
   };
 

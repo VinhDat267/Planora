@@ -225,24 +225,34 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
         created_at: new Date(),
       };
       const otherPending = {
+        ...stored,
         id: '50000000-0000-4000-8000-000000000002',
         status: 'pending',
       };
+      const plansById = new Map<string, typeof stored>([
+        [stored.id, stored],
+        [otherPending.id, otherPending],
+      ]);
 
       const writes: string[] = [];
       const planRepo: any = {
-        getPlan: vi.fn(async (id: string) => (id === stored.id ? { ...stored } : null)),
+        getPlan: vi.fn(async (id: string) => {
+          const row = plansById.get(id);
+          return row ? { ...row } : null;
+        }),
         approvePlan: vi.fn(async (id: string, expectedHash: string, uid: string) => {
-          if (id !== stored.id || expectedHash !== stored.plan_hash || uid !== PHASE6_FIXTURE_IDS.userA) return false;
-          if (stored.status !== 'pending') return false;
-          stored.status = 'approved';
-          stored.decided_at = new Date();
+          const row = plansById.get(id);
+          if (!row || expectedHash !== row.plan_hash || uid !== PHASE6_FIXTURE_IDS.userA) return false;
+          if (row.status !== 'pending') return false;
+          row.status = 'approved';
+          row.decided_at = new Date();
           return true;
         }),
         supersedePendingForRepreview: vi.fn(async (id: string, expectedHash: string, uid: string) => {
-          if (id !== stored.id || expectedHash !== stored.plan_hash || uid !== PHASE6_FIXTURE_IDS.userA) return false;
-          if (stored.status !== 'pending') return false;
-          stored.status = 'superseded';
+          const row = plansById.get(id);
+          if (!row || expectedHash !== row.plan_hash || uid !== PHASE6_FIXTURE_IDS.userA) return false;
+          if (row.status !== 'pending') return false;
+          row.status = 'superseded';
           return true;
         }),
         updatePlanStatus: vi.fn(async () => {}),
@@ -363,7 +373,7 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
       expect(dbErrRes.superseded).not.toBe(true);
       expect(stored.status).toBe('pending');
 
-      // 7. Concurrent approval winning (0 rows superseded) must re-read status and preserve winning state
+      // 7. Concurrent approval winning (0 rows superseded) must re-read status, preserve winning state, and NOT suggest re-preview
       planRepo.supersedePendingForRepreview.mockImplementationOnce(async () => {
         stored.status = 'approved';
         stored.decided_at = new Date();
@@ -374,6 +384,7 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
       });
       expect(concurrentWinRes.status).toBe(409);
       expect(concurrentWinRes.superseded).toBe(false);
+      expect(concurrentWinRes.repreviewRequired).not.toBe(true);
       expect(concurrentWinRes.error).toContain('approved');
       expect(stored.status).toBe('approved');
 
@@ -764,6 +775,55 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
       expect(myjiraOut).toEqual({ issues: [{ key: 'ATIT-1' }] });
       expect(myjiraHttpCalls).toHaveLength(1);
       expect(myjiraLegacyGatherCalls).toBe(0);
+
+      // 7. Sandbox mode preserves native trusted-replacement tools (e.g. slack_v2 replacing slack) while stripping base slack tools
+      const replacementReg = new PluginRegistry();
+      replacementReg.allowTrustedReplacement('slack_v2', 'slack');
+      replacementReg.register({
+        id: 'slack_v2',
+        kind: 'native',
+        displayName: 'Slack v2',
+        description: 'Trusted replacement for Slack',
+        ui: { category: 'messaging', iconKey: 'slack', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => ({
+          pluginId: 'slack_v2',
+          tools: [
+            {
+              name: 'slack.send_message',
+              service: 'slack',
+              description: 'Native replacement Slack send',
+              sideEffect: 'write',
+              riskLevel: 'high',
+              inputSchema: { type: 'object', properties: { channel: { type: 'string' }, text: { type: 'string' } }, required: ['channel', 'text'] },
+              outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+            },
+          ],
+          bindings: {
+            'native:slack_v2': {
+              pluginId: 'slack_v2',
+              bindingKey: 'native:slack_v2',
+              credentialId: 'cred-slack-v2',
+              identityVersion: 1,
+            },
+          },
+          toolBindings: { 'slack.send_message': 'native:slack_v2' },
+          createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+        }),
+      });
+      const sandboxReplacementCatalog = await runtimeToolCatalogWithMetadata(
+        'sandbox',
+        fixtures.credentialRepo,
+        PHASE6_FIXTURE_ENCRYPTION_KEY,
+        {
+          userId: PHASE6_FIXTURE_IDS.userA,
+          workspaceMode: 'organization',
+          workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
+          gmailEnabled: false,
+          pluginRegistry: replacementReg,
+        },
+      );
+      const sandboxSlackTools = sandboxReplacementCatalog.tools.filter((t) => t.service === 'slack');
+      expect(sandboxSlackTools.map((t) => t.name)).toEqual(['slack.send_message']);
     });
   });
 

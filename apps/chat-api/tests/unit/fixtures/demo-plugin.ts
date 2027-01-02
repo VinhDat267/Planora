@@ -157,13 +157,18 @@ export function createDemoPlugin(options: DemoPluginOptions = {}): ServicePlugin
         if (!options.credentialRepo || !options.encryptionKey) {
           return null;
         }
-        const record =
-          ctx.workspaceMode === 'personal' && ctx.userId
-            ? await options.credentialRepo.getPersonalCredentials('demo', ctx.userId)
-            : await options.credentialRepo.getCredentials('demo', ctx.workspaceId ?? null);
+        let record: { id?: string; config: string; status?: string } | null = null;
+        if (ctx.workspaceMode === 'personal') {
+          if (!ctx.userId) return null;
+          record = await options.credentialRepo.getPersonalCredentials('demo', ctx.userId);
+        } else if (ctx.workspaceMode === 'organization') {
+          if (!ctx.workspaceId) return null;
+          record = await options.credentialRepo.getCredentials('demo', ctx.workspaceId);
+        } else {
+          record = await options.credentialRepo.getCredentials('demo', null);
+        }
         if (!record) return null;
-        const recordStatus = String(record.status ?? '');
-        if (recordStatus === 'revoked' || recordStatus === 'disabled' || recordStatus === 'invalid') {
+        if (record.status !== undefined && record.status !== 'active') {
           return null;
         }
         if (typeof record.id !== 'string' || record.id.trim().length === 0) return null;

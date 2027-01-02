@@ -873,6 +873,18 @@ export class ExecutionService {
         }
         if (!superseded) {
           const latest = await this.planRepo.getPlan(planId, 'planning').catch(() => null);
+          const alreadyExecutedOrActive = Boolean(
+            latest &&
+              [
+                'approved',
+                'executing',
+                'completed',
+                'partial',
+                'failed',
+                'stopped',
+                'reconciliation_required',
+              ].includes(latest.status),
+          );
           return {
             success: false,
             status: 409,
@@ -881,7 +893,7 @@ export class ExecutionService {
               latest && latest.status !== 'pending'
                 ? `Plan is already ${latest.status}; ${pluginCheck.reason}`
                 : pluginCheck.reason,
-            repreviewRequired: true,
+            ...(!alreadyExecutedOrActive ? { repreviewRequired: true } : {}),
             superseded: latest?.status === 'superseded',
           };
         }

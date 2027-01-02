@@ -289,7 +289,10 @@ export class PlanRepo {
                WHERE c.id = plans.conv_id
                  AND c.user_id = $3
                  AND u.status = 'active'
-                 AND (c.workspace_id IS NULL OR wm.status = 'active')
+                 AND (
+                   (c.workspace_mode <> 'organization' AND c.workspace_id IS NULL)
+                   OR (c.workspace_id IS NOT NULL AND wm.status = 'active')
+                 )
             )
           RETURNING id`,
         [planId, expectedHash, userId],

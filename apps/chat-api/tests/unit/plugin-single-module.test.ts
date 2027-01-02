@@ -1046,7 +1046,7 @@ describe('Task 1E Phase 1 Exit Gate: Single-Module Plugin Registration End-to-En
     expect(onExecute).toHaveBeenCalledTimes(1);
     expect(onExecute).toHaveBeenCalledWith('demo.list_items', { projectId: 'proj-alpha' }, expect.anything());
 
-    // 5. Missing/removed credential or empty record.id never falls back to 'cred-demo-default'
+    // 5. Missing/removed/reconnect_required/revoked credentials & missing actor/workspace fail closed (never fall back to default or shared)
     onExecute.mockClear();
     storedCred = null;
     expect(
@@ -1061,6 +1061,31 @@ describe('Task 1E Phase 1 Exit Gate: Single-Module Plugin Registration End-to-En
     expect(
       await demoPlugin.resolveRuntime({ userId, workspaceMode: 'legacy', phase: 'execution' }),
     ).toBeNull();
+    for (const nonActiveStatus of ['reconnect_required', 'revoked', 'disabled', 'pending']) {
+      storedCred = {
+        id: 'cred-demo-fixed',
+        service: 'demo',
+        config: encryptDemoConfig('demo-secret-key', ['proj-alpha'], ENCRYPTION_KEY),
+        status: nonActiveStatus,
+      };
+      expect(
+        await demoPlugin.resolveRuntime({ userId, workspaceMode: 'legacy', phase: 'execution' }),
+        `status=${nonActiveStatus} must fail closed`,
+      ).toBeNull();
+    }
+    storedCred = {
+      id: 'cred-demo-fixed',
+      service: 'demo',
+      config: encryptDemoConfig('demo-secret-key', ['proj-alpha'], ENCRYPTION_KEY),
+      status: 'active',
+    };
+    expect(
+      await demoPlugin.resolveRuntime({ workspaceMode: 'personal', phase: 'execution' }),
+    ).toBeNull();
+    expect(
+      await demoPlugin.resolveRuntime({ userId, workspaceMode: 'organization', workspaceId: null, phase: 'execution' }),
+    ).toBeNull();
+    storedCred = null;
     const revokedRes = await execService.approveAndStart(planScopeDrift.row.id, userId, {
       planHash: planScopeDrift.planHash,
     });
