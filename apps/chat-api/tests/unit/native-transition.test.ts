@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { createGmailToolAdapter, GMAIL_SEARCH_PAGE_TOOL } from '@wap/tool-adapters';
 import {
@@ -210,7 +211,6 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
       };
       const preMigrationPlan = await bindPlanWithScopedRegistry(rawPlan, baseRegistry, () => planCtx);
       const planText = JSON.stringify(preMigrationPlan);
-      const { createHash } = await import('node:crypto');
       const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
 
       const stored = {
@@ -1049,7 +1049,6 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
         ],
       };
       const boundExecPlan = await bindPlanWithScopedRegistry(rawExecPlan, nativeGmailRegistry, () => ctx);
-      const { createHash } = await import('node:crypto');
       const planText = JSON.stringify(boundExecPlan);
       const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
 
@@ -1328,7 +1327,6 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
       });
 
       // (c) Approve flow via ExecutionService supersedes pending plan on schema drift with 0 writes
-      const { createHash } = await import('node:crypto');
       const planText = JSON.stringify(serialized);
       const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
       const row = {

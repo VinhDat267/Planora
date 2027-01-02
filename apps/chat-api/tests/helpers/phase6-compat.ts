@@ -25,7 +25,7 @@ import {
 import { certifyScheduleFixture } from '../../src/services/slack/slack-schedule-origin.js';
 import { reconcileInterruptedExecutions } from '../../src/services/startup-reconciliation.js';
 import { resolveMigrationDirectory } from './jira-test-db.js';
-import { PHASE6_BUILTIN_IDS } from './phase6-owners.js';
+import { PHASE6_6A2_COMPAT_IDS, PHASE6_BUILTIN_IDS } from './phase6-owners.js';
 import {
   PHASE6_FIXTURE_ENCRYPTION_KEY,
   PHASE6_FIXTURE_IDS,
@@ -527,7 +527,7 @@ function classifyA4Check(check: {
   return 'blocked';
 }
 
-const SIMULATED_6A2_NATIVE_IDS = new Set<string>(['notion', 'sheets', 'calendar', 'slack', 'gmail']);
+const SIMULATED_6A2_NATIVE_IDS = new Set<string>(PHASE6_6A2_COMPAT_IDS);
 
 /**
  * In Phase 6A.2 (`mode === 'two_sha'` while production still registers unmigrated services
