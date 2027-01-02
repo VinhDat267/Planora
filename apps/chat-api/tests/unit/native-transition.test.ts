@@ -63,7 +63,7 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
       {
         id: 'sheets',
         tool: 'sheets.append_rows',
-        args: { spreadsheetId: '1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms', range: 'A1:B2', values: [['a', 'b']] },
+        args: { spreadsheetId: '1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms', sheet: 'Sheet1', rows: [['a', 'b']] },
         workspaceMode: 'organization',
         workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
       },
@@ -643,11 +643,17 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
 
     it('enforces user isolation, workspace normalization, feature flags, phase extended tools, revoke, fault isolation, and mixed-plan guards', async () => {
       const fixtures = createPhase6BaseFixtures();
-      const registry = buildPhase6BaseRegistry(fixtures, {
+      const flagsOffRegistry = buildPhase6BaseRegistry(fixtures, {
         runtimeMode: 'live',
         enableMySheetsDriveWriteTools: false,
         myslackWritesEnabled: false,
       });
+      const flagsOnRegistry = buildPhase6BaseRegistry(fixtures, {
+        runtimeMode: 'live',
+        enableMySheetsDriveWriteTools: true,
+        myslackWritesEnabled: true,
+      });
+      const registry = flagsOffRegistry;
 
       // 1. User B receives 0 personal tools
       const userBSnap = await captureBehavior(
@@ -695,10 +701,26 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
       expect(normalizedLegacySnap.visibleTools.some((t) => t.startsWith('trello.'))).toBe(true);
       expect(normalizedLegacySnap.visibleTools.some((t) => t.startsWith('sheets.'))).toBe(false);
 
-      // 3. Runtime flags: Drive writes OFF and myslack writes OFF exclude write tools
-      expect(normalizedLegacySnap.visibleTools).not.toContain('mysheets.create_doc');
-      expect(normalizedLegacySnap.visibleTools).not.toContain('myslack.chat_post_message');
-      expect(normalizedLegacySnap.visibleTools).toContain('mysheets.list_drive_files');
+      // 3. Runtime flags: ON/OFF control for Drive writes and MySlack writes
+      const flagsOffSnap = normalizedLegacySnap;
+      const flagsOnSnap = await captureBehavior(
+        flagsOnRegistry,
+        {
+          userId: PHASE6_FIXTURE_IDS.userA,
+          workspaceMode: 'personal',
+          rawWorkspaceMode: 'legacy',
+          workspaceId: null,
+          phase: 'planning',
+          runtimeMode: 'live',
+        },
+        'axis:flags:writes-on',
+      );
+      expect(flagsOffSnap.visibleTools).not.toContain('mysheets.create_doc');
+      expect(flagsOffSnap.visibleTools).not.toContain('myslack.chat_postMessage');
+      expect(flagsOffSnap.visibleTools).toContain('mysheets.list_drive_files');
+      expect(flagsOffSnap.visibleTools).toContain('myslack.conversations_history');
+      expect(flagsOnSnap.visibleTools).toContain('mysheets.create_doc');
+      expect(flagsOnSnap.visibleTools).toContain('myslack.chat_postMessage');
 
       // 4. Phase axis: extended tools appear in planning/execution, NOT in catalog
       const orgCatalogSnap = await captureBehavior(

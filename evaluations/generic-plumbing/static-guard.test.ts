@@ -94,22 +94,78 @@ const exceptions = [
   { file: 'apps/chat-web/src/views/NotionCallbackView.tsx', pattern: /^notion(?:\.[A-Za-z_][\w]*)?$/, reason: 'Personal Notion callback view names that service.' },
 ];
 
-function literals(source: string, ids: string[]) {
-  const found: string[] = [];
+function collectServiceLiterals(
+  source: string,
+  ids: readonly string[],
+): Array<{ value: string; id: string; fn: string }> {
+  const found: Array<{ value: string; id: string; fn: string }> = [];
   const names = ids.join('|');
-  const exact = new RegExp('^(?:' + names + ')(?:\\.[A-Za-z_][\\w]*)?$');
-  const embedded = new RegExp('["\\x27\\x60]((?:' + names + ')(?:\\.[A-Za-z_][\\w]*)?)["\\x27\\x60]', 'g');
+  const exact = new RegExp(`^((${names})(?:\\.[A-Za-z_][\\w]*)?)$`);
+  const embedded = new RegExp(`["\\x27\\x60]((${names})(?:\\.[A-Za-z_][\\w]*)?)["\\x27\\x60]`, 'g');
   const tree = ts.createSourceFile('source.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  function visit(node: ts.Node) {
-    if (ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {
-      if (exact.test(node.text)) found.push(node.text);
-      else for (const match of node.text.matchAll(embedded)) found.push(match[1]!);
+
+  function enclosingFunctionName(node: ts.Node): string {
+    let cur: ts.Node | undefined = node.parent;
+    while (cur) {
+      if (ts.isFunctionDeclaration(cur) && cur.name) return cur.name.text;
+      if (ts.isMethodDeclaration(cur) && ts.isIdentifier(cur.name)) return cur.name.text;
+      if (
+        ts.isVariableDeclaration(cur) &&
+        ts.isIdentifier(cur.name) &&
+        cur.initializer &&
+        (ts.isArrowFunction(cur.initializer) || ts.isFunctionExpression(cur.initializer))
+      ) {
+        return cur.name.text;
+      }
+      if (
+        ts.isPropertyAssignment(cur) &&
+        ts.isIdentifier(cur.name) &&
+        (ts.isArrowFunction(cur.initializer) || ts.isFunctionExpression(cur.initializer))
+      ) {
+        return cur.name.text;
+      }
+      cur = cur.parent;
     }
-    if ((ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node)) && ts.isIdentifier(node.name) && ids.includes(node.name.text)) found.push(node.name.text);
+    return '<module>';
+  }
+
+  function visit(node: ts.Node) {
+    if (
+      ts.isStringLiteralLike(node) ||
+      ts.isTemplateHead(node) ||
+      ts.isTemplateMiddle(node) ||
+      ts.isTemplateTail(node)
+    ) {
+      const m = exact.exec(node.text);
+      if (m) {
+        found.push({ value: m[1]!, id: m[2]!, fn: enclosingFunctionName(node) });
+      } else {
+        for (const match of node.text.matchAll(embedded)) {
+          if (match[1] && match[2]) {
+            found.push({ value: match[1], id: match[2], fn: enclosingFunctionName(node) });
+          }
+        }
+      }
+    }
+    if (
+      (ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node)) &&
+      ts.isIdentifier(node.name) &&
+      ids.includes(node.name.text)
+    ) {
+      found.push({
+        value: node.name.text,
+        id: node.name.text,
+        fn: enclosingFunctionName(node),
+      });
+    }
     ts.forEachChild(node, visit);
   }
   visit(tree);
   return found;
+}
+
+function literals(source: string, ids: readonly string[]): string[] {
+  return collectServiceLiterals(source, ids).map((hit) => hit.value);
 }
 function files(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
@@ -180,7 +236,14 @@ const ORCHESTRATION_OPT_IN_FILES = [
   'apps/chat-api/src/config/gmail-tools-runtime.ts',
   'apps/chat-api/src/routes/services-routes.ts',
   'apps/chat-api/src/services/plugins/legacy-service-bridge.ts',
+  'apps/chat-api/src/services/plugins/gather-dispatch.ts',
+  'apps/chat-api/src/services/plugins/plan-binding.ts',
+  'apps/chat-api/src/services/plugins/tool-ownership.ts',
+  'apps/chat-api/src/services/plugins/registry.ts',
+  'apps/chat-api/src/services/plugins/register.ts',
+  'apps/chat-api/src/server.ts',
   'packages/planner/src/router.ts',
+  'packages/planner/src/planner.ts',
 ] as const;
 
 const ORCHESTRATION_SHARED_CORE_FILES = [
@@ -288,8 +351,32 @@ const PHASE6_OPT_IN_ORCHESTRATION_BUDGET: readonly OrchestrationLiteralBudget[] 
   // apps/chat-api/src/services/plugins/legacy-service-bridge.ts
   { file: 'apps/chat-api/src/services/plugins/legacy-service-bridge.ts', id: 'myslack', fn: '<module>', count: 1, purpose: 'MYSLACK_PLUGIN_ID constant removed in 6B.11' },
   { file: 'apps/chat-api/src/services/plugins/legacy-service-bridge.ts', id: 'myslack', fn: 'createBoundMySlackAdapter', count: 1, purpose: 'Bound MySlack write adapter helper (6B.11)' },
+  // apps/chat-api/src/server.ts
+  { file: 'apps/chat-api/src/server.ts', id: 'gmail', fn: 'bootstrap', count: 4, purpose: 'Bootstrap personal Gmail OAuth wiring and routes (6B.07)' },
+  { file: 'apps/chat-api/src/server.ts', id: 'gmail', fn: 'createSheetsDigestAdapter', count: 2, purpose: 'Sheets digest adapter fallback checks personal Gmail runtime (6B.07)' },
+  { file: 'apps/chat-api/src/server.ts', id: 'gmail', fn: 'legacyGatherSearch', count: 1, purpose: 'Legacy Gather search dispatch for Gmail (6B.07)' },
+  { file: 'apps/chat-api/src/server.ts', id: 'gmail', fn: 'onConnectionChanged', count: 1, purpose: 'Invalidate personal Gmail token cache on connection change (6B.07)' },
+  { file: 'apps/chat-api/src/server.ts', id: 'gmail', fn: 'onReconnectRequired', count: 1, purpose: 'Invalidate personal Gmail cache on reconnect required (6B.07)' },
+  { file: 'apps/chat-api/src/server.ts', id: 'gmail', fn: 'plannerFor', count: 1, purpose: 'Configure planner search mode for personal Gmail (6B.07)' },
+  { file: 'apps/chat-api/src/server.ts', id: 'mycalendar', fn: 'bootstrap', count: 3, purpose: 'Bootstrap personal MyCalendar OAuth wiring and routes (6B.06)' },
+  { file: 'apps/chat-api/src/server.ts', id: 'mycalendar', fn: 'onConnectionChanged', count: 1, purpose: 'Invalidate personal MyCalendar cache on connection change (6B.06)' },
+  { file: 'apps/chat-api/src/server.ts', id: 'mycalendar', fn: 'onReconnectRequired', count: 1, purpose: 'Invalidate personal MyCalendar cache on reconnect required (6B.06)' },
+  { file: 'apps/chat-api/src/server.ts', id: 'mycalendar', fn: 'plannerFor', count: 1, purpose: 'Configure planner search mode for personal MyCalendar (6B.06)' },
+  { file: 'apps/chat-api/src/server.ts', id: 'myjira', fn: 'legacyGatherSearch', count: 1, purpose: 'Legacy Gather search dispatch for MyJira (6B.09)' },
+  { file: 'apps/chat-api/src/server.ts', id: 'myjira', fn: 'onConnectionChanged', count: 1, purpose: 'Invalidate MyJira cache on connection change (6B.09)' },
+  { file: 'apps/chat-api/src/server.ts', id: 'mysheets', fn: 'bootstrap', count: 4, purpose: 'Bootstrap personal MySheets OAuth wiring and routes (6B.04)' },
+  { file: 'apps/chat-api/src/server.ts', id: 'mysheets', fn: 'createSheetsDigestAdapter', count: 2, purpose: 'Sheets digest adapter fallback checks personal MySheets runtime (6B.04)' },
+  { file: 'apps/chat-api/src/server.ts', id: 'mysheets', fn: 'onConnectionChanged', count: 1, purpose: 'Invalidate personal MySheets cache on connection change (6B.04)' },
+  { file: 'apps/chat-api/src/server.ts', id: 'mysheets', fn: 'onReconnectRequired', count: 1, purpose: 'Invalidate personal MySheets cache on reconnect required (6B.04)' },
+  { file: 'apps/chat-api/src/server.ts', id: 'mysheets', fn: 'plannerFor', count: 1, purpose: 'Configure planner search mode for personal MySheets (6B.04)' },
+  { file: 'apps/chat-api/src/server.ts', id: 'myslack', fn: 'bootstrap', count: 1, purpose: 'Bootstrap personal MySlack runtime wiring (6B.11)' },
   // packages/planner/src/router.ts
   { file: 'packages/planner/src/router.ts', id: 'myjira', fn: 'routeIntentDetailed', count: 2, purpose: 'Route Jira intent to MyJira in organization workspace' },
+  // packages/planner/src/planner.ts
+  { file: 'packages/planner/src/planner.ts', id: 'gmail', fn: 'lookup', count: 1, purpose: 'Planner Gather lookup for personal Gmail (6B.07)' },
+  { file: 'packages/planner/src/planner.ts', id: 'myjira', fn: 'bindReportEvidenceIfApplicable', count: 1, purpose: 'Planner report evidence binding for MyJira (6B.09)' },
+  { file: 'packages/planner/src/planner.ts', id: 'myjira', fn: 'lookup', count: 1, purpose: 'Planner Gather lookup for MyJira (6B.09)' },
+  { file: 'packages/planner/src/planner.ts', id: 'myjira', fn: 'withJiraOpenFilter', count: 1, purpose: 'Planner open-issue JQL filter helper for MyJira (6B.09)' },
 ];
 
 const PHASE6_SHARED_CORE_ORCHESTRATION_BUDGET: readonly OrchestrationLiteralBudget[] = [
@@ -321,68 +408,10 @@ const PHASE6_SHARED_CORE_ORCHESTRATION_BUDGET: readonly OrchestrationLiteralBudg
 
 function literalsByFunction(source: string, ids: readonly string[]): Map<string, number> {
   const counts = new Map<string, number>();
-  const names = ids.join('|');
-  const exact = new RegExp(`^(${names})(?:\\.[A-Za-z_][\\w]*)?$`);
-  const embedded = new RegExp(`["\\x27\\x60]((${names})(?:\\.[A-Za-z_][\\w]*)?)["\\x27\\x60]`, 'g');
-  const sf = ts.createSourceFile('source.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-
-  function enclosingFunctionName(node: ts.Node): string {
-    let cur: ts.Node | undefined = node.parent;
-    while (cur) {
-      if (ts.isFunctionDeclaration(cur) && cur.name) return cur.name.text;
-      if (ts.isMethodDeclaration(cur) && ts.isIdentifier(cur.name)) return cur.name.text;
-      if (
-        ts.isVariableDeclaration(cur) &&
-        ts.isIdentifier(cur.name) &&
-        cur.initializer &&
-        (ts.isArrowFunction(cur.initializer) || ts.isFunctionExpression(cur.initializer))
-      ) {
-        return cur.name.text;
-      }
-      if (
-        ts.isPropertyAssignment(cur) &&
-        ts.isIdentifier(cur.name) &&
-        (ts.isArrowFunction(cur.initializer) || ts.isFunctionExpression(cur.initializer))
-      ) {
-        return cur.name.text;
-      }
-      cur = cur.parent;
-    }
-    return '<module>';
-  }
-
-  function record(id: string, fn: string) {
-    const key = `${id}::${fn}`;
+  for (const hit of collectServiceLiterals(source, ids)) {
+    const key = `${hit.id}::${hit.fn}`;
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
-
-  function visit(node: ts.Node) {
-    if (
-      ts.isStringLiteralLike(node) ||
-      ts.isTemplateHead(node) ||
-      ts.isTemplateMiddle(node) ||
-      ts.isTemplateTail(node)
-    ) {
-      const m = exact.exec(node.text);
-      if (m) {
-        record(m[1]!, enclosingFunctionName(node));
-      } else {
-        for (const match of node.text.matchAll(embedded)) {
-          const idMatch = match[2];
-          if (idMatch) record(idMatch, enclosingFunctionName(node));
-        }
-      }
-    }
-    if (
-      (ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node)) &&
-      ts.isIdentifier(node.name) &&
-      ids.includes(node.name.text)
-    ) {
-      record(node.name.text, enclosingFunctionName(node));
-    }
-    ts.forEachChild(node, visit);
-  }
-  visit(sf);
   return counts;
 }
 
@@ -469,4 +498,25 @@ it('locks exact per-function budgets for opt-in services, myslack, and unmigrate
       PHASE6_SHARED_CORE_ORCHESTRATION_BUDGET,
     ),
   ).toEqual([]);
+});
+
+it('rejects any unbudgeted opt-in or myslack literal injected into core plugin dispatchers', () => {
+  const gatherDispatchFile = 'apps/chat-api/src/services/plugins/gather-dispatch.ts';
+  const originalSource = readFileSync(join(root, gatherDispatchFile), 'utf8');
+  const injectedSources = new Map(
+    ORCHESTRATION_OPT_IN_FILES.map((file) => [
+      file,
+      file === gatherDispatchFile ? `${originalSource}\nconst x = 'gmail';\n` : readFileSync(join(root, file), 'utf8'),
+    ]),
+  );
+  const diffs = diffOrchestrationBudgets(
+    injectedSources,
+    OPT_IN_AND_MYSLACK_IDS,
+    PHASE6_OPT_IN_ORCHESTRATION_BUDGET,
+  );
+  expect(
+    diffs.some((d) =>
+      d.includes(`unexpected service branch ${gatherDispatchFile}::gmail::<module> (count=1)`),
+    ),
+  ).toBe(true);
 });
