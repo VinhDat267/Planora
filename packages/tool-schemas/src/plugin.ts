@@ -112,6 +112,12 @@ export interface PluginExecutionContext {
   workspaceId?: string | null;
   runtimeMode?: 'sandbox' | 'live';
   phase?: 'planning' | 'execution';
+  /**
+   * Server-owned marker set exclusively by the Gather search dispatcher to distinguish
+   * planner Gather lookups from execution steps or other planning-phase reads.
+   * Never derived from model or client arguments.
+   */
+  readonly gatherInvocation?: boolean;
   actorId?: string;
   conversationId?: string;
   planId?: string;

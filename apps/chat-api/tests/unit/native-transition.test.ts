@@ -1,10 +1,15 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { createGmailToolAdapter, GMAIL_SEARCH_PAGE_TOOL } from '@wap/tool-adapters';
-import type {
-  PlanResponse,
-  PluginRuntimeContext,
-  ServicePlugin,
-  ToolDefinition,
+import {
+  GMAIL_TOOLS,
+  validateSchemaValue,
+  type PlanResponse,
+  type PluginRuntimeContext,
+  type ServicePlugin,
+  type ToolDefinition,
 } from '@wap/tool-schemas';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
 import { ExecutionService } from '../../src/services/execution-service.js';
@@ -762,8 +767,8 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
     });
   });
 
-  describe('P1-03: Gmail empty page pagination token loss in simulated native Gather', () => {
-    it('detects paginated_object -> array outputShape and lost nextPageToken via real createGmailToolAdapter', async () => {
+  describe('P1-03 (Phase 6A.2 A6): Gather paginated search vs execution array contract via server-owned gatherInvocation context', () => {
+    it('preserves searchOutputSchema pagination in Gather, array outputSchema + $ref[0] indexing in execution, blocks arg spoofing, and keeps internal page tool hidden', async () => {
       const fetchCalls: string[] = [];
       const fakeFetch: typeof fetch = async (input) => {
         const url = String(input);
@@ -790,9 +795,12 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
                   internalDate: String(Date.parse('2027-01-02T00:00:00Z')),
                   snippet: 'Second page result',
                   payload: {
+                    mimeType: 'text/plain',
+                    body: { data: Buffer.from('Hello from page 2 body', 'utf8').toString('base64url') },
                     headers: [
                       { name: 'Subject', value: 'Follow-up' },
                       { name: 'From', value: 'bob@example.test' },
+                      { name: 'To', value: 'alice@example.test' },
                       { name: 'Date', value: 'Sat, 02 Jan 2027 00:00:00 +0000' },
                     ],
                   },
@@ -813,23 +821,58 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
 
       const fixtures = createPhase6BaseFixtures();
       const baseRegistry = buildPhase6BaseRegistry(fixtures);
+      const observedExecContexts: Array<{ phase?: string; gatherInvocation?: boolean }> = [];
       const nativeGmailRegistry = cloneWithSimulatedKind(
         baseRegistry,
         new Map([['gmail', 'native']]),
         new Map([
           [
             'gmail',
-            async (ctx) => {
-              const orig = await baseRegistry.get('gmail')!.resolveRuntime(ctx);
+            async (rCtx) => {
+              const orig = await baseRegistry.get('gmail')!.resolveRuntime(rCtx);
               if (!orig) return null;
               return {
                 ...orig,
-                createAdapter: async () => gmailAdapter,
+                createAdapter: async (_bindingKey, execCtx) => {
+                  observedExecContexts.push({
+                    phase: execCtx.phase,
+                    gatherInvocation: execCtx.gatherInvocation,
+                  });
+                  const isGather = execCtx.gatherInvocation === true;
+                  return {
+                    execute: async (tool, args, opts) =>
+                      gmailAdapter.execute(
+                        isGather && tool === 'gmail.search_threads' ? GMAIL_SEARCH_PAGE_TOOL : tool,
+                        args,
+                        { signal: opts?.signal ?? execCtx.signal },
+                      ),
+                  };
+                },
               };
             },
           ],
         ]),
       );
+
+      const searchToolDef = GMAIL_TOOLS.find((t) => t.name === 'gmail.search_threads')!;
+      expect(searchToolDef.searchOutputSchema).toBeDefined();
+
+      // 1. Internal pagination tool must NEVER be exposed in planner/runtime catalog
+      const gmailCatalog = await runtimeToolCatalogWithMetadata(
+        'live',
+        fixtures.credentialRepo,
+        PHASE6_FIXTURE_ENCRYPTION_KEY,
+        {
+          userId: PHASE6_FIXTURE_IDS.userA,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          gmailEnabled: true,
+          gmailOAuthClientId: 'gmail-client-fixture',
+          pluginRegistry: nativeGmailRegistry,
+        },
+      );
+      expect(gmailCatalog.tools.some((t) => t.name === 'gmail.search_threads')).toBe(true);
+      expect(gmailCatalog.tools.some((t) => t.name === GMAIL_SEARCH_PAGE_TOOL)).toBe(false);
 
       const ctx: PluginRuntimeContext = {
         userId: PHASE6_FIXTURE_IDS.userA,
@@ -839,7 +882,7 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
         runtimeMode: 'live',
       };
 
-      // Control (legacy Gather rewrites gmail.search_threads -> GMAIL_SEARCH_PAGE_TOOL)
+      // 2. Gather Page 1 (empty + nextPageToken='NEXT') matches control snapshot & searchOutputSchema
       const controlSnap = await captureBehavior(baseRegistry, ctx, 'p1-03:gmail-empty-page', {
         serviceFilter: 'gmail',
         gatherProbe: {
@@ -856,35 +899,183 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
       expect(controlSnap.outputShape).toBe('paginated_object');
       expect(controlSnap.nextPageToken).toBe('NEXT');
 
-      // Simulated broken native Gather (calls gmail.search_threads directly -> returns [] and drops token)
-      const simulatedSnap = await captureBehavior(
-        nativeGmailRegistry,
-        ctx,
-        'p1-03:gmail-empty-page',
-        {
-          serviceFilter: 'gmail',
-          gatherProbe: {
-            tool: 'gmail.search_threads',
-            args: { query: 'from:bob@example.test' },
-          },
+      const nativeSnap = await captureBehavior(nativeGmailRegistry, ctx, 'p1-03:gmail-empty-page', {
+        serviceFilter: 'gmail',
+        gatherProbe: {
+          tool: 'gmail.search_threads',
+          args: { query: 'from:bob@example.test' },
         },
-      );
-      expect(simulatedSnap.outputShape).toBe('array');
-      expect(simulatedSnap.nextPageToken).toBeNull();
-
-      // Comparator catches both shape loss and token loss
-      const diffs = compareBehavior(controlSnap, simulatedSnap);
-      expect(diffs.some((d) => d.includes('outputShape'))).toBe(true);
-      expect(diffs.some((d) => d.includes('nextPageToken'))).toBe(true);
-
-      // Page 2 with pageToken=NEXT returns thread data without nextPageToken
-      const page2 = await gmailAdapter.execute(GMAIL_SEARCH_PAGE_TOOL, {
-        query: 'from:bob@example.test',
-        pageToken: 'NEXT',
       });
-      expect(page2.threads).toHaveLength(1);
-      expect(page2.nextPageToken).toBeUndefined();
+      expect(nativeSnap.outputShape).toBe('paginated_object');
+      expect(nativeSnap.nextPageToken).toBe('NEXT');
+      expect(nativeSnap.branchCalled).toBe('native_plugin');
+      expect(
+        compareBehavior(controlSnap, nativeSnap, new Set(['gmail'])).filter(
+          (d) => !d.startsWith('branchCalled:') && !d.startsWith('counts.'),
+        ),
+      ).toEqual([]);
+
+      // 3. Direct Gather page 1 + page 2 contract validation against searchOutputSchema
+      const gatherSearch = createPluginAwareGatherSearch({
+        pluginRegistry: nativeGmailRegistry,
+        hasWorkspaceRepo: true,
+        runtimeMode: 'live',
+        legacyGather: async () => {
+          throw new Error('legacyGather must NOT run for native Gmail');
+        },
+      });
+      const page1Out = (await gatherSearch({
+        tool: 'gmail.search_threads',
+        args: { query: 'from:bob@example.test' },
+        actor: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'personal', workspaceId: null },
+      })) as Record<string, unknown>;
+      expect(page1Out).toEqual({ threads: [], nextPageToken: 'NEXT' });
+      expect(validateSchemaValue(page1Out, searchToolDef.searchOutputSchema!, 'output', 'resolved')).toBeNull();
+      expect(validateSchemaValue(page1Out, searchToolDef.outputSchema, 'output', 'resolved')).not.toBeNull();
+
+      const page2Out = (await gatherSearch({
+        tool: 'gmail.search_threads',
+        args: { query: 'from:bob@example.test', pageToken: 'NEXT' },
+        actor: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'personal', workspaceId: null },
+      })) as { threads: Array<{ id: string }>; nextPageToken?: string };
+      expect(page2Out.threads).toHaveLength(1);
+      expect(page2Out.threads[0]?.id).toBe('thread-page-2');
+      expect(page2Out.nextPageToken).toBeUndefined();
+      expect(validateSchemaValue(page2Out, searchToolDef.searchOutputSchema!, 'output', 'resolved')).toBeNull();
       expect(fetchCalls.some((u) => u.includes('pageToken=NEXT'))).toBe(true);
+
+      // 4. Non-Gather planning read does NOT set gatherInvocation and model args cannot spoof it
+      const planningRuntime = await nativeGmailRegistry.resolve(ctx);
+      const nonGatherPlanningAdapter = await planningRuntime.createAdapter('native:gmail', {
+        userId: PHASE6_FIXTURE_IDS.userA,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        phase: 'planning',
+        runtimeMode: 'live',
+      });
+      const nonGatherPlanningResult = await nonGatherPlanningAdapter.execute('gmail.search_threads', {
+        query: 'from:bob@example.test',
+      });
+      expect(Array.isArray(nonGatherPlanningResult)).toBe(true);
+      expect(validateSchemaValue(nonGatherPlanningResult, searchToolDef.outputSchema, 'output', 'resolved')).toBeNull();
+      await expect(
+        nonGatherPlanningAdapter.execute('gmail.search_threads', {
+          query: 'from:bob@example.test',
+          gatherInvocation: true,
+        }),
+      ).rejects.toThrow(/unsupported/i);
+
+      // 5. Execution step gmail.search_threads returns an array matching outputSchema and downstream $ref[0] succeeds
+      const rawExecPlan: PlanResponse = {
+        kind: 'plan',
+        thinking: 'Search threads then read first thread by index',
+        summary: 'Read first matching Gmail thread',
+        warnings: [],
+        steps: [
+          {
+            id: 's1',
+            tool: 'gmail.search_threads',
+            description: 'Search second page of threads',
+            args: { query: 'from:bob@example.test', pageToken: 'NEXT' },
+            dependsOn: [],
+          },
+          {
+            id: 's2',
+            tool: 'gmail.get_thread',
+            description: 'Read first thread from s1 array output',
+            args: { threadId: { $ref: 's1.output[0].id' } },
+            dependsOn: ['s1'],
+          },
+        ],
+      };
+      const boundExecPlan = await bindPlanWithScopedRegistry(rawExecPlan, nativeGmailRegistry, () => ctx);
+      const { createHash } = await import('node:crypto');
+      const planText = JSON.stringify(boundExecPlan);
+      const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
+
+      const storedPlan = {
+        id: '50000000-0000-4000-8000-000000000063',
+        conv_id: '60000000-0000-4000-8000-000000000063',
+        plan_json: boundExecPlan,
+        plan_text: planText,
+        plan_hash: planHash,
+        status: 'pending',
+        expires_at: new Date(Date.now() + 30 * 60_000),
+        decided_at: null as Date | null,
+      };
+      const stepRecords = new Map<string, any>();
+      const planRepo: any = {
+        getPlan: vi.fn(async () => ({ ...storedPlan })),
+        approvePlan: vi.fn(async () => {
+          if (storedPlan.status !== 'pending') return false;
+          storedPlan.status = 'approved';
+          storedPlan.decided_at = new Date();
+          return true;
+        }),
+        updatePlanStatus: vi.fn(async (_id: string, status: string) => {
+          storedPlan.status = status;
+        }),
+      };
+      const stepRepo: any = {
+        listSteps: vi.fn(async () => [...stepRecords.values()]),
+        createStep: vi.fn(async (data: any) => {
+          const rec = { id: `row-${data.stepId}`, step_id: data.stepId, status: 'pending', output_json: null };
+          stepRecords.set(rec.id, rec);
+          return rec;
+        }),
+        updateStepStatus: vi.fn(async (id: string, status: string, outputJson?: any) => {
+          const rec = stepRecords.get(id);
+          if (rec) {
+            rec.status = status;
+            if (outputJson !== undefined) rec.output_json = outputJson;
+          }
+          return rec;
+        }),
+      };
+      const convRepo: any = {
+        getConversation: vi.fn(async () => ({
+          id: storedPlan.conv_id,
+          user_id: PHASE6_FIXTURE_IDS.userA,
+          workspace_mode: 'personal',
+          workspace_id: null,
+        })),
+      };
+
+      const execService = new ExecutionService({
+        runtimeMode: 'live',
+        planRepo,
+        stepRepo,
+        convRepo,
+        adapterFactory: { getAdapterForService: vi.fn() } as any,
+        pluginRegistry: nativeGmailRegistry,
+        enforceReportGrounding: false,
+      });
+      const execApprove = await execService.approveAndStart(storedPlan.id, PHASE6_FIXTURE_IDS.userA, {
+        planHash,
+      });
+      expect(execApprove.success).toBe(true);
+      await vi.waitFor(() => expect(storedPlan.status).toBe('completed'));
+
+      const s1Row = stepRecords.get('row-s1');
+      const s2Row = stepRecords.get('row-s2');
+      expect(Array.isArray(s1Row?.output_json)).toBe(true);
+      expect(s1Row?.output_json?.[0]?.id).toBe('thread-page-2');
+      expect(validateSchemaValue(s1Row?.output_json, searchToolDef.outputSchema, 'output', 'resolved')).toBeNull();
+      expect(validateSchemaValue(s1Row?.output_json, searchToolDef.searchOutputSchema!, 'output', 'resolved')).not.toBeNull();
+      expect(s2Row?.status).toBe('succeeded');
+      expect(s2Row?.output_json).toMatchObject({ id: 'thread-page-2', subject: 'Follow-up' });
+
+      // 6. Legacy server.ts rewrite stays intact until 6B.07 and gather-dispatch.ts has zero Gmail literals
+      const repoRoot = fileURLToPath(new URL('../../../../', import.meta.url));
+      const serverSrc = readFileSync(join(repoRoot, 'apps/chat-api/src/server.ts'), 'utf8');
+      expect(serverSrc).toContain("tool === 'gmail.search_threads' ? GMAIL_SEARCH_PAGE_TOOL : tool");
+      const gatherDispatchSrc = readFileSync(
+        join(repoRoot, 'apps/chat-api/src/services/plugins/gather-dispatch.ts'),
+        'utf8',
+      );
+      expect(gatherDispatchSrc).not.toMatch(/gmail/i);
+      expect(observedExecContexts.some((c) => c.gatherInvocation === true)).toBe(true);
+      expect(observedExecContexts.some((c) => c.phase === 'execution' && c.gatherInvocation !== true)).toBe(true);
     });
   });
 

@@ -289,6 +289,7 @@ export async function runPhase6Compat(env = process.env) {
         baseSha,
         headSha,
         lockedService: seeded.lockedService,
+        ...(verified.simulatedNativeKind === true ? { simulatedNativeKind: true } : {}),
         beforeStatus: seeded.planStatuses,
         afterStatus: restarted.planStatuses,
         a4Labels: verified.a4Labels,
@@ -371,9 +372,13 @@ export async function runPhase6Compat(env = process.env) {
             { scenario: 'R3', mode, fixtureUrl: fixture.url, state: seeded.state },
             env,
           );
-          if (verified.planStatuses.r3Plan !== 'superseded') {
+          if (
+            verified.planStatuses.r3Plan !== 'superseded' ||
+            verified.approvalResult?.success !== false ||
+            verified.approvalResult?.status !== 409
+          ) {
             throw new Error(
-              `R3 candidate did not persist 'superseded' for ${serviceId}: got '${verified.planStatuses.r3Plan}'`,
+              `R3 candidate did not persist 'superseded' with HTTP 409 for ${serviceId}: status='${verified.planStatuses.r3Plan}', approval=${JSON.stringify(verified.approvalResult)}`,
             );
           }
           const reapproved = await runCompatChild(
@@ -415,8 +420,10 @@ export async function runPhase6Compat(env = process.env) {
             mode,
             baseSha,
             headSha,
+            simulatedNativeKind: verified.simulatedNativeKind === true,
             beforeStatus: seeded.planStatuses,
             afterStatus: reapproved.planStatuses,
+            candidateVerifyResult: verified.approvalResult,
             approvalResult: reapproved.approvalResult,
             writeCount: r3Writes,
             lostAckWriteCount: ackWrites,
