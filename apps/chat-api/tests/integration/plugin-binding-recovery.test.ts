@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type pg from 'pg';
 import type {
@@ -13,10 +14,14 @@ import {
   createSyntheticUser,
   type IsolatedTestContext,
 } from '../helpers/jira-test-db.js';
+import { createApp } from '../../src/app.js';
+import { generateAccessToken } from '../../src/auth/jwt.js';
 import { ConversationRepo } from '../../src/db/repositories/conversation-repo.js';
 import { CredentialRepo } from '../../src/db/repositories/credential-repo.js';
 import { PlanRepo } from '../../src/db/repositories/plan-repo.js';
+import { SessionRepo } from '../../src/db/repositories/session-repo.js';
 import { StepRepo } from '../../src/db/repositories/step-repo.js';
+import { UserRepo } from '../../src/db/repositories/user-repo.js';
 import { WorkspaceRepo } from '../../src/db/repositories/workspace-repo.js';
 import { ChatService } from '../../src/services/chat-service.js';
 import { ExecutionService } from '../../src/services/execution-service.js';
@@ -3742,5 +3747,146 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       code: 'ACCEPTED_ASYNC',
     });
     expect(executedB).toEqual(['demo_skip_b.dispatch']);
+  });
+
+  it('Task 6 (PG16 HTTP /retry): returns HTTP 503 with PROVENANCE_LOOKUP_FAILED when msgRepo.listMessages throws transiently', async () => {
+    const JWT_SECRET = 'phase6-task6-http-retry-secret-0123456789abcdef';
+    const userRepo = new UserRepo(pool);
+    const sessionRepo = new SessionRepo(pool);
+    const convRepo = new ConversationRepo(pool);
+    const planRepo = new PlanRepo(pool);
+    const stepRepo = new StepRepo(pool);
+    const wsRepo = new WorkspaceRepo(pool);
+
+    const ownerId = await createSyntheticUser(pool, 'T6 Retry Owner', 't6_retry_owner');
+    const userRow = (await userRepo.findById(ownerId))!;
+    const { sessionId } = await sessionRepo.create(ownerId, 'task6-retry-agent');
+    const ownerToken = generateAccessToken(
+      { id: ownerId, email: userRow.email, name: userRow.name, role: 'member', status: 'active' },
+      JWT_SECRET,
+      sessionId,
+    ).accessToken;
+
+    const conv = await convRepo.createConversation(ownerId, { workspaceMode: 'personal' });
+    const reg = new PluginRegistry();
+    const extRead: ToolDefinition = {
+      name: 'ext.crm_t6_http.lookup',
+      service: 'external',
+      description: 'Lookup CRM record',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+      outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    };
+    const defHash = 'd'.repeat(64);
+    reg.register({
+      id: 'external',
+      kind: 'external',
+      displayName: 'External',
+      description: 'External',
+      ui: { category: 'ops', iconKey: 'external', connectMode: 'shared_credentials' },
+      resolveRuntime: async () => ({
+        pluginId: 'external',
+        tools: [extRead],
+        bindings: {
+          [KEY_A]: {
+            pluginId: 'external',
+            bindingKey: KEY_A,
+            credentialId: 'cred-t6-http',
+            identityVersion: 1,
+            connectorId: UUID_A,
+            endpointOrigin: 'https://crm-t6-http.example.test',
+            policyVersion: 1,
+            definitionHashes: { 'ext.crm_t6_http.lookup': defHash },
+          },
+        },
+        toolBindings: { 'ext.crm_t6_http.lookup': KEY_A },
+        approvedDefinitionHashes: { 'ext.crm_t6_http.lookup': defHash },
+        createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+      }),
+    });
+
+    const rt = await reg.resolve({
+      userId: ownerId,
+      workspaceMode: 'personal',
+      workspaceId: null,
+      phase: 'planning',
+    });
+    const bound = bindPlanToRuntime(
+      {
+        kind: 'plan',
+        thinking: 'Task 6 HTTP retry',
+        summary: 'Lookup CRM',
+        warnings: [],
+        steps: [
+          { id: 's1', tool: 'ext.crm_t6_http.lookup', description: 'Lookup', args: { id: '1' }, dependsOn: [] },
+        ],
+      },
+      rt,
+      { approvalRequiredStepIds: new Set<string>() },
+    );
+    const planText = JSON.stringify(bound);
+    const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
+    const planRow = await planRepo.createPlan({
+      convId: conv.id,
+      planJson: bound,
+      planText,
+      planHash,
+      expiresAt: new Date(Date.now() + 30 * 60_000),
+    });
+    await planRepo.approvePlan(planRow.id, planHash, ownerId);
+    const s1Row = await stepRepo.createStep({
+      planId: planRow.id,
+      stepId: 's1',
+      tool: 'ext.crm_t6_http.lookup',
+      argsJson: { id: '1' },
+      requestedBy: ownerId,
+    });
+    await stepRepo.updateStepStatus(s1Row.id, 'failed', undefined, {
+      category: 'NETWORK',
+      message: 'Initial transient timeout',
+      details: { requestSent: false },
+    });
+    await planRepo.updatePlanStatus(planRow.id, 'partial');
+
+    const throwingMsgRepo = {
+      listMessages: vi.fn(async () => {
+        throw new Error('ECONNRESET: transient messages lookup failure');
+      }),
+    } as any;
+
+    const executionService = new ExecutionService({
+      runtimeMode: 'live',
+      planRepo,
+      stepRepo,
+      convRepo,
+      msgRepo: throwingMsgRepo,
+      workspaceRepo: wsRepo,
+      adapterFactory: { getAdapterForService: async () => { throw new Error('unexpected'); } },
+      pluginRegistry: reg,
+      isExternalReadAllowed: () => true,
+      enforceReportGrounding: false,
+    });
+
+    const app = createApp({
+      jwtSecret: JWT_SECRET,
+      runtimeMode: 'live',
+      userRepo,
+      sessionRepo,
+      convRepo,
+      msgRepo: throwingMsgRepo,
+      planRepo,
+      workspaceRepo: wsRepo,
+      executionService,
+    });
+
+    const retryRes = await request(app)
+      .post(`/api/executions/${planRow.id}/steps/s1/retry`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({});
+
+    expect(retryRes.status).toBe(503);
+    expect(retryRes.body).toMatchObject({ code: 'PROVENANCE_LOOKUP_FAILED' });
+    expect((await planRepo.getPlan(planRow.id))?.status).toBe('partial');
   });
 });

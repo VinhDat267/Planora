@@ -15,6 +15,7 @@ import {
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
 import { ExecutionService } from '../../src/services/execution-service.js';
 import {
+  bindPlanToRuntime,
   bindPlanWithScopedRegistry,
   resolveAndValidateExecutionPlugins,
 } from '../../src/services/plugins/plan-binding.js';
@@ -261,8 +262,8 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
         getConversation: vi.fn(async () => ({
           id: stored.conv_id,
           user_id: PHASE6_FIXTURE_IDS.userA,
-          workspace_mode: 'organization',
-          workspace_id: PHASE6_FIXTURE_IDS.workspaceOrg,
+          workspace_mode: 'personal',
+          workspace_id: null,
         })),
       };
       const stepRepo: any = {
@@ -1713,6 +1714,457 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
       );
       expect(conflictSnap.branchCalled).toBe('blocked_conflict');
       expect(adapterSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Task 6: transient DB error handling without false supersede (503 PROVENANCE_LOOKUP_FAILED / STEP_STATE_LOOKUP_FAILED)', () => {
+    function makeExtReadFixture() {
+      const extReadTool: ToolDefinition = {
+        name: 'ext.crm_t6.lookup',
+        service: 'external',
+        description: 'Read CRM contact',
+        sideEffect: 'read',
+        riskLevel: 'low',
+        inputSchema: {
+          type: 'object',
+          properties: { id: { type: 'string' } },
+          required: ['id'],
+          additionalProperties: false,
+        },
+        outputSchema: {
+          type: 'object',
+          properties: { found: { type: 'boolean' } },
+        },
+      };
+      const connectorId = '11111111-1111-4111-8111-111111111111';
+      const bindingKey = `ext:${connectorId}`;
+      const defHash = 'a'.repeat(64);
+      const executeCalls: string[] = [];
+      const reg = new PluginRegistry();
+      reg.register({
+        id: 'external',
+        kind: 'external',
+        displayName: 'External',
+        description: 'External connectors',
+        ui: { category: 'ops', iconKey: 'external', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => ({
+          pluginId: 'external',
+          tools: [extReadTool],
+          bindings: {
+            [bindingKey]: {
+              pluginId: 'external',
+              bindingKey,
+              credentialId: 'cred-t6-ext',
+              identityVersion: 1,
+              connectorId,
+              endpointOrigin: 'https://crm-t6.example.test',
+              policyVersion: 1,
+              definitionHashes: { 'ext.crm_t6.lookup': defHash },
+            },
+          },
+          toolBindings: { 'ext.crm_t6.lookup': bindingKey },
+          approvedDefinitionHashes: { 'ext.crm_t6.lookup': defHash },
+          createAdapter: async () => ({
+            execute: async (toolName: string) => {
+              executeCalls.push(toolName);
+              return { found: true };
+            },
+          }),
+        }),
+      });
+      return { extReadTool, reg, executeCalls };
+    }
+
+    it('returns 503 without superseding pending plan on transient msgRepo/stepRepo DB errors and succeeds once DB recovers', async () => {
+      const { reg, executeCalls } = makeExtReadFixture();
+      const rt = await reg.resolve({
+        userId: PHASE6_FIXTURE_IDS.userA,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        phase: 'planning',
+      });
+      const boundPlan = bindPlanToRuntime(
+        {
+          kind: 'plan',
+          thinking: 'External auto-read',
+          summary: 'Lookup CRM contact',
+          warnings: [],
+          steps: [
+            {
+              id: 's1',
+              tool: 'ext.crm_t6.lookup',
+              description: 'Lookup contact',
+              args: { id: 'c-1' },
+              dependsOn: [],
+            },
+          ],
+        },
+        rt,
+        { approvalRequiredStepIds: new Set<string>() },
+      );
+      const planText = JSON.stringify(boundPlan);
+      const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
+
+      const storedPlan: any = {
+        id: '50000000-0000-4000-8000-000000000601',
+        conv_id: '60000000-0000-4000-8000-000000000601',
+        plan_json: boundPlan,
+        plan_text: planText,
+        plan_hash: planHash,
+        status: 'pending',
+        expires_at: new Date(Date.now() + 30 * 60_000),
+        decided_at: null,
+        conversation: {
+          id: '60000000-0000-4000-8000-000000000601',
+          user_id: PHASE6_FIXTURE_IDS.userA,
+          workspace_mode: 'personal',
+          workspace_id: null,
+        },
+      };
+
+      let failListMessages = true;
+      let failListSteps = false;
+      const supersedeSpy = vi.fn(async () => {
+        storedPlan.status = 'superseded';
+        return true;
+      });
+      const execDonePromise = new Promise<any>((resolve) => {
+        (storedPlan as any)._resolveDone = resolve;
+      });
+
+      const execSvc = new ExecutionService({
+        runtimeMode: 'live',
+        pluginRegistry: reg,
+        isExternalReadAllowed: () => true,
+        enforceReportGrounding: false,
+        adapterFactory: {
+          getAdapterForService: async () => {
+            throw new Error('Unexpected legacy adapter');
+          },
+        },
+        msgRepo: {
+          listMessages: async () => {
+            if (failListMessages) throw new Error('ECONNRESET: transient PG blip');
+            return [
+              {
+                role: 'assistant',
+                metadata: {
+                  type: 'plan',
+                  planId: storedPlan.id,
+                  provenance: ['user'],
+                },
+              },
+            ];
+          },
+        } as any,
+        planRepo: {
+          getPlan: async () => ({ ...storedPlan }),
+          supersedePendingForRepreview: supersedeSpy,
+          approvePlan: async () => {
+            if (storedPlan.status !== 'pending') return false;
+            storedPlan.status = 'approved';
+            return true;
+          },
+          updatePlanStatus: async (_id: string, status: string) => {
+            storedPlan.status = status;
+          },
+        } as any,
+        convRepo: {
+          getConversation: async () => storedPlan.conversation,
+        } as any,
+        stepRepo: {
+          listSteps: async () => {
+            if (failListSteps) throw new Error('ECONNRESET: step table timeout');
+            return [];
+          },
+          createStep: async (s: any) => ({ id: `db-${s.stepId}`, step_id: s.stepId, status: 'pending' }),
+          updateStepStatus: async () => {},
+        } as any,
+        sseManager: {
+          emitEvent: (_convId: string, event: string, data: any) => {
+            if (event === 'exec_done') storedPlan._resolveDone(data);
+          },
+        },
+      });
+
+      // 1. Transient msgRepo.listMessages failure -> 503 PROVENANCE_LOOKUP_FAILED, plan stays pending, 0 supersede calls
+      const provErrRes = await execSvc.approveAndStart(storedPlan.id, PHASE6_FIXTURE_IDS.userA, {
+        planHash,
+      });
+      expect(provErrRes).toMatchObject({
+        success: false,
+        status: 503,
+        code: 'PROVENANCE_LOOKUP_FAILED',
+      });
+      expect(storedPlan.status).toBe('pending');
+      expect(supersedeSpy).not.toHaveBeenCalled();
+
+      // 2. Transient stepRepo.listSteps failure -> 503 STEP_STATE_LOOKUP_FAILED, plan stays pending, 0 supersede calls
+      failListMessages = false;
+      failListSteps = true;
+      const stepErrRes = await execSvc.approveAndStart(storedPlan.id, PHASE6_FIXTURE_IDS.userA, {
+        planHash,
+      });
+      expect(stepErrRes).toMatchObject({
+        success: false,
+        status: 503,
+        code: 'STEP_STATE_LOOKUP_FAILED',
+      });
+      expect(storedPlan.status).toBe('pending');
+      expect(supersedeSpy).not.toHaveBeenCalled();
+
+      // 3. Once DB recovers -> approveAndStart returns 200 and executes cleanly
+      failListSteps = false;
+      const okRes = await execSvc.approveAndStart(storedPlan.id, PHASE6_FIXTURE_IDS.userA, {
+        planHash,
+      });
+      expect(okRes).toMatchObject({ success: true, status: 200 });
+      const done = await execDonePromise;
+      expect(done.status).toBe('completed');
+      expect(executeCalls).toEqual(['ext.crm_t6.lookup']);
+    });
+
+    it('clears cached turn provenance error in buildController so retryStep succeeds after transient msgRepo failure', async () => {
+      const { reg, executeCalls } = makeExtReadFixture();
+      const rt = await reg.resolve({
+        userId: PHASE6_FIXTURE_IDS.userA,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        phase: 'planning',
+      });
+      const boundPlan = bindPlanToRuntime(
+        {
+          kind: 'plan',
+          thinking: 'Retry after transient provenance error',
+          summary: 'Lookup CRM contact',
+          warnings: [],
+          steps: [
+            {
+              id: 's1',
+              tool: 'ext.crm_t6.lookup',
+              description: 'Lookup contact',
+              args: { id: 'c-2' },
+              dependsOn: [],
+            },
+          ],
+        },
+        rt,
+        { approvalRequiredStepIds: new Set<string>() },
+      );
+      const planText = JSON.stringify(boundPlan);
+      const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
+
+      const storedPlan: any = {
+        id: '50000000-0000-4000-8000-000000000602',
+        conv_id: '60000000-0000-4000-8000-000000000602',
+        plan_json: boundPlan,
+        plan_text: planText,
+        plan_hash: planHash,
+        status: 'pending',
+        expires_at: new Date(Date.now() + 30 * 60_000),
+        decided_at: null,
+        conversation: {
+          id: '60000000-0000-4000-8000-000000000602',
+          user_id: PHASE6_FIXTURE_IDS.userA,
+          workspace_mode: 'personal',
+          workspace_id: null,
+        },
+      };
+
+      // Succeed on approveAndStart (call 1), fail on buildController executeStep attempt 1 (call 2), succeed on retryStep (calls 3+)
+      let msgListCallCount = 0;
+      const stepEvents: any[] = [];
+      let resolveFirstDone!: (d: any) => void;
+      const firstDone = new Promise<any>((r) => {
+        resolveFirstDone = r;
+      });
+      const stepRows = new Map<string, any>();
+
+      const execSvc = new ExecutionService({
+        runtimeMode: 'live',
+        pluginRegistry: reg,
+        isExternalReadAllowed: () => true,
+        enforceReportGrounding: false,
+        adapterFactory: {
+          getAdapterForService: async () => {
+            throw new Error('Unexpected legacy adapter');
+          },
+        },
+        msgRepo: {
+          listMessages: async () => {
+            msgListCallCount += 1;
+            if (msgListCallCount === 2) {
+              throw new Error('Transient DB error inside buildController');
+            }
+            return [
+              {
+                role: 'assistant',
+                metadata: {
+                  type: 'plan',
+                  planId: storedPlan.id,
+                  provenance: ['user'],
+                },
+              },
+            ];
+          },
+        } as any,
+        planRepo: {
+          getPlan: async () => ({ ...storedPlan }),
+          approvePlan: async () => {
+            storedPlan.status = 'approved';
+            return true;
+          },
+          claimRecovery: async () => true,
+          updatePlanStatus: async (_id: string, status: string) => {
+            storedPlan.status = status;
+          },
+        } as any,
+        convRepo: {
+          getConversation: async () => storedPlan.conversation,
+        } as any,
+        stepRepo: {
+          listSteps: async () => [...stepRows.values()],
+          createStep: async (s: any) => {
+            const row = { id: `db-${s.stepId}`, step_id: s.stepId, tool: s.tool, status: 'pending', output_json: null, error_json: null };
+            stepRows.set(s.stepId, row);
+            return row;
+          },
+          updateStepStatus: async (dbId: string, status: string, output?: any, error?: any) => {
+            for (const row of stepRows.values()) {
+              if (row.id === dbId) {
+                row.status = status;
+                row.output_json = output ?? null;
+                row.error_json = error ?? null;
+              }
+            }
+          },
+        } as any,
+        sseManager: {
+          emitEvent: (_convId: string, event: string, data: any) => {
+            if (event === 'exec_step') stepEvents.push(data);
+            if (event === 'exec_done' && stepEvents.length > 0) resolveFirstDone(data);
+          },
+        },
+      });
+
+      const startRes = await execSvc.approveAndStart(storedPlan.id, PHASE6_FIXTURE_IDS.userA, {
+        planHash,
+      });
+      expect(startRes).toMatchObject({ success: true, status: 200 });
+      await firstDone;
+
+      const failedEvent = stepEvents.find((e) => e.status === 'failed');
+      expect(failedEvent?.error?.details).toMatchObject({
+        requestSent: false,
+        code: 'PROVENANCE_LOOKUP_FAILED',
+      });
+      expect(executeCalls).toEqual([]);
+
+      // Retry after transient error clears -> must NOT be stuck on cached failed promise
+      const retrySummary = await execSvc.retryStep(storedPlan.id, 's1', PHASE6_FIXTURE_IDS.userA);
+      expect(retrySummary.status).toBe('completed');
+      expect(executeCalls).toEqual(['ext.crm_t6.lookup']);
+    });
+
+    it('omits repreviewRequired on concurrent approveAndStart race when latest plan status is stopping or unknown', async () => {
+      const { reg } = makeExtReadFixture();
+      const rt = await reg.resolve({
+        userId: PHASE6_FIXTURE_IDS.userA,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        phase: 'planning',
+      });
+      const boundPlan = bindPlanToRuntime(
+        {
+          kind: 'plan',
+          thinking: 'Race test',
+          summary: 'Lookup CRM contact',
+          warnings: [],
+          steps: [
+            {
+              id: 's1',
+              tool: 'ext.crm_t6.lookup',
+              description: 'Lookup contact',
+              args: { id: 'c-3' },
+              dependsOn: [],
+            },
+          ],
+        },
+        rt,
+      );
+      // Force permanent drift (credential changed)
+      const driftedReg = new PluginRegistry();
+      driftedReg.register({
+        id: 'external',
+        kind: 'external',
+        displayName: 'External',
+        description: 'External',
+        ui: { category: 'ops', iconKey: 'external', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => ({
+          pluginId: 'external',
+          tools: rt.tools,
+          toolBindings: rt.toolBindings,
+          approvedDefinitionHashes: { 'ext.crm_t6.lookup': 'a'.repeat(64) },
+          bindings: {
+            ...rt.bindings,
+            'ext:11111111-1111-4111-8111-111111111111': {
+              ...rt.bindings['ext:11111111-1111-4111-8111-111111111111']!,
+              credentialId: 'cred-t6-rotated',
+            },
+          },
+          createAdapter: async () => ({ execute: async () => ({ found: true }) }),
+        }),
+      });
+      const planText = JSON.stringify(boundPlan);
+      const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
+
+      for (const raceStatus of ['stopping', 'unknown'] as const) {
+        let getPlanCalls = 0;
+        const planId = `50000000-0000-4000-8000-00000000060${raceStatus === 'stopping' ? '3' : '4'}`;
+        const conv = {
+          id: '60000000-0000-4000-8000-000000000603',
+          user_id: PHASE6_FIXTURE_IDS.userA,
+          workspace_mode: 'personal',
+          workspace_id: null,
+        };
+        const execSvc = new ExecutionService({
+          runtimeMode: 'live',
+          pluginRegistry: driftedReg,
+          enforceReportGrounding: false,
+          adapterFactory: { getAdapterForService: async () => { throw new Error('unexpected'); } },
+          planRepo: {
+            supersedePendingForRepreview: async () => false,
+            getPlan: async () => {
+              getPlanCalls += 1;
+              return {
+                id: planId,
+                conv_id: conv.id,
+                plan_json: boundPlan,
+                plan_text: planText,
+                plan_hash: planHash,
+                status: getPlanCalls === 1 ? 'pending' : raceStatus,
+                expires_at: new Date(Date.now() + 30 * 60_000),
+                decided_at: null,
+              };
+            },
+          } as any,
+          convRepo: {
+            getConversation: async () => conv,
+          } as any,
+          stepRepo: { listSteps: async () => [] } as any,
+        });
+
+        const res = await execSvc.approveAndStart(
+          planId,
+          PHASE6_FIXTURE_IDS.userA,
+          { planHash },
+        );
+        expect(res.success).toBe(false);
+        expect(res.status).toBe(409);
+        expect(res.code).toBe('CREDENTIAL_CHANGED');
+        expect(res.error).toContain(raceStatus);
+        expect(res.repreviewRequired).toBeUndefined();
+      }
     });
   });
 });

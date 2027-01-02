@@ -1,5 +1,5 @@
-import type { PlanRepo, PlanRow } from '../db/repositories/plan-repo.js';
-import type { StepRepo } from '../db/repositories/step-repo.js';
+import { EXECUTION_PLAN_STATUSES, type PlanRepo, type PlanRow } from '../db/repositories/plan-repo.js';
+import type { ExecutionStepRow, StepRepo } from '../db/repositories/step-repo.js';
 import type { CredentialRepo } from '../db/repositories/credential-repo.js';
 import type { WorkspaceRepo } from '../db/repositories/workspace-repo.js';
 import { MessageRepo } from '../db/repositories/message-repo.js';
@@ -283,7 +283,10 @@ export class ExecutionService {
     planJson: any,
     planId?: string,
     convId?: string,
-  ): Promise<ReadonlySet<SourceKind>> {
+  ): Promise<
+    | { ok: true; sources: ReadonlySet<SourceKind> }
+    | { ok: false; code: 'PROVENANCE_LOOKUP_FAILED'; reason: string }
+  > {
     if (this.pool && planId && convId) {
       try {
         const { rows } = await this.pool.query<{ provenance: unknown }>(
@@ -299,10 +302,14 @@ export class ExecutionService {
         );
         const persisted = sanitizeMetadataProvenance(rows[0]?.provenance);
         if (persisted) {
-          return new Set<SourceKind>(persisted);
+          return { ok: true, sources: new Set<SourceKind>(persisted) };
         }
-      } catch {
-        // Fall back conservatively to structural plan connections if plan message lookup is unavailable.
+      } catch (err: any) {
+        return {
+          ok: false,
+          code: 'PROVENANCE_LOOKUP_FAILED',
+          reason: err?.message || 'Failed to load persisted plan turn provenance',
+        };
       }
     } else if (this.msgRepo?.listMessages && planId && convId) {
       try {
@@ -312,14 +319,18 @@ export class ExecutionService {
           .find((m) => m.role === 'assistant' && m.metadata?.type === 'plan' && m.metadata?.planId === planId);
         const persisted = sanitizeMetadataProvenance(matched?.metadata?.provenance);
         if (persisted) {
-          return new Set<SourceKind>(persisted);
+          return { ok: true, sources: new Set<SourceKind>(persisted) };
         }
-      } catch {
-        // Fall back conservatively when message list fails.
+      } catch (err: any) {
+        return {
+          ok: false,
+          code: 'PROVENANCE_LOOKUP_FAILED',
+          reason: err?.message || 'Failed to load persisted plan turn provenance',
+        };
       }
     }
 
-    // Fail closed when persisted turn provenance is missing or unreadable ('unknown' triggers approval checks).
+    // Fail closed when persisted turn provenance is missing ('unknown' triggers approval checks).
     const fallbackSources = new Set<SourceKind>(['user', 'unknown']);
     const planSteps: PlanStep[] = Array.isArray(planJson?.steps) ? planJson.steps : [];
     for (const step of planSteps) {
@@ -355,7 +366,7 @@ export class ExecutionService {
         fallbackSources.add('external');
       }
     }
-    return fallbackSources;
+    return { ok: true, sources: fallbackSources };
   }
 
   private makeApprovalExpectationResolver(
@@ -401,10 +412,22 @@ export class ExecutionService {
       ResolveExecutionPluginsOptions,
       'completedStepIds' | 'enforceAllStepArgsResolved'
     >,
-  ): Promise<{ ok: true } | { ok: false; code?: string; reason: string; requiresRepreview?: boolean }> {
+  ): Promise<
+    | { ok: true }
+    | { ok: false; status?: number; code?: string; reason: string; requiresRepreview?: boolean }
+  > {
     const connections = (planJson as any)?.connections;
     const resolvedConvId = conversation?.id ?? convId ?? (planJson as any)?.convId;
-    const turnSources = await this.resolvePlanTurnSources(planJson, planId, resolvedConvId);
+    const turnSourcesRes = await this.resolvePlanTurnSources(planJson, planId, resolvedConvId);
+    if (!turnSourcesRes.ok) {
+      return {
+        ok: false,
+        status: 503,
+        code: turnSourcesRes.code,
+        reason: turnSourcesRes.reason,
+      };
+    }
+    const turnSources = turnSourcesRes.sources;
     const steps: PlanStep[] = Array.isArray((planJson as any)?.steps)
       ? (planJson as any).steps
       : [];
@@ -841,10 +864,19 @@ export class ExecutionService {
       }
     }
 
-    const existingStepRows =
-      typeof this.stepRepo?.listSteps === 'function'
-        ? await this.stepRepo.listSteps(planId, 'planning').catch(() => [])
-        : [];
+    let existingStepRows: ExecutionStepRow[] = [];
+    if (typeof this.stepRepo?.listSteps === 'function') {
+      try {
+        existingStepRows = await this.stepRepo.listSteps(planId, 'planning');
+      } catch (err: any) {
+        return {
+          success: false,
+          status: 503,
+          code: 'STEP_STATE_LOOKUP_FAILED',
+          error: err?.message || 'Failed to read persisted execution steps',
+        };
+      }
+    }
     if (planRow.status === 'pending' && existingStepRows.length > 0) {
       return {
         success: false,
@@ -861,6 +893,14 @@ export class ExecutionService {
       planRow.conv_id,
     );
     if (!pluginCheck.ok) {
+      if (pluginCheck.status === 503) {
+        return {
+          success: false,
+          status: 503,
+          ...(pluginCheck.code ? { code: pluginCheck.code } : {}),
+          error: pluginCheck.reason,
+        };
+      }
       if (
         pluginCheck.requiresRepreview === true &&
         planRow.status === 'pending' &&
@@ -881,16 +921,7 @@ export class ExecutionService {
         if (!superseded) {
           const latest = await this.planRepo.getPlan(planId, 'planning').catch(() => null);
           const alreadyExecutedOrActive = Boolean(
-            latest &&
-              [
-                'approved',
-                'executing',
-                'completed',
-                'partial',
-                'failed',
-                'stopped',
-                'reconciliation_required',
-              ].includes(latest.status),
+            latest && EXECUTION_PLAN_STATUSES.includes(latest.status),
           );
           return {
             success: false,
@@ -989,7 +1020,12 @@ export class ExecutionService {
   private buildController(convId: string, planId: string, steps: PlanStep[], dbIds: Map<string, string>, context: AdapterContext, initialStates?: Record<string, StepState>, dispatch?: {userId: string; planHash: string}, conversation?: any, planJson?: any) {
     const stepLeaseMap = context.stepLeaseMap ?? new Map<string, string>();
     context.stepLeaseMap = stepLeaseMap;
-    let cachedTurnSourcesPromise: Promise<ReadonlySet<SourceKind>> | null = null;
+    let cachedTurnSourcesPromise:
+      | Promise<
+          | { ok: true; sources: ReadonlySet<SourceKind> }
+          | { ok: false; code: 'PROVENANCE_LOOKUP_FAILED'; reason: string }
+        >
+      | null = null;
     let cachedRequestTextsPromise: Promise<string[] | undefined> | null = null;
     const writePlan=dispatch&&isBoundSlackExecutableWritePlan({kind:'plan',thinking:'',summary:'',warnings:[],steps,connections:context.connections},dispatch.userId);
     const writeSnapshot:SlackExecutionSnapshot|undefined=writePlan&&dispatch?{planId,planHash:dispatch.planHash,userId:dispatch.userId,steps,bindings:context.connections!.myslack!}:undefined;
@@ -1031,11 +1067,26 @@ export class ExecutionService {
           let resolvedRuntimeCtx: PluginRuntimeContext | undefined;
           let stepCatalog: ReadonlyMap<string, ToolDefinition> | undefined = this.toolCatalog;
 
-          const turnSources = await (cachedTurnSourcesPromise ??= this.resolvePlanTurnSources(
+          const turnSourcesRes = await (cachedTurnSourcesPromise ??= this.resolvePlanTurnSources(
             { steps, connections: context.connections },
             planId,
             convId,
           ));
+          if (!turnSourcesRes.ok) {
+            cachedTurnSourcesPromise = null;
+            return {
+              stepId: step.id,
+              status: 'failed',
+              output: null,
+              error: {
+                category: 'NETWORK',
+                message: turnSourcesRes.reason || 'Failed to read plan turn provenance',
+                details: { requestSent: false, code: turnSourcesRes.code },
+              },
+              durationMs: Date.now() - stepStartTime,
+            };
+          }
+          const turnSources = turnSourcesRes.sources;
           const backfillCompletedStepIds = new Set<string>(outputs.keys());
           for (const state of Object.values(controller.getAllStepStates())) {
             if (state.status === 'succeeded' || state.status === 'skipped') {
@@ -1330,7 +1381,15 @@ export class ExecutionService {
         bindings: plan.plan_json.connections.myslack,
       });
     }
-    const existingRecoveryRows = await this.stepRepo.listSteps(plan.id, 'planning');
+    let existingRecoveryRows: ExecutionStepRow[];
+    try {
+      existingRecoveryRows = await this.stepRepo.listSteps(plan.id, 'planning');
+    } catch (err: any) {
+      throw Object.assign(
+        new Error(err?.message || 'Failed to read persisted execution steps'),
+        { status: 503, code: 'STEP_STATE_LOOKUP_FAILED' },
+      );
+    }
     // P1-01: enforce stop-only for ACCEPTED_ASYNC and external unknown steps before plugin revalidation or recovery CAS
     const before = restoredProgress(steps, existingRecoveryRows);
     validateRecoveryAction(plan.status, before.states, stepId, action, steps);
@@ -1375,6 +1434,12 @@ export class ExecutionService {
       { completedStepIds: recoveryCompletedStepIds },
     );
     if (!pluginRecoveryCheck.ok) {
+      if (pluginRecoveryCheck.status === 503) {
+        throw Object.assign(new Error(pluginRecoveryCheck.reason), {
+          status: 503,
+          ...(pluginRecoveryCheck.code ? { code: pluginRecoveryCheck.code } : {}),
+        });
+      }
       throw recoveryConflict(`Recovery denied: ${pluginRecoveryCheck.reason}`);
     }
     // Callers checked ownership with getOwnedPlan; claimRecovery checks it again in SQL.
@@ -2060,6 +2125,12 @@ export class ExecutionService {
         { completedStepIds: reuseCompletedStepIds },
       );
       if (!pluginRecoveryCheck.ok) {
+        if (pluginRecoveryCheck.status === 503) {
+          throw Object.assign(new Error(pluginRecoveryCheck.reason), {
+            status: 503,
+            ...(pluginRecoveryCheck.code ? { code: pluginRecoveryCheck.code } : {}),
+          });
+        }
         throw recoveryConflict(`Recovery denied: ${pluginRecoveryCheck.reason}`);
       }
       if (planRow.plan_json?.connections?.myslack) {
