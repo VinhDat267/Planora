@@ -1,0 +1,2318 @@
+{
+  "schemaVersion": 1,
+  "baseSha": "dd2b4512e0a0fe84af143784abe943641ffab858",
+  "serviceId": "trello",
+  "expectedInitialKind": "native",
+  "toolDefinitions": {
+    "trello.add_checklist": {
+      "description": "Thêm danh sách kiểm tra (checklist) và các mục con vào thẻ Trello.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cardId": {
+            "description": "ID của thẻ Trello",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "card"
+          },
+          "items": {
+            "description": "Danh sách các mục việc cần làm trong checklist (tối đa 100 mục, mỗi mục tối đa 512 ký tự)",
+            "items": {
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100,
+            "type": "array"
+          },
+          "title": {
+            "description": "Tiêu đề của checklist (tối đa 512 ký tự)",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "cardId",
+          "title"
+        ],
+        "type": "object"
+      },
+      "name": "trello.add_checklist",
+      "outputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "trello",
+      "sideEffect": "write"
+    },
+    "trello.add_comment": {
+      "description": "Thêm bình luận (comment) ghi chú hoặc cập nhật tiến độ vào thẻ Trello.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cardId": {
+            "description": "ID của thẻ Trello cần bình luận",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "card"
+          },
+          "text": {
+            "description": "Nội dung bình luận (tối đa 16384 ký tự)",
+            "maxLength": 16384,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "cardId",
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "trello.add_comment",
+      "outputSchema": {
+        "properties": {
+          "cardId": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "cardId",
+          "text"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "trello",
+      "sideEffect": "write"
+    },
+    "trello.add_label": {
+      "description": "Gắn một nhãn (label) có sẵn của bảng vào thẻ Trello đã có, ví dụ để phân loại hoặc đánh dấu độ ưu tiên. Nhãn phải thuộc cùng bảng với thẻ.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cardId": {
+            "description": "ID của thẻ Trello",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "card"
+          },
+          "labelId": {
+            "description": "ID của nhãn (lấy từ trello.search_labels)",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "trello_label"
+          }
+        },
+        "required": [
+          "cardId",
+          "labelId"
+        ],
+        "type": "object"
+      },
+      "name": "trello.add_label",
+      "outputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "idLabels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "labelId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "labelId"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "trello",
+      "sideEffect": "write"
+    },
+    "trello.add_member": {
+      "description": "Gán thành viên vào một thẻ Trello đã có. Với thẻ sắp tạo trong cùng plan, dùng idMembers của trello.create_card thay cho tool này.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cardId": {
+            "description": "ID của thẻ Trello",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "card"
+          },
+          "memberId": {
+            "description": "ID của thành viên Trello cần gán",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "member"
+          }
+        },
+        "required": [
+          "cardId",
+          "memberId"
+        ],
+        "type": "object"
+      },
+      "name": "trello.add_member",
+      "outputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "idMembers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "idMembers"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "trello",
+      "sideEffect": "write"
+    },
+    "trello.create_card": {
+      "description": "Tạo thẻ (card) mới trên một danh sách Trello xác định. Gán thành viên ngay khi tạo bằng idMembers, gắn nhãn bằng idLabels (lấy từ trello.search_labels).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "desc": {
+            "description": "Mô tả chi tiết nội dung thẻ (tối đa 16384 ký tự)",
+            "maxLength": 16384,
+            "type": "string"
+          },
+          "due": {
+            "description": "Hạn chót hoàn thành (ISO-8601 date-time có múi giờ, ví dụ 2026-10-02T17:00:00+07:00)",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,3})?)?(?:Z|[+-]\\d{2}:\\d{2})$",
+            "type": "string"
+          },
+          "dueComplete": {
+            "description": "Đánh dấu đã hoàn thành hạn chót (true) hoặc chưa hoàn thành (false)",
+            "type": "boolean"
+          },
+          "idLabels": {
+            "description": "Danh sách ID nhãn (label) thuộc cùng bảng với danh sách chứa thẻ",
+            "items": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": "array",
+            "x-resource": "trello_label"
+          },
+          "idMembers": {
+            "description": "Danh sách ID thành viên được gán vào thẻ",
+            "items": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+              "type": "string"
+            },
+            "type": "array",
+            "x-resource": "member"
+          },
+          "listId": {
+            "description": "ID của danh sách Trello chứa thẻ mới",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "list"
+          },
+          "title": {
+            "description": "Tiêu đề của thẻ (tối đa 512 ký tự)",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "listId",
+          "title"
+        ],
+        "type": "object"
+      },
+      "name": "trello.create_card",
+      "outputSchema": {
+        "properties": {
+          "dueComplete": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "listId": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "trello",
+      "sideEffect": "write"
+    },
+    "trello.create_list": {
+      "description": "Tạo danh sách/cột (list) mới trên một bảng Trello.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "boardId": {
+            "description": "ID của bảng Trello nơi cần tạo danh sách mới",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "board"
+          },
+          "name": {
+            "description": "Tên của danh sách/cột mới (ví dụ: Sprint 15 - Cần làm; tối đa 512 ký tự)",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "pos": {
+            "description": "Vị trí cột mới trên bảng (top hoặc bottom, tùy chọn)",
+            "enum": [
+              "top",
+              "bottom"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "boardId",
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "trello.create_list",
+      "outputSchema": {
+        "properties": {
+          "boardId": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "boardId"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "trello",
+      "sideEffect": "write"
+    },
+    "trello.get_card": {
+      "description": "Lấy thông tin chi tiết của một thẻ Trello bằng cardId.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cardId": {
+            "description": "ID của thẻ Trello cần xem chi tiết",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "cardId"
+        ],
+        "type": "object"
+      },
+      "name": "trello.get_card",
+      "outputSchema": {
+        "properties": {
+          "boardId": {
+            "type": "string"
+          },
+          "checklists": {
+            "items": {
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "items": {
+                  "items": {
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "state": {
+                        "type": "string"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "desc": {
+            "type": "string"
+          },
+          "due": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dueComplete": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "idMembers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "listId": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "trello",
+      "sideEffect": "read"
+    },
+    "trello.remove_label": {
+      "description": "Gỡ một nhãn (label) khỏi thẻ Trello. Không xóa nhãn khỏi bảng.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cardId": {
+            "description": "ID của thẻ Trello",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "card"
+          },
+          "labelId": {
+            "description": "ID của nhãn cần gỡ khỏi thẻ",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "trello_label"
+          }
+        },
+        "required": [
+          "cardId",
+          "labelId"
+        ],
+        "type": "object"
+      },
+      "name": "trello.remove_label",
+      "outputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "labelId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "labelId"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "trello",
+      "sideEffect": "write"
+    },
+    "trello.remove_member": {
+      "description": "Gỡ một thành viên khỏi thẻ Trello để điều phối lại người phụ trách.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cardId": {
+            "description": "ID của thẻ Trello",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "card"
+          },
+          "memberId": {
+            "description": "ID của thành viên Trello cần gỡ khỏi thẻ",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "member"
+          }
+        },
+        "required": [
+          "cardId",
+          "memberId"
+        ],
+        "type": "object"
+      },
+      "name": "trello.remove_member",
+      "outputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "idMembers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "idMembers"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "trello",
+      "sideEffect": "write"
+    },
+    "trello.search_boards": {
+      "description": "Tìm kiếm bảng (boards) trên Trello theo từ khóa hoặc tên.",
+      "discovers": "board",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 10,
+            "description": "Số lượng kết quả tối đa trả về (tối đa 10)",
+            "maximum": 10,
+            "type": "number"
+          },
+          "query": {
+            "description": "Từ khóa tên bảng cần tìm kiếm",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "listable": true,
+      "name": "trello.search_boards",
+      "outputSchema": {
+        "items": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "riskLevel": "low",
+      "service": "trello",
+      "sideEffect": "read"
+    },
+    "trello.search_cards": {
+      "description": "Tìm kiếm thẻ (cards) trong Trello theo từ khóa.",
+      "discovers": "card",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "boardId": {
+            "description": "ID bảng Trello để thu hẹp phạm vi (tùy chọn)",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "board"
+          },
+          "limit": {
+            "default": 10,
+            "description": "Số lượng kết quả tối đa (tối đa 50)",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "number"
+          },
+          "listId": {
+            "description": "ID danh sách Trello để thu hẹp phạm vi (tùy chọn)",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "list"
+          },
+          "query": {
+            "description": "Từ khóa tìm kiếm card",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "trello.search_cards",
+      "outputSchema": {
+        "items": {
+          "properties": {
+            "boardId": {
+              "type": "string"
+            },
+            "dateLastActivity": {
+              "type": "string"
+            },
+            "due": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "dueComplete": {
+              "type": "boolean"
+            },
+            "id": {
+              "type": "string"
+            },
+            "idMembers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "labels": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "listId": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "riskLevel": "low",
+      "service": "trello",
+      "sideEffect": "read"
+    },
+    "trello.search_labels": {
+      "description": "Liệt kê hoặc tìm nhãn (labels) của một bảng Trello theo tên/màu để lấy labelId trước khi gắn nhãn cho thẻ.",
+      "discovers": "trello_label",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "boardId": {
+            "description": "ID của bảng Trello chứa nhãn (bắt buộc; tìm bảng trước)",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "board"
+          },
+          "limit": {
+            "default": 10,
+            "description": "Số lượng kết quả tối đa (tối đa 10)",
+            "maximum": 10,
+            "minimum": 1,
+            "type": "number"
+          },
+          "query": {
+            "description": "Từ khóa lọc theo tên hoặc màu nhãn (tùy chọn)",
+            "maxLength": 512,
+            "type": "string"
+          }
+        },
+        "required": [
+          "boardId"
+        ],
+        "type": "object"
+      },
+      "listable": true,
+      "name": "trello.search_labels",
+      "outputSchema": {
+        "items": {
+          "properties": {
+            "boardId": {
+              "type": "string"
+            },
+            "color": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "riskLevel": "low",
+      "service": "trello",
+      "sideEffect": "read"
+    },
+    "trello.search_lists": {
+      "description": "Tìm kiếm hoặc liệt kê các danh sách (lists) trong một bảng Trello cụ thể.",
+      "discovers": "list",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "boardId": {
+            "description": "ID của bảng Trello",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "board"
+          },
+          "limit": {
+            "default": 10,
+            "description": "Số lượng kết quả tối đa trả về (tối đa 10)",
+            "maximum": 10,
+            "type": "number"
+          },
+          "query": {
+            "description": "Từ khóa lọc tên danh sách (tùy chọn)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "boardId"
+        ],
+        "type": "object"
+      },
+      "listable": true,
+      "name": "trello.search_lists",
+      "outputSchema": {
+        "items": {
+          "properties": {
+            "boardId": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "boardId"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "riskLevel": "low",
+      "service": "trello",
+      "sideEffect": "read"
+    },
+    "trello.search_members": {
+      "description": "Tìm kiếm thành viên Trello theo tên hoặc username để lấy memberId.",
+      "discovers": "member",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "boardId": {
+            "description": "ID của bảng chứa thành viên (bắt buộc; tìm bảng trước)",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "board"
+          },
+          "limit": {
+            "default": 10,
+            "description": "Số lượng kết quả tối đa (tối đa 10)",
+            "maximum": 10,
+            "type": "number"
+          },
+          "query": {
+            "description": "Tên hoặc username của thành viên cần tìm",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query",
+          "boardId"
+        ],
+        "type": "object"
+      },
+      "listable": true,
+      "name": "trello.search_members",
+      "outputSchema": {
+        "items": {
+          "properties": {
+            "fullName": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "username": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "fullName"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "riskLevel": "low",
+      "service": "trello",
+      "sideEffect": "read"
+    },
+    "trello.set_card_due_complete": {
+      "description": "Đánh dấu hoàn thành (dueComplete = true) hoặc mở lại (dueComplete = false) hạn chót của một thẻ Trello mà không làm ẩn/lưu trữ thẻ.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cardId": {
+            "description": "ID của thẻ Trello cần đánh dấu hoàn thành hạn chót",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "card"
+          },
+          "dueComplete": {
+            "description": "true nếu đã hoàn thành đúng hạn, false nếu mở lại chưa hoàn thành",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "cardId",
+          "dueComplete"
+        ],
+        "type": "object"
+      },
+      "name": "trello.set_card_due_complete",
+      "outputSchema": {
+        "properties": {
+          "dueComplete": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "dueComplete"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "trello",
+      "sideEffect": "write"
+    },
+    "trello.update_card": {
+      "description": "Cập nhật tiêu đề, mô tả, deadline, trạng thái hoặc di chuyển thẻ Trello sang danh sách khác trong cùng bảng. closed: true sẽ lưu trữ (archive) thẻ, thẻ biến khỏi bảng; chỉ dùng khi người dùng yêu cầu lưu trữ/đóng thẻ.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cardId": {
+            "description": "ID của thẻ cần cập nhật",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "card"
+          },
+          "closed": {
+            "description": "true = lưu trữ (archive) thẻ, thẻ biến khỏi bảng; false = khôi phục thẻ đã lưu trữ",
+            "type": "boolean"
+          },
+          "desc": {
+            "description": "Mô tả mới của thẻ (tùy chọn, tối đa 16384 ký tự)",
+            "maxLength": 16384,
+            "type": "string"
+          },
+          "due": {
+            "description": "Hạn chót hoàn thành mới (ISO-8601 date-time có múi giờ, tùy chọn)",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,3})?)?(?:Z|[+-]\\d{2}:\\d{2})$",
+            "type": "string"
+          },
+          "dueComplete": {
+            "description": "Đánh dấu đã hoàn thành hạn chót (true) hoặc chưa hoàn thành (false)",
+            "type": "boolean"
+          },
+          "idList": {
+            "description": "ID danh sách mới (cùng bảng với thẻ) nếu muốn di chuyển thẻ",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "list"
+          },
+          "title": {
+            "description": "Tiêu đề mới của thẻ (tùy chọn, tối đa 512 ký tự)",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "cardId"
+        ],
+        "type": "object"
+      },
+      "name": "trello.update_card",
+      "outputSchema": {
+        "properties": {
+          "dueComplete": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "listId": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "trello",
+      "sideEffect": "write"
+    },
+    "trello.update_checklist_item": {
+      "description": "Đánh dấu hoàn thành (complete) hoặc chưa hoàn thành (incomplete) một mục con trong checklist của thẻ Trello theo tên mục.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cardId": {
+            "description": "ID của thẻ Trello chứa checklist",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string",
+            "x-resource": "card"
+          },
+          "checkItemId": {
+            "description": "ID của mục checklist (tùy chọn nếu đã biết)",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+            "type": "string"
+          },
+          "itemName": {
+            "description": "Tên mục công việc con trong checklist cần cập nhật trạng thái",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "state": {
+            "description": "Trạng thái mới của mục checklist: complete (đã xong) hoặc incomplete (chưa xong)",
+            "enum": [
+              "complete",
+              "incomplete"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "cardId",
+          "itemName",
+          "state"
+        ],
+        "type": "object"
+      },
+      "name": "trello.update_checklist_item",
+      "outputSchema": {
+        "properties": {
+          "cardId": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "cardId",
+          "name",
+          "state"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "trello",
+      "sideEffect": "write"
+    }
+  },
+  "scenarios": {
+    "personal_catalog": {
+      "plugins": [
+        {
+          "id": "trello",
+          "kind": "native",
+          "capabilities": {
+            "digestSource": true,
+            "digestDestination": false,
+            "hasRoutes": true,
+            "hasScopeCandidates": true,
+            "hasTestConnection": true
+          }
+        }
+      ],
+      "toolNames": [
+        "trello.add_checklist",
+        "trello.add_comment",
+        "trello.add_label",
+        "trello.add_member",
+        "trello.create_card",
+        "trello.create_list",
+        "trello.get_card",
+        "trello.remove_label",
+        "trello.remove_member",
+        "trello.search_boards",
+        "trello.search_cards",
+        "trello.search_labels",
+        "trello.search_lists",
+        "trello.search_members",
+        "trello.set_card_due_complete",
+        "trello.update_card",
+        "trello.update_checklist_item"
+      ],
+      "owners": {
+        "trello.add_checklist": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_comment": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_label": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_member": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.create_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.create_list": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.get_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.remove_label": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.remove_member": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_boards": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_cards": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_labels": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_lists": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_members": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.set_card_due_complete": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.update_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.update_checklist_item": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        }
+      },
+      "bindings": {
+        "native:trello": {
+          "pluginId": "trello",
+          "bindingKey": "native:trello",
+          "credentialId": "30000000-0000-4000-8000-000000000016",
+          "identityVersion": 1,
+          "authConfigHash": "d4e064fc46fd328814861a3a4ae9e39705dcb008ce113f1b3568e761cfa19124",
+          "scopeHash": "5dff867a14cafbd457d712a06f3d7164fd746376dff88748ef429226e2c61eed",
+          "sandbox": false
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_planning": {
+      "plugins": [
+        {
+          "id": "trello",
+          "kind": "native",
+          "capabilities": {
+            "digestSource": true,
+            "digestDestination": false,
+            "hasRoutes": true,
+            "hasScopeCandidates": true,
+            "hasTestConnection": true
+          }
+        }
+      ],
+      "toolNames": [
+        "trello.add_checklist",
+        "trello.add_comment",
+        "trello.add_label",
+        "trello.add_member",
+        "trello.create_card",
+        "trello.create_list",
+        "trello.get_card",
+        "trello.remove_label",
+        "trello.remove_member",
+        "trello.search_boards",
+        "trello.search_cards",
+        "trello.search_labels",
+        "trello.search_lists",
+        "trello.search_members",
+        "trello.set_card_due_complete",
+        "trello.update_card",
+        "trello.update_checklist_item"
+      ],
+      "owners": {
+        "trello.add_checklist": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_comment": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_label": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_member": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.create_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.create_list": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.get_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.remove_label": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.remove_member": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_boards": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_cards": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_labels": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_lists": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_members": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.set_card_due_complete": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.update_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.update_checklist_item": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        }
+      },
+      "bindings": {
+        "native:trello": {
+          "pluginId": "trello",
+          "bindingKey": "native:trello",
+          "credentialId": "30000000-0000-4000-8000-000000000016",
+          "identityVersion": 1,
+          "authConfigHash": "d4e064fc46fd328814861a3a4ae9e39705dcb008ce113f1b3568e761cfa19124",
+          "scopeHash": "5dff867a14cafbd457d712a06f3d7164fd746376dff88748ef429226e2c61eed",
+          "sandbox": false
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_execution": {
+      "plugins": [
+        {
+          "id": "trello",
+          "kind": "native",
+          "capabilities": {
+            "digestSource": true,
+            "digestDestination": false,
+            "hasRoutes": true,
+            "hasScopeCandidates": true,
+            "hasTestConnection": true
+          }
+        }
+      ],
+      "toolNames": [
+        "trello.add_checklist",
+        "trello.add_comment",
+        "trello.add_label",
+        "trello.add_member",
+        "trello.create_card",
+        "trello.create_list",
+        "trello.get_card",
+        "trello.remove_label",
+        "trello.remove_member",
+        "trello.search_boards",
+        "trello.search_cards",
+        "trello.search_labels",
+        "trello.search_lists",
+        "trello.search_members",
+        "trello.set_card_due_complete",
+        "trello.update_card",
+        "trello.update_checklist_item"
+      ],
+      "owners": {
+        "trello.add_checklist": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_comment": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_label": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_member": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.create_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.create_list": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.get_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.remove_label": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.remove_member": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_boards": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_cards": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_labels": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_lists": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_members": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.set_card_due_complete": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.update_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.update_checklist_item": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        }
+      },
+      "bindings": {
+        "native:trello": {
+          "pluginId": "trello",
+          "bindingKey": "native:trello",
+          "credentialId": "30000000-0000-4000-8000-000000000016",
+          "identityVersion": 1,
+          "authConfigHash": "d4e064fc46fd328814861a3a4ae9e39705dcb008ce113f1b3568e761cfa19124",
+          "scopeHash": "5dff867a14cafbd457d712a06f3d7164fd746376dff88748ef429226e2c61eed",
+          "sandbox": false
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_catalog": {
+      "plugins": [
+        {
+          "id": "trello",
+          "kind": "native",
+          "capabilities": {
+            "digestSource": true,
+            "digestDestination": false,
+            "hasRoutes": true,
+            "hasScopeCandidates": true,
+            "hasTestConnection": true
+          }
+        }
+      ],
+      "toolNames": [
+        "trello.add_checklist",
+        "trello.add_comment",
+        "trello.add_label",
+        "trello.add_member",
+        "trello.create_card",
+        "trello.create_list",
+        "trello.get_card",
+        "trello.remove_label",
+        "trello.remove_member",
+        "trello.search_boards",
+        "trello.search_cards",
+        "trello.search_labels",
+        "trello.search_lists",
+        "trello.search_members",
+        "trello.set_card_due_complete",
+        "trello.update_card",
+        "trello.update_checklist_item"
+      ],
+      "owners": {
+        "trello.add_checklist": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_comment": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_label": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_member": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.create_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.create_list": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.get_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.remove_label": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.remove_member": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_boards": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_cards": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_labels": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_lists": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_members": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.set_card_due_complete": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.update_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.update_checklist_item": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        }
+      },
+      "bindings": {
+        "native:trello": {
+          "pluginId": "trello",
+          "bindingKey": "native:trello",
+          "credentialId": "30000000-0000-4000-8000-000000000016",
+          "identityVersion": 1,
+          "authConfigHash": "d4e064fc46fd328814861a3a4ae9e39705dcb008ce113f1b3568e761cfa19124",
+          "scopeHash": "5d119db0e305806d8c9a4bb65b450fd96213dcf9e9d202a45e664eae113a93d9",
+          "sandbox": false
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_planning": {
+      "plugins": [
+        {
+          "id": "trello",
+          "kind": "native",
+          "capabilities": {
+            "digestSource": true,
+            "digestDestination": false,
+            "hasRoutes": true,
+            "hasScopeCandidates": true,
+            "hasTestConnection": true
+          }
+        }
+      ],
+      "toolNames": [
+        "trello.add_checklist",
+        "trello.add_comment",
+        "trello.add_label",
+        "trello.add_member",
+        "trello.create_card",
+        "trello.create_list",
+        "trello.get_card",
+        "trello.remove_label",
+        "trello.remove_member",
+        "trello.search_boards",
+        "trello.search_cards",
+        "trello.search_labels",
+        "trello.search_lists",
+        "trello.search_members",
+        "trello.set_card_due_complete",
+        "trello.update_card",
+        "trello.update_checklist_item"
+      ],
+      "owners": {
+        "trello.add_checklist": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_comment": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_label": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_member": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.create_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.create_list": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.get_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.remove_label": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.remove_member": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_boards": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_cards": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_labels": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_lists": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_members": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.set_card_due_complete": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.update_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.update_checklist_item": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        }
+      },
+      "bindings": {
+        "native:trello": {
+          "pluginId": "trello",
+          "bindingKey": "native:trello",
+          "credentialId": "30000000-0000-4000-8000-000000000016",
+          "identityVersion": 1,
+          "authConfigHash": "d4e064fc46fd328814861a3a4ae9e39705dcb008ce113f1b3568e761cfa19124",
+          "scopeHash": "5d119db0e305806d8c9a4bb65b450fd96213dcf9e9d202a45e664eae113a93d9",
+          "sandbox": false
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_execution": {
+      "plugins": [
+        {
+          "id": "trello",
+          "kind": "native",
+          "capabilities": {
+            "digestSource": true,
+            "digestDestination": false,
+            "hasRoutes": true,
+            "hasScopeCandidates": true,
+            "hasTestConnection": true
+          }
+        }
+      ],
+      "toolNames": [
+        "trello.add_checklist",
+        "trello.add_comment",
+        "trello.add_label",
+        "trello.add_member",
+        "trello.create_card",
+        "trello.create_list",
+        "trello.get_card",
+        "trello.remove_label",
+        "trello.remove_member",
+        "trello.search_boards",
+        "trello.search_cards",
+        "trello.search_labels",
+        "trello.search_lists",
+        "trello.search_members",
+        "trello.set_card_due_complete",
+        "trello.update_card",
+        "trello.update_checklist_item"
+      ],
+      "owners": {
+        "trello.add_checklist": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_comment": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_label": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_member": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.create_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.create_list": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.get_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.remove_label": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.remove_member": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_boards": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_cards": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_labels": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_lists": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_members": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.set_card_due_complete": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.update_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.update_checklist_item": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        }
+      },
+      "bindings": {
+        "native:trello": {
+          "pluginId": "trello",
+          "bindingKey": "native:trello",
+          "credentialId": "30000000-0000-4000-8000-000000000016",
+          "identityVersion": 1,
+          "authConfigHash": "d4e064fc46fd328814861a3a4ae9e39705dcb008ce113f1b3568e761cfa19124",
+          "scopeHash": "5d119db0e305806d8c9a4bb65b450fd96213dcf9e9d202a45e664eae113a93d9",
+          "sandbox": false
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_catalog": {
+      "plugins": [
+        {
+          "id": "trello",
+          "kind": "native",
+          "capabilities": {
+            "digestSource": true,
+            "digestDestination": false,
+            "hasRoutes": true,
+            "hasScopeCandidates": true,
+            "hasTestConnection": true
+          }
+        }
+      ],
+      "toolNames": [
+        "trello.add_checklist",
+        "trello.add_comment",
+        "trello.add_label",
+        "trello.add_member",
+        "trello.create_card",
+        "trello.create_list",
+        "trello.get_card",
+        "trello.remove_label",
+        "trello.remove_member",
+        "trello.search_boards",
+        "trello.search_cards",
+        "trello.search_labels",
+        "trello.search_lists",
+        "trello.search_members",
+        "trello.set_card_due_complete",
+        "trello.update_card",
+        "trello.update_checklist_item"
+      ],
+      "owners": {
+        "trello.add_checklist": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_comment": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_label": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_member": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.create_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.create_list": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.get_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.remove_label": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.remove_member": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_boards": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_cards": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_labels": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_lists": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_members": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.set_card_due_complete": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.update_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.update_checklist_item": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        }
+      },
+      "bindings": {
+        "native:trello": {
+          "pluginId": "trello",
+          "bindingKey": "native:trello",
+          "credentialId": "30000000-0000-4000-8000-000000000016",
+          "identityVersion": 1,
+          "authConfigHash": "d4e064fc46fd328814861a3a4ae9e39705dcb008ce113f1b3568e761cfa19124",
+          "scopeHash": "5dff867a14cafbd457d712a06f3d7164fd746376dff88748ef429226e2c61eed",
+          "sandbox": false
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_planning": {
+      "plugins": [
+        {
+          "id": "trello",
+          "kind": "native",
+          "capabilities": {
+            "digestSource": true,
+            "digestDestination": false,
+            "hasRoutes": true,
+            "hasScopeCandidates": true,
+            "hasTestConnection": true
+          }
+        }
+      ],
+      "toolNames": [
+        "trello.add_checklist",
+        "trello.add_comment",
+        "trello.add_label",
+        "trello.add_member",
+        "trello.create_card",
+        "trello.create_list",
+        "trello.get_card",
+        "trello.remove_label",
+        "trello.remove_member",
+        "trello.search_boards",
+        "trello.search_cards",
+        "trello.search_labels",
+        "trello.search_lists",
+        "trello.search_members",
+        "trello.set_card_due_complete",
+        "trello.update_card",
+        "trello.update_checklist_item"
+      ],
+      "owners": {
+        "trello.add_checklist": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_comment": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_label": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_member": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.create_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.create_list": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.get_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.remove_label": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.remove_member": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_boards": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_cards": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_labels": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_lists": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_members": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.set_card_due_complete": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.update_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.update_checklist_item": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        }
+      },
+      "bindings": {
+        "native:trello": {
+          "pluginId": "trello",
+          "bindingKey": "native:trello",
+          "credentialId": "30000000-0000-4000-8000-000000000016",
+          "identityVersion": 1,
+          "authConfigHash": "d4e064fc46fd328814861a3a4ae9e39705dcb008ce113f1b3568e761cfa19124",
+          "scopeHash": "5dff867a14cafbd457d712a06f3d7164fd746376dff88748ef429226e2c61eed",
+          "sandbox": false
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_execution": {
+      "plugins": [
+        {
+          "id": "trello",
+          "kind": "native",
+          "capabilities": {
+            "digestSource": true,
+            "digestDestination": false,
+            "hasRoutes": true,
+            "hasScopeCandidates": true,
+            "hasTestConnection": true
+          }
+        }
+      ],
+      "toolNames": [
+        "trello.add_checklist",
+        "trello.add_comment",
+        "trello.add_label",
+        "trello.add_member",
+        "trello.create_card",
+        "trello.create_list",
+        "trello.get_card",
+        "trello.remove_label",
+        "trello.remove_member",
+        "trello.search_boards",
+        "trello.search_cards",
+        "trello.search_labels",
+        "trello.search_lists",
+        "trello.search_members",
+        "trello.set_card_due_complete",
+        "trello.update_card",
+        "trello.update_checklist_item"
+      ],
+      "owners": {
+        "trello.add_checklist": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_comment": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_label": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.add_member": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.create_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.create_list": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.get_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.remove_label": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.remove_member": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_boards": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_cards": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_labels": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_lists": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.search_members": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.set_card_due_complete": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.update_card": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        },
+        "trello.update_checklist_item": {
+          "pluginId": "trello",
+          "kind": "native",
+          "bindingKey": "native:trello"
+        }
+      },
+      "bindings": {
+        "native:trello": {
+          "pluginId": "trello",
+          "bindingKey": "native:trello",
+          "credentialId": "30000000-0000-4000-8000-000000000016",
+          "identityVersion": 1,
+          "authConfigHash": "d4e064fc46fd328814861a3a4ae9e39705dcb008ce113f1b3568e761cfa19124",
+          "scopeHash": "5dff867a14cafbd457d712a06f3d7164fd746376dff88748ef429226e2c61eed",
+          "sandbox": false
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    }
+  }
+}

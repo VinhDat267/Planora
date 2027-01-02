@@ -1,0 +1,578 @@
+{
+  "schemaVersion": 1,
+  "baseSha": "dd2b4512e0a0fe84af143784abe943641ffab858",
+  "serviceId": "calendar",
+  "expectedInitialKind": "legacy_bridge",
+  "toolDefinitions": {
+    "calendar.create_event": {
+      "description": "Sau khi duyệt, tạo sự kiện tối đa 24 giờ trong lịch đã tìm thấy; ISO có múi giờ, không mời người khác hay gửi thông báo.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "calendarId": {
+            "pattern": "^(?!primary$)(?!\\.{1,2}$)[A-Za-z0-9_.+#-]{1,254}(?:@[A-Za-z0-9.-]{1,253})?$",
+            "type": "string",
+            "x-resource": "calendar"
+          },
+          "description": {
+            "maxLength": 4000,
+            "type": "string"
+          },
+          "end": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?(?:Z|[+-]\\d{2}:\\d{2})$",
+            "type": "string"
+          },
+          "location": {
+            "maxLength": 1000,
+            "type": "string"
+          },
+          "start": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?(?:Z|[+-]\\d{2}:\\d{2})$",
+            "type": "string"
+          },
+          "summary": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "calendarId",
+          "summary",
+          "start",
+          "end"
+        ],
+        "type": "object"
+      },
+      "name": "calendar.create_event",
+      "outputSchema": {
+        "properties": {
+          "end": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "start": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "start",
+          "end",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "calendar",
+      "sideEffect": "write"
+    },
+    "calendar.list_calendars": {
+      "description": "Liệt kê các lịch trong allowlist và lọc theo tên; query rỗng để lấy danh sách.",
+      "discovers": "calendar",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 10,
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "listable": true,
+      "name": "calendar.list_calendars",
+      "outputSchema": {
+        "items": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "timeZone": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "title",
+            "timeZone"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "riskLevel": "low",
+      "service": "calendar",
+      "sideEffect": "read"
+    },
+    "calendar.list_events": {
+      "description": "Xem tối đa 20 sự kiện theo giờ bắt đầu trong một lịch đã tìm thấy, khoảng tối đa 31 ngày; thời gian ISO có múi giờ. Tiêu đề tối đa 200 ký tự, dài hơn thì bị cắt và kết quả có truncated: true.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "calendarId": {
+            "pattern": "^(?!primary$)(?!\\.{1,2}$)[A-Za-z0-9_.+#-]{1,254}(?:@[A-Za-z0-9.-]{1,253})?$",
+            "type": "string",
+            "x-resource": "calendar"
+          },
+          "limit": {
+            "default": 20,
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "type": "string"
+          },
+          "timeMax": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?(?:Z|[+-]\\d{2}:\\d{2})$",
+            "type": "string"
+          },
+          "timeMin": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?(?:Z|[+-]\\d{2}:\\d{2})$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "calendarId",
+          "timeMin",
+          "timeMax"
+        ],
+        "type": "object"
+      },
+      "name": "calendar.list_events",
+      "outputSchema": {
+        "properties": {
+          "events": {
+            "items": {
+              "properties": {
+                "end": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "start": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "start",
+                "end",
+                "url"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "events"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "calendar",
+      "sideEffect": "read"
+    }
+  },
+  "scenarios": {
+    "personal_catalog": {
+      "plugins": [
+        {
+          "id": "calendar",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_planning": {
+      "plugins": [
+        {
+          "id": "calendar",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_execution": {
+      "plugins": [
+        {
+          "id": "calendar",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_catalog": {
+      "plugins": [
+        {
+          "id": "calendar",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "calendar.create_event",
+        "calendar.list_calendars",
+        "calendar.list_events"
+      ],
+      "owners": {
+        "calendar.create_event": {
+          "pluginId": "calendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:calendar"
+        },
+        "calendar.list_calendars": {
+          "pluginId": "calendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:calendar"
+        },
+        "calendar.list_events": {
+          "pluginId": "calendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:calendar"
+        }
+      },
+      "bindings": {
+        "native:calendar": {
+          "pluginId": "calendar",
+          "bindingKey": "native:calendar",
+          "credentialId": "30000000-0000-4000-8000-000000000004",
+          "identityVersion": 1,
+          "authConfigHash": "21d6e5563c9138072332f73a2577b187e4d329ed84ded57ec6f4360ec6a9447a",
+          "scopeHash": "276ad9f56eea9a01a544ca6ab7685442c044423cd17a29f0c39fb617c132067e",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_planning": {
+      "plugins": [
+        {
+          "id": "calendar",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "calendar.create_event",
+        "calendar.list_calendars",
+        "calendar.list_events"
+      ],
+      "owners": {
+        "calendar.create_event": {
+          "pluginId": "calendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:calendar"
+        },
+        "calendar.list_calendars": {
+          "pluginId": "calendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:calendar"
+        },
+        "calendar.list_events": {
+          "pluginId": "calendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:calendar"
+        }
+      },
+      "bindings": {
+        "native:calendar": {
+          "pluginId": "calendar",
+          "bindingKey": "native:calendar",
+          "credentialId": "30000000-0000-4000-8000-000000000004",
+          "identityVersion": 1,
+          "authConfigHash": "21d6e5563c9138072332f73a2577b187e4d329ed84ded57ec6f4360ec6a9447a",
+          "scopeHash": "276ad9f56eea9a01a544ca6ab7685442c044423cd17a29f0c39fb617c132067e",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_execution": {
+      "plugins": [
+        {
+          "id": "calendar",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "calendar.create_event",
+        "calendar.list_calendars",
+        "calendar.list_events"
+      ],
+      "owners": {
+        "calendar.create_event": {
+          "pluginId": "calendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:calendar"
+        },
+        "calendar.list_calendars": {
+          "pluginId": "calendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:calendar"
+        },
+        "calendar.list_events": {
+          "pluginId": "calendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:calendar"
+        }
+      },
+      "bindings": {
+        "native:calendar": {
+          "pluginId": "calendar",
+          "bindingKey": "native:calendar",
+          "credentialId": "30000000-0000-4000-8000-000000000004",
+          "identityVersion": 1,
+          "authConfigHash": "21d6e5563c9138072332f73a2577b187e4d329ed84ded57ec6f4360ec6a9447a",
+          "scopeHash": "276ad9f56eea9a01a544ca6ab7685442c044423cd17a29f0c39fb617c132067e",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_catalog": {
+      "plugins": [
+        {
+          "id": "calendar",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "calendar.create_event",
+        "calendar.list_calendars",
+        "calendar.list_events"
+      ],
+      "owners": {
+        "calendar.create_event": {
+          "pluginId": "calendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:calendar"
+        },
+        "calendar.list_calendars": {
+          "pluginId": "calendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:calendar"
+        },
+        "calendar.list_events": {
+          "pluginId": "calendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:calendar"
+        }
+      },
+      "bindings": {
+        "native:calendar": {
+          "pluginId": "calendar",
+          "bindingKey": "native:calendar",
+          "credentialId": "30000000-0000-4000-8000-000000000005",
+          "identityVersion": 1,
+          "authConfigHash": "21d6e5563c9138072332f73a2577b187e4d329ed84ded57ec6f4360ec6a9447a",
+          "scopeHash": "276ad9f56eea9a01a544ca6ab7685442c044423cd17a29f0c39fb617c132067e",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_planning": {
+      "plugins": [
+        {
+          "id": "calendar",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "calendar.create_event",
+        "calendar.list_calendars",
+        "calendar.list_events"
+      ],
+      "owners": {
+        "calendar.create_event": {
+          "pluginId": "calendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:calendar"
+        },
+        "calendar.list_calendars": {
+          "pluginId": "calendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:calendar"
+        },
+        "calendar.list_events": {
+          "pluginId": "calendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:calendar"
+        }
+      },
+      "bindings": {
+        "native:calendar": {
+          "pluginId": "calendar",
+          "bindingKey": "native:calendar",
+          "credentialId": "30000000-0000-4000-8000-000000000005",
+          "identityVersion": 1,
+          "authConfigHash": "21d6e5563c9138072332f73a2577b187e4d329ed84ded57ec6f4360ec6a9447a",
+          "scopeHash": "276ad9f56eea9a01a544ca6ab7685442c044423cd17a29f0c39fb617c132067e",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_execution": {
+      "plugins": [
+        {
+          "id": "calendar",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "calendar.create_event",
+        "calendar.list_calendars",
+        "calendar.list_events"
+      ],
+      "owners": {
+        "calendar.create_event": {
+          "pluginId": "calendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:calendar"
+        },
+        "calendar.list_calendars": {
+          "pluginId": "calendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:calendar"
+        },
+        "calendar.list_events": {
+          "pluginId": "calendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:calendar"
+        }
+      },
+      "bindings": {
+        "native:calendar": {
+          "pluginId": "calendar",
+          "bindingKey": "native:calendar",
+          "credentialId": "30000000-0000-4000-8000-000000000005",
+          "identityVersion": 1,
+          "authConfigHash": "21d6e5563c9138072332f73a2577b187e4d329ed84ded57ec6f4360ec6a9447a",
+          "scopeHash": "276ad9f56eea9a01a544ca6ab7685442c044423cd17a29f0c39fb617c132067e",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    }
+  }
+}

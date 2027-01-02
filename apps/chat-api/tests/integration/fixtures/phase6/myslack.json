@@ -1,0 +1,1342 @@
+{
+  "schemaVersion": 1,
+  "baseSha": "dd2b4512e0a0fe84af143784abe943641ffab858",
+  "serviceId": "myslack",
+  "expectedInitialKind": "legacy_bridge",
+  "toolDefinitions": {
+    "myslack.chat_getPermalink": {
+      "description": "Gets a permanent URL for a message in a channel.",
+      "family": "chat",
+      "hasUnknownScopes": true,
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "description": "Verified Slack identity binding",
+            "type": "object"
+          },
+          "channel": {
+            "description": "Channel ID where the message was posted",
+            "type": "string"
+          },
+          "message_ts": {
+            "description": "Timestamp of the message (decimal string)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "binding",
+          "channel",
+          "message_ts"
+        ],
+        "type": "object"
+      },
+      "isProbeRequired": true,
+      "method": "chat.getPermalink",
+      "name": "myslack.chat_getPermalink",
+      "outputSchema": {
+        "properties": {
+          "channel": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "permalink": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "channel",
+          "permalink"
+        ],
+        "type": "object"
+      },
+      "planTier": "any",
+      "requiresBinding": true,
+      "riskLevel": "low",
+      "service": "myslack",
+      "sideEffect": "read",
+      "userScopes": null
+    },
+    "myslack.chat_postMessage": {
+      "description": "Sends a message to a channel under the connected user authorization.",
+      "family": "chat",
+      "hasUnknownScopes": false,
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "description": "Verified Slack identity binding",
+            "type": "object"
+          },
+          "channel": {
+            "description": "Channel ID to post to",
+            "type": "string"
+          },
+          "text": {
+            "description": "Message text",
+            "type": "string"
+          },
+          "thread_ts": {
+            "description": "Parent message ts for thread reply",
+            "type": "string"
+          }
+        },
+        "required": [
+          "binding",
+          "channel",
+          "text"
+        ],
+        "type": "object"
+      },
+      "isProbeRequired": true,
+      "method": "chat.postMessage",
+      "name": "myslack.chat_postMessage",
+      "outputSchema": {
+        "properties": {
+          "channel": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "ts": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "channel",
+          "ts"
+        ],
+        "type": "object"
+      },
+      "planTier": "any",
+      "requiresBinding": true,
+      "riskLevel": "high",
+      "service": "myslack",
+      "sideEffect": "write",
+      "userScopes": [
+        "chat:write"
+      ]
+    },
+    "myslack.conversations_history": {
+      "description": "Fetches conversation history for a public, private, or direct message channel.",
+      "family": "conversations",
+      "hasUnknownScopes": false,
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "description": "Verified Slack identity binding",
+            "type": "object"
+          },
+          "channel": {
+            "description": "Channel ID to fetch history for",
+            "type": "string"
+          },
+          "cursor": {
+            "description": "Pagination cursor",
+            "type": "string"
+          },
+          "inclusive": {
+            "description": "Include messages with latest or oldest timestamp",
+            "type": "boolean"
+          },
+          "latest": {
+            "description": "End of time range of messages to include",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Number of messages",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "oldest": {
+            "description": "Start of time range of messages to include",
+            "type": "string"
+          }
+        },
+        "required": [
+          "binding",
+          "channel"
+        ],
+        "type": "object"
+      },
+      "isProbeRequired": true,
+      "method": "conversations.history",
+      "name": "myslack.conversations_history",
+      "outputSchema": {
+        "properties": {
+          "hasMore": {
+            "type": "boolean"
+          },
+          "messages": {
+            "type": "array"
+          },
+          "nextCursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "messages"
+        ],
+        "type": "object"
+      },
+      "planTier": "any",
+      "requiresBinding": true,
+      "riskLevel": "low",
+      "service": "myslack",
+      "sideEffect": "read",
+      "userScopes": [
+        "channels:history",
+        "groups:history",
+        "im:history",
+        "mpim:history"
+      ]
+    },
+    "myslack.conversations_info": {
+      "description": "Gets information about a conversation.",
+      "family": "conversations",
+      "hasUnknownScopes": false,
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "description": "Verified Slack identity binding",
+            "type": "object"
+          },
+          "channel": {
+            "description": "Channel ID to get info for",
+            "type": "string"
+          },
+          "include_locale": {
+            "description": "Include channel locale",
+            "type": "boolean"
+          },
+          "include_num_members": {
+            "description": "Include count of members",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "binding",
+          "channel"
+        ],
+        "type": "object"
+      },
+      "isProbeRequired": true,
+      "method": "conversations.info",
+      "name": "myslack.conversations_info",
+      "outputSchema": {
+        "properties": {
+          "channel": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "channel"
+        ],
+        "type": "object"
+      },
+      "planTier": "any",
+      "requiresBinding": true,
+      "riskLevel": "low",
+      "service": "myslack",
+      "sideEffect": "read",
+      "userScopes": [
+        "channels:read",
+        "groups:read",
+        "im:read",
+        "mpim:read"
+      ]
+    },
+    "myslack.conversations_list": {
+      "description": "Lists conversations in a Slack workspace accessible by the connected user.",
+      "family": "conversations",
+      "hasUnknownScopes": false,
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "description": "Verified Slack identity binding",
+            "type": "object"
+          },
+          "cursor": {
+            "description": "Pagination cursor",
+            "type": "string"
+          },
+          "exclude_archived": {
+            "description": "Exclude archived channels",
+            "type": "boolean"
+          },
+          "limit": {
+            "description": "Number of channels",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "types": {
+            "description": "Comma-separated channel types",
+            "type": "string"
+          }
+        },
+        "required": [
+          "binding"
+        ],
+        "type": "object"
+      },
+      "isProbeRequired": true,
+      "listable": true,
+      "method": "conversations.list",
+      "name": "myslack.conversations_list",
+      "outputSchema": {
+        "properties": {
+          "channels": {
+            "type": "array"
+          },
+          "nextCursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "channels"
+        ],
+        "type": "object"
+      },
+      "planTier": "any",
+      "requiresBinding": true,
+      "riskLevel": "low",
+      "service": "myslack",
+      "sideEffect": "read",
+      "userScopes": [
+        "channels:read",
+        "groups:read",
+        "im:read",
+        "mpim:read"
+      ]
+    },
+    "myslack.conversations_members": {
+      "description": "Lists members in a conversation.",
+      "family": "conversations",
+      "hasUnknownScopes": false,
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "description": "Verified Slack identity binding",
+            "type": "object"
+          },
+          "channel": {
+            "description": "Channel ID to list members for",
+            "type": "string"
+          },
+          "cursor": {
+            "description": "Pagination cursor",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Number of members to return",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "binding",
+          "channel"
+        ],
+        "type": "object"
+      },
+      "isProbeRequired": true,
+      "method": "conversations.members",
+      "name": "myslack.conversations_members",
+      "outputSchema": {
+        "properties": {
+          "members": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "members"
+        ],
+        "type": "object"
+      },
+      "planTier": "any",
+      "requiresBinding": true,
+      "riskLevel": "low",
+      "service": "myslack",
+      "sideEffect": "read",
+      "userScopes": [
+        "channels:read",
+        "groups:read",
+        "im:read",
+        "mpim:read"
+      ]
+    },
+    "myslack.conversations_replies": {
+      "description": "Fetches a thread of messages posted to a conversation.",
+      "family": "conversations",
+      "hasUnknownScopes": false,
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "description": "Verified Slack identity binding",
+            "type": "object"
+          },
+          "channel": {
+            "description": "Channel ID of the conversation",
+            "type": "string"
+          },
+          "cursor": {
+            "description": "Pagination cursor",
+            "type": "string"
+          },
+          "inclusive": {
+            "description": "Include messages with latest or oldest timestamp",
+            "type": "boolean"
+          },
+          "latest": {
+            "description": "End of time range of messages to include",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Number of messages to return",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "oldest": {
+            "description": "Start of time range of messages to include",
+            "type": "string"
+          },
+          "ts": {
+            "description": "Unique identifier of a parent message (decimal timestamp)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "binding",
+          "channel",
+          "ts"
+        ],
+        "type": "object"
+      },
+      "isProbeRequired": true,
+      "method": "conversations.replies",
+      "name": "myslack.conversations_replies",
+      "outputSchema": {
+        "properties": {
+          "hasMore": {
+            "type": "boolean"
+          },
+          "messages": {
+            "type": "array"
+          },
+          "nextCursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "messages"
+        ],
+        "type": "object"
+      },
+      "planTier": "any",
+      "requiresBinding": true,
+      "riskLevel": "low",
+      "service": "myslack",
+      "sideEffect": "read",
+      "userScopes": [
+        "channels:history",
+        "groups:history",
+        "im:history",
+        "mpim:history"
+      ]
+    },
+    "myslack.users_info": {
+      "description": "Gets information about a Slack user.",
+      "family": "users",
+      "hasUnknownScopes": false,
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "description": "Verified Slack identity binding",
+            "type": "object"
+          },
+          "include_locale": {
+            "description": "Include user locale",
+            "type": "boolean"
+          },
+          "user": {
+            "description": "User ID to look up",
+            "type": "string"
+          }
+        },
+        "required": [
+          "binding",
+          "user"
+        ],
+        "type": "object"
+      },
+      "isProbeRequired": true,
+      "method": "users.info",
+      "name": "myslack.users_info",
+      "outputSchema": {
+        "properties": {
+          "user": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "user"
+        ],
+        "type": "object"
+      },
+      "planTier": "any",
+      "requiresBinding": true,
+      "riskLevel": "low",
+      "service": "myslack",
+      "sideEffect": "read",
+      "userScopes": [
+        "users:read"
+      ]
+    },
+    "myslack.users_list": {
+      "description": "Lists users in a Slack workspace.",
+      "family": "users",
+      "hasUnknownScopes": false,
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "description": "Verified Slack identity binding",
+            "type": "object"
+          },
+          "cursor": {
+            "description": "Pagination cursor",
+            "type": "string"
+          },
+          "include_locale": {
+            "description": "Include user locale",
+            "type": "boolean"
+          },
+          "limit": {
+            "description": "Number of users to return",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "binding"
+        ],
+        "type": "object"
+      },
+      "isProbeRequired": true,
+      "listable": true,
+      "method": "users.list",
+      "name": "myslack.users_list",
+      "outputSchema": {
+        "properties": {
+          "members": {
+            "type": "array"
+          },
+          "nextCursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "members"
+        ],
+        "type": "object"
+      },
+      "planTier": "any",
+      "requiresBinding": true,
+      "riskLevel": "low",
+      "service": "myslack",
+      "sideEffect": "read",
+      "userScopes": [
+        "users:read"
+      ]
+    }
+  },
+  "scenarios": {
+    "personal_catalog": {
+      "plugins": [
+        {
+          "id": "myslack",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "myslack.chat_getPermalink",
+        "myslack.chat_postMessage",
+        "myslack.conversations_history",
+        "myslack.conversations_info",
+        "myslack.conversations_list",
+        "myslack.conversations_members",
+        "myslack.conversations_replies",
+        "myslack.users_info",
+        "myslack.users_list"
+      ],
+      "owners": {
+        "myslack.chat_getPermalink": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.chat_postMessage": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_history": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_info": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_list": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_members": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_replies": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.users_info": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.users_list": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        }
+      },
+      "bindings": {
+        "native:myslack": {
+          "pluginId": "myslack",
+          "bindingKey": "native:myslack",
+          "credentialId": "30000000-0000-4000-8000-000000000018",
+          "identityVersion": 3,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_planning": {
+      "plugins": [
+        {
+          "id": "myslack",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "myslack.chat_getPermalink",
+        "myslack.chat_postMessage",
+        "myslack.conversations_history",
+        "myslack.conversations_info",
+        "myslack.conversations_list",
+        "myslack.conversations_members",
+        "myslack.conversations_replies",
+        "myslack.users_info",
+        "myslack.users_list"
+      ],
+      "owners": {
+        "myslack.chat_getPermalink": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.chat_postMessage": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_history": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_info": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_list": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_members": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_replies": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.users_info": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.users_list": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        }
+      },
+      "bindings": {
+        "native:myslack": {
+          "pluginId": "myslack",
+          "bindingKey": "native:myslack",
+          "credentialId": "30000000-0000-4000-8000-000000000018",
+          "identityVersion": 3,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_execution": {
+      "plugins": [
+        {
+          "id": "myslack",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "myslack.chat_getPermalink",
+        "myslack.chat_postMessage",
+        "myslack.conversations_history",
+        "myslack.conversations_info",
+        "myslack.conversations_list",
+        "myslack.conversations_members",
+        "myslack.conversations_replies",
+        "myslack.users_info",
+        "myslack.users_list"
+      ],
+      "owners": {
+        "myslack.chat_getPermalink": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.chat_postMessage": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_history": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_info": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_list": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_members": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_replies": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.users_info": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.users_list": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        }
+      },
+      "bindings": {
+        "native:myslack": {
+          "pluginId": "myslack",
+          "bindingKey": "native:myslack",
+          "credentialId": "30000000-0000-4000-8000-000000000018",
+          "identityVersion": 3,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_catalog": {
+      "plugins": [
+        {
+          "id": "myslack",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "myslack.chat_getPermalink",
+        "myslack.chat_postMessage",
+        "myslack.conversations_history",
+        "myslack.conversations_info",
+        "myslack.conversations_list",
+        "myslack.conversations_members",
+        "myslack.conversations_replies",
+        "myslack.users_info",
+        "myslack.users_list"
+      ],
+      "owners": {
+        "myslack.chat_getPermalink": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.chat_postMessage": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_history": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_info": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_list": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_members": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_replies": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.users_info": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.users_list": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        }
+      },
+      "bindings": {
+        "native:myslack": {
+          "pluginId": "myslack",
+          "bindingKey": "native:myslack",
+          "credentialId": "30000000-0000-4000-8000-000000000018",
+          "identityVersion": 3,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_planning": {
+      "plugins": [
+        {
+          "id": "myslack",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "myslack.chat_getPermalink",
+        "myslack.chat_postMessage",
+        "myslack.conversations_history",
+        "myslack.conversations_info",
+        "myslack.conversations_list",
+        "myslack.conversations_members",
+        "myslack.conversations_replies",
+        "myslack.users_info",
+        "myslack.users_list"
+      ],
+      "owners": {
+        "myslack.chat_getPermalink": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.chat_postMessage": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_history": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_info": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_list": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_members": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_replies": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.users_info": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.users_list": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        }
+      },
+      "bindings": {
+        "native:myslack": {
+          "pluginId": "myslack",
+          "bindingKey": "native:myslack",
+          "credentialId": "30000000-0000-4000-8000-000000000018",
+          "identityVersion": 3,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_execution": {
+      "plugins": [
+        {
+          "id": "myslack",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "myslack.chat_getPermalink",
+        "myslack.chat_postMessage",
+        "myslack.conversations_history",
+        "myslack.conversations_info",
+        "myslack.conversations_list",
+        "myslack.conversations_members",
+        "myslack.conversations_replies",
+        "myslack.users_info",
+        "myslack.users_list"
+      ],
+      "owners": {
+        "myslack.chat_getPermalink": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.chat_postMessage": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_history": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_info": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_list": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_members": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_replies": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.users_info": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.users_list": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        }
+      },
+      "bindings": {
+        "native:myslack": {
+          "pluginId": "myslack",
+          "bindingKey": "native:myslack",
+          "credentialId": "30000000-0000-4000-8000-000000000018",
+          "identityVersion": 3,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_catalog": {
+      "plugins": [
+        {
+          "id": "myslack",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "myslack.chat_getPermalink",
+        "myslack.chat_postMessage",
+        "myslack.conversations_history",
+        "myslack.conversations_info",
+        "myslack.conversations_list",
+        "myslack.conversations_members",
+        "myslack.conversations_replies",
+        "myslack.users_info",
+        "myslack.users_list"
+      ],
+      "owners": {
+        "myslack.chat_getPermalink": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.chat_postMessage": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_history": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_info": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_list": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_members": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_replies": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.users_info": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.users_list": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        }
+      },
+      "bindings": {
+        "native:myslack": {
+          "pluginId": "myslack",
+          "bindingKey": "native:myslack",
+          "credentialId": "30000000-0000-4000-8000-000000000018",
+          "identityVersion": 3,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_planning": {
+      "plugins": [
+        {
+          "id": "myslack",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "myslack.chat_getPermalink",
+        "myslack.chat_postMessage",
+        "myslack.conversations_history",
+        "myslack.conversations_info",
+        "myslack.conversations_list",
+        "myslack.conversations_members",
+        "myslack.conversations_replies",
+        "myslack.users_info",
+        "myslack.users_list"
+      ],
+      "owners": {
+        "myslack.chat_getPermalink": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.chat_postMessage": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_history": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_info": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_list": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_members": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_replies": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.users_info": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.users_list": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        }
+      },
+      "bindings": {
+        "native:myslack": {
+          "pluginId": "myslack",
+          "bindingKey": "native:myslack",
+          "credentialId": "30000000-0000-4000-8000-000000000018",
+          "identityVersion": 3,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_execution": {
+      "plugins": [
+        {
+          "id": "myslack",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "myslack.chat_getPermalink",
+        "myslack.chat_postMessage",
+        "myslack.conversations_history",
+        "myslack.conversations_info",
+        "myslack.conversations_list",
+        "myslack.conversations_members",
+        "myslack.conversations_replies",
+        "myslack.users_info",
+        "myslack.users_list"
+      ],
+      "owners": {
+        "myslack.chat_getPermalink": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.chat_postMessage": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_history": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_info": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_list": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_members": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.conversations_replies": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.users_info": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        },
+        "myslack.users_list": {
+          "pluginId": "myslack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myslack"
+        }
+      },
+      "bindings": {
+        "native:myslack": {
+          "pluginId": "myslack",
+          "bindingKey": "native:myslack",
+          "credentialId": "30000000-0000-4000-8000-000000000018",
+          "identityVersion": 3,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    }
+  }
+}

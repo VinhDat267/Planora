@@ -1,0 +1,1490 @@
+{
+  "schemaVersion": 1,
+  "baseSha": "dd2b4512e0a0fe84af143784abe943641ffab858",
+  "serviceId": "notion",
+  "expectedInitialKind": "legacy_bridge",
+  "toolDefinitions": {
+    "notion.add_comment": {
+      "description": "Sau khi duyệt, đăng một bình luận mới (tối đa 2000 ký tự) vào trang Notion thuộc database trong allowlist.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "pageId": {
+            "pattern": "^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12})$",
+            "type": "string",
+            "x-resource": "page"
+          },
+          "text": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "pageId",
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "notion.add_comment",
+      "outputSchema": {
+        "properties": {
+          "createdTime": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "pageId": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "pageId",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "notion",
+      "sideEffect": "write"
+    },
+    "notion.append_blocks": {
+      "description": "Sau khi duyệt, chuyển đổi nội dung Markdown có cấu trúc (tiêu đề #/##/###, checklist - [ ] / - [x], danh sách - / 1., trích dẫn >, callout > 💡, code block ```, dòng kẻ ---, đoạn văn) thành các khối Notion gốc và nối vào cuối trang thuộc database trong allowlist (tối đa 4000 ký tự, tối đa 50 khối).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "pageId": {
+            "pattern": "^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12})$",
+            "type": "string",
+            "x-resource": "page"
+          }
+        },
+        "required": [
+          "pageId",
+          "content"
+        ],
+        "type": "object"
+      },
+      "name": "notion.append_blocks",
+      "outputSchema": {
+        "properties": {
+          "blockCount": {
+            "type": "integer"
+          },
+          "blockIds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pageId": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pageId",
+          "blockIds",
+          "blockCount",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "notion",
+      "sideEffect": "write"
+    },
+    "notion.append_text": {
+      "description": "Sau khi duyệt, nối tối đa 2000 ký tự văn bản thuần vào page đã tìm thấy; chỉ ghi sau khi kiểm database cha thuộc allowlist.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "pageId": {
+            "pattern": "^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12})$",
+            "type": "string",
+            "x-resource": "page"
+          },
+          "text": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "pageId",
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "notion.append_text",
+      "outputSchema": {
+        "properties": {
+          "blockIds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pageId": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pageId",
+          "blockIds",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "notion",
+      "sideEffect": "write"
+    },
+    "notion.create_page": {
+      "description": "Sau khi duyệt, tạo page trong database có đúng một data source; title tối đa 200 ký tự, content thuần tối đa 4000; properties hỗ trợ rich_text/select/status/multi_select/checkbox/date/url/number/email/phone_number theo schema.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "maxLength": 4000,
+            "type": "string"
+          },
+          "databaseId": {
+            "pattern": "^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12})$",
+            "type": "string",
+            "x-resource": "database"
+          },
+          "properties": {
+            "additionalProperties": {
+              "maxLength": 2000,
+              "type": "string"
+            },
+            "maxProperties": 100,
+            "type": "object"
+          },
+          "title": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "databaseId",
+          "title"
+        ],
+        "type": "object"
+      },
+      "name": "notion.create_page",
+      "outputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "notion",
+      "sideEffect": "write"
+    },
+    "notion.get_database": {
+      "description": "Đọc tiêu đề và schema chi tiết các cột (tên cột, kiểu dữ liệu, danh sách tùy chọn Status/Select/Multi-select) của một database Notion thuộc allowlist.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "databaseId": {
+            "pattern": "^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12})$",
+            "type": "string",
+            "x-resource": "database"
+          }
+        },
+        "required": [
+          "databaseId"
+        ],
+        "type": "object"
+      },
+      "name": "notion.get_database",
+      "outputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "schema": {
+            "items": {
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "options": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "type"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "url",
+          "schema"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "notion",
+      "sideEffect": "read"
+    },
+    "notion.get_page": {
+      "description": "Đọc chi tiết một trang Notion (tiêu đề, thuộc tính properties và toàn bộ nội dung văn bản content/blocks bên trong trang như tiêu đề mục, đoạn văn, danh sách, checklist to_do) thuộc database trong allowlist.",
+      "discovers": "page",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "pageId": {
+            "pattern": "^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12})$",
+            "type": "string",
+            "x-resource": "page"
+          }
+        },
+        "required": [
+          "pageId"
+        ],
+        "type": "object"
+      },
+      "name": "notion.get_page",
+      "outputSchema": {
+        "properties": {
+          "blocks": {
+            "items": {
+              "properties": {
+                "checked": {
+                  "type": "boolean"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "type",
+                "text"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "content": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "lastEditedTime": {
+            "type": "string"
+          },
+          "properties": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "title": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "url",
+          "properties",
+          "content",
+          "blocks"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "notion",
+      "sideEffect": "read"
+    },
+    "notion.list_comments": {
+      "description": "Đọc danh sách bình luận thảo luận trên một trang Notion thuộc database trong allowlist (tối đa 20 bình luận).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 10,
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "pageId": {
+            "pattern": "^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12})$",
+            "type": "string",
+            "x-resource": "page"
+          }
+        },
+        "required": [
+          "pageId"
+        ],
+        "type": "object"
+      },
+      "name": "notion.list_comments",
+      "outputSchema": {
+        "properties": {
+          "comments": {
+            "items": {
+              "properties": {
+                "author": {
+                  "type": "string"
+                },
+                "createdTime": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "pageId": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "pageId",
+                "author",
+                "text"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "comments"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "notion",
+      "sideEffect": "read"
+    },
+    "notion.query_database": {
+      "description": "Đọc tối đa 20 page từ database đã tìm thấy có đúng một data source; query tùy chọn lọc theo tiêu đề, status lọc theo cột Status/Select, dateOnOrAfter/dateOnOrBefore lọc theo cột Date, sortDirection sắp xếp theo thời gian sửa gần nhất; trả kèm schema các cột của database và properties phẳng.",
+      "discovers": "page",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "databaseId": {
+            "pattern": "^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12})$",
+            "type": "string",
+            "x-resource": "database"
+          },
+          "dateOnOrAfter": {
+            "maxLength": 64,
+            "type": "string"
+          },
+          "dateOnOrBefore": {
+            "maxLength": 64,
+            "type": "string"
+          },
+          "dateProperty": {
+            "description": "Schema column name. Required for date filters when multiple date columns exist.",
+            "maxLength": 200,
+            "type": "string"
+          },
+          "limit": {
+            "default": 20,
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "maxLength": 2000,
+            "type": "string"
+          },
+          "sortDirection": {
+            "enum": [
+              "ascending",
+              "descending"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "maxLength": 200,
+            "type": "string"
+          }
+        },
+        "required": [
+          "databaseId"
+        ],
+        "type": "object"
+      },
+      "name": "notion.query_database",
+      "outputSchema": {
+        "properties": {
+          "pages": {
+            "items": {
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "lastEditedTime": {
+                  "type": "string"
+                },
+                "properties": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "url",
+                "properties"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "schema": {
+            "items": {
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "options": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "type"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "pages"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "notion",
+      "sideEffect": "read"
+    },
+    "notion.search_databases": {
+      "description": "Tìm database Notion trong allowlist theo tiêu đề, query rỗng để liệt kê tối đa 10 database.",
+      "discovers": "database",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 10,
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "maxLength": 2000,
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "listable": true,
+      "name": "notion.search_databases",
+      "outputSchema": {
+        "items": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "title",
+            "url"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "riskLevel": "low",
+      "service": "notion",
+      "sideEffect": "read"
+    },
+    "notion.search_pages": {
+      "description": "Tìm kiếm nhanh các trang Notion theo từ khóa tiêu đề trên toàn bộ các database được phép (hoặc trong một databaseId cụ thể), tối đa 20 trang.",
+      "discovers": "page",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "databaseId": {
+            "pattern": "^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12})$",
+            "type": "string",
+            "x-resource": "database"
+          },
+          "limit": {
+            "default": 10,
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "maxLength": 2000,
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "notion.search_pages",
+      "outputSchema": {
+        "properties": {
+          "pages": {
+            "items": {
+              "properties": {
+                "databaseId": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "lastEditedTime": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "databaseId",
+                "title",
+                "url"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "pages"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "notion",
+      "sideEffect": "read"
+    },
+    "notion.update_page": {
+      "description": "Sau khi duyệt, cập nhật tiêu đề (title), các thuộc tính (properties: Status, Select, Multi-select, Checkbox, Date, Number, URL, Email, Phone, Text) hoặc trạng thái đưa vào thùng rác (archived) của một trang Notion thuộc database trong allowlist.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "archived": {
+            "type": "boolean"
+          },
+          "pageId": {
+            "pattern": "^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12})$",
+            "type": "string",
+            "x-resource": "page"
+          },
+          "properties": {
+            "additionalProperties": {
+              "maxLength": 2000,
+              "type": "string"
+            },
+            "maxProperties": 100,
+            "type": "object"
+          },
+          "title": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "pageId"
+        ],
+        "type": "object"
+      },
+      "name": "notion.update_page",
+      "outputSchema": {
+        "properties": {
+          "archived": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "updatedProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "notion",
+      "sideEffect": "write"
+    }
+  },
+  "scenarios": {
+    "personal_catalog": {
+      "plugins": [
+        {
+          "id": "notion",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "notion.add_comment",
+        "notion.append_blocks",
+        "notion.append_text",
+        "notion.create_page",
+        "notion.get_database",
+        "notion.get_page",
+        "notion.list_comments",
+        "notion.query_database",
+        "notion.search_databases",
+        "notion.search_pages",
+        "notion.update_page"
+      ],
+      "owners": {
+        "notion.add_comment": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.append_blocks": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.append_text": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.create_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.get_database": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.get_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.list_comments": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.query_database": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.search_databases": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.search_pages": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.update_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        }
+      },
+      "bindings": {
+        "native:notion": {
+          "pluginId": "notion",
+          "bindingKey": "native:notion",
+          "credentialId": "30000000-0000-4000-8000-000000000011",
+          "identityVersion": 2,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_planning": {
+      "plugins": [
+        {
+          "id": "notion",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "notion.add_comment",
+        "notion.append_blocks",
+        "notion.append_text",
+        "notion.create_page",
+        "notion.get_database",
+        "notion.get_page",
+        "notion.list_comments",
+        "notion.query_database",
+        "notion.search_databases",
+        "notion.search_pages",
+        "notion.update_page"
+      ],
+      "owners": {
+        "notion.add_comment": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.append_blocks": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.append_text": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.create_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.get_database": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.get_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.list_comments": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.query_database": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.search_databases": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.search_pages": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.update_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        }
+      },
+      "bindings": {
+        "native:notion": {
+          "pluginId": "notion",
+          "bindingKey": "native:notion",
+          "credentialId": "30000000-0000-4000-8000-000000000011",
+          "identityVersion": 2,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_execution": {
+      "plugins": [
+        {
+          "id": "notion",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "notion.add_comment",
+        "notion.append_blocks",
+        "notion.append_text",
+        "notion.create_page",
+        "notion.get_database",
+        "notion.get_page",
+        "notion.list_comments",
+        "notion.query_database",
+        "notion.search_databases",
+        "notion.search_pages",
+        "notion.update_page"
+      ],
+      "owners": {
+        "notion.add_comment": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.append_blocks": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.append_text": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.create_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.get_database": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.get_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.list_comments": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.query_database": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.search_databases": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.search_pages": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.update_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        }
+      },
+      "bindings": {
+        "native:notion": {
+          "pluginId": "notion",
+          "bindingKey": "native:notion",
+          "credentialId": "30000000-0000-4000-8000-000000000011",
+          "identityVersion": 2,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_catalog": {
+      "plugins": [
+        {
+          "id": "notion",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "notion.append_text",
+        "notion.create_page",
+        "notion.query_database",
+        "notion.search_databases"
+      ],
+      "owners": {
+        "notion.append_text": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.create_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.query_database": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.search_databases": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        }
+      },
+      "bindings": {
+        "native:notion": {
+          "pluginId": "notion",
+          "bindingKey": "native:notion",
+          "credentialId": "30000000-0000-4000-8000-000000000008",
+          "identityVersion": 1,
+          "authConfigHash": "f5c8b5f160f3367c0b5c608f58a66ba84720be60812efb111ae128dd4d94bce6",
+          "scopeHash": "3f769c5efdd6807ee4bf1b0ee35f68b04a8321723cde068c625aefc8a286bcf3",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_planning": {
+      "plugins": [
+        {
+          "id": "notion",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "notion.append_text",
+        "notion.create_page",
+        "notion.query_database",
+        "notion.search_databases"
+      ],
+      "owners": {
+        "notion.append_text": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.create_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.query_database": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.search_databases": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        }
+      },
+      "bindings": {
+        "native:notion": {
+          "pluginId": "notion",
+          "bindingKey": "native:notion",
+          "credentialId": "30000000-0000-4000-8000-000000000008",
+          "identityVersion": 1,
+          "authConfigHash": "f5c8b5f160f3367c0b5c608f58a66ba84720be60812efb111ae128dd4d94bce6",
+          "scopeHash": "3f769c5efdd6807ee4bf1b0ee35f68b04a8321723cde068c625aefc8a286bcf3",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_execution": {
+      "plugins": [
+        {
+          "id": "notion",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "notion.append_text",
+        "notion.create_page",
+        "notion.query_database",
+        "notion.search_databases"
+      ],
+      "owners": {
+        "notion.append_text": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.create_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.query_database": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.search_databases": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        }
+      },
+      "bindings": {
+        "native:notion": {
+          "pluginId": "notion",
+          "bindingKey": "native:notion",
+          "credentialId": "30000000-0000-4000-8000-000000000008",
+          "identityVersion": 1,
+          "authConfigHash": "f5c8b5f160f3367c0b5c608f58a66ba84720be60812efb111ae128dd4d94bce6",
+          "scopeHash": "3f769c5efdd6807ee4bf1b0ee35f68b04a8321723cde068c625aefc8a286bcf3",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_catalog": {
+      "plugins": [
+        {
+          "id": "notion",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "notion.add_comment",
+        "notion.append_blocks",
+        "notion.append_text",
+        "notion.create_page",
+        "notion.get_database",
+        "notion.get_page",
+        "notion.list_comments",
+        "notion.query_database",
+        "notion.search_databases",
+        "notion.search_pages",
+        "notion.update_page"
+      ],
+      "owners": {
+        "notion.add_comment": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.append_blocks": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.append_text": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.create_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.get_database": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.get_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.list_comments": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.query_database": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.search_databases": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.search_pages": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.update_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        }
+      },
+      "bindings": {
+        "native:notion": {
+          "pluginId": "notion",
+          "bindingKey": "native:notion",
+          "credentialId": "30000000-0000-4000-8000-000000000011",
+          "identityVersion": 2,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_planning": {
+      "plugins": [
+        {
+          "id": "notion",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "notion.add_comment",
+        "notion.append_blocks",
+        "notion.append_text",
+        "notion.create_page",
+        "notion.get_database",
+        "notion.get_page",
+        "notion.list_comments",
+        "notion.query_database",
+        "notion.search_databases",
+        "notion.search_pages",
+        "notion.update_page"
+      ],
+      "owners": {
+        "notion.add_comment": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.append_blocks": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.append_text": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.create_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.get_database": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.get_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.list_comments": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.query_database": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.search_databases": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.search_pages": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.update_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        }
+      },
+      "bindings": {
+        "native:notion": {
+          "pluginId": "notion",
+          "bindingKey": "native:notion",
+          "credentialId": "30000000-0000-4000-8000-000000000011",
+          "identityVersion": 2,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_execution": {
+      "plugins": [
+        {
+          "id": "notion",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "notion.add_comment",
+        "notion.append_blocks",
+        "notion.append_text",
+        "notion.create_page",
+        "notion.get_database",
+        "notion.get_page",
+        "notion.list_comments",
+        "notion.query_database",
+        "notion.search_databases",
+        "notion.search_pages",
+        "notion.update_page"
+      ],
+      "owners": {
+        "notion.add_comment": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.append_blocks": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.append_text": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.create_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.get_database": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.get_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.list_comments": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.query_database": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.search_databases": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.search_pages": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        },
+        "notion.update_page": {
+          "pluginId": "notion",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:notion"
+        }
+      },
+      "bindings": {
+        "native:notion": {
+          "pluginId": "notion",
+          "bindingKey": "native:notion",
+          "credentialId": "30000000-0000-4000-8000-000000000011",
+          "identityVersion": 2,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    }
+  }
+}

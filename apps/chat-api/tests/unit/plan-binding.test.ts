@@ -20,6 +20,7 @@ import {
 import { ChatService } from '../../src/services/chat-service.js';
 import { encryptCredentials } from '@wap/tool-adapters';
 import { createPluginRegistry } from '../../src/services/plugins/register.js';
+import { createLegacyServiceBridgePlugins } from '../../src/services/plugins/legacy-service-bridge.js';
 
 const UUID_A = '11111111-1111-4111-8111-111111111111';
 const UUID_B = '22222222-2222-4222-8222-222222222222';
@@ -1290,10 +1291,15 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
       }),
     };
 
-    const registry = createPluginRegistry({
-      legacyBridgeDeps: { credentialRepo, encryptionKey: encKey },
-      extraPlugins: [demoPlugin],
-    });
+    // Bridge-only fixture: isolates pure legacy_bridge behavior independently of future Slack native migration
+    const registry = new PluginRegistry();
+    for (const plugin of createLegacyServiceBridgePlugins({
+      credentialRepo,
+      encryptionKey: encKey,
+    })) {
+      registry.register(plugin);
+    }
+    registry.register(demoPlugin);
 
     const mixedPlan: PlanResponse = {
       kind: 'plan',
@@ -1434,13 +1440,18 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
       }),
     };
 
-    const registry = createPluginRegistry({
-      legacyBridgeDeps: { credentialRepo, encryptionKey: encKey },
-      extraPlugins: [demoPlugin],
-    });
+    // Pure-legacy bridge fixture: verifies catalog vs planning/execution extended-tool pinning independently of Slack/Sheets migration
+    const bridgeRegistry = new PluginRegistry();
+    for (const plugin of createLegacyServiceBridgePlugins({
+      credentialRepo,
+      encryptionKey: encKey,
+    })) {
+      bridgeRegistry.register(plugin);
+    }
+    bridgeRegistry.register(demoPlugin);
 
     // Catalog phase omits extended shared tools to preserve getToolCatalogFor parity
-    const catalogPhaseRes = await registry.resolveForPlugins(
+    const catalogPhaseRes = await bridgeRegistry.resolveForPlugins(
       { ...runtimeCtx, phase: 'catalog' },
       { pluginIds: new Set(['slack']), faultIsolate: false },
     );
@@ -1459,7 +1470,7 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
       ],
     };
 
-    const bound = await bindPlanWithScopedRegistry(mixedExtendedPlan, registry, () => ({
+    const bound = await bindPlanWithScopedRegistry(mixedExtendedPlan, bridgeRegistry, () => ({
       ...runtimeCtx,
       phase: 'planning',
     }));
@@ -1483,14 +1494,40 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
 
     // Execution revalidation succeeds when credentials match
     const execCtx: PluginRuntimeContext = { ...runtimeCtx, phase: 'execution' };
-    expect(await resolveAndValidateExecutionPlugins(registry, bound, () => execCtx)).toMatchObject({
+    expect(await resolveAndValidateExecutionPlugins(bridgeRegistry, bound, () => execCtx)).toMatchObject({
       ok: true,
       skipped: false,
     });
 
     // Slack credential rotation fails closed with CREDENTIAL_CHANGED
-    slackRecord = { ...slackRecord, id: 'cred-slack-ext-B' };
-    expect(await resolveAndValidateExecutionPlugins(registry, bound, () => execCtx)).toMatchObject({
+    const savedSlackRecord = slackRecord;
+    slackRecord = { ...savedSlackRecord, id: 'cred-slack-ext-B' };
+    expect(await resolveAndValidateExecutionPlugins(bridgeRegistry, bound, () => execCtx)).toMatchObject({
+      ok: false,
+      code: 'CREDENTIAL_CHANGED',
+    });
+    slackRecord = savedSlackRecord;
+
+    // Default createPluginRegistry path remains valid whether slack/sheets are legacy_bridge or native
+    const defaultRegistry = createPluginRegistry({
+      legacyBridgeDeps: { credentialRepo, encryptionKey: encKey },
+      extraPlugins: [demoPlugin],
+    });
+    const boundDefault = await bindPlanWithScopedRegistry(mixedExtendedPlan, defaultRegistry, () => ({
+      ...runtimeCtx,
+      phase: 'planning',
+    }));
+    expect(Object.keys(boundDefault.connections?.stepPolicies ?? {}).sort()).toEqual([
+      's_demo',
+      's_sheets_ext',
+      's_slack_ext',
+    ]);
+    expect(await resolveAndValidateExecutionPlugins(defaultRegistry, boundDefault, () => execCtx)).toMatchObject({
+      ok: true,
+      skipped: false,
+    });
+    slackRecord = { ...savedSlackRecord, id: 'cred-slack-ext-C' };
+    expect(await resolveAndValidateExecutionPlugins(defaultRegistry, boundDefault, () => execCtx)).toMatchObject({
       ok: false,
       code: 'CREDENTIAL_CHANGED',
     });

@@ -1,0 +1,1867 @@
+{
+  "schemaVersion": 1,
+  "baseSha": "dd2b4512e0a0fe84af143784abe943641ffab858",
+  "serviceId": "mysheets",
+  "expectedInitialKind": "legacy_bridge",
+  "toolDefinitions": {
+    "mysheets.aggregate_rows": {
+      "description": "Thống kê và tổng hợp số liệu trên toàn bộ tab (quét tới 500 dòng): hỗ trợ lọc trước qua query/filters, gom nhóm theo cột (groupBy) và tính chính xác sum, avg, min, max, count cho các cột số tiền/số lượng.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "filters": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "column": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "operator": {
+                  "enum": [
+                    "contains",
+                    "equals",
+                    "not_equals",
+                    "empty",
+                    "not_empty",
+                    "gt",
+                    "gte",
+                    "lt",
+                    "lte"
+                  ],
+                  "type": "string"
+                },
+                "value": {
+                  "maxLength": 500,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "column"
+              ],
+              "type": "object"
+            },
+            "maxItems": 10,
+            "minItems": 1,
+            "type": "array"
+          },
+          "groupBy": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "metrics": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "column": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "fn": {
+                  "enum": [
+                    "sum",
+                    "avg",
+                    "min",
+                    "max",
+                    "count"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "column",
+                "fn"
+              ],
+              "type": "object"
+            },
+            "maxItems": 10,
+            "minItems": 1,
+            "type": "array"
+          },
+          "query": {
+            "maxLength": 200,
+            "type": "string"
+          },
+          "sheet": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string",
+            "x-resource": "mysheet",
+            "x-resource-field": "title"
+          },
+          "spreadsheetId": {
+            "pattern": "^[A-Za-z0-9_-]{20,}$",
+            "type": "string",
+            "x-resource": "myspreadsheet"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "sheet"
+        ],
+        "type": "object"
+      },
+      "name": "mysheets.aggregate_rows",
+      "outputSchema": {
+        "properties": {
+          "groups": {
+            "items": {
+              "properties": {
+                "count": {
+                  "type": "integer"
+                },
+                "key": {
+                  "type": "string"
+                },
+                "metrics": {
+                  "type": "object"
+                }
+              },
+              "required": [
+                "key",
+                "count",
+                "metrics"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "matchedRows": {
+            "type": "integer"
+          },
+          "sheet": {
+            "type": "string"
+          },
+          "totalRowsScanned": {
+            "type": "integer"
+          },
+          "totals": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "sheet",
+          "totalRowsScanned",
+          "matchedRows",
+          "groups",
+          "totals"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "mysheets",
+      "sideEffect": "read"
+    },
+    "mysheets.append_rows": {
+      "description": "Sau khi duyệt, thêm 1–20 dòng vào tab đã tìm thấy trong bảng tính cá nhân (chấp nhận mảng vị trí rows hoặc đối tượng theo tên cột records); tự động chống ghi trùng khi đồng bộ mã định danh hoặc bật deduplicate/keyColumn, đồng thời bảo vệ ô công thức.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "anyOf": [
+          {
+            "required": [
+              "rows"
+            ]
+          },
+          {
+            "required": [
+              "records"
+            ]
+          }
+        ],
+        "properties": {
+          "deduplicate": {
+            "type": "boolean"
+          },
+          "deduplicateColumn": {
+            "maximum": 19,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "deduplicateColumns": {
+            "items": {
+              "maximum": 19,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "keyColumn": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "onDuplicate": {
+            "enum": [
+              "skip",
+              "update"
+            ],
+            "type": "string"
+          },
+          "records": {
+            "items": {
+              "additionalProperties": {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "rows": {
+            "items": {
+              "items": {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              "maxItems": 20,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "sheet": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string",
+            "x-resource": "mysheet",
+            "x-resource-field": "title"
+          },
+          "spreadsheetId": {
+            "pattern": "^[A-Za-z0-9_-]{20,}$",
+            "type": "string",
+            "x-resource": "myspreadsheet"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "sheet"
+        ],
+        "type": "object"
+      },
+      "name": "mysheets.append_rows",
+      "outputSchema": {
+        "properties": {
+          "skippedDuplicates": {
+            "type": "integer"
+          },
+          "spreadsheetId": {
+            "type": "string"
+          },
+          "updatedRange": {
+            "type": "string"
+          },
+          "updatedRows": {
+            "type": "integer"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "updatedRange",
+          "updatedRows",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "mysheets",
+      "sideEffect": "write"
+    },
+    "mysheets.create_sheet": {
+      "description": "Sau khi duyệt, tạo một tab (sheet) mới trong bảng tính cá nhân, có thể khởi tạo luôn dòng tiêu đề cột (headers) ở dòng 1.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "headers": {
+            "items": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "spreadsheetId": {
+            "pattern": "^[A-Za-z0-9_-]{20,}$",
+            "type": "string",
+            "x-resource": "myspreadsheet"
+          },
+          "title": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "title"
+        ],
+        "type": "object"
+      },
+      "name": "mysheets.create_sheet",
+      "outputSchema": {
+        "properties": {
+          "headers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "integer"
+          },
+          "spreadsheetId": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "spreadsheetId",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "mysheets",
+      "sideEffect": "write"
+    },
+    "mysheets.delete_rows": {
+      "description": "Sau khi duyệt, xoá 1–20 dòng dữ liệu khỏi tab bảng tính (xác định qua mảng rowNumbers từ dòng 2 trở đi hoặc cặp matchColumn + matchValue); luôn bảo vệ dòng tiêu đề số 1.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "matchColumn": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "matchValue": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "rowNumbers": {
+            "items": {
+              "maximum": 500,
+              "minimum": 2,
+              "type": "integer"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "sheet": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string",
+            "x-resource": "mysheet",
+            "x-resource-field": "title"
+          },
+          "spreadsheetId": {
+            "pattern": "^[A-Za-z0-9_-]{20,}$",
+            "type": "string",
+            "x-resource": "myspreadsheet"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "sheet"
+        ],
+        "type": "object"
+      },
+      "name": "mysheets.delete_rows",
+      "outputSchema": {
+        "properties": {
+          "deletedRowNumbers": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "deletedRows": {
+            "type": "integer"
+          },
+          "sheet": {
+            "type": "string"
+          },
+          "spreadsheetId": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "sheet",
+          "deletedRows",
+          "deletedRowNumbers",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "mysheets",
+      "sideEffect": "write"
+    },
+    "mysheets.get_doc": {
+      "description": "Đọc tiêu đề và nội dung văn bản thuần (content, tối đa 12.000 ký tự) của một tài liệu Google Docs được cấp quyền theo documentId.",
+      "discovers": "mydrive_file",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "documentId": {
+            "pattern": "^[A-Za-z0-9_-]{10,128}$",
+            "type": "string",
+            "x-resource": "mydrive_file"
+          }
+        },
+        "required": [
+          "documentId"
+        ],
+        "type": "object"
+      },
+      "name": "mysheets.get_doc",
+      "observedFields": [
+        "id",
+        "title",
+        "content",
+        "url"
+      ],
+      "outputSchema": {
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "content",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "mysheets",
+      "sideEffect": "read"
+    },
+    "mysheets.list_drive_files": {
+      "description": "Liệt kê hoặc tìm kiếm các tài liệu Google Docs, bảng tính Google Sheets và thư mục (Folders) trên Google Drive của bạn được cấp quyền qua drive.file; lọc theo từ khóa tên (query) hoặc loại tệp (mimeType: \"document\" | \"spreadsheet\" | \"folder\" | \"all\").",
+      "discovers": "mydrive_file",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 10,
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "mimeType": {
+            "enum": [
+              "document",
+              "spreadsheet",
+              "folder",
+              "all"
+            ],
+            "type": "string"
+          },
+          "query": {
+            "maxLength": 200,
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "listable": true,
+      "name": "mysheets.list_drive_files",
+      "observedFields": [
+        "id",
+        "title",
+        "mimeType",
+        "url"
+      ],
+      "outputSchema": {
+        "items": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "mimeType": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "title",
+            "mimeType",
+            "url"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "riskLevel": "low",
+      "service": "mysheets",
+      "sideEffect": "read"
+    },
+    "mysheets.list_sheets": {
+      "description": "Liệt kê các tab của một bảng tính cá nhân đã tìm thấy (kèm tiêu đề các cột dòng 1 nếu có), lọc theo tên; query có thể rỗng.",
+      "discovers": "mysheet",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 10,
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "type": "string"
+          },
+          "spreadsheetId": {
+            "pattern": "^[A-Za-z0-9_-]{20,}$",
+            "type": "string",
+            "x-resource": "myspreadsheet"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "query"
+        ],
+        "type": "object"
+      },
+      "listable": true,
+      "name": "mysheets.list_sheets",
+      "observedFields": [
+        "id",
+        "title",
+        "spreadsheetId",
+        "headers"
+      ],
+      "outputSchema": {
+        "items": {
+          "properties": {
+            "headers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "id": {
+              "type": "integer"
+            },
+            "spreadsheetId": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "title",
+            "spreadsheetId"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "riskLevel": "low",
+      "service": "mysheets",
+      "sideEffect": "read"
+    },
+    "mysheets.list_spreadsheets": {
+      "description": "Liệt kê các bảng tính cá nhân bạn đã chọn cho Planora, lọc theo tên; query rỗng để lấy danh sách.",
+      "discovers": "myspreadsheet",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 10,
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "listable": true,
+      "name": "mysheets.list_spreadsheets",
+      "outputSchema": {
+        "items": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "title",
+            "url"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "riskLevel": "low",
+      "service": "mysheets",
+      "sideEffect": "read"
+    },
+    "mysheets.read_range": {
+      "description": "Đọc vùng ô A1:B2, tên tab (Tasks), dải cột (Tasks!A:D) hoặc N dòng cuối (Tasks!tail:5) trong bảng tính cá nhân được cấp quyền, tối đa 50 dòng; mỗi dòng tối đa 26 cột, mỗi ô tối đa 500 ký tự, phần dài hơn bị cắt và kết quả có truncated: true.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "headerAware": {
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 50,
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "range": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "spreadsheetId": {
+            "pattern": "^[A-Za-z0-9_-]{20,}$",
+            "type": "string",
+            "x-resource": "myspreadsheet"
+          },
+          "tail": {
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "range"
+        ],
+        "type": "object"
+      },
+      "name": "mysheets.read_range",
+      "outputSchema": {
+        "properties": {
+          "headers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "range": {
+            "type": "string"
+          },
+          "records": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "totalDataRows": {
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "values": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "range",
+          "values"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "mysheets",
+      "sideEffect": "read"
+    },
+    "mysheets.search_rows": {
+      "description": "Tìm kiếm và lọc dòng trên toàn bộ tab (quét tới 500 dòng) theo từ khóa chung hoặc điều kiện cột (hỗ trợ chuỗi, số học gt/gte/lt/lte và ngày tháng, hoặc mảng filters đa cột); trả về số dòng thực tế (rowNumber) và bản ghi theo tên cột.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "column": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "filters": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "column": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "operator": {
+                  "enum": [
+                    "contains",
+                    "equals",
+                    "not_equals",
+                    "empty",
+                    "not_empty",
+                    "gt",
+                    "gte",
+                    "lt",
+                    "lte"
+                  ],
+                  "type": "string"
+                },
+                "value": {
+                  "maxLength": 500,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "column"
+              ],
+              "type": "object"
+            },
+            "maxItems": 10,
+            "minItems": 1,
+            "type": "array"
+          },
+          "limit": {
+            "default": 20,
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "operator": {
+            "enum": [
+              "contains",
+              "equals",
+              "not_equals",
+              "empty",
+              "not_empty",
+              "gt",
+              "gte",
+              "lt",
+              "lte"
+            ],
+            "type": "string"
+          },
+          "query": {
+            "maxLength": 200,
+            "type": "string"
+          },
+          "sheet": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string",
+            "x-resource": "mysheet",
+            "x-resource-field": "title"
+          },
+          "spreadsheetId": {
+            "pattern": "^[A-Za-z0-9_-]{20,}$",
+            "type": "string",
+            "x-resource": "myspreadsheet"
+          },
+          "value": {
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "sheet"
+        ],
+        "type": "object"
+      },
+      "name": "mysheets.search_rows",
+      "outputSchema": {
+        "properties": {
+          "headers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "matches": {
+            "items": {
+              "properties": {
+                "record": {
+                  "type": "object"
+                },
+                "rowNumber": {
+                  "type": "integer"
+                },
+                "values": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "rowNumber",
+                "values",
+                "record"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "sheet": {
+            "type": "string"
+          },
+          "totalMatched": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sheet",
+          "headers",
+          "totalMatched",
+          "matches"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "mysheets",
+      "sideEffect": "read"
+    },
+    "mysheets.update_rows": {
+      "description": "Sau khi duyệt, cập nhật có chọn lọc một hoặc nhiều cột theo tên cột (hoặc chữ cái cột) trên dòng hiện có (xác định qua rowNumber hoặc cặp matchColumn + matchValue); bảo toàn các cột khác và ô công thức.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "sheet": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string",
+            "x-resource": "mysheet",
+            "x-resource-field": "title"
+          },
+          "spreadsheetId": {
+            "pattern": "^[A-Za-z0-9_-]{20,}$",
+            "type": "string",
+            "x-resource": "myspreadsheet"
+          },
+          "updates": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "matchColumn": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "matchValue": {
+                  "maxLength": 500,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "rowNumber": {
+                  "maximum": 500,
+                  "minimum": 2,
+                  "type": "integer"
+                },
+                "values": {
+                  "additionalProperties": {
+                    "maxLength": 1000,
+                    "type": "string"
+                  },
+                  "type": "object"
+                }
+              },
+              "required": [
+                "values"
+              ],
+              "type": "object"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "sheet",
+          "updates"
+        ],
+        "type": "object"
+      },
+      "name": "mysheets.update_rows",
+      "outputSchema": {
+        "properties": {
+          "spreadsheetId": {
+            "type": "string"
+          },
+          "unmatchedKeys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "updatedCells": {
+            "type": "integer"
+          },
+          "updatedRange": {
+            "type": "string"
+          },
+          "updatedRows": {
+            "type": "integer"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "updatedRange",
+          "updatedRows",
+          "updatedCells",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "mysheets",
+      "sideEffect": "write"
+    }
+  },
+  "scenarios": {
+    "personal_catalog": {
+      "plugins": [
+        {
+          "id": "mysheets",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "mysheets.aggregate_rows",
+        "mysheets.append_rows",
+        "mysheets.create_sheet",
+        "mysheets.delete_rows",
+        "mysheets.get_doc",
+        "mysheets.list_drive_files",
+        "mysheets.list_sheets",
+        "mysheets.list_spreadsheets",
+        "mysheets.read_range",
+        "mysheets.search_rows",
+        "mysheets.update_rows"
+      ],
+      "owners": {
+        "mysheets.aggregate_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.append_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.create_sheet": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.delete_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.get_doc": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_drive_files": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_sheets": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_spreadsheets": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.read_range": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.search_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.update_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        }
+      },
+      "bindings": {
+        "native:mysheets": {
+          "pluginId": "mysheets",
+          "bindingKey": "native:mysheets",
+          "credentialId": "30000000-0000-4000-8000-000000000014",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_planning": {
+      "plugins": [
+        {
+          "id": "mysheets",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "mysheets.aggregate_rows",
+        "mysheets.append_rows",
+        "mysheets.create_sheet",
+        "mysheets.delete_rows",
+        "mysheets.get_doc",
+        "mysheets.list_drive_files",
+        "mysheets.list_sheets",
+        "mysheets.list_spreadsheets",
+        "mysheets.read_range",
+        "mysheets.search_rows",
+        "mysheets.update_rows"
+      ],
+      "owners": {
+        "mysheets.aggregate_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.append_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.create_sheet": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.delete_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.get_doc": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_drive_files": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_sheets": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_spreadsheets": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.read_range": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.search_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.update_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        }
+      },
+      "bindings": {
+        "native:mysheets": {
+          "pluginId": "mysheets",
+          "bindingKey": "native:mysheets",
+          "credentialId": "30000000-0000-4000-8000-000000000014",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_execution": {
+      "plugins": [
+        {
+          "id": "mysheets",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "mysheets.aggregate_rows",
+        "mysheets.append_rows",
+        "mysheets.create_sheet",
+        "mysheets.delete_rows",
+        "mysheets.get_doc",
+        "mysheets.list_drive_files",
+        "mysheets.list_sheets",
+        "mysheets.list_spreadsheets",
+        "mysheets.read_range",
+        "mysheets.search_rows",
+        "mysheets.update_rows"
+      ],
+      "owners": {
+        "mysheets.aggregate_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.append_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.create_sheet": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.delete_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.get_doc": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_drive_files": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_sheets": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_spreadsheets": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.read_range": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.search_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.update_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        }
+      },
+      "bindings": {
+        "native:mysheets": {
+          "pluginId": "mysheets",
+          "bindingKey": "native:mysheets",
+          "credentialId": "30000000-0000-4000-8000-000000000014",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_catalog": {
+      "plugins": [
+        {
+          "id": "mysheets",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "mysheets.aggregate_rows",
+        "mysheets.append_rows",
+        "mysheets.create_sheet",
+        "mysheets.delete_rows",
+        "mysheets.get_doc",
+        "mysheets.list_drive_files",
+        "mysheets.list_sheets",
+        "mysheets.list_spreadsheets",
+        "mysheets.read_range",
+        "mysheets.search_rows",
+        "mysheets.update_rows"
+      ],
+      "owners": {
+        "mysheets.aggregate_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.append_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.create_sheet": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.delete_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.get_doc": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_drive_files": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_sheets": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_spreadsheets": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.read_range": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.search_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.update_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        }
+      },
+      "bindings": {
+        "native:mysheets": {
+          "pluginId": "mysheets",
+          "bindingKey": "native:mysheets",
+          "credentialId": "30000000-0000-4000-8000-000000000014",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_planning": {
+      "plugins": [
+        {
+          "id": "mysheets",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "mysheets.aggregate_rows",
+        "mysheets.append_rows",
+        "mysheets.create_sheet",
+        "mysheets.delete_rows",
+        "mysheets.get_doc",
+        "mysheets.list_drive_files",
+        "mysheets.list_sheets",
+        "mysheets.list_spreadsheets",
+        "mysheets.read_range",
+        "mysheets.search_rows",
+        "mysheets.update_rows"
+      ],
+      "owners": {
+        "mysheets.aggregate_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.append_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.create_sheet": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.delete_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.get_doc": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_drive_files": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_sheets": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_spreadsheets": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.read_range": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.search_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.update_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        }
+      },
+      "bindings": {
+        "native:mysheets": {
+          "pluginId": "mysheets",
+          "bindingKey": "native:mysheets",
+          "credentialId": "30000000-0000-4000-8000-000000000014",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_execution": {
+      "plugins": [
+        {
+          "id": "mysheets",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "mysheets.aggregate_rows",
+        "mysheets.append_rows",
+        "mysheets.create_sheet",
+        "mysheets.delete_rows",
+        "mysheets.get_doc",
+        "mysheets.list_drive_files",
+        "mysheets.list_sheets",
+        "mysheets.list_spreadsheets",
+        "mysheets.read_range",
+        "mysheets.search_rows",
+        "mysheets.update_rows"
+      ],
+      "owners": {
+        "mysheets.aggregate_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.append_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.create_sheet": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.delete_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.get_doc": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_drive_files": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_sheets": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_spreadsheets": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.read_range": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.search_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.update_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        }
+      },
+      "bindings": {
+        "native:mysheets": {
+          "pluginId": "mysheets",
+          "bindingKey": "native:mysheets",
+          "credentialId": "30000000-0000-4000-8000-000000000014",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_catalog": {
+      "plugins": [
+        {
+          "id": "mysheets",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "mysheets.aggregate_rows",
+        "mysheets.append_rows",
+        "mysheets.create_sheet",
+        "mysheets.delete_rows",
+        "mysheets.get_doc",
+        "mysheets.list_drive_files",
+        "mysheets.list_sheets",
+        "mysheets.list_spreadsheets",
+        "mysheets.read_range",
+        "mysheets.search_rows",
+        "mysheets.update_rows"
+      ],
+      "owners": {
+        "mysheets.aggregate_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.append_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.create_sheet": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.delete_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.get_doc": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_drive_files": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_sheets": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_spreadsheets": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.read_range": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.search_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.update_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        }
+      },
+      "bindings": {
+        "native:mysheets": {
+          "pluginId": "mysheets",
+          "bindingKey": "native:mysheets",
+          "credentialId": "30000000-0000-4000-8000-000000000014",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_planning": {
+      "plugins": [
+        {
+          "id": "mysheets",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "mysheets.aggregate_rows",
+        "mysheets.append_rows",
+        "mysheets.create_sheet",
+        "mysheets.delete_rows",
+        "mysheets.get_doc",
+        "mysheets.list_drive_files",
+        "mysheets.list_sheets",
+        "mysheets.list_spreadsheets",
+        "mysheets.read_range",
+        "mysheets.search_rows",
+        "mysheets.update_rows"
+      ],
+      "owners": {
+        "mysheets.aggregate_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.append_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.create_sheet": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.delete_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.get_doc": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_drive_files": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_sheets": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_spreadsheets": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.read_range": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.search_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.update_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        }
+      },
+      "bindings": {
+        "native:mysheets": {
+          "pluginId": "mysheets",
+          "bindingKey": "native:mysheets",
+          "credentialId": "30000000-0000-4000-8000-000000000014",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_execution": {
+      "plugins": [
+        {
+          "id": "mysheets",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "mysheets.aggregate_rows",
+        "mysheets.append_rows",
+        "mysheets.create_sheet",
+        "mysheets.delete_rows",
+        "mysheets.get_doc",
+        "mysheets.list_drive_files",
+        "mysheets.list_sheets",
+        "mysheets.list_spreadsheets",
+        "mysheets.read_range",
+        "mysheets.search_rows",
+        "mysheets.update_rows"
+      ],
+      "owners": {
+        "mysheets.aggregate_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.append_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.create_sheet": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.delete_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.get_doc": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_drive_files": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_sheets": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.list_spreadsheets": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.read_range": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.search_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        },
+        "mysheets.update_rows": {
+          "pluginId": "mysheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mysheets"
+        }
+      },
+      "bindings": {
+        "native:mysheets": {
+          "pluginId": "mysheets",
+          "bindingKey": "native:mysheets",
+          "credentialId": "30000000-0000-4000-8000-000000000014",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    }
+  }
+}

@@ -1,0 +1,1392 @@
+{
+  "schemaVersion": 1,
+  "baseSha": "dd2b4512e0a0fe84af143784abe943641ffab858",
+  "serviceId": "sheets",
+  "expectedInitialKind": "legacy_bridge",
+  "toolDefinitions": {
+    "sheets.aggregate_rows": {
+      "description": "Thống kê và tổng hợp số liệu trên toàn bộ tab (quét tới 500 dòng): hỗ trợ lọc trước qua query/filters, gom nhóm theo cột (groupBy) và tính chính xác sum, avg, min, max, count cho các cột số tiền/số lượng.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "filters": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "column": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "operator": {
+                  "enum": [
+                    "contains",
+                    "equals",
+                    "not_equals",
+                    "empty",
+                    "not_empty",
+                    "gt",
+                    "gte",
+                    "lt",
+                    "lte"
+                  ],
+                  "type": "string"
+                },
+                "value": {
+                  "maxLength": 500,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "column"
+              ],
+              "type": "object"
+            },
+            "maxItems": 10,
+            "minItems": 1,
+            "type": "array"
+          },
+          "groupBy": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "metrics": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "column": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "fn": {
+                  "enum": [
+                    "sum",
+                    "avg",
+                    "min",
+                    "max",
+                    "count"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "column",
+                "fn"
+              ],
+              "type": "object"
+            },
+            "maxItems": 10,
+            "minItems": 1,
+            "type": "array"
+          },
+          "query": {
+            "maxLength": 200,
+            "type": "string"
+          },
+          "sheet": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string",
+            "x-resource": "sheet",
+            "x-resource-field": "title"
+          },
+          "spreadsheetId": {
+            "pattern": "^[A-Za-z0-9_-]{20,}$",
+            "type": "string",
+            "x-resource": "spreadsheet"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "sheet"
+        ],
+        "type": "object"
+      },
+      "name": "sheets.aggregate_rows",
+      "outputSchema": {
+        "properties": {
+          "groups": {
+            "items": {
+              "properties": {
+                "count": {
+                  "type": "integer"
+                },
+                "key": {
+                  "type": "string"
+                },
+                "metrics": {
+                  "type": "object"
+                }
+              },
+              "required": [
+                "key",
+                "count",
+                "metrics"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "matchedRows": {
+            "type": "integer"
+          },
+          "sheet": {
+            "type": "string"
+          },
+          "totalRowsScanned": {
+            "type": "integer"
+          },
+          "totals": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "sheet",
+          "totalRowsScanned",
+          "matchedRows",
+          "groups",
+          "totals"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "sheets",
+      "sideEffect": "read"
+    },
+    "sheets.append_rows": {
+      "description": "Sau khi duyệt, thêm 1–20 dòng vào tab đã tìm thấy (chấp nhận mảng vị trí rows hoặc đối tượng theo tên cột records); chống ghi trùng và bảo vệ ô bắt đầu bằng ký tự công thức.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "anyOf": [
+          {
+            "required": [
+              "rows"
+            ]
+          },
+          {
+            "required": [
+              "records"
+            ]
+          }
+        ],
+        "properties": {
+          "deduplicate": {
+            "type": "boolean"
+          },
+          "deduplicateColumn": {
+            "maximum": 19,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "deduplicateColumns": {
+            "items": {
+              "maximum": 19,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "keyColumn": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "onDuplicate": {
+            "enum": [
+              "skip",
+              "update"
+            ],
+            "type": "string"
+          },
+          "records": {
+            "items": {
+              "additionalProperties": {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "rows": {
+            "items": {
+              "items": {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              "maxItems": 20,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "sheet": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string",
+            "x-resource": "sheet",
+            "x-resource-field": "title"
+          },
+          "spreadsheetId": {
+            "pattern": "^[A-Za-z0-9_-]{20,}$",
+            "type": "string",
+            "x-resource": "spreadsheet"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "sheet"
+        ],
+        "type": "object"
+      },
+      "name": "sheets.append_rows",
+      "outputSchema": {
+        "properties": {
+          "skippedDuplicates": {
+            "type": "integer"
+          },
+          "spreadsheetId": {
+            "type": "string"
+          },
+          "updatedRange": {
+            "type": "string"
+          },
+          "updatedRows": {
+            "type": "integer"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "updatedRange",
+          "updatedRows",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "sheets",
+      "sideEffect": "write"
+    },
+    "sheets.create_sheet": {
+      "description": "Sau khi duyệt, tạo một tab (sheet) mới trong bảng tính, có thể khởi tạo luôn dòng tiêu đề cột (headers) ở dòng 1.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "headers": {
+            "items": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "spreadsheetId": {
+            "pattern": "^[A-Za-z0-9_-]{20,}$",
+            "type": "string",
+            "x-resource": "spreadsheet"
+          },
+          "title": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "title"
+        ],
+        "type": "object"
+      },
+      "name": "sheets.create_sheet",
+      "outputSchema": {
+        "properties": {
+          "headers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "integer"
+          },
+          "spreadsheetId": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "spreadsheetId",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "sheets",
+      "sideEffect": "write"
+    },
+    "sheets.delete_rows": {
+      "description": "Sau khi duyệt, xoá 1–20 dòng dữ liệu khỏi tab bảng tính (xác định qua mảng rowNumbers từ dòng 2 trở đi hoặc cặp matchColumn + matchValue); luôn bảo vệ dòng tiêu đề số 1.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "matchColumn": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "matchValue": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "rowNumbers": {
+            "items": {
+              "maximum": 500,
+              "minimum": 2,
+              "type": "integer"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "sheet": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string",
+            "x-resource": "sheet",
+            "x-resource-field": "title"
+          },
+          "spreadsheetId": {
+            "pattern": "^[A-Za-z0-9_-]{20,}$",
+            "type": "string",
+            "x-resource": "spreadsheet"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "sheet"
+        ],
+        "type": "object"
+      },
+      "name": "sheets.delete_rows",
+      "outputSchema": {
+        "properties": {
+          "deletedRowNumbers": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "deletedRows": {
+            "type": "integer"
+          },
+          "sheet": {
+            "type": "string"
+          },
+          "spreadsheetId": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "sheet",
+          "deletedRows",
+          "deletedRowNumbers",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "sheets",
+      "sideEffect": "write"
+    },
+    "sheets.list_sheets": {
+      "description": "Liệt kê các tab của một bảng tính đã tìm thấy, lọc theo tên; query có thể rỗng.",
+      "discovers": "sheet",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 10,
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "type": "string"
+          },
+          "spreadsheetId": {
+            "pattern": "^[A-Za-z0-9_-]{20,}$",
+            "type": "string",
+            "x-resource": "spreadsheet"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "query"
+        ],
+        "type": "object"
+      },
+      "listable": true,
+      "name": "sheets.list_sheets",
+      "observedFields": [
+        "id",
+        "title",
+        "headers"
+      ],
+      "outputSchema": {
+        "items": {
+          "properties": {
+            "headers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "id": {
+              "type": "integer"
+            },
+            "spreadsheetId": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "title",
+            "spreadsheetId"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "riskLevel": "low",
+      "service": "sheets",
+      "sideEffect": "read"
+    },
+    "sheets.list_spreadsheets": {
+      "description": "Liệt kê bảng tính trong allowlist, lọc theo tên; query rỗng để lấy danh sách.",
+      "discovers": "spreadsheet",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 10,
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "listable": true,
+      "name": "sheets.list_spreadsheets",
+      "outputSchema": {
+        "items": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "title",
+            "url"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "riskLevel": "low",
+      "service": "sheets",
+      "sideEffect": "read"
+    },
+    "sheets.read_range": {
+      "description": "Đọc vùng ô A1:B2, tên tab (Tasks), dải cột (Tasks!A:D) hoặc N dòng cuối (Tasks!tail:5) trong bảng tính được cấp quyền, tối đa 50 dòng; mỗi dòng tối đa 26 cột, mỗi ô tối đa 500 ký tự, phần dài hơn bị cắt và kết quả có truncated: true.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "headerAware": {
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 50,
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "range": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "spreadsheetId": {
+            "pattern": "^[A-Za-z0-9_-]{20,}$",
+            "type": "string",
+            "x-resource": "spreadsheet"
+          },
+          "tail": {
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "range"
+        ],
+        "type": "object"
+      },
+      "name": "sheets.read_range",
+      "outputSchema": {
+        "properties": {
+          "headers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "range": {
+            "type": "string"
+          },
+          "records": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "totalDataRows": {
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "values": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "range",
+          "values"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "sheets",
+      "sideEffect": "read"
+    },
+    "sheets.search_rows": {
+      "description": "Tìm kiếm và lọc dòng trên toàn bộ tab (quét tới 500 dòng) theo từ khóa chung hoặc điều kiện cột (hỗ trợ chuỗi, số học gt/gte/lt/lte và ngày tháng, hoặc mảng filters đa cột); trả về số dòng thực tế (rowNumber) và bản ghi theo tên cột.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "column": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "filters": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "column": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "operator": {
+                  "enum": [
+                    "contains",
+                    "equals",
+                    "not_equals",
+                    "empty",
+                    "not_empty",
+                    "gt",
+                    "gte",
+                    "lt",
+                    "lte"
+                  ],
+                  "type": "string"
+                },
+                "value": {
+                  "maxLength": 500,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "column"
+              ],
+              "type": "object"
+            },
+            "maxItems": 10,
+            "minItems": 1,
+            "type": "array"
+          },
+          "limit": {
+            "default": 20,
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "operator": {
+            "enum": [
+              "contains",
+              "equals",
+              "not_equals",
+              "empty",
+              "not_empty",
+              "gt",
+              "gte",
+              "lt",
+              "lte"
+            ],
+            "type": "string"
+          },
+          "query": {
+            "maxLength": 200,
+            "type": "string"
+          },
+          "sheet": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string",
+            "x-resource": "sheet",
+            "x-resource-field": "title"
+          },
+          "spreadsheetId": {
+            "pattern": "^[A-Za-z0-9_-]{20,}$",
+            "type": "string",
+            "x-resource": "spreadsheet"
+          },
+          "value": {
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "sheet"
+        ],
+        "type": "object"
+      },
+      "name": "sheets.search_rows",
+      "outputSchema": {
+        "properties": {
+          "headers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "matches": {
+            "items": {
+              "properties": {
+                "record": {
+                  "type": "object"
+                },
+                "rowNumber": {
+                  "type": "integer"
+                },
+                "values": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "rowNumber",
+                "values",
+                "record"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "sheet": {
+            "type": "string"
+          },
+          "totalMatched": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sheet",
+          "headers",
+          "totalMatched",
+          "matches"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "sheets",
+      "sideEffect": "read"
+    },
+    "sheets.update_rows": {
+      "description": "Sau khi duyệt, cập nhật có chọn lọc một hoặc nhiều cột theo tên cột (hoặc chữ cái cột) trên dòng hiện có (xác định qua rowNumber hoặc cặp matchColumn + matchValue); bảo toàn các cột khác và ô công thức.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "sheet": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string",
+            "x-resource": "sheet",
+            "x-resource-field": "title"
+          },
+          "spreadsheetId": {
+            "pattern": "^[A-Za-z0-9_-]{20,}$",
+            "type": "string",
+            "x-resource": "spreadsheet"
+          },
+          "updates": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "matchColumn": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "matchValue": {
+                  "maxLength": 500,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "rowNumber": {
+                  "maximum": 500,
+                  "minimum": 2,
+                  "type": "integer"
+                },
+                "values": {
+                  "additionalProperties": {
+                    "maxLength": 1000,
+                    "type": "string"
+                  },
+                  "type": "object"
+                }
+              },
+              "required": [
+                "values"
+              ],
+              "type": "object"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "sheet",
+          "updates"
+        ],
+        "type": "object"
+      },
+      "name": "sheets.update_rows",
+      "outputSchema": {
+        "properties": {
+          "spreadsheetId": {
+            "type": "string"
+          },
+          "unmatchedKeys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "updatedCells": {
+            "type": "integer"
+          },
+          "updatedRange": {
+            "type": "string"
+          },
+          "updatedRows": {
+            "type": "integer"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "spreadsheetId",
+          "updatedRange",
+          "updatedRows",
+          "updatedCells",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "sheets",
+      "sideEffect": "write"
+    }
+  },
+  "scenarios": {
+    "personal_catalog": {
+      "plugins": [
+        {
+          "id": "sheets",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_planning": {
+      "plugins": [
+        {
+          "id": "sheets",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_execution": {
+      "plugins": [
+        {
+          "id": "sheets",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_catalog": {
+      "plugins": [
+        {
+          "id": "sheets",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "sheets.append_rows",
+        "sheets.list_sheets",
+        "sheets.list_spreadsheets",
+        "sheets.read_range"
+      ],
+      "owners": {
+        "sheets.append_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.list_sheets": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.list_spreadsheets": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.read_range": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        }
+      },
+      "bindings": {
+        "native:sheets": {
+          "pluginId": "sheets",
+          "bindingKey": "native:sheets",
+          "credentialId": "30000000-0000-4000-8000-000000000006",
+          "identityVersion": 1,
+          "authConfigHash": "fb7950cc835bf31a1f09282ac79fc0fc6d5b5d21534458dff9a74d83aa38a70a",
+          "scopeHash": "30a0e3ee78f73ffbe35f47525fbb5d0fb11556d30c34b172e023431ba8332e61",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_planning": {
+      "plugins": [
+        {
+          "id": "sheets",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "sheets.aggregate_rows",
+        "sheets.append_rows",
+        "sheets.create_sheet",
+        "sheets.delete_rows",
+        "sheets.list_sheets",
+        "sheets.list_spreadsheets",
+        "sheets.read_range",
+        "sheets.search_rows",
+        "sheets.update_rows"
+      ],
+      "owners": {
+        "sheets.aggregate_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.append_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.create_sheet": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.delete_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.list_sheets": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.list_spreadsheets": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.read_range": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.search_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.update_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        }
+      },
+      "bindings": {
+        "native:sheets": {
+          "pluginId": "sheets",
+          "bindingKey": "native:sheets",
+          "credentialId": "30000000-0000-4000-8000-000000000006",
+          "identityVersion": 1,
+          "authConfigHash": "fb7950cc835bf31a1f09282ac79fc0fc6d5b5d21534458dff9a74d83aa38a70a",
+          "scopeHash": "30a0e3ee78f73ffbe35f47525fbb5d0fb11556d30c34b172e023431ba8332e61",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_execution": {
+      "plugins": [
+        {
+          "id": "sheets",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "sheets.aggregate_rows",
+        "sheets.append_rows",
+        "sheets.create_sheet",
+        "sheets.delete_rows",
+        "sheets.list_sheets",
+        "sheets.list_spreadsheets",
+        "sheets.read_range",
+        "sheets.search_rows",
+        "sheets.update_rows"
+      ],
+      "owners": {
+        "sheets.aggregate_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.append_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.create_sheet": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.delete_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.list_sheets": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.list_spreadsheets": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.read_range": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.search_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.update_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        }
+      },
+      "bindings": {
+        "native:sheets": {
+          "pluginId": "sheets",
+          "bindingKey": "native:sheets",
+          "credentialId": "30000000-0000-4000-8000-000000000006",
+          "identityVersion": 1,
+          "authConfigHash": "fb7950cc835bf31a1f09282ac79fc0fc6d5b5d21534458dff9a74d83aa38a70a",
+          "scopeHash": "30a0e3ee78f73ffbe35f47525fbb5d0fb11556d30c34b172e023431ba8332e61",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_catalog": {
+      "plugins": [
+        {
+          "id": "sheets",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "sheets.append_rows",
+        "sheets.list_sheets",
+        "sheets.list_spreadsheets",
+        "sheets.read_range"
+      ],
+      "owners": {
+        "sheets.append_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.list_sheets": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.list_spreadsheets": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.read_range": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        }
+      },
+      "bindings": {
+        "native:sheets": {
+          "pluginId": "sheets",
+          "bindingKey": "native:sheets",
+          "credentialId": "30000000-0000-4000-8000-000000000007",
+          "identityVersion": 1,
+          "authConfigHash": "fb7950cc835bf31a1f09282ac79fc0fc6d5b5d21534458dff9a74d83aa38a70a",
+          "scopeHash": "30a0e3ee78f73ffbe35f47525fbb5d0fb11556d30c34b172e023431ba8332e61",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_planning": {
+      "plugins": [
+        {
+          "id": "sheets",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "sheets.aggregate_rows",
+        "sheets.append_rows",
+        "sheets.create_sheet",
+        "sheets.delete_rows",
+        "sheets.list_sheets",
+        "sheets.list_spreadsheets",
+        "sheets.read_range",
+        "sheets.search_rows",
+        "sheets.update_rows"
+      ],
+      "owners": {
+        "sheets.aggregate_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.append_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.create_sheet": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.delete_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.list_sheets": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.list_spreadsheets": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.read_range": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.search_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.update_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        }
+      },
+      "bindings": {
+        "native:sheets": {
+          "pluginId": "sheets",
+          "bindingKey": "native:sheets",
+          "credentialId": "30000000-0000-4000-8000-000000000007",
+          "identityVersion": 1,
+          "authConfigHash": "fb7950cc835bf31a1f09282ac79fc0fc6d5b5d21534458dff9a74d83aa38a70a",
+          "scopeHash": "30a0e3ee78f73ffbe35f47525fbb5d0fb11556d30c34b172e023431ba8332e61",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_execution": {
+      "plugins": [
+        {
+          "id": "sheets",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "sheets.aggregate_rows",
+        "sheets.append_rows",
+        "sheets.create_sheet",
+        "sheets.delete_rows",
+        "sheets.list_sheets",
+        "sheets.list_spreadsheets",
+        "sheets.read_range",
+        "sheets.search_rows",
+        "sheets.update_rows"
+      ],
+      "owners": {
+        "sheets.aggregate_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.append_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.create_sheet": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.delete_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.list_sheets": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.list_spreadsheets": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.read_range": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.search_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        },
+        "sheets.update_rows": {
+          "pluginId": "sheets",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:sheets"
+        }
+      },
+      "bindings": {
+        "native:sheets": {
+          "pluginId": "sheets",
+          "bindingKey": "native:sheets",
+          "credentialId": "30000000-0000-4000-8000-000000000007",
+          "identityVersion": 1,
+          "authConfigHash": "fb7950cc835bf31a1f09282ac79fc0fc6d5b5d21534458dff9a74d83aa38a70a",
+          "scopeHash": "30a0e3ee78f73ffbe35f47525fbb5d0fb11556d30c34b172e023431ba8332e61",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    }
+  }
+}

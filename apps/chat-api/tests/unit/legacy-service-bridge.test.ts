@@ -39,6 +39,12 @@ import {
   createPluginRegistry,
   registerServices,
 } from '../../src/services/plugins/register.js';
+import {
+  EXPECTED_NATIVE_IDS,
+  PHASE6_BUILTIN_IDS,
+  expectedKindForBuiltin,
+  validateBuiltinRegistryOwnership,
+} from '../helpers/phase6-owners.js';
 import { bindPlanWithScopedRegistry } from '../../src/services/plugins/plan-binding.js';
 import {
   getRegisteredService,
@@ -253,20 +259,11 @@ describe('Task 1B: LegacyServiceBridge & Strangler Fig Wiring', () => {
     });
 
     const registeredIds = registry.list().map((p) => p.id);
-    const expectedIds = [
-      ...SERVICE_REGISTRY.map((s) => s.id),
-      'gmail',
-      'mycalendar',
-      'mysheets',
-      'myjira',
-      'myslack',
-    ];
-    expect([...registeredIds].sort()).toEqual([...expectedIds].sort());
+    expect([...registeredIds].sort()).toEqual([...PHASE6_BUILTIN_IDS].sort());
     expect(registry.list()).toHaveLength(13);
+    expect(validateBuiltinRegistryOwnership(registry, EXPECTED_NATIVE_IDS)).toEqual([]);
     for (const plugin of registry.list()) {
-      expect(plugin.kind).toBe(
-        plugin.id === 'github' || plugin.id === 'trello' ? 'native' : 'legacy_bridge',
-      );
+      expect(plugin.kind).toBe(expectedKindForBuiltin(plugin.id, EXPECTED_NATIVE_IDS));
     }
 
     // Metadata helper exists in @wap/tool-schemas without altering SERVICE_REGISTRY
