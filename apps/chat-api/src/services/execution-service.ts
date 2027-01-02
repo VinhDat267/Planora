@@ -361,6 +361,8 @@ export class ExecutionService {
   private makeApprovalExpectationResolver(
     steps: readonly PlanStep[],
     turnSources: ReadonlySet<SourceKind>,
+    completedStepIds?: ReadonlySet<string>,
+    stepPolicies?: Record<string, unknown>,
   ): NonNullable<ResolveExecutionPluginsOptions['computeExpectedRequiresApprovalByStepId']> {
     return (runtime, pluginKindById) =>
       buildExpectedApprovalMap(
@@ -383,6 +385,8 @@ export class ExecutionService {
             }
             return this.isExternalReadAllowed(tool, { approvedDefinitionHash }) === true;
           },
+          completedStepIds,
+          stepPolicies,
         },
       );
   }
@@ -414,6 +418,8 @@ export class ExecutionService {
         computeExpectedRequiresApprovalByStepId: this.makeApprovalExpectationResolver(
           steps,
           turnSources,
+          extraOptions?.completedStepIds,
+          connections?.stepPolicies,
         ),
       },
     );
@@ -839,11 +845,13 @@ export class ExecutionService {
       typeof this.stepRepo?.listSteps === 'function'
         ? await this.stepRepo.listSteps(planId, 'planning').catch(() => [])
         : [];
-    const preCompletedStepIds = new Set<string>(
-      existingStepRows
-        .filter((r) => r.status === 'succeeded' || r.status === 'completed')
-        .map((r) => r.step_id),
-    );
+    if (planRow.status === 'pending' && existingStepRows.length > 0) {
+      return {
+        success: false,
+        status: 409,
+        error: 'Pending plan already has persisted execution steps',
+      };
+    }
     const verifiedHash = suppliedHash ?? planRow.plan_hash;
     const pluginCheck = await this.revalidatePlanPluginsForExecution(
       planJson,
@@ -851,7 +859,6 @@ export class ExecutionService {
       planRow.conversation,
       planId,
       planRow.conv_id,
-      { completedStepIds: preCompletedStepIds },
     );
     if (!pluginCheck.ok) {
       if (
@@ -988,7 +995,7 @@ export class ExecutionService {
     const writeSnapshot:SlackExecutionSnapshot|undefined=writePlan&&dispatch?{planId,planHash:dispatch.planHash,userId:dispatch.userId,steps,bindings:context.connections!.myslack!}:undefined;
     const slackSnapshot:SlackExecutionSnapshot|undefined=!writePlan&&context.connections?.myslack&&dispatch?{planId,planHash:dispatch.planHash,userId:dispatch.userId,steps,bindings:context.connections.myslack,
       outputOrigins:Object.fromEntries(Object.entries(initialStates??{}).filter(([,s])=>s.status==='succeeded').map(([id])=>[id,'persisted' as const]))}:undefined;
-    return new ExecutionController({
+    const controller = new ExecutionController({
       // The executor keeps its interface; who runs and which connection was previewed travel in this closure.
       runner: {
         executeStep: async (step: PlanStep, outputs: StepOutputs, runOptions?: ExecuteStepOptions) => {
@@ -1029,6 +1036,12 @@ export class ExecutionService {
             planId,
             convId,
           ));
+          const backfillCompletedStepIds = new Set<string>(outputs.keys());
+          for (const state of Object.values(controller.getAllStepStates())) {
+            if (state.status === 'succeeded' || state.status === 'skipped') {
+              backfillCompletedStepIds.add(state.stepId);
+            }
+          }
           const stepPluginCheck = await resolveAndValidateExecutionPlugins(
             this.pluginRegistry,
             { kind: 'plan', steps, connections: context.connections },
@@ -1048,6 +1061,8 @@ export class ExecutionService {
               computeExpectedRequiresApprovalByStepId: this.makeApprovalExpectationResolver(
                 steps,
                 turnSources,
+                backfillCompletedStepIds,
+                stepPolicies as Record<string, unknown> | undefined,
               ),
             },
           );
@@ -1269,6 +1284,7 @@ export class ExecutionService {
         });
       },
     });
+    return controller;
   }
 
   private async restoreController(plan: PlanRow, userId: string, stepId: string, action: 'retry' | 'skip' | 'continue') {
@@ -1320,9 +1336,17 @@ export class ExecutionService {
     validateRecoveryAction(plan.status, before.states, stepId, action, steps);
     const recoveryCompletedStepIds = new Set<string>(
       existingRecoveryRows
-        .filter((row) => row.status === 'succeeded' || row.status === 'completed')
+        .filter(
+          (row) =>
+            row.status === 'succeeded' ||
+            row.status === 'completed' ||
+            row.status === 'skipped',
+        )
         .map((row) => row.step_id),
     );
+    if (action === 'skip' && stepId) {
+      recoveryCompletedStepIds.add(stepId);
+    }
     const fullRecoveryPlan = { ...rawPlanJson, steps, connections };
     if (this.isExternalReportEvidence(fullRecoveryPlan.reportEvidence)) {
       const requestTexts = await this.resolveRequestTextsForPlan(plan.id, plan.conv_id);
@@ -2021,9 +2045,12 @@ export class ExecutionService {
       const states = controller.getAllStepStates();
       const reuseCompletedStepIds = new Set<string>(
         Object.values(states)
-          .filter((s) => s.status === 'succeeded')
+          .filter((s) => s.status === 'succeeded' || s.status === 'skipped')
           .map((s) => s.stepId),
       );
+      if (action === 'skip' && stepId) {
+        reuseCompletedStepIds.add(stepId);
+      }
       const pluginRecoveryCheck = await this.revalidatePlanPluginsForExecution(
         planJsonForCheck,
         userId,

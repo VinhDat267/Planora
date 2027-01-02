@@ -3371,4 +3371,376 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     expect(okRes.success).toBe(true);
     await vi.waitFor(() => expect(writes).toHaveLength(1), { timeout: 5000 });
   });
+
+  it('Task 5 (PG16 recovery): continueExecution runs s2 after s1 succeeded even when s1 plugin grant is revoked and definition hash drifts', async () => {
+    const ownerId = await createSyntheticUser(pool, 'T5 Cont Owner', 't5_cont_owner');
+    const convRepo = new ConversationRepo(pool);
+    const planRepo = new PlanRepo(pool);
+    const stepRepo = new StepRepo(pool);
+    const wsRepo = new WorkspaceRepo(pool);
+    const ws = await wsRepo.create(ownerId, 'T5 Cont WS', false);
+    const conv = await convRepo.createConversation(ownerId, {
+      workspaceMode: 'organization',
+      workspaceId: ws.id,
+    });
+
+    const toolA: ToolDefinition = {
+      name: 'demo_a.dispatch',
+      service: 'demo_a',
+      description: 'Step A write',
+      sideEffect: 'write',
+      riskLevel: 'high',
+      inputSchema: { type: 'object', properties: { msg: { type: 'string', maxLength: 100 } }, required: ['msg'], additionalProperties: false },
+      outputSchema: { type: 'object', properties: { receiptId: { type: 'string' } } },
+    };
+    const toolADrifted: ToolDefinition = {
+      ...toolA,
+      inputSchema: { type: 'object', properties: { msg: { type: 'string', maxLength: 10 } }, required: ['msg'], additionalProperties: false },
+    };
+    const toolB: ToolDefinition = {
+      name: 'demo_b.dispatch',
+      service: 'demo_b',
+      description: 'Step B write',
+      sideEffect: 'write',
+      riskLevel: 'high',
+      inputSchema: { type: 'object', properties: { msg: { type: 'string' } }, required: ['msg'], additionalProperties: false },
+      outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    };
+
+    let demoARevoked = false;
+    const calls: string[] = [];
+    const buildReg = () => {
+      const reg = new PluginRegistry();
+      reg.register({
+        id: 'demo_a',
+        kind: 'native',
+        displayName: 'Demo A',
+        description: 'Demo A',
+        ui: { category: 'work', iconKey: 'demo_a', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => {
+          if (demoARevoked) return null;
+          return {
+            pluginId: 'demo_a',
+            tools: [demoARevoked ? toolADrifted : toolA],
+            bindings: {
+              'native:demo_a': {
+                pluginId: 'demo_a',
+                bindingKey: 'native:demo_a',
+                credentialId: 'cred-a-1',
+                identityVersion: 1,
+              },
+            },
+            toolBindings: { 'demo_a.dispatch': 'native:demo_a' },
+            approvedDefinitionHashes: { 'demo_a.dispatch': nativeDefinitionHash(toolA) },
+            createAdapter: async () => ({
+              execute: async (t: string) => {
+                calls.push(t);
+                return { receiptId: 'rcpt-live-a' };
+              },
+            }),
+          };
+        },
+      });
+      reg.register({
+        id: 'demo_b',
+        kind: 'native',
+        displayName: 'Demo B',
+        description: 'Demo B',
+        ui: { category: 'work', iconKey: 'demo_b', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => ({
+          pluginId: 'demo_b',
+          tools: [toolB],
+          bindings: {
+            'native:demo_b': {
+              pluginId: 'demo_b',
+              bindingKey: 'native:demo_b',
+              credentialId: 'cred-b-1',
+              identityVersion: 1,
+            },
+          },
+          toolBindings: { 'demo_b.dispatch': 'native:demo_b' },
+          approvedDefinitionHashes: { 'demo_b.dispatch': nativeDefinitionHash(toolB) },
+          createAdapter: async () => ({
+            execute: async (t: string) => {
+              calls.push(t);
+              return { ok: true };
+            },
+          }),
+        }),
+      });
+      return reg;
+    };
+
+    const planRt = await buildReg().resolve({
+      userId: ownerId,
+      workspaceMode: 'organization',
+      workspaceId: ws.id,
+      phase: 'planning',
+    });
+    const bound = bindPlanToRuntime(
+      {
+        kind: 'plan',
+        thinking: 'Two-step continuation',
+        summary: 'Run A then B',
+        warnings: [],
+        steps: [
+          { id: 's1', tool: 'demo_a.dispatch', description: 'Run A', args: { msg: 'hello' }, dependsOn: [] },
+          { id: 's2', tool: 'demo_b.dispatch', description: 'Run B', args: { msg: 'world' }, dependsOn: ['s1'] },
+        ],
+      },
+      planRt,
+    );
+    const planText = JSON.stringify(bound);
+    const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
+    const planRow = await planRepo.createPlan({
+      convId: conv.id,
+      planJson: bound,
+      planText,
+      planHash,
+      expiresAt: new Date(Date.now() + 30 * 60_000),
+    });
+    await planRepo.approvePlan(planRow.id, planHash, ownerId);
+    const s1Row = await stepRepo.createStep({
+      planId: planRow.id,
+      stepId: 's1',
+      tool: 'demo_a.dispatch',
+      argsJson: { msg: 'hello' },
+      requestedBy: ownerId,
+    });
+    await stepRepo.updateStepStatus(s1Row.id, 'succeeded', { receiptId: 'rcpt-s1-preserved' });
+    await stepRepo.createStep({
+      planId: planRow.id,
+      stepId: 's2',
+      tool: 'demo_b.dispatch',
+      argsJson: { msg: 'world' },
+      requestedBy: ownerId,
+    });
+    await planRepo.updatePlanStatus(planRow.id, 'reconciliation_required');
+
+    // Revoke demo_a grant after s1 already succeeded
+    demoARevoked = true;
+    const execSvc = new ExecutionService({
+      runtimeMode: 'live',
+      planRepo,
+      stepRepo,
+      convRepo,
+      workspaceRepo: wsRepo,
+      pool,
+      adapterFactory: { getAdapterForService: async () => { throw new Error('unexpected legacy adapter'); } },
+      pluginRegistry: buildReg(),
+      enforceReportGrounding: false,
+    });
+
+    const summary = await execSvc.continueExecution(planRow.id, ownerId);
+    expect(summary.status).toBe('completed');
+    expect(calls).toEqual(['demo_b.dispatch']);
+    const persistedSteps = await stepRepo.listSteps(planRow.id, 'planning');
+    const s1After = persistedSteps.find((r) => r.step_id === 's1');
+    const s2After = persistedSteps.find((r) => r.step_id === 's2');
+    expect(s1After?.status).toBe('succeeded');
+    expect(s1After?.output_json).toEqual({ receiptId: 'rcpt-s1-preserved' });
+    expect(s2After?.status).toBe('succeeded');
+  });
+
+  it('Task 5 (PG16 skipStep): allows skipping failed pre-dispatch s1 after s1 grant revocation while blocking stop-only unknown s1', async () => {
+    const ownerId = await createSyntheticUser(pool, 'T5 Skip Owner', 't5_skip_owner');
+    const convRepo = new ConversationRepo(pool);
+    const planRepo = new PlanRepo(pool);
+    const stepRepo = new StepRepo(pool);
+    const wsRepo = new WorkspaceRepo(pool);
+    const ws = await wsRepo.create(ownerId, 'T5 Skip WS', false);
+
+    const toolA: ToolDefinition = {
+      name: 'demo_skip_a.dispatch',
+      service: 'demo_skip_a',
+      description: 'Step A write',
+      sideEffect: 'write',
+      riskLevel: 'high',
+      inputSchema: { type: 'object', properties: { msg: { type: 'string' } }, required: ['msg'], additionalProperties: false },
+      outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    };
+    const toolB: ToolDefinition = {
+      name: 'demo_skip_b.dispatch',
+      service: 'demo_skip_b',
+      description: 'Step B write',
+      sideEffect: 'write',
+      riskLevel: 'high',
+      inputSchema: { type: 'object', properties: { msg: { type: 'string' } }, required: ['msg'], additionalProperties: false },
+      outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    };
+
+    let revokeA = false;
+    const executedB: string[] = [];
+    const buildReg = () => {
+      const reg = new PluginRegistry();
+      reg.register({
+        id: 'demo_skip_a',
+        kind: 'native',
+        displayName: 'Demo Skip A',
+        description: 'Demo Skip A',
+        ui: { category: 'work', iconKey: 'demo_skip_a', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => {
+          if (revokeA) return null;
+          return {
+            pluginId: 'demo_skip_a',
+            tools: [toolA],
+            bindings: {
+              'native:demo_skip_a': {
+                pluginId: 'demo_skip_a',
+                bindingKey: 'native:demo_skip_a',
+                credentialId: 'cred-skip-a',
+                identityVersion: 1,
+              },
+            },
+            toolBindings: { 'demo_skip_a.dispatch': 'native:demo_skip_a' },
+            createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+          };
+        },
+      });
+      reg.register({
+        id: 'demo_skip_b',
+        kind: 'native',
+        displayName: 'Demo Skip B',
+        description: 'Demo Skip B',
+        ui: { category: 'work', iconKey: 'demo_skip_b', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => ({
+          pluginId: 'demo_skip_b',
+          tools: [toolB],
+          bindings: {
+            'native:demo_skip_b': {
+              pluginId: 'demo_skip_b',
+              bindingKey: 'native:demo_skip_b',
+              credentialId: 'cred-skip-b',
+              identityVersion: 1,
+            },
+          },
+          toolBindings: { 'demo_skip_b.dispatch': 'native:demo_skip_b' },
+          createAdapter: async () => ({
+            execute: async (t: string) => {
+              executedB.push(t);
+              return { ok: true };
+            },
+          }),
+        }),
+      });
+      return reg;
+    };
+
+    const planRt = await buildReg().resolve({
+      userId: ownerId,
+      workspaceMode: 'organization',
+      workspaceId: ws.id,
+      phase: 'planning',
+    });
+
+    // (a) s1 failed pre-dispatch (requestSent: false) -> revoke demo_skip_a -> skipStep(planId, 's1') completes s2
+    const convFailed = await convRepo.createConversation(ownerId, {
+      workspaceMode: 'organization',
+      workspaceId: ws.id,
+    });
+    const boundFailed = bindPlanToRuntime(
+      {
+        kind: 'plan',
+        thinking: 'Skip failed step',
+        summary: 'A then B',
+        warnings: [],
+        steps: [
+          { id: 's1', tool: 'demo_skip_a.dispatch', description: 'Run A', args: { msg: 'fail' }, dependsOn: [] },
+          { id: 's2', tool: 'demo_skip_b.dispatch', description: 'Run B', args: { msg: 'ok' }, dependsOn: [] },
+        ],
+      },
+      planRt,
+    );
+    const failedText = JSON.stringify(boundFailed);
+    const failedHash = createHash('sha256').update(failedText, 'utf8').digest('hex');
+    const failedPlan = await planRepo.createPlan({
+      convId: convFailed.id,
+      planJson: boundFailed,
+      planText: failedText,
+      planHash: failedHash,
+      expiresAt: new Date(Date.now() + 30 * 60_000),
+    });
+    await planRepo.approvePlan(failedPlan.id, failedHash, ownerId);
+    const fS1 = await stepRepo.createStep({
+      planId: failedPlan.id,
+      stepId: 's1',
+      tool: 'demo_skip_a.dispatch',
+      argsJson: { msg: 'fail' },
+      requestedBy: ownerId,
+    });
+    await stepRepo.updateStepStatus(fS1.id, 'failed', undefined, {
+      category: 'AUTH_ERROR',
+      message: 'Pre-dispatch scope rejection',
+      details: { requestSent: false },
+    });
+    await stepRepo.createStep({
+      planId: failedPlan.id,
+      stepId: 's2',
+      tool: 'demo_skip_b.dispatch',
+      argsJson: { msg: 'ok' },
+      requestedBy: ownerId,
+    });
+    await planRepo.updatePlanStatus(failedPlan.id, 'partial');
+
+    revokeA = true;
+    const execSvc = new ExecutionService({
+      runtimeMode: 'live',
+      planRepo,
+      stepRepo,
+      convRepo,
+      workspaceRepo: wsRepo,
+      pool,
+      adapterFactory: { getAdapterForService: async () => { throw new Error('unexpected legacy adapter'); } },
+      pluginRegistry: buildReg(),
+      enforceReportGrounding: false,
+    });
+
+    const skipRes = await execSvc.skipStep(failedPlan.id, 's1', ownerId);
+    expect(skipRes.status).toBe('completed');
+    expect(executedB).toEqual(['demo_skip_b.dispatch']);
+    const afterSkipSteps = await stepRepo.listSteps(failedPlan.id, 'planning');
+    expect(afterSkipSteps.find((r) => r.step_id === 's1')?.status).toBe('skipped');
+    expect(afterSkipSteps.find((r) => r.step_id === 's2')?.status).toBe('succeeded');
+
+    // (b) Stop-only unknown step (ACCEPTED_ASYNC) MUST still reject skipStep with 409
+    revokeA = false;
+    const convUnknown = await convRepo.createConversation(ownerId, {
+      workspaceMode: 'organization',
+      workspaceId: ws.id,
+    });
+    const unknownPlan = await planRepo.createPlan({
+      convId: convUnknown.id,
+      planJson: boundFailed,
+      planText: failedText,
+      planHash: failedHash,
+      expiresAt: new Date(Date.now() + 30 * 60_000),
+    });
+    await planRepo.approvePlan(unknownPlan.id, failedHash, ownerId);
+    const uS1 = await stepRepo.createStep({
+      planId: unknownPlan.id,
+      stepId: 's1',
+      tool: 'demo_skip_a.dispatch',
+      argsJson: { msg: 'async' },
+      requestedBy: ownerId,
+    });
+    await stepRepo.updateStepStatus(uS1.id, 'unknown', undefined, {
+      category: 'UNKNOWN',
+      message: 'Accepted asynchronously',
+      details: { acceptedAsync: true },
+    });
+    await stepRepo.createStep({
+      planId: unknownPlan.id,
+      stepId: 's2',
+      tool: 'demo_skip_b.dispatch',
+      argsJson: { msg: 'ok' },
+      requestedBy: ownerId,
+    });
+    await planRepo.updatePlanStatus(unknownPlan.id, 'reconciliation_required');
+
+    await expect(execSvc.skipStep(unknownPlan.id, 's1', ownerId)).rejects.toMatchObject({
+      status: 409,
+      code: 'ACCEPTED_ASYNC',
+    });
+    expect(executedB).toEqual(['demo_skip_b.dispatch']);
+  });
 });

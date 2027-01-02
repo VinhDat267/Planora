@@ -124,9 +124,62 @@ export function buildExpectedApprovalMap(
   options?: {
     nativePluginIds?: ReadonlySet<string>;
     isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
+    completedStepIds?: ReadonlySet<string>;
+    stepPolicies?: Record<string, unknown>;
   },
 ): Map<string, boolean> {
-  const required = requiredApprovals(steps, catalog, turnSources, {
+  let effectiveCatalog: ReadonlyMap<string, ToolDefinition> = catalog;
+  if (
+    options?.completedStepIds &&
+    options.completedStepIds.size > 0 &&
+    isPlainObject(options.stepPolicies)
+  ) {
+    let cloned: Map<string, ToolDefinition> | null = null;
+    for (const step of steps) {
+      if (
+        !step ||
+        typeof step.id !== 'string' ||
+        typeof step.tool !== 'string' ||
+        !options.completedStepIds.has(step.id) ||
+        (cloned ?? effectiveCatalog).has(step.tool)
+      ) {
+        continue;
+      }
+      const policy = Object.hasOwn(options.stepPolicies, step.id)
+        ? options.stepPolicies[step.id]
+        : undefined;
+      if (
+        !isPlainObject(policy) ||
+        typeof policy.pluginId !== 'string' ||
+        !policy.pluginId ||
+        (policy.sideEffect !== 'read' && policy.sideEffect !== 'write')
+      ) {
+        continue;
+      }
+      if (!cloned) {
+        cloned = new Map<string, ToolDefinition>(effectiveCatalog);
+      }
+      const isExternal = step.tool.startsWith('ext.') || policy.pluginId === 'external';
+      const riskLevel =
+        policy.riskLevel === 'low' || policy.riskLevel === 'medium' || policy.riskLevel === 'high'
+          ? policy.riskLevel
+          : 'low';
+      cloned.set(step.tool, {
+        name: step.tool,
+        service: isExternal ? 'external' : policy.pluginId,
+        sideEffect: policy.sideEffect,
+        riskLevel,
+        description: '',
+        inputSchema: { type: 'object', properties: {} },
+        outputSchema: { type: 'object', properties: {} },
+      });
+    }
+    if (cloned) {
+      effectiveCatalog = cloned;
+    }
+  }
+
+  const required = requiredApprovals(steps, effectiveCatalog, turnSources, {
     nativePluginIds: options?.nativePluginIds,
     isExternalReadAllowed: (tool) =>
       options?.isExternalReadAllowed ? options.isExternalReadAllowed(tool) === true : false,
@@ -515,24 +568,49 @@ function validateLegacyNativeStepConnection(
   }
 
   const liveMeta = isPlainObject(liveBinding.metadata) ? liveBinding.metadata : undefined;
-  const identityKeys = new Set<string>([
+  const IMMUTABLE_PRINCIPAL_KEYS = new Set<string>([
     'accountId',
     'userId',
-    'login',
     'memberId',
-    'username',
-    'email',
     'botId',
-    'workspaceId',
+    'email',
   ]);
+  const MUTABLE_PRINCIPAL_ALIASES = new Set<string>(['login', 'username']);
+
+  const liveImmutableKeys = new Set<string>();
   if (liveMeta) {
     for (const key of Object.keys(liveMeta)) {
-      if (key.endsWith('UserId')) {
-        identityKeys.add(key);
+      if (IMMUTABLE_PRINCIPAL_KEYS.has(key) || key.endsWith('UserId')) {
+        const liveVal = liveMeta[key];
+        if (typeof liveVal === 'string' && liveVal.trim().length > 0) {
+          liveImmutableKeys.add(key);
+        }
       }
     }
   }
-  for (const key of identityKeys) {
+
+  for (const key of liveImmutableKeys) {
+    const legacyVal = Object.hasOwn(legacyConn, key) ? legacyConn[key] : undefined;
+    const liveVal = liveMeta![key] as string;
+    if (typeof legacyVal !== 'string' || legacyVal.trim().length === 0) {
+      return {
+        valid: false,
+        code: 'MISSING_STEP_POLICY',
+        reason: `Step '${step.id}' (${step.tool}) is missing immutable principal '${key}' on legacy connection`,
+        requiresRepreview: true,
+      };
+    }
+    if (legacyVal.trim() !== liveVal.trim()) {
+      return {
+        valid: false,
+        code: 'IDENTITY_VERSION_CHANGED',
+        reason: `Account identity for '${prefix}' changed since plan preview`,
+        requiresRepreview: true,
+      };
+    }
+  }
+
+  for (const key of [...MUTABLE_PRINCIPAL_ALIASES, 'workspaceId']) {
     const legacyVal = Object.hasOwn(legacyConn, key) ? legacyConn[key] : undefined;
     const liveVal = liveMeta && Object.hasOwn(liveMeta, key) ? liveMeta[key] : undefined;
     if (
@@ -568,108 +646,16 @@ function validateLegacyNativeStepConnection(
     };
   }
 
-  if (Array.isArray(liveMeta?.boardIds)) {
-    verifiedScope = true;
-    const legacyBoards = Array.isArray(legacyConn.boardIds)
-      ? legacyConn.boardIds.filter(
-          (b): b is string => typeof b === 'string' && b.trim().length > 0,
-        )
-      : [];
-    const liveBoardSet = new Set<string>(
-      liveMeta.boardIds
-        .filter((b): b is string => typeof b === 'string' && b.trim().length > 0)
-        .map((b) => b.trim()),
-    );
-    const legacyBoardSet = new Set<string>(legacyBoards.map((b) => b.trim()));
-    if (legacyBoards.length === 0 || !legacyBoards.some((b) => liveBoardSet.has(b.trim()))) {
-      return {
-        valid: false,
-        code: 'SCOPE_CHANGED',
-        reason: `Allowed scope for '${prefix}' no longer includes any approved board`,
-        requiresRepreview: true,
-      };
-    }
-    const targetBoardId =
-      typeof (step as any).boardId === 'string' && (step as any).boardId.trim()
-        ? (step as any).boardId.trim()
-        : isPlainObject(step.args) &&
-            typeof step.args.boardId === 'string' &&
-            step.args.boardId.trim() &&
-            !step.args.boardId.startsWith('$')
-          ? step.args.boardId.trim()
-          : undefined;
-    if (targetBoardId) {
-      if (!legacyBoardSet.has(targetBoardId) || !liveBoardSet.has(targetBoardId)) {
-        return {
-          valid: false,
-          code: 'SCOPE_CHANGED',
-          reason: `Board '${targetBoardId}' is outside approved or active scope`,
-          requiresRepreview: true,
-        };
-      }
-    } else if (!legacyBoards.every((b) => liveBoardSet.has(b.trim()))) {
-      return {
-        valid: false,
-        code: 'SCOPE_CHANGED',
-        reason: `Allowed scope for '${prefix}' narrowed since plan preview`,
-        requiresRepreview: true,
-      };
-    }
-  }
-
-  if (Array.isArray(liveMeta?.repos)) {
-    verifiedScope = true;
-    const legacyRepos = Array.isArray(legacyConn.repos)
-      ? legacyConn.repos.filter(
-          (r): r is string => typeof r === 'string' && r.trim().length > 0,
-        )
-      : [];
-    const liveSet = new Set<string>(
-      liveMeta.repos
-        .filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
-        .map((r) => r.toLowerCase()),
-    );
-    const legacySet = new Set<string>(legacyRepos.map((r) => r.toLowerCase()));
-    if (legacyRepos.length === 0 || !legacyRepos.some((r) => liveSet.has(r.toLowerCase()))) {
-      return {
-        valid: false,
-        code: 'SCOPE_CHANGED',
-        reason: `Allowed scope for '${prefix}' no longer includes any approved repository`,
-        requiresRepreview: true,
-      };
-    }
-    const targetRepo =
-      typeof (step as any).repo === 'string' && (step as any).repo.trim()
-        ? (step as any).repo.trim()
-        : isPlainObject(step.args) && typeof step.args.repo === 'string' && !step.args.repo.startsWith('$')
-          ? step.args.repo.trim()
-          : undefined;
-    if (targetRepo) {
-      if (!legacySet.has(targetRepo.toLowerCase()) || !liveSet.has(targetRepo.toLowerCase())) {
-        return {
-          valid: false,
-          code: 'SCOPE_CHANGED',
-          reason: `Repository '${targetRepo}' is outside approved or active scope`,
-          requiresRepreview: true,
-        };
-      }
-    } else if (!legacyRepos.every((r) => liveSet.has(r.toLowerCase()))) {
-      return {
-        valid: false,
-        code: 'SCOPE_CHANGED',
-        reason: `Allowed scope for '${prefix}' narrowed since plan preview`,
-        requiresRepreview: true,
-      };
-    }
-  }
-
   const scopedArrayChecks: ReadonlyArray<{
     metaKey: string;
     legacyKey: string;
     stepKey: string;
     argKey: string;
     label: string;
+    caseInsensitive?: boolean;
   }> = [
+    { metaKey: 'boardIds', legacyKey: 'boardIds', stepKey: 'boardId', argKey: 'boardId', label: 'board' },
+    { metaKey: 'repos', legacyKey: 'repos', stepKey: 'repo', argKey: 'repo', label: 'repository', caseInsensitive: true },
     { metaKey: 'databaseIds', legacyKey: 'databaseIds', stepKey: 'databaseId', argKey: 'databaseId', label: 'database' },
     { metaKey: 'chatIds', legacyKey: 'chatIds', stepKey: 'chatId', argKey: 'chatId', label: 'chat' },
     { metaKey: 'allowedCalendars', legacyKey: 'allowedCalendars', stepKey: 'calendarId', argKey: 'calendarId', label: 'schedule resource' },
@@ -678,14 +664,16 @@ function validateLegacyNativeStepConnection(
   for (const check of scopedArrayChecks) {
     if (!Array.isArray(liveMeta?.[check.metaKey])) continue;
     verifiedScope = true;
+    const norm = (value: string) =>
+      check.caseInsensitive ? value.trim().toLowerCase() : value.trim();
     const rawLegacy = legacyConn[check.legacyKey];
     const legacyValues = Array.isArray(rawLegacy)
-      ? rawLegacy.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map((v) => v.trim())
+      ? rawLegacy.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map(norm)
       : [];
     const liveSet = new Set<string>(
       (liveMeta![check.metaKey] as unknown[])
         .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-        .map((v) => v.trim()),
+        .map(norm),
     );
     const legacySet = new Set<string>(legacyValues);
     if (legacyValues.length === 0 || !legacyValues.some((v) => liveSet.has(v))) {
@@ -705,7 +693,8 @@ function validateLegacyNativeStepConnection(
           ? rawArgTarget.trim()
           : undefined;
     if (targetVal) {
-      if (!legacySet.has(targetVal) || !liveSet.has(targetVal)) {
+      const normalizedTarget = norm(targetVal);
+      if (!legacySet.has(normalizedTarget) || !liveSet.has(normalizedTarget)) {
         return {
           valid: false,
           code: 'SCOPE_CHANGED',
@@ -1497,6 +1486,9 @@ export function revalidatePlanBindings(
   }
 
   for (const step of steps) {
+    if (options?.completedStepIds?.has(step.id)) {
+      continue;
+    }
     const res = revalidateStepBinding(step, planJson, runtime, options);
     if (!res.valid) {
       return res;
@@ -1847,6 +1839,10 @@ export async function resolveAndValidateExecutionPlugins(
   const stepsToCheck: PlanStep[] = targetStep
     ? [targetStep]
     : rawSteps.filter((s): s is PlanStep => isPlainObject(s) && typeof s.tool === 'string');
+  const pendingStepsToCheck: PlanStep[] =
+    !targetStep && options?.completedStepIds?.size
+      ? stepsToCheck.filter((s) => !options.completedStepIds!.has(s.id))
+      : stepsToCheck;
 
   const connections = isPlainObject(planJson.connections) ? planJson.connections : undefined;
   const rawStepPolicies = isPlainObject(connections?.stepPolicies)
@@ -1883,27 +1879,32 @@ export async function resolveAndValidateExecutionPlugins(
       needsExternal = true;
     }
   } else {
-    if (rawStepPolicies) {
-      for (const policy of Object.values(rawStepPolicies)) {
+    for (const step of pendingStepsToCheck) {
+      if (rawStepPolicies && Object.hasOwn(rawStepPolicies, step.id)) {
+        const policy = rawStepPolicies[step.id];
         if (isPlainObject(policy) && typeof policy.pluginId === 'string' && policy.pluginId) {
           referencedPluginIds.add(policy.pluginId);
         }
-      }
-    }
-    if (rawBindings) {
-      for (const binding of Object.values(rawBindings)) {
-        if (isPlainObject(binding) && typeof binding.pluginId === 'string' && binding.pluginId) {
-          referencedPluginIds.add(binding.pluginId);
+        if (
+          isPlainObject(policy) &&
+          typeof policy.bindingKey === 'string' &&
+          rawBindings &&
+          Object.hasOwn(rawBindings, policy.bindingKey)
+        ) {
+          const binding = rawBindings[policy.bindingKey];
+          if (isPlainObject(binding) && typeof binding.pluginId === 'string' && binding.pluginId) {
+            referencedPluginIds.add(binding.pluginId);
+          }
         }
       }
     }
-    if (stepsToCheck.some((step) => step.tool.startsWith('ext.'))) {
+    if (pendingStepsToCheck.some((step) => step.tool.startsWith('ext.'))) {
       needsExternal = true;
     }
   }
 
   if (planHasPluginOrExt && registry) {
-    for (const step of stepsToCheck) {
+    for (const step of pendingStepsToCheck) {
       if (rawStepPolicies && Object.hasOwn(rawStepPolicies, step.id)) {
         continue;
       }
@@ -1928,7 +1929,7 @@ export async function resolveAndValidateExecutionPlugins(
     }
   }
 
-  const suspiciousUnpinnedSteps = stepsToCheck.filter((step) => {
+  const suspiciousUnpinnedSteps = pendingStepsToCheck.filter((step) => {
     if (typeof step.tool !== 'string' || !step.tool) return false;
     if (step.tool.startsWith('ext.')) return false;
     if (rawStepPolicies && Object.hasOwn(rawStepPolicies, step.id)) return false;
@@ -2011,7 +2012,7 @@ export async function resolveAndValidateExecutionPlugins(
       };
     }
 
-    for (const step of stepsToCheck) {
+    for (const step of pendingStepsToCheck) {
       const conflictFailure = findStepOwnershipConflict(
         step.tool,
         resolvedConflicts,

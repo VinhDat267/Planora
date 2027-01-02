@@ -15,17 +15,21 @@ import {
   TRELLO_OAUTH_TOOLS,
   type GenericConnectionBinding,
   type PlanResponse,
+  type PlanStep,
   type PluginRuntimeContext,
   type ServicePlugin,
   type ToolDefinition,
 } from '@wap/tool-schemas';
-import { PluginRegistry } from '../../src/services/plugins/registry.js';
+import { PluginRegistry, type MergedPluginRuntime } from '../../src/services/plugins/registry.js';
 import {
   PlanBindingError,
   bindPlanToRuntime,
   bindPlanWithScopedRegistry,
+  buildExpectedApprovalMap,
   classifyStoredStep,
+  mergeToolCatalogWithRuntime,
   resolveAndValidateExecutionPlugins,
+  resolveNativePluginIds,
   revalidatePlanBindings,
   revalidateStepBinding,
   stripForgedPluginBindings,
@@ -2264,5 +2268,523 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
       }),
     });
     await expect(conflictReg.resolve(execCtx)).rejects.toThrow(/mismatches binding\.definitionHashes/);
+  });
+
+  it('Task 5 (recovery completedStepIds): ignores completed step rawBindings while preserving static ORPHAN_BINDING checks', async () => {
+    const demoOldWriteTool: ToolDefinition = {
+      name: 'demo_old.write',
+      service: 'demo_old',
+      description: 'Legacy-completed native write',
+      sideEffect: 'write',
+      riskLevel: 'high',
+      inputSchema: {
+        type: 'object',
+        properties: { text: { type: 'string' } },
+        required: ['text'],
+        additionalProperties: false,
+      },
+      outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    };
+    const githubIssueTool =
+      ALL_TOOLS.find((t) => t.name === 'github.create_issue') ??
+      GITHUB_OAUTH_TOOLS.find((t) => t.name === 'github.add_comment')!;
+
+    const makeDemoOldPlugin = (mode: 'ok' | 'throws'): ServicePlugin => ({
+      id: 'demo_old',
+      kind: 'native',
+      displayName: 'Demo Old',
+      description: 'Demo old plugin',
+      ui: { category: 'work', iconKey: 'demo_old', connectMode: 'shared_credentials' },
+      resolveRuntime: async () => {
+        if (mode === 'throws') throw new Error('demo_old credential revoked after s1 succeeded');
+        return {
+          pluginId: 'demo_old',
+          tools: [demoOldWriteTool],
+          bindings: {
+            'native:demo_old': {
+              pluginId: 'demo_old',
+              bindingKey: 'native:demo_old',
+              credentialId: 'cred-demo-old-1',
+              identityVersion: 1,
+            },
+          },
+          toolBindings: { 'demo_old.write': 'native:demo_old' },
+          createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+        };
+      },
+    });
+    const makeGithubPlugin = (): ServicePlugin => ({
+      id: 'github',
+      kind: 'native',
+      displayName: 'GitHub',
+      description: 'GitHub plugin',
+      ui: { category: 'work', iconKey: 'github', connectMode: 'personal_oauth' },
+      resolveRuntime: async () => ({
+        pluginId: 'github',
+        tools: [githubIssueTool],
+        bindings: {
+          'native:github': {
+            pluginId: 'github',
+            bindingKey: 'native:github',
+            credentialId: 'cred-gh-1',
+            identityVersion: 1,
+          },
+        },
+        toolBindings: { 'github.create_issue': 'native:github' },
+        createAdapter: async () => ({ execute: async () => ({ number: 1 }) }),
+      }),
+    });
+
+    const ctx: PluginRuntimeContext = {
+      userId: 'user-rec-1',
+      workspaceMode: 'organization',
+      workspaceId: 'ws-rec-1',
+      phase: 'planning',
+    };
+    const initialReg = new PluginRegistry();
+    initialReg.register(makeDemoOldPlugin('ok'));
+    initialReg.register(makeGithubPlugin());
+    const initialRt = await initialReg.resolve(ctx);
+
+    const boundPlan = bindPlanToRuntime(
+      {
+        kind: 'plan',
+        thinking: 'Two-step recovery plan',
+        summary: 'Run demo_old then github',
+        warnings: [],
+        steps: [
+          { id: 's1', tool: 'demo_old.write', description: 'Step 1', args: { text: 'done' }, dependsOn: [] },
+          { id: 's2', tool: 'github.create_issue', description: 'Step 2', args: { repo: 'acme/app', title: 'Next' }, dependsOn: ['s1'] },
+        ],
+      },
+      initialRt,
+    );
+
+    const execCtx: PluginRuntimeContext = { ...ctx, phase: 'execution' };
+
+    // (a) demo_old completely unregistered after s1 succeeded -> s2 recovery succeeds
+    const unregisteredReg = new PluginRegistry();
+    unregisteredReg.register(makeGithubPlugin());
+    const unregisteredRes = await resolveAndValidateExecutionPlugins(
+      unregisteredReg,
+      boundPlan,
+      () => execCtx,
+      undefined,
+      { completedStepIds: new Set(['s1']) },
+    );
+    expect(unregisteredRes.ok).toBe(true);
+
+    // (b) demo_old still registered but throws during resolveRuntime -> s2 recovery still succeeds
+    const throwingReg = new PluginRegistry();
+    throwingReg.register(makeDemoOldPlugin('throws'));
+    throwingReg.register(makeGithubPlugin());
+    const throwingRes = await resolveAndValidateExecutionPlugins(
+      throwingReg,
+      boundPlan,
+      () => execCtx,
+      undefined,
+      { completedStepIds: new Set(['s1']) },
+    );
+    expect(throwingRes.ok).toBe(true);
+
+    // (c) Static ORPHAN_BINDING check still catches unreferenced bindings even with completedStepIds
+    const withOrphan = {
+      ...boundPlan,
+      connections: {
+        ...boundPlan.connections,
+        bindings: {
+          ...boundPlan.connections?.bindings,
+          'native:orphan': {
+            pluginId: 'orphan_plugin',
+            bindingKey: 'native:orphan',
+            credentialId: 'cred-orphan',
+            identityVersion: 1,
+          },
+        },
+      },
+    };
+    const orphanRes = await resolveAndValidateExecutionPlugins(
+      unregisteredReg,
+      withOrphan,
+      () => execCtx,
+      undefined,
+      { completedStepIds: new Set(['s1']) },
+    );
+    expect(orphanRes).toMatchObject({ ok: false, code: 'ORPHAN_BINDING' });
+  });
+
+  it('Task 5 (recovery provenance backfill): avoids false unknown taint on completed ext step while blocking native->ext approval bypass', async () => {
+    const extReadA: ToolDefinition = {
+      name: 'ext.crm_a.get_contact',
+      service: 'external',
+      description: 'Read contact from CRM A',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+      outputSchema: { type: 'object', properties: { email: { type: 'string' } } },
+    };
+    const extReadB: ToolDefinition = {
+      name: 'ext.crm_b.enrich',
+      service: 'external',
+      description: 'Enrich contact in CRM B',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+      outputSchema: { type: 'object', properties: { score: { type: 'number' } } },
+    };
+    const ghListIssues = GITHUB_OAUTH_TOOLS.find((t) => t.name === 'github.list_issues')!;
+    const keyA = 'ext:11111111-1111-4111-8111-111111111111';
+    const keyB = 'ext:22222222-2222-4222-8222-222222222222';
+    const hashA = 'a'.repeat(64);
+    const hashB = 'b'.repeat(64);
+
+    const makeExtPlugin = (includeA: boolean): ServicePlugin => ({
+      id: 'external',
+      kind: 'external',
+      displayName: 'External',
+      description: 'External connectors',
+      ui: { category: 'ops', iconKey: 'external', connectMode: 'shared_credentials' },
+      resolveRuntime: async () => ({
+        pluginId: 'external',
+        tools: includeA ? [extReadA, extReadB] : [extReadB],
+        bindings: {
+          ...(includeA
+            ? {
+                [keyA]: {
+                  pluginId: 'external',
+                  bindingKey: keyA,
+                  credentialId: 'cred-ext-a',
+                  identityVersion: 1,
+                  connectorId: '11111111-1111-4111-8111-111111111111',
+                  endpointOrigin: 'https://crm-a.example.test',
+                  policyVersion: 1,
+                  definitionHashes: { 'ext.crm_a.get_contact': hashA },
+                },
+              }
+            : {}),
+          [keyB]: {
+            pluginId: 'external',
+            bindingKey: keyB,
+            credentialId: 'cred-ext-b',
+            identityVersion: 1,
+            connectorId: '22222222-2222-4222-8222-222222222222',
+            endpointOrigin: 'https://crm-b.example.test',
+            policyVersion: 1,
+            definitionHashes: { 'ext.crm_b.enrich': hashB },
+          },
+        },
+        toolBindings: {
+          ...(includeA ? { 'ext.crm_a.get_contact': keyA } : {}),
+          'ext.crm_b.enrich': keyB,
+        },
+        approvedDefinitionHashes: {
+          ...(includeA ? { 'ext.crm_a.get_contact': hashA } : {}),
+          'ext.crm_b.enrich': hashB,
+        },
+        createAdapter: async () => ({ execute: async () => ({ score: 99 }) }),
+      }),
+    });
+
+    const makeGhPlugin = (): ServicePlugin => ({
+      id: 'github',
+      kind: 'native',
+      displayName: 'GitHub',
+      description: 'GitHub',
+      ui: { category: 'work', iconKey: 'github', connectMode: 'personal_oauth' },
+      resolveRuntime: async () => ({
+        pluginId: 'github',
+        tools: [ghListIssues],
+        bindings: {
+          'native:github': {
+            pluginId: 'github',
+            bindingKey: 'native:github',
+            credentialId: 'cred-gh-1',
+            identityVersion: 1,
+          },
+        },
+        toolBindings: { 'github.list_issues': 'native:github' },
+        createAdapter: async () => ({ execute: async () => [] }),
+      }),
+    });
+
+    const planCtx: PluginRuntimeContext = {
+      userId: 'user-prov-1',
+      workspaceMode: 'organization',
+      workspaceId: 'ws-prov-1',
+      phase: 'planning',
+    };
+    const fullReg = new PluginRegistry();
+    fullReg.register(makeExtPlugin(true));
+    fullReg.register(makeGhPlugin());
+    const fullRt = await fullReg.resolve(planCtx);
+
+    // 1. ext.crm_a.get_contact (completed, crm_a disabled) -> ext.crm_b.enrich (requiresApproval: false)
+    const extChainSteps: PlanStep[] = [
+      { id: 's1', tool: 'ext.crm_a.get_contact', description: 'Get contact', args: { id: 'c1' }, dependsOn: [] },
+      { id: 's2', tool: 'ext.crm_b.enrich', description: 'Enrich contact', args: { id: 'c1' }, dependsOn: ['s1'] },
+    ];
+    const boundExtChain = bindPlanToRuntime(
+      { kind: 'plan', thinking: 'ext chain', summary: 'ext chain', warnings: [], steps: extChainSteps },
+      fullRt,
+      { approvalRequiredStepIds: new Set<string>() },
+    );
+
+    const disabledAReg = new PluginRegistry();
+    disabledAReg.register(makeExtPlugin(false));
+    disabledAReg.register(makeGhPlugin());
+
+    const completedIds = new Set(['s1']);
+    const extRes = await resolveAndValidateExecutionPlugins(
+      disabledAReg,
+      boundExtChain,
+      () => ({ ...planCtx, phase: 'execution' }),
+      undefined,
+      {
+        completedStepIds: completedIds,
+        computeExpectedRequiresApprovalByStepId: (rt, pluginKindById) =>
+          buildExpectedApprovalMap(
+            extChainSteps,
+            mergeToolCatalogWithRuntime(undefined, rt.toolMap),
+            new Set(['user']),
+            {
+              nativePluginIds: resolveNativePluginIds(undefined, disabledAReg, pluginKindById),
+              isExternalReadAllowed: (tool) => Boolean(rt.approvedDefinitionHashes.get(tool.name)),
+              completedStepIds: completedIds,
+              stepPolicies: boundExtChain.connections?.stepPolicies as Record<string, unknown>,
+            },
+          ),
+      },
+    );
+    expect(extRes.ok).toBe(true);
+
+    // 2. github.list_issues (native completed) -> ext.crm_b.enrich with fraudulent requiresApproval: false MUST fail APPROVAL_POLICY_CHANGED
+    const nativeToExtSteps: PlanStep[] = [
+      { id: 's1', tool: 'github.list_issues', description: 'List issues', args: { repo: 'acme/app' }, dependsOn: [] },
+      { id: 's2', tool: 'ext.crm_b.enrich', description: 'Enrich', args: { id: 'c1' }, dependsOn: ['s1'] },
+    ];
+    const fraudulentNativeToExt = bindPlanToRuntime(
+      { kind: 'plan', thinking: 'native to ext', summary: 'native to ext', warnings: [], steps: nativeToExtSteps },
+      fullRt,
+      { approvalRequiredStepIds: new Set<string>() },
+    );
+    const fraudRes = await resolveAndValidateExecutionPlugins(
+      disabledAReg,
+      fraudulentNativeToExt,
+      () => ({ ...planCtx, phase: 'execution' }),
+      undefined,
+      {
+        completedStepIds: completedIds,
+        computeExpectedRequiresApprovalByStepId: (rt, pluginKindById) =>
+          buildExpectedApprovalMap(
+            nativeToExtSteps,
+            mergeToolCatalogWithRuntime(undefined, rt.toolMap),
+            new Set(['user']),
+            {
+              nativePluginIds: resolveNativePluginIds(undefined, disabledAReg, pluginKindById),
+              isExternalReadAllowed: (tool) => Boolean(rt.approvedDefinitionHashes.get(tool.name)),
+              completedStepIds: completedIds,
+              stepPolicies: fraudulentNativeToExt.connections?.stepPolicies as Record<string, unknown>,
+            },
+          ),
+      },
+    );
+    expect(fraudRes).toMatchObject({
+      ok: false,
+      code: 'APPROVAL_POLICY_CHANGED',
+      requiresRepreview: true,
+    });
+  });
+
+  it('Task 5 (IMMUTABLE_PRINCIPAL_KEYS): rejects bare credentialId, default identityVersion, mutable login alias without immutable userId, and mismatched workspaceId', () => {
+    const gmailTool = GMAIL_TOOLS.find((t) => t.name === 'gmail.create_draft')!;
+    const gmailStep: PlanStep = {
+      id: 's1',
+      tool: 'gmail.create_draft',
+      description: 'Draft email',
+      args: { to: ['bob@example.test'], subject: 'Hi', body: 'Hello' },
+      dependsOn: [],
+    };
+    const gmailRuntime: MergedPluginRuntime = {
+      tools: [gmailTool],
+      toolMap: new Map([[gmailTool.name, gmailTool]]),
+      bindings: {
+        'native:gmail': {
+          pluginId: 'gmail',
+          bindingKey: 'native:gmail',
+          credentialId: 'cred-g1',
+          identityVersion: 1,
+          metadata: { email: 'alice@example.test' },
+        },
+      },
+      toolBindings: { 'gmail.create_draft': 'native:gmail' },
+      pluginByTool: new Map(),
+      pluginKindByTool: new Map([['gmail.create_draft', 'native']]),
+      approvedDefinitionHashes: new Map(),
+      terminalOnlyTools: new Set(),
+      createAdapter: async () => ({ execute: async () => ({}) }),
+    };
+
+    // 1. Bare { credentialId } or { credentialId, identityVersion: 1 } lacking liveMeta.email -> MISSING_STEP_POLICY
+    expect(
+      revalidateStepBinding(
+        gmailStep,
+        {
+          kind: 'plan',
+          thinking: 't',
+          summary: 's',
+          warnings: [],
+          connections: { gmail: { credentialId: 'cred-g1' } },
+          steps: [gmailStep],
+        },
+        gmailRuntime,
+      ),
+    ).toMatchObject({ valid: false, code: 'MISSING_STEP_POLICY', requiresRepreview: true });
+
+    expect(
+      revalidateStepBinding(
+        gmailStep,
+        {
+          kind: 'plan',
+          thinking: 't',
+          summary: 's',
+          warnings: [],
+          connections: { gmail: { credentialId: 'cred-g1', identityVersion: 1 } },
+          steps: [gmailStep],
+        },
+        gmailRuntime,
+      ),
+    ).toMatchObject({ valid: false, code: 'MISSING_STEP_POLICY', requiresRepreview: true });
+
+    // 2. GitHub mutable login without immutable githubUserId -> MISSING_STEP_POLICY; with githubUserId in org workspace -> valid
+    const ghTool = GITHUB_OAUTH_TOOLS.find((t) => t.name === 'github.add_comment')!;
+    const ghStep: PlanStep = {
+      id: 's1',
+      tool: 'github.add_comment',
+      description: 'Comment',
+      args: { repo: 'acme/app', issueNumber: 1, body: 'hi' },
+      dependsOn: [],
+    };
+    const ghRuntime: MergedPluginRuntime = {
+      tools: [ghTool],
+      toolMap: new Map([[ghTool.name, ghTool]]),
+      bindings: {
+        'native:github': {
+          pluginId: 'github',
+          bindingKey: 'native:github',
+          credentialId: 'cred-gh',
+          identityVersion: 1,
+          scopeHash: 's'.repeat(64),
+          metadata: {
+            githubUserId: '101',
+            login: 'alice',
+            workspaceId: 'org-1',
+            repos: ['acme/app'],
+          },
+        },
+      },
+      toolBindings: { 'github.add_comment': 'native:github' },
+      pluginByTool: new Map(),
+      pluginKindByTool: new Map([['github.add_comment', 'native']]),
+      approvedDefinitionHashes: new Map(),
+      terminalOnlyTools: new Set(),
+      createAdapter: async () => ({ execute: async () => ({}) }),
+    };
+
+    expect(
+      revalidateStepBinding(
+        ghStep,
+        {
+          kind: 'plan',
+          thinking: 't',
+          summary: 's',
+          warnings: [],
+          connections: {
+            github: { credentialId: 'cred-gh', login: 'alice', repos: ['acme/app'] },
+          },
+          steps: [ghStep],
+        },
+        ghRuntime,
+      ),
+    ).toMatchObject({ valid: false, code: 'MISSING_STEP_POLICY', requiresRepreview: true });
+
+    expect(
+      revalidateStepBinding(
+        ghStep,
+        {
+          kind: 'plan',
+          thinking: 't',
+          summary: 's',
+          warnings: [],
+          connections: {
+            github: {
+              credentialId: 'cred-gh',
+              githubUserId: '101',
+              login: 'alice',
+              repos: ['acme/app'],
+            },
+          },
+          steps: [ghStep],
+        },
+        ghRuntime,
+      ),
+    ).toEqual({ valid: true });
+
+    // 3. Notion matching botId + databaseIds but mismatched workspaceId -> IDENTITY_VERSION_CHANGED
+    const notionTool =
+      ALL_TOOLS.find((t) => t.name === 'notion.create_page') ??
+      NOTION_OAUTH_TOOLS.find((t) => t.name === 'notion.create_page')!;
+    const notionStep: PlanStep = {
+      id: 's1',
+      tool: 'notion.create_page',
+      description: 'Create page',
+      args: { databaseId: 'db-1', title: 'Doc' },
+      dependsOn: [],
+    };
+    const notionRuntime: MergedPluginRuntime = {
+      tools: [notionTool],
+      toolMap: new Map([[notionTool.name, notionTool]]),
+      bindings: {
+        'native:notion': {
+          pluginId: 'notion',
+          bindingKey: 'native:notion',
+          credentialId: 'cred-n1',
+          identityVersion: 1,
+          scopeHash: 'n'.repeat(64),
+          metadata: {
+            botId: 'bot-1',
+            workspaceId: 'notion-ws-B',
+            databaseIds: ['db-1'],
+          },
+        },
+      },
+      toolBindings: { 'notion.create_page': 'native:notion' },
+      pluginByTool: new Map(),
+      pluginKindByTool: new Map([['notion.create_page', 'native']]),
+      approvedDefinitionHashes: new Map(),
+      terminalOnlyTools: new Set(),
+      createAdapter: async () => ({ execute: async () => ({}) }),
+    };
+
+    expect(
+      revalidateStepBinding(
+        notionStep,
+        {
+          kind: 'plan',
+          thinking: 't',
+          summary: 's',
+          warnings: [],
+          connections: {
+            notion: {
+              credentialId: 'cred-n1',
+              botId: 'bot-1',
+              workspaceId: 'notion-ws-A',
+              databaseIds: ['db-1'],
+            },
+          },
+          steps: [notionStep],
+        },
+        notionRuntime,
+      ),
+    ).toMatchObject({ valid: false, code: 'IDENTITY_VERSION_CHANGED', requiresRepreview: true });
   });
 });
