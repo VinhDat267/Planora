@@ -7,6 +7,7 @@ import type {
   ToolDefinition,
 } from '@wap/tool-schemas';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
+import { ExecutionService } from '../../src/services/execution-service.js';
 import {
   bindPlanWithScopedRegistry,
   resolveAndValidateExecutionPlugins,
@@ -168,6 +169,231 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
         expect(diffs.some((d) => d.includes('policyCheck.ok'))).toBe(true);
         expect(diffs.some((d) => d.includes('MISSING_STEP_POLICY'))).toBe(true);
       }
+    });
+
+    it('Phase 6A.2 A4a: ExecutionService.approveAndStart persists superseded on permanent repreview failure and prevents re-approval on rollback', async () => {
+      const fixtures = createPhase6BaseFixtures();
+      const baseRegistry = buildPhase6BaseRegistry(fixtures);
+      const candidateRegistry = cloneWithSimulatedKind(
+        baseRegistry,
+        new Map([['slack', 'native']]),
+      );
+
+      const rawPlan: PlanResponse = {
+        kind: 'plan',
+        thinking: 'Pre-migration slack plan',
+        summary: 'Send Slack message',
+        warnings: [],
+        steps: [
+          {
+            id: 's1',
+            tool: 'slack.send_message',
+            description: 'Send',
+            args: { channel: 'C01234567', text: 'hello' },
+            dependsOn: [],
+          },
+        ],
+      };
+      const planCtx: PluginRuntimeContext = {
+        userId: PHASE6_FIXTURE_IDS.userA,
+        workspaceMode: 'organization',
+        workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
+        phase: 'planning',
+        runtimeMode: 'live',
+      };
+      const preMigrationPlan = await bindPlanWithScopedRegistry(rawPlan, baseRegistry, () => planCtx);
+      const planText = JSON.stringify(preMigrationPlan);
+      const { createHash } = await import('node:crypto');
+      const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
+
+      const stored = {
+        id: '50000000-0000-4000-8000-000000000001',
+        conv_id: '60000000-0000-4000-8000-000000000001',
+        plan_json: preMigrationPlan,
+        plan_text: planText,
+        plan_hash: planHash,
+        status: 'pending',
+        expires_at: new Date(Date.now() + 30 * 60_000),
+        decided_at: null as Date | null,
+        created_at: new Date(),
+      };
+      const otherPending = {
+        id: '50000000-0000-4000-8000-000000000002',
+        status: 'pending',
+      };
+
+      const writes: string[] = [];
+      const planRepo: any = {
+        getPlan: vi.fn(async (id: string) => (id === stored.id ? { ...stored } : null)),
+        approvePlan: vi.fn(async (id: string, expectedHash: string, uid: string) => {
+          if (id !== stored.id || expectedHash !== stored.plan_hash || uid !== PHASE6_FIXTURE_IDS.userA) return false;
+          if (stored.status !== 'pending') return false;
+          stored.status = 'approved';
+          stored.decided_at = new Date();
+          return true;
+        }),
+        supersedePendingForRepreview: vi.fn(async (id: string, expectedHash: string, uid: string) => {
+          if (id !== stored.id || expectedHash !== stored.plan_hash || uid !== PHASE6_FIXTURE_IDS.userA) return false;
+          if (stored.status !== 'pending') return false;
+          stored.status = 'superseded';
+          return true;
+        }),
+        updatePlanStatus: vi.fn(async () => {}),
+      };
+      const convRepo: any = {
+        getConversation: vi.fn(async () => ({
+          id: stored.conv_id,
+          user_id: PHASE6_FIXTURE_IDS.userA,
+          workspace_mode: 'organization',
+          workspace_id: PHASE6_FIXTURE_IDS.workspaceOrg,
+        })),
+      };
+      const stepRepo: any = {
+        listSteps: vi.fn(async () => []),
+        createStep: vi.fn(async () => ({ id: 'step-row-1' })),
+        updateStepStatus: vi.fn(async () => ({})),
+      };
+      const adapterFactory: any = {
+        getAdapterForService: vi.fn(async () => ({
+          execute: async (tool: string) => {
+            writes.push(tool);
+            return { ok: true };
+          },
+        })),
+      };
+
+      // 1. Wrong hash must NOT supersede the pending plan
+      const candidateExec = new ExecutionService({
+        runtimeMode: 'live',
+        planRepo,
+        stepRepo,
+        convRepo,
+        adapterFactory,
+        pluginRegistry: candidateRegistry,
+        enforceReportGrounding: false,
+      });
+      const wrongHashRes = await candidateExec.approveAndStart(stored.id, PHASE6_FIXTURE_IDS.userA, {
+        planHash: '0'.repeat(64),
+      });
+      expect(wrongHashRes.status).toBe(409);
+      expect(stored.status).toBe('pending');
+      expect(planRepo.supersedePendingForRepreview).not.toHaveBeenCalled();
+
+      // 2. Non-owner must NOT supersede owner's pending plan
+      const wrongOwnerRes = await candidateExec.approveAndStart(stored.id, PHASE6_FIXTURE_IDS.userB, {
+        planHash,
+      });
+      expect(wrongOwnerRes.status).toBe(403);
+      expect(stored.status).toBe('pending');
+      expect(planRepo.supersedePendingForRepreview).not.toHaveBeenCalled();
+
+      // 3. Transient plugin error must NOT supersede the pending plan
+      const transientRegistry = cloneWithSimulatedKind(
+        baseRegistry,
+        new Map([['slack', 'native']]),
+        new Map([['slack', async () => { throw new Error('TRANSIENT_DB_TIMEOUT'); }]]),
+      );
+      const transientExec = new ExecutionService({
+        runtimeMode: 'live',
+        planRepo,
+        stepRepo,
+        convRepo,
+        adapterFactory,
+        pluginRegistry: transientRegistry,
+        enforceReportGrounding: false,
+      });
+      const transientRes = await transientExec.approveAndStart(stored.id, PHASE6_FIXTURE_IDS.userA, {
+        planHash,
+      });
+      expect(transientRes.status).toBe(409);
+      expect(stored.status).toBe('pending');
+      expect(planRepo.supersedePendingForRepreview).not.toHaveBeenCalled();
+
+      // 4. Candidate permanent repreview failure supersedes ONLY this plan and emits 0 writes
+      const repreviewRes = await candidateExec.approveAndStart(stored.id, PHASE6_FIXTURE_IDS.userA, {
+        planHash,
+      });
+      expect(repreviewRes).toMatchObject({
+        success: false,
+        status: 409,
+        code: 'MISSING_STEP_POLICY',
+        repreviewRequired: true,
+        superseded: true,
+      });
+      expect(stored.status).toBe('superseded');
+      expect(otherPending.status).toBe('pending');
+      expect(writes).toHaveLength(0);
+
+      // 5. Rollback to base registry: re-approving exact same ID + hash fails closed with 0 writes
+      const baseExec = new ExecutionService({
+        runtimeMode: 'live',
+        planRepo,
+        stepRepo,
+        convRepo,
+        adapterFactory,
+        pluginRegistry: baseRegistry,
+        enforceReportGrounding: false,
+      });
+      const rollbackApproveRes = await baseExec.approveAndStart(stored.id, PHASE6_FIXTURE_IDS.userA, {
+        planHash,
+      });
+      expect(rollbackApproveRes.success).toBe(false);
+      expect(rollbackApproveRes.status).toBe(409);
+      expect(stored.status).toBe('superseded');
+      expect(writes).toHaveLength(0);
+
+      // 6. DB write error during supersede must return 503 REPREVIEW_PERSIST_FAILED and NOT falsely claim superseded
+      stored.status = 'pending';
+      planRepo.supersedePendingForRepreview.mockRejectedValueOnce(new Error('DB_WRITE_FAILED'));
+      const dbErrRes = await candidateExec.approveAndStart(stored.id, PHASE6_FIXTURE_IDS.userA, {
+        planHash,
+      });
+      expect(dbErrRes).toMatchObject({
+        success: false,
+        status: 503,
+        code: 'REPREVIEW_PERSIST_FAILED',
+      });
+      expect(dbErrRes.superseded).not.toBe(true);
+      expect(stored.status).toBe('pending');
+
+      // 7. Concurrent approval winning (0 rows superseded) must re-read status and preserve winning state
+      planRepo.supersedePendingForRepreview.mockImplementationOnce(async () => {
+        stored.status = 'approved';
+        stored.decided_at = new Date();
+        return false;
+      });
+      const concurrentWinRes = await candidateExec.approveAndStart(stored.id, PHASE6_FIXTURE_IDS.userA, {
+        planHash,
+      });
+      expect(concurrentWinRes.status).toBe(409);
+      expect(concurrentWinRes.superseded).toBe(false);
+      expect(concurrentWinRes.error).toContain('approved');
+      expect(stored.status).toBe('approved');
+
+      // 8. Expired plan returns 410 and NEVER calls supersedePendingForRepreview
+      stored.status = 'pending';
+      stored.decided_at = null;
+      stored.expires_at = new Date(Date.now() - 60_000);
+      const callsBeforeExpired = planRepo.supersedePendingForRepreview.mock.calls.length;
+      const expiredRes = await candidateExec.approveAndStart(stored.id, PHASE6_FIXTURE_IDS.userA, {
+        planHash,
+      });
+      expect(expiredRes.status).toBe(410);
+      expect(planRepo.supersedePendingForRepreview.mock.calls.length).toBe(callsBeforeExpired);
+
+      // 9. Already reconciliation_required plan (unknown step) is NEVER superseded or offered re-preview
+      stored.status = 'reconciliation_required';
+      stored.expires_at = new Date(Date.now() + 30 * 60_000);
+      const callsBeforeReconcile = planRepo.supersedePendingForRepreview.mock.calls.length;
+      const reconcileRes = await candidateExec.approveAndStart(stored.id, PHASE6_FIXTURE_IDS.userA, {
+        planHash,
+      });
+      expect(reconcileRes.status).toBe(409);
+      expect(reconcileRes.repreviewRequired).not.toBe(true);
+      expect(reconcileRes.superseded).not.toBe(true);
+      expect(stored.status).toBe('reconciliation_required');
+      expect(planRepo.supersedePendingForRepreview.mock.calls.length).toBe(callsBeforeReconcile);
+      expect(writes).toHaveLength(0);
     });
   });
 

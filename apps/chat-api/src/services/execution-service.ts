@@ -79,6 +79,8 @@ export interface ApproveResult {
   error?: string;
   code?: string;
   planId?: string;
+  repreviewRequired?: boolean;
+  superseded?: boolean;
 }
 
 export interface ExecutionServiceOptions {
@@ -395,7 +397,7 @@ export class ExecutionService {
       ResolveExecutionPluginsOptions,
       'completedStepIds' | 'enforceAllStepArgsResolved'
     >,
-  ): Promise<{ ok: true } | { ok: false; code?: string; reason: string }> {
+  ): Promise<{ ok: true } | { ok: false; code?: string; reason: string; requiresRepreview?: boolean }> {
     const connections = (planJson as any)?.connections;
     const resolvedConvId = conversation?.id ?? convId ?? (planJson as any)?.convId;
     const turnSources = await this.resolvePlanTurnSources(planJson, planId, resolvedConvId);
@@ -416,7 +418,12 @@ export class ExecutionService {
       },
     );
     if (!result.ok) {
-      return { ok: false, code: result.code, reason: `${result.code}: ${result.reason}` };
+      return {
+        ok: false,
+        code: result.code,
+        reason: `${result.code}: ${result.reason}`,
+        ...(result.requiresRepreview === true ? { requiresRepreview: true } : {}),
+      };
     }
     return { ok: true };
   }
@@ -837,6 +844,7 @@ export class ExecutionService {
         .filter((r) => r.status === 'succeeded' || r.status === 'completed')
         .map((r) => r.step_id),
     );
+    const verifiedHash = suppliedHash ?? planRow.plan_hash;
     const pluginCheck = await this.revalidatePlanPluginsForExecution(
       planJson,
       userId,
@@ -846,6 +854,46 @@ export class ExecutionService {
       { completedStepIds: preCompletedStepIds },
     );
     if (!pluginCheck.ok) {
+      if (
+        pluginCheck.requiresRepreview === true &&
+        planRow.status === 'pending' &&
+        existingStepRows.length === 0 &&
+        typeof this.planRepo.supersedePendingForRepreview === 'function'
+      ) {
+        let superseded = false;
+        try {
+          superseded = await this.planRepo.supersedePendingForRepreview(planId, verifiedHash, userId);
+        } catch (err: any) {
+          return {
+            success: false,
+            status: 503,
+            code: 'REPREVIEW_PERSIST_FAILED',
+            error: err?.message || 'Failed to persist superseded state for re-preview',
+          };
+        }
+        if (!superseded) {
+          const latest = await this.planRepo.getPlan(planId, 'planning').catch(() => null);
+          return {
+            success: false,
+            status: 409,
+            ...(pluginCheck.code ? { code: pluginCheck.code } : {}),
+            error:
+              latest && latest.status !== 'pending'
+                ? `Plan is already ${latest.status}; ${pluginCheck.reason}`
+                : pluginCheck.reason,
+            repreviewRequired: true,
+            superseded: latest?.status === 'superseded',
+          };
+        }
+        return {
+          success: false,
+          status: 409,
+          ...(pluginCheck.code ? { code: pluginCheck.code } : {}),
+          error: `${pluginCheck.reason}. Bản xem trước cũ đã hết hiệu lực; vui lòng tạo bản xem trước mới để duyệt lại.`,
+          repreviewRequired: true,
+          superseded: true,
+        };
+      }
       return {
         success: false,
         status: 409,
@@ -855,7 +903,6 @@ export class ExecutionService {
     }
 
     // 1. Optimistic Locking: only succeeds if current status is 'pending', plan_hash matches, and not expired
-    const verifiedHash = suppliedHash ?? planRow.plan_hash;
     const approved = await this.planRepo.approvePlan(planId, verifiedHash, userId, jiraGuard);
     if (!approved) {
       return {

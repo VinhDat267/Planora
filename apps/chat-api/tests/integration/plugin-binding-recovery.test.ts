@@ -3012,4 +3012,161 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       await pool.query('DELETE FROM service_credentials WHERE service = $1 AND user_id = $2', ['trello', ownerId]);
     }
   });
+
+  it('Phase 6A.2 A4a (R3-P1-01): persists superseded on permanent re-preview, blocks rollback re-approval, and serializes concurrent approve vs supersede on PostgreSQL 16', async () => {
+    const encKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const ownerId = await createSyntheticUser(pool, 'A4a Owner', 'a4a_owner');
+    const outsiderId = await createSyntheticUser(pool, 'A4a Outsider', 'a4a_outsider');
+    const convRepo = new ConversationRepo(pool);
+    const planRepo = new PlanRepo(pool);
+    const stepRepo = new StepRepo(pool);
+    const credRepo = new CredentialRepo(pool);
+    const wsRepo = new WorkspaceRepo(pool);
+
+    const ws = await wsRepo.create(ownerId, 'A4a Workspace', false);
+    const slackEnc = encryptCredentials(
+      { botToken: 'fixture-a4a-slack-bot', allowedScope: { channels: ['C01234567'] } },
+      encKey,
+    );
+    await credRepo.upsertCredentials('slack', slackEnc, 'active', undefined, ws.id);
+
+    const baseReg = createPluginRegistry({
+      legacyBridgeDeps: { credentialRepo: credRepo, encryptionKey: encKey, runtimeMode: 'live' },
+    });
+    const candidateReg = new PluginRegistry();
+    for (const p of baseReg.list()) {
+      candidateReg.register(p.id === 'slack' ? { ...p, kind: 'native' } : p);
+    }
+
+    const createPendingSlackPlan = async () => {
+      const conv = await convRepo.createConversation(ownerId, {
+        workspaceMode: 'organization',
+        workspaceId: ws.id,
+      });
+      const planJson: PlanResponse = {
+        kind: 'plan',
+        thinking: 'Pre-migration slack write',
+        summary: 'Notify Slack',
+        warnings: [],
+        steps: [
+          {
+            id: 's1',
+            tool: 'slack.send_message',
+            description: 'Send message',
+            args: { channel: 'C01234567', text: 'A4a durable test' },
+            dependsOn: [],
+          },
+        ],
+      };
+      const planText = JSON.stringify(planJson);
+      const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
+      const row = await planRepo.createPlan({
+        convId: conv.id,
+        planJson,
+        planText,
+        planHash,
+        expiresAt: new Date(Date.now() + 30 * 60_000),
+      });
+      return { conv, row, planHash };
+    };
+
+    const writes: string[] = [];
+    const adapterFactory = {
+      getAdapterForService: async () => ({
+        execute: async (tool: string) => {
+          writes.push(tool);
+          return { ok: true, ts: '1700000000.000100' };
+        },
+      }),
+    };
+
+    const candidateExec = new ExecutionService({
+      runtimeMode: 'live',
+      planRepo,
+      stepRepo,
+      convRepo,
+      credentialRepo: credRepo,
+      workspaceRepo: wsRepo,
+      pool,
+      adapterFactory,
+      pluginRegistry: candidateReg,
+      enforceReportGrounding: false,
+    });
+    const baseExec = new ExecutionService({
+      runtimeMode: 'live',
+      planRepo,
+      stepRepo,
+      convRepo,
+      credentialRepo: credRepo,
+      workspaceRepo: wsRepo,
+      pool,
+      adapterFactory,
+      pluginRegistry: baseReg,
+      enforceReportGrounding: false,
+    });
+
+    // 1. Target plan + sibling pending plan in another conversation
+    const target = await createPendingSlackPlan();
+    const sibling = await createPendingSlackPlan();
+
+    // Non-owner and wrong hash cannot supersede target
+    expect(await planRepo.supersedePendingForRepreview(target.row.id, target.planHash, outsiderId)).toBe(false);
+    expect(await planRepo.supersedePendingForRepreview(target.row.id, '0'.repeat(64), ownerId)).toBe(false);
+    expect((await planRepo.getPlan(target.row.id))?.status).toBe('pending');
+
+    // Candidate approveAndStart permanently supersedes target -> 409 + 0 writes; sibling stays pending
+    const candRes = await candidateExec.approveAndStart(target.row.id, ownerId, { planHash: target.planHash });
+    expect(candRes).toMatchObject({
+      success: false,
+      status: 409,
+      code: 'MISSING_STEP_POLICY',
+      repreviewRequired: true,
+      superseded: true,
+    });
+    const afterCand = await planRepo.getPlan(target.row.id);
+    expect(afterCand?.status).toBe('superseded');
+    expect(afterCand?.plan_hash).toBe(target.planHash);
+    expect((await planRepo.getPlan(sibling.row.id))?.status).toBe('pending');
+    expect(writes).toHaveLength(0);
+
+    // Rollback to base: attempting to approve exact same ID + hash fails with 409 & 0 writes
+    const rollbackRes = await baseExec.approveAndStart(target.row.id, ownerId, { planHash: target.planHash });
+    expect(rollbackRes.success).toBe(false);
+    expect(rollbackRes.status).toBe(409);
+    expect((await planRepo.getPlan(target.row.id))?.status).toBe('superseded');
+    expect(writes).toHaveLength(0);
+
+    // 2. Concurrent PG16 race between approvePlan and supersedePendingForRepreview on two distinct pools
+    const workerPoolA = ctx.createWorkerPool({ max: 2, applicationName: 'a4a_race_approve' });
+    const workerPoolB = ctx.createWorkerPool({ max: 2, applicationName: 'a4a_race_supersede' });
+    const raceRepoA = new PlanRepo(workerPoolA);
+    const raceRepoB = new PlanRepo(workerPoolB);
+
+    const racePlan = await createPendingSlackPlan();
+    const [approveWon, supersedeWon] = await Promise.all([
+      raceRepoA.approvePlan(racePlan.row.id, racePlan.planHash, ownerId),
+      raceRepoB.supersedePendingForRepreview(racePlan.row.id, racePlan.planHash, ownerId),
+    ]);
+    // Exactly one transition wins atomically
+    expect(Number(approveWon) + Number(supersedeWon)).toBe(1);
+    const finalRaceRow = await planRepo.getPlan(racePlan.row.id);
+    if (supersedeWon) {
+      expect(finalRaceRow?.status).toBe('superseded');
+      expect(await planRepo.approvePlan(racePlan.row.id, racePlan.planHash, ownerId)).toBe(false);
+    } else {
+      expect(finalRaceRow?.status).toBe('approved');
+      expect(await planRepo.supersedePendingForRepreview(racePlan.row.id, racePlan.planHash, ownerId)).toBe(false);
+    }
+
+    // 3. Plan with existing executed/unknown step cannot be superseded
+    const executed = await createPendingSlackPlan();
+    await stepRepo.createStep({
+      planId: executed.row.id,
+      stepId: 's1',
+      tool: 'slack.send_message',
+      argsJson: { channel: 'C01234567', text: 'A4a durable test' },
+      requestedBy: ownerId,
+    });
+    expect(await planRepo.supersedePendingForRepreview(executed.row.id, executed.planHash, ownerId)).toBe(false);
+  });
 });

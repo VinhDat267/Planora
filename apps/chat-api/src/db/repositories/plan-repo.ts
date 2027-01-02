@@ -256,6 +256,49 @@ export class PlanRepo {
   }
 
   /**
+   * Atomically transitions a single unexpired pending plan owned by `userId`
+   * matching `expectedHash` (with zero persisted execution steps) to `superseded`
+   * when server-side validation determines permanent re-preview is required.
+   * Preserves `plan_json`, `plan_text`, `plan_hash`, and all other plans.
+   */
+  async supersedePendingForRepreview(
+    planId: string,
+    expectedHash: string,
+    userId: string,
+  ): Promise<boolean> {
+    if (!isUuid(planId) || typeof expectedHash !== 'string' || expectedHash.length === 0 || !isUuid(userId)) {
+      return false;
+    }
+    return this.transaction(async (client) => {
+      const context = await guardPlanInTransaction(client, this.slack, planId, 'planning');
+      if (!context.allowed) return false;
+      const res = await client.query(
+        `UPDATE plans SET status = 'superseded'
+          WHERE id = $1
+            AND plan_hash = $2
+            AND status = 'pending'
+            AND expires_at > now()
+            AND NOT EXISTS (
+              SELECT 1 FROM execution_steps es WHERE es.plan_id = plans.id
+            )
+            AND EXISTS (
+              SELECT 1
+                FROM conversations c
+                JOIN users u ON u.id = c.user_id
+                LEFT JOIN workspace_members wm ON wm.workspace_id = c.workspace_id AND wm.user_id = c.user_id
+               WHERE c.id = plans.conv_id
+                 AND c.user_id = $3
+                 AND u.status = 'active'
+                 AND (c.workspace_id IS NULL OR wm.status = 'active')
+            )
+          RETURNING id`,
+        [planId, expectedHash, userId],
+      );
+      return (res.rowCount ?? 0) > 0;
+    });
+  }
+
+  /**
    * Optimistic locking: only transitions to rejected if currently pending.
    */
   async rejectPlan(planId: string, userId: string): Promise<boolean> {

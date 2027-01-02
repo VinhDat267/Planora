@@ -12,6 +12,7 @@ import {
   PlanBindingError,
   bindPlanToRuntime,
   bindPlanWithScopedRegistry,
+  classifyStoredStep,
   resolveAndValidateExecutionPlugins,
   revalidatePlanBindings,
   revalidateStepBinding,
@@ -1767,5 +1768,185 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
     }, badTargetStep.args), ctx, badTargetStep);
     expect(badTarget.ok).toBe(false);
     if (!badTarget.ok) expect(badTarget.code).toBe('SCOPE_CHANGED');
+  });
+
+  it('Phase 6A.2 A4/A4a: classifyStoredStep distinguishes pinned, legacy_connection, and missing_proof, setting requiresRepreview only on permanent failures', async () => {
+    const reg = new PluginRegistry();
+    reg.register({
+      id: 'notion',
+      kind: 'native',
+      displayName: 'Notion',
+      description: 'Simulated native Notion',
+      ui: { category: 'knowledge_base', iconKey: 'notion', connectMode: 'oauth2' },
+      resolveRuntime: async () => ({
+        pluginId: 'notion',
+        tools: [makeTool('notion.create_page', 'notion', 'write', 'medium')],
+        bindings: {
+          'native:notion': {
+            pluginId: 'notion',
+            bindingKey: 'native:notion',
+            credentialId: 'cred-notion-1',
+            identityVersion: 2,
+            scopeHash: 's'.repeat(64),
+            metadata: { databaseIds: ['db-1'], workspaceId: 'ws-notion-1' },
+          },
+        },
+        toolBindings: { 'notion.create_page': 'native:notion' },
+        createAdapter: async () => ({ execute: async () => ({ id: 'page-1' }) }),
+      }),
+    });
+    reg.register({
+      id: 'slack',
+      kind: 'legacy_bridge',
+      displayName: 'Slack',
+      description: 'Unmigrated Slack bridge',
+      ui: { category: 'messaging', iconKey: 'slack', connectMode: 'shared_credentials' },
+      resolveRuntime: async () => ({
+        pluginId: 'slack',
+        tools: [makeTool('slack.send_message', 'slack', 'write', 'high')],
+        bindings: {
+          'native:slack': {
+            pluginId: 'slack',
+            bindingKey: 'native:slack',
+            credentialId: 'cred-slack-1',
+            identityVersion: 1,
+          },
+        },
+        toolBindings: { 'slack.send_message': 'native:slack' },
+        createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+      }),
+    });
+
+    const rt = await reg.resolve({ userId: 'u1', workspaceMode: 'organization', workspaceId: 'ws-1', phase: 'execution' });
+    const notionStep = { id: 's1', tool: 'notion.create_page', description: 'Create page', args: { databaseId: 'db-1', title: 'A' }, dependsOn: [] };
+    const slackStep = { id: 's1', tool: 'slack.send_message', description: 'Send slack', args: { channel: 'C1', text: 'hi' }, dependsOn: [] };
+
+    const toA4Outcome = (
+      res: { valid?: boolean; ok?: boolean; requiresRepreview?: boolean },
+      planStatus: 'pending' | 'reconciliation_required' = 'pending',
+    ): 'resumed' | 'repreview_required' | 'blocked' | 'reconcile_only' => {
+      if (planStatus === 'reconciliation_required') return 'reconcile_only';
+      if (res.valid === true || res.ok === true) return 'resumed';
+      if (res.requiresRepreview === true) return 'repreview_required';
+      return 'blocked';
+    };
+
+    // 1. Pure-legacy plan for migrated native Notion without connections -> missing_proof + repreview_required
+    const pureLegacyNotion: PlanResponse = { kind: 'plan', thinking: 't', summary: 's', warnings: [], steps: [notionStep] };
+    expect(classifyStoredStep(notionStep, pureLegacyNotion, rt)).toBe('missing_proof');
+    const missingProofCheck = revalidateStepBinding(notionStep, pureLegacyNotion, rt);
+    expect(missingProofCheck).toMatchObject({ valid: false, code: 'MISSING_STEP_POLICY', requiresRepreview: true });
+    expect(toA4Outcome(missingProofCheck)).toBe('repreview_required');
+
+    // 1b. Unknown/reconciliation_required plan stays reconcile_only (never suggests re-preview)
+    expect(toA4Outcome(missingProofCheck, 'reconciliation_required')).toBe('reconcile_only');
+
+    // 2. Legacy connection with matching credentialId + databaseIds + workspaceId -> legacy_connection -> resumed
+    const validLegacyConnNotion: PlanResponse = {
+      kind: 'plan',
+      thinking: 't',
+      summary: 's',
+      warnings: [],
+      connections: {
+        notion: {
+          credentialId: 'cred-notion-1',
+          workspaceId: 'ws-notion-1',
+          workspaceName: 'Acme',
+          botId: 'bot-1',
+          identityVersion: 2,
+          databaseIds: ['db-1'],
+        },
+      },
+      steps: [notionStep],
+    };
+    expect(classifyStoredStep(notionStep, validLegacyConnNotion, rt)).toBe('legacy_connection');
+    const validLegacyCheck = revalidateStepBinding(notionStep, validLegacyConnNotion, rt);
+    expect(validLegacyCheck).toEqual({ valid: true });
+    expect(toA4Outcome(validLegacyCheck)).toBe('resumed');
+
+    // 2b. Legacy connection with matching credentialId ONLY (missing databaseIds when live binding requires scopeHash) -> repreview_required
+    const bareCredOnlyNotion: PlanResponse = {
+      ...validLegacyConnNotion,
+      connections: {
+        notion: {
+          credentialId: 'cred-notion-1',
+          workspaceId: 'ws-notion-1',
+          workspaceName: 'Acme',
+          botId: 'bot-1',
+          identityVersion: 2,
+        } as any,
+      },
+    };
+    const bareCredCheck = revalidateStepBinding(notionStep, bareCredOnlyNotion, rt);
+    expect(bareCredCheck).toMatchObject({ valid: false, code: 'SCOPE_CHANGED', requiresRepreview: true });
+    expect(toA4Outcome(bareCredCheck)).toBe('repreview_required');
+
+    // 3. Legacy connection with matching credentialId ONLY (narrowed/mismatched databaseIds) -> repreview_required
+    const narrowedLegacyConnNotion: PlanResponse = {
+      ...validLegacyConnNotion,
+      connections: {
+        notion: {
+          ...validLegacyConnNotion.connections!.notion!,
+          databaseIds: ['db-other'],
+        },
+      },
+    };
+    const narrowedCheck = revalidateStepBinding(notionStep, narrowedLegacyConnNotion, rt);
+    expect(narrowedCheck).toMatchObject({
+      valid: false,
+      code: 'SCOPE_CHANGED',
+      requiresRepreview: true,
+    });
+    expect(toA4Outcome(narrowedCheck)).toBe('repreview_required');
+
+    // 4. Pinned step -> 'pinned' -> resumed
+    const pinnedNotion = bindPlanToRuntime(pureLegacyNotion, rt);
+    expect(classifyStoredStep(notionStep, pinnedNotion, rt)).toBe('pinned');
+    const pinnedCheck = revalidateStepBinding(notionStep, pinnedNotion, rt);
+    expect(pinnedCheck).toEqual({ valid: true });
+    expect(toA4Outcome(pinnedCheck)).toBe('resumed');
+
+    // 4b. Mixed plan where one step is missing stepPolicy -> never falls back to looser legacy check
+    const mixedMissingPolicy: PlanResponse = {
+      ...pinnedNotion,
+      steps: [
+        notionStep,
+        { id: 's2', tool: 'slack.send_message', description: 'Unpinned sibling', args: { channel: 'C1', text: 'hi' }, dependsOn: ['s1'] },
+      ],
+    };
+    const mixedCheck = revalidateStepBinding(mixedMissingPolicy.steps[1]!, mixedMissingPolicy, rt, {
+      legacyBridgePluginIds: new Set(['slack']),
+    });
+    expect(mixedCheck).toMatchObject({ valid: false, code: 'MISSING_STEP_POLICY', requiresRepreview: true });
+
+    // 5. Unmigrated legacy_bridge pure-legacy plan retains base behavior -> resumed
+    const pureLegacySlack: PlanResponse = { kind: 'plan', thinking: 't', summary: 's', warnings: [], steps: [slackStep] };
+    const bridgeCheck = revalidateStepBinding(slackStep, pureLegacySlack, rt);
+    expect(bridgeCheck).toEqual({ valid: true });
+    expect(toA4Outcome(bridgeCheck)).toBe('resumed');
+
+    // 6. Transient resolver failure must NOT set requiresRepreview=true -> blocked (not repreview_required)
+    const transientReg = new PluginRegistry();
+    transientReg.register({
+      id: 'notion',
+      kind: 'native',
+      displayName: 'Notion',
+      description: 'Temporarily failing Notion',
+      ui: { category: 'knowledge_base', iconKey: 'notion', connectMode: 'oauth2' },
+      resolveRuntime: async () => {
+        throw new Error('ECONNRESET_TRANSIENT');
+      },
+    });
+    const transientCheck = await resolveAndValidateExecutionPlugins(
+      transientReg,
+      pureLegacyNotion,
+      () => ({ userId: 'u1', workspaceMode: 'organization', workspaceId: 'ws-1', phase: 'execution' }),
+    );
+    expect(transientCheck.ok).toBe(false);
+    if (!transientCheck.ok) {
+      expect(transientCheck.code).toBe('PLUGIN_RESOLVE_FAILED');
+      expect(transientCheck.requiresRepreview).not.toBe(true);
+      expect(toA4Outcome(transientCheck)).toBe('blocked');
+    }
   });
 });
