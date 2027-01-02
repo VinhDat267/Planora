@@ -26,6 +26,7 @@ import { encryptCredentials } from '@wap/tool-adapters';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
 import { createPluginRegistry } from '../../src/services/plugins/register.js';
 import { bindPlanToRuntime } from '../../src/services/plugins/plan-binding.js';
+import { nativeDefinitionHash } from '../../src/services/plugins/native-definition-hash.js';
 import { getToolCatalogFor } from '../../src/services/registered-services.js';
 
 const UUID_A = '11111111-1111-4111-8111-111111111111';
@@ -3168,5 +3169,161 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       requestedBy: ownerId,
     });
     expect(await planRepo.supersedePendingForRepreview(executed.row.id, executed.planHash, ownerId)).toBe(false);
+  });
+
+  it('Phase 6A.2 A4b (R3-P1-02): pins native definition hash on PostgreSQL 16, blocks schema drift with supersede, and verifies read-before-write on legacy_bridge', async () => {
+    const ownerId = await createSyntheticUser(pool, 'A4b Owner', 'a4b_owner');
+    const convRepo = new ConversationRepo(pool);
+    const planRepo = new PlanRepo(pool);
+    const stepRepo = new StepRepo(pool);
+    const wsRepo = new WorkspaceRepo(pool);
+    const ws = await wsRepo.create(ownerId, 'A4b Workspace', false);
+
+    const toolA: ToolDefinition = {
+      name: 'demo.dispatch_item',
+      service: 'demo',
+      description: 'Dispatch demo item',
+      sideEffect: 'write',
+      riskLevel: 'high',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string', minLength: 1 },
+          title: { type: 'string', minLength: 1, maxLength: 100 },
+        },
+        required: ['projectId', 'title'],
+        additionalProperties: false,
+      },
+      outputSchema: {
+        type: 'object',
+        properties: { itemId: { type: 'string' }, dispatched: { type: 'boolean' } },
+        required: ['itemId'],
+      },
+    };
+    const toolB: ToolDefinition = {
+      ...toolA,
+      inputSchema: {
+        ...toolA.inputSchema,
+        properties: {
+          ...toolA.inputSchema.properties,
+          title: { type: 'string', minLength: 1, maxLength: 20 },
+        },
+      },
+    };
+
+    const writes: string[] = [];
+    const buildReg = (tool: ToolDefinition, kind: 'native' | 'legacy_bridge', emitHash: boolean) => {
+      const reg = new PluginRegistry();
+      reg.register({
+        id: 'demo',
+        kind,
+        displayName: 'Demo',
+        description: 'Demo',
+        ui: { category: 'work', iconKey: 'demo', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => ({
+          pluginId: 'demo',
+          tools: [tool],
+          bindings: {
+            'native:demo': {
+              pluginId: 'demo',
+              bindingKey: 'native:demo',
+              credentialId: 'cred-a4b-1',
+              identityVersion: 1,
+            },
+          },
+          toolBindings: { 'demo.dispatch_item': 'native:demo' },
+          ...(emitHash ? { approvedDefinitionHashes: { 'demo.dispatch_item': nativeDefinitionHash(tool) } } : {}),
+          createAdapter: async () => ({
+            execute: async (t: string) => {
+              writes.push(t);
+              return { itemId: 'item-a4b', dispatched: true };
+            },
+          }),
+        }),
+      });
+      return reg;
+    };
+
+    const createHashedPlan = async () => {
+      const conv = await convRepo.createConversation(ownerId, {
+        workspaceMode: 'organization',
+        workspaceId: ws.id,
+      });
+      const rt = await buildReg(toolA, 'native', true).resolve({
+        userId: ownerId,
+        workspaceMode: 'organization',
+        workspaceId: ws.id,
+        phase: 'planning',
+      });
+      const bound = bindPlanToRuntime(
+        {
+          kind: 'plan',
+          thinking: 'A4b test',
+          summary: 'Dispatch item',
+          warnings: [],
+          steps: [
+            {
+              id: 's1',
+              tool: 'demo.dispatch_item',
+              description: 'Dispatch',
+              args: { projectId: 'proj-alpha', title: 'Test' },
+              dependsOn: [],
+            },
+          ],
+        },
+        rt,
+      );
+      const planText = JSON.stringify(bound);
+      const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
+      const row = await planRepo.createPlan({
+        convId: conv.id,
+        planJson: bound,
+        planText,
+        planHash,
+        expiresAt: new Date(Date.now() + 30 * 60_000),
+      });
+      return { row, planHash };
+    };
+
+    // 1. Schema drift (maxLength 100 -> 20, title='Test' still valid) blocks & supersedes with 0 writes
+    const drifted = await createHashedPlan();
+    const driftedExec = new ExecutionService({
+      runtimeMode: 'live',
+      planRepo,
+      stepRepo,
+      convRepo,
+      workspaceRepo: wsRepo,
+      pool,
+      adapterFactory: { getAdapterForService: async () => { throw new Error('unexpected legacy adapter'); } },
+      pluginRegistry: buildReg(toolB, 'native', true),
+      enforceReportGrounding: false,
+    });
+    const driftRes = await driftedExec.approveAndStart(drifted.row.id, ownerId, { planHash: drifted.planHash });
+    expect(driftRes).toMatchObject({
+      success: false,
+      status: 409,
+      code: 'DEFINITION_HASH_MISMATCH',
+      repreviewRequired: true,
+      superseded: true,
+    });
+    expect((await planRepo.getPlan(drifted.row.id))?.status).toBe('superseded');
+    expect(writes).toHaveLength(0);
+
+    // 2. Read-before-write on legacy_bridge (emitting NO hash) with matching toolA approves & executes once
+    const valid = await createHashedPlan();
+    const bridgeSameExec = new ExecutionService({
+      runtimeMode: 'live',
+      planRepo,
+      stepRepo,
+      convRepo,
+      workspaceRepo: wsRepo,
+      pool,
+      adapterFactory: { getAdapterForService: async () => { throw new Error('unexpected legacy adapter'); } },
+      pluginRegistry: buildReg(toolA, 'legacy_bridge', false),
+      enforceReportGrounding: false,
+    });
+    const okRes = await bridgeSameExec.approveAndStart(valid.row.id, ownerId, { planHash: valid.planHash });
+    expect(okRes.success).toBe(true);
+    await vi.waitFor(() => expect(writes).toHaveLength(1), { timeout: 5000 });
   });
 });

@@ -12,6 +12,7 @@ import {
   bindPlanWithScopedRegistry,
   resolveAndValidateExecutionPlugins,
 } from '../../src/services/plugins/plan-binding.js';
+import { nativeDefinitionHash } from '../../src/services/plugins/native-definition-hash.js';
 import { createPluginAwareGatherSearch } from '../../src/services/plugins/gather-dispatch.js';
 import { runtimeToolCatalogWithMetadata } from '../../src/config/gmail-tools-runtime.js';
 import { createDemoPlugin, DEMO_PLUGIN_TOOLS } from './fixtures/demo-plugin.js';
@@ -795,6 +796,161 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
         () => execCtx,
       );
       expect(hashDriftExec).toMatchObject({ ok: false, code: 'DEFINITION_HASH_MISMATCH' });
+
+      // 3. Phase 6A.2 A4b runtime gate: simulated native plugin using nativeDefinitionHash blocks schema drift
+      // across approve (with A4a supersede), pre-dispatch, and recovery, with 0 writes, while reordered keys run once
+      const writes: Array<{ tool: string; args: unknown }> = [];
+      const makeHashedDemoReg = (tool: ToolDefinition) => {
+        const baseDemo = createDemoPlugin({
+          onExecute: async (t, a) => {
+            writes.push({ tool: t, args: a });
+            return { itemId: 'ok-1', dispatched: true };
+          },
+        });
+        const reg = new PluginRegistry();
+        reg.register({
+          ...baseDemo,
+          resolveRuntime: async (rCtx) => {
+            const rt = await baseDemo.resolveRuntime(rCtx);
+            if (!rt) return null;
+            return {
+              ...rt,
+              tools: [DEMO_PLUGIN_TOOLS[0]!, tool],
+              approvedDefinitionHashes: {
+                'demo.list_items': nativeDefinitionHash(DEMO_PLUGIN_TOOLS[0]!),
+                'demo.dispatch_item': nativeDefinitionHash(tool),
+              },
+            };
+          },
+        });
+        return reg;
+      };
+
+      const boundNativeHashed = await bindPlanWithScopedRegistry(
+        plan,
+        makeHashedDemoReg(baseTool),
+        () => ctx,
+      );
+      const serialized = JSON.parse(JSON.stringify(boundNativeHashed)) as PlanResponse;
+      expect(serialized.connections?.stepPolicies?.s1?.approvedDefinitionHash).toBe(
+        nativeDefinitionHash(baseTool),
+      );
+
+      // (a) Pre-dispatch single-step check blocks schema drift even when title='Test' stays valid
+      const preDispatchDrift = await resolveAndValidateExecutionPlugins(
+        makeHashedDemoReg(schemaMutatedTool),
+        serialized,
+        () => execCtx,
+        serialized.steps[0],
+      );
+      expect(preDispatchDrift).toMatchObject({
+        ok: false,
+        code: 'DEFINITION_HASH_MISMATCH',
+        requiresRepreview: true,
+      });
+
+      // (b) Recovery check (with completedStepIds) blocks schema drift
+      const recoveryDrift = await resolveAndValidateExecutionPlugins(
+        makeHashedDemoReg(schemaMutatedTool),
+        serialized,
+        () => execCtx,
+        undefined,
+        { completedStepIds: new Set<string>() },
+      );
+      expect(recoveryDrift).toMatchObject({
+        ok: false,
+        code: 'DEFINITION_HASH_MISMATCH',
+        requiresRepreview: true,
+      });
+
+      // (c) Approve flow via ExecutionService supersedes pending plan on schema drift with 0 writes
+      const { createHash } = await import('node:crypto');
+      const planText = JSON.stringify(serialized);
+      const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
+      const row = {
+        id: '50000000-0000-4000-8000-000000000042',
+        conv_id: '60000000-0000-4000-8000-000000000042',
+        plan_json: serialized,
+        plan_text: planText,
+        plan_hash: planHash,
+        status: 'pending',
+        expires_at: new Date(Date.now() + 30 * 60_000),
+        decided_at: null as Date | null,
+      };
+      const planRepo: any = {
+        getPlan: vi.fn(async () => ({ ...row })),
+        approvePlan: vi.fn(async () => {
+          if (row.status !== 'pending') return false;
+          row.status = 'approved';
+          row.decided_at = new Date();
+          return true;
+        }),
+        supersedePendingForRepreview: vi.fn(async () => {
+          if (row.status !== 'pending') return false;
+          row.status = 'superseded';
+          return true;
+        }),
+        updatePlanStatus: vi.fn(async (_id: string, status: string) => {
+          row.status = status;
+        }),
+      };
+      const convRepo: any = {
+        getConversation: vi.fn(async () => ({
+          id: row.conv_id,
+          user_id: PHASE6_FIXTURE_IDS.userA,
+          workspace_mode: 'personal',
+          workspace_id: null,
+        })),
+      };
+      const stepRepo: any = {
+        listSteps: vi.fn(async () => []),
+        createStep: vi.fn(async () => ({ id: 'step-a4b-1' })),
+        updateStepStatus: vi.fn(async () => ({})),
+      };
+
+      const driftedExecService = new ExecutionService({
+        runtimeMode: 'live',
+        planRepo,
+        stepRepo,
+        convRepo,
+        adapterFactory: { getAdapterForService: vi.fn() } as any,
+        pluginRegistry: makeHashedDemoReg(schemaMutatedTool),
+        enforceReportGrounding: false,
+      });
+      const driftApproveRes = await driftedExecService.approveAndStart(
+        row.id,
+        PHASE6_FIXTURE_IDS.userA,
+        { planHash },
+      );
+      expect(driftApproveRes).toMatchObject({
+        success: false,
+        status: 409,
+        code: 'DEFINITION_HASH_MISMATCH',
+        repreviewRequired: true,
+        superseded: true,
+      });
+      expect(row.status).toBe('superseded');
+      expect(writes).toHaveLength(0);
+
+      // (d) Control: key-reordered definition approves and executes exactly once
+      row.status = 'pending';
+      row.decided_at = null;
+      const reorderedExecService = new ExecutionService({
+        runtimeMode: 'live',
+        planRepo,
+        stepRepo,
+        convRepo,
+        adapterFactory: { getAdapterForService: vi.fn() } as any,
+        pluginRegistry: makeHashedDemoReg(reorderedKeysTool),
+        enforceReportGrounding: false,
+      });
+      const okApproveRes = await reorderedExecService.approveAndStart(
+        row.id,
+        PHASE6_FIXTURE_IDS.userA,
+        { planHash },
+      );
+      expect(okApproveRes.success).toBe(true);
+      await vi.waitFor(() => expect(writes).toHaveLength(1));
     });
   });
 

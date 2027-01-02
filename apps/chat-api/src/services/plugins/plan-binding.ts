@@ -30,6 +30,7 @@ import {
   type SourceKind,
 } from '@wap/planner';
 import type { MergedPluginRuntime, PluginRegistry } from './registry.js';
+import { nativeDefinitionHash } from './native-definition-hash.js';
 import {
   EXT_BINDING_KEY_PATTERN,
   ToolOwnershipConflictError,
@@ -271,6 +272,8 @@ export interface RevalidateBindingOptions {
   completedStepIds?: ReadonlySet<string>;
   /** Require $ref/$template resolution even for external write steps (pre-dispatch). */
   enforceAllStepArgsResolved?: boolean;
+  /** Enforce non-empty native definition hash even when neither side emitted one. */
+  requireNativeDefinitionHash?: boolean;
 }
 
 export interface ScopedPlanBindOptions {
@@ -1300,18 +1303,42 @@ export function revalidateStepBinding(
 
   const typedLiveBinding = liveBinding as unknown as GenericConnectionBinding;
   const liveDefHash = resolveDefinitionHash(step.tool, typedLiveBinding, runtime);
-  if (effectiveExternal && (typeof liveDefHash !== 'string' || liveDefHash.length === 0)) {
-    return {
-      valid: false,
-      code: 'MISSING_DEFINITION_HASH',
-      reason: `External tool '${step.tool}' is missing a non-empty live approvedDefinitionHash`,
-    };
-  }
-  if (pinnedDefHash !== liveDefHash) {
+  if (effectiveExternal) {
+    if (typeof liveDefHash !== 'string' || liveDefHash.length === 0) {
+      return {
+        valid: false,
+        code: 'MISSING_DEFINITION_HASH',
+        reason: `External tool '${step.tool}' is missing a non-empty live approvedDefinitionHash`,
+      };
+    }
+    if (pinnedDefHash !== liveDefHash) {
+      return {
+        valid: false,
+        code: 'DEFINITION_HASH_MISMATCH',
+        reason: `Approved tool definition hash for '${step.tool}' drifted since plan preview`,
+        requiresRepreview: true,
+      };
+    }
+  } else if (typeof pinnedDefHash === 'string' && pinnedDefHash.length > 0) {
+    // Read-before-write: verify pinned native hash against explicit live hash when provided,
+    // or directly against the live ToolDefinition hash (including legacy_bridge rollback runtimes).
+    const effectiveLiveDefHash = liveDefHash ?? nativeDefinitionHash(liveTool);
+    if (pinnedDefHash !== effectiveLiveDefHash) {
+      return {
+        valid: false,
+        code: 'DEFINITION_HASH_MISMATCH',
+        reason: `Approved tool definition hash for '${step.tool}' drifted since plan preview`,
+        requiresRepreview: true,
+      };
+    }
+  } else if (
+    (typeof liveDefHash === 'string' && liveDefHash.length > 0) ||
+    options?.requireNativeDefinitionHash === true
+  ) {
     return {
       valid: false,
       code: 'DEFINITION_HASH_MISMATCH',
-      reason: `Approved tool definition hash for '${step.tool}' drifted since plan preview`,
+      reason: `Step '${step.id}' (${step.tool}) is missing a pinned approvedDefinitionHash required by live runtime`,
       requiresRepreview: true,
     };
   }

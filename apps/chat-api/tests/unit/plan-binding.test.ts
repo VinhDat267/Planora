@@ -18,6 +18,8 @@ import {
   revalidateStepBinding,
   stripForgedPluginBindings,
 } from '../../src/services/plugins/plan-binding.js';
+import { nativeDefinitionHash } from '../../src/services/plugins/native-definition-hash.js';
+import { computeExpectedNativeDefinitionHash } from '../helpers/native-parity.js';
 import { ChatService } from '../../src/services/chat-service.js';
 import { encryptCredentials } from '@wap/tool-adapters';
 import { createPluginRegistry } from '../../src/services/plugins/register.js';
@@ -1948,5 +1950,222 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
       expect(transientCheck.requiresRepreview).not.toBe(true);
       expect(toA4Outcome(transientCheck)).toBe('blocked');
     }
+  });
+
+  it('Phase 6A.2 A4b (R3-P1-02): hashes server-side native definitions canonically and enforces read-before-write verification across native and legacy_bridge runtimes', async () => {
+    const toolA: ToolDefinition = {
+      name: 'demo.dispatch_item',
+      service: 'demo',
+      description: 'Dispatch item',
+      sideEffect: 'write',
+      riskLevel: 'high',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string', minLength: 1 },
+          title: { type: 'string', minLength: 1, maxLength: 100 },
+        },
+        required: ['projectId', 'title'],
+        additionalProperties: false,
+      },
+      outputSchema: {
+        type: 'object',
+        properties: { itemId: { type: 'string' }, dispatched: { type: 'boolean' } },
+        required: ['itemId'],
+      },
+    };
+    const toolAReordered: ToolDefinition = {
+      outputSchema: {
+        required: ['itemId'],
+        properties: { dispatched: { type: 'boolean' }, itemId: { type: 'string' } },
+        type: 'object',
+      },
+      inputSchema: {
+        additionalProperties: false,
+        required: ['projectId', 'title'],
+        properties: {
+          title: { maxLength: 100, minLength: 1, type: 'string' },
+          projectId: { minLength: 1, type: 'string' },
+        },
+        type: 'object',
+      },
+      riskLevel: 'high',
+      sideEffect: 'write',
+      description: 'Dispatch item',
+      service: 'demo',
+      name: 'demo.dispatch_item',
+    };
+    const toolBSchemaDrift: ToolDefinition = {
+      ...toolA,
+      inputSchema: {
+        ...toolA.inputSchema,
+        properties: {
+          ...toolA.inputSchema.properties,
+          title: { type: 'string', minLength: 1, maxLength: 20 },
+        },
+      },
+    };
+    const toolCOutputDrift: ToolDefinition = {
+      ...toolA,
+      outputSchema: {
+        type: 'object',
+        properties: { itemId: { type: 'number' }, dispatched: { type: 'boolean' } },
+        required: ['itemId'],
+      },
+    };
+
+    const hashA = nativeDefinitionHash(toolA);
+    expect(hashA).toMatch(/^[0-9a-f]{64}$/);
+    expect(hashA).toBe(computeExpectedNativeDefinitionHash(toolA));
+    expect(nativeDefinitionHash(toolAReordered)).toBe(hashA);
+    expect(nativeDefinitionHash(toolBSchemaDrift)).not.toBe(hashA);
+    expect(nativeDefinitionHash(toolCOutputDrift)).not.toBe(hashA);
+    // Extra non-ToolDefinition runtime properties (e.g. accidental secrets) are excluded
+    const pollutedTool = { ...toolA, accessToken: 'secret-should-not-affect-hash' } as unknown as ToolDefinition;
+    expect(nativeDefinitionHash(pollutedTool)).toBe(hashA);
+
+    const makeReg = (tool: ToolDefinition, kind: 'native' | 'legacy_bridge', emitHash: boolean) => {
+      const reg = new PluginRegistry();
+      reg.register({
+        id: 'demo',
+        kind,
+        displayName: 'Demo',
+        description: 'Demo plugin',
+        ui: { category: 'work', iconKey: 'demo', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => ({
+          pluginId: 'demo',
+          tools: [tool],
+          bindings: {
+            'native:demo': {
+              pluginId: 'demo',
+              bindingKey: 'native:demo',
+              credentialId: 'cred-demo-1',
+              identityVersion: 1,
+            },
+          },
+          toolBindings: { 'demo.dispatch_item': 'native:demo' },
+          ...(emitHash ? { approvedDefinitionHashes: { 'demo.dispatch_item': nativeDefinitionHash(tool) } } : {}),
+          createAdapter: async () => ({ execute: async () => ({ itemId: 'i1', dispatched: true }) }),
+        }),
+      });
+      return reg;
+    };
+
+    const plan: PlanResponse = {
+      kind: 'plan',
+      thinking: 'Dispatch',
+      summary: 'Dispatch',
+      warnings: [],
+      steps: [
+        {
+          id: 's1',
+          tool: 'demo.dispatch_item',
+          description: 'Dispatch',
+          args: { projectId: 'proj-alpha', title: 'Test' },
+          dependsOn: [],
+        },
+      ],
+    };
+    const planCtx = { userId: 'u1', workspaceMode: 'personal' as const, workspaceId: null, phase: 'planning' as const };
+    const execCtx = { ...planCtx, phase: 'execution' as const };
+
+    // 1. Bind with simulated native plugin emitting nativeDefinitionHash -> pins approvedDefinitionHash
+    const pinnedWithHash = await bindPlanWithScopedRegistry(plan, makeReg(toolA, 'native', true), () => planCtx);
+    expect(pinnedWithHash.connections?.stepPolicies?.s1?.approvedDefinitionHash).toBe(hashA);
+
+    // 2. Read-before-write rollback compatibility: legacy_bridge (emitting NO hash) verifies pinned hash against live tool definition
+    const bridgeSameDef = await resolveAndValidateExecutionPlugins(
+      makeReg(toolAReordered, 'legacy_bridge', false),
+      pinnedWithHash,
+      () => execCtx,
+    );
+    expect(bridgeSameDef.ok).toBe(true);
+
+    // 3. Read-before-write catches drift even on legacy_bridge when live definition changed
+    const bridgeDriftedDef = await resolveAndValidateExecutionPlugins(
+      makeReg(toolBSchemaDrift, 'legacy_bridge', false),
+      pinnedWithHash,
+      () => execCtx,
+    );
+    expect(bridgeDriftedDef).toMatchObject({
+      ok: false,
+      code: 'DEFINITION_HASH_MISMATCH',
+      requiresRepreview: true,
+    });
+
+    // 4. Native plugin with schema drift or outputSchema drift blocks with DEFINITION_HASH_MISMATCH + requiresRepreview
+    const nativeSchemaDrift = await resolveAndValidateExecutionPlugins(
+      makeReg(toolBSchemaDrift, 'native', true),
+      pinnedWithHash,
+      () => execCtx,
+    );
+    expect(nativeSchemaDrift).toMatchObject({
+      ok: false,
+      code: 'DEFINITION_HASH_MISMATCH',
+      requiresRepreview: true,
+    });
+    const nativeOutputDrift = await resolveAndValidateExecutionPlugins(
+      makeReg(toolCOutputDrift, 'native', true),
+      pinnedWithHash,
+      () => execCtx,
+    );
+    expect(nativeOutputDrift).toMatchObject({
+      ok: false,
+      code: 'DEFINITION_HASH_MISMATCH',
+      requiresRepreview: true,
+    });
+
+    // 5. Stored pinned plan MISSING hash vs live native plugin WITH hash -> blocked with requiresRepreview
+    const pinnedWithoutHash = await bindPlanWithScopedRegistry(plan, makeReg(toolA, 'native', false), () => planCtx);
+    expect(pinnedWithoutHash.connections?.stepPolicies?.s1?.approvedDefinitionHash).toBeUndefined();
+    const missingPinnedVsLiveHash = await resolveAndValidateExecutionPlugins(
+      makeReg(toolA, 'native', true),
+      pinnedWithoutHash,
+      () => execCtx,
+    );
+    expect(missingPinnedVsLiveHash).toMatchObject({
+      ok: false,
+      code: 'DEFINITION_HASH_MISMATCH',
+      requiresRepreview: true,
+    });
+
+    // 6. Both missing when requireNativeDefinitionHash is enforced -> blocked (missing === missing does NOT prove equality)
+    const liveUnhashedRt = await makeReg(toolA, 'native', false).resolve(execCtx);
+    expect(
+      revalidateStepBinding(pinnedWithoutHash.steps[0]!, pinnedWithoutHash, liveUnhashedRt, {
+        requireNativeDefinitionHash: true,
+      }),
+    ).toMatchObject({
+      valid: false,
+      code: 'DEFINITION_HASH_MISMATCH',
+      requiresRepreview: true,
+    });
+
+    // 7. Conflicting runtime.approvedDefinitionHashes vs binding.definitionHashes on native plugin is rejected by PluginRegistry
+    const conflictReg = new PluginRegistry();
+    conflictReg.register({
+      id: 'demo',
+      kind: 'native',
+      displayName: 'Demo',
+      description: 'Conflicting hash plugin',
+      ui: { category: 'work', iconKey: 'demo', connectMode: 'shared_credentials' },
+      resolveRuntime: async () => ({
+        pluginId: 'demo',
+        tools: [toolA],
+        bindings: {
+          'native:demo': {
+            pluginId: 'demo',
+            bindingKey: 'native:demo',
+            credentialId: 'cred-demo-1',
+            identityVersion: 1,
+            definitionHashes: { 'demo.dispatch_item': 'a'.repeat(64) },
+          },
+        },
+        toolBindings: { 'demo.dispatch_item': 'native:demo' },
+        approvedDefinitionHashes: { 'demo.dispatch_item': 'b'.repeat(64) },
+        createAdapter: async () => ({ execute: async () => ({ itemId: 'i1', dispatched: true }) }),
+      }),
+    });
+    await expect(conflictReg.resolve(execCtx)).rejects.toThrow(/mismatches binding\.definitionHashes/);
   });
 });
