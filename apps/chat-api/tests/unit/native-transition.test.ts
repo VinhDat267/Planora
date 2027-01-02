@@ -267,8 +267,8 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
         getConversation: vi.fn(async () => ({
           id: stored.conv_id,
           user_id: PHASE6_FIXTURE_IDS.userA,
-          workspace_mode: 'personal',
-          workspace_id: null,
+          workspace_mode: 'organization',
+          workspace_id: PHASE6_FIXTURE_IDS.workspaceOrg,
         })),
       };
       const stepRepo: any = {
@@ -2226,6 +2226,31 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
         },
       });
 
+      // 0. Direct evaluateRuntimeFeatureFlag fail-closed assertions when jiraLlmEgressEnabled or jiraAvailable is omitted
+      expect(
+        evaluateRuntimeFeatureFlag('jiraPlanningAllowed', {
+          workspaceMode: 'organization',
+          workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
+          jiraContext: true,
+        }),
+      ).toBe(false);
+      expect(
+        evaluateRuntimeFeatureFlag('jiraPlanningAllowed', {
+          jiraAvailable: true,
+          workspaceMode: 'organization',
+          workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
+          jiraContext: true,
+        }),
+      ).toBe(false);
+      expect(
+        evaluateRuntimeFeatureFlag('jiraPlanningAllowed', {
+          jiraLlmEgressEnabled: true,
+          workspaceMode: 'organization',
+          workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
+          jiraContext: true,
+        }),
+      ).toBe(false);
+
       // 1. Gather with jiraLlmEgressEnabled=false (and default fail-closed) blocks even when jiraContext=true
       const gatherEgressOff = createPluginAwareGatherSearch({
         pluginRegistry: strictG2AMyJiraReg,
@@ -2399,22 +2424,36 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
       const planText = JSON.stringify(boundMyJiraPlan);
       const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
 
-      const execCases = [
+      const execCases: Array<{
+        idSuffix: string;
+        label: string;
+        jiraLlmEgressEnabled?: boolean;
+        workspaceMode: 'organization' | 'personal';
+        workspaceId: string | null;
+      }> = [
         {
+          idSuffix: '1',
           label: 'jiraLlmEgressEnabled=false',
           jiraLlmEgressEnabled: false,
-          workspaceMode: 'organization' as const,
+          workspaceMode: 'organization',
           workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
         },
         {
+          idSuffix: '2',
           label: 'workspaceMode=personal',
           jiraLlmEgressEnabled: true,
-          workspaceMode: 'personal' as const,
+          workspaceMode: 'personal',
           workspaceId: null,
+        },
+        {
+          idSuffix: '3',
+          label: 'jiraLlmEgressEnabled omitted (default fail-closed)',
+          workspaceMode: 'organization',
+          workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
         },
       ];
       for (const ec of execCases) {
-        const planId = `50000000-0000-4000-8000-00000000070${ec.jiraLlmEgressEnabled ? '2' : '1'}`;
+        const planId = `50000000-0000-4000-8000-00000000070${ec.idSuffix}`;
         const conv = {
           id: '60000000-0000-4000-8000-000000000702',
           user_id: PHASE6_FIXTURE_IDS.userA,
@@ -2425,7 +2464,9 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
         const execSvc = new ExecutionService({
           runtimeMode: 'live',
           pluginRegistry: strictG2AMyJiraReg,
-          jiraLlmEgressEnabled: ec.jiraLlmEgressEnabled,
+          ...(ec.jiraLlmEgressEnabled !== undefined
+            ? { jiraLlmEgressEnabled: ec.jiraLlmEgressEnabled }
+            : {}),
           enforceReportGrounding: false,
           enforceJiraG2AContainment: false,
           adapterFactory: { getAdapterForService: async () => { throw new Error('unexpected'); } },

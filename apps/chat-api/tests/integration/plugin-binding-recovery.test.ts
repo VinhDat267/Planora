@@ -3384,10 +3384,6 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     const stepRepo = new StepRepo(pool);
     const wsRepo = new WorkspaceRepo(pool);
     const ws = await wsRepo.create(ownerId, 'T5 Cont WS', false);
-    const conv = await convRepo.createConversation(ownerId, {
-      workspaceMode: 'organization',
-      workspaceId: ws.id,
-    });
 
     const toolA: ToolDefinition = {
       name: 'demo_a.dispatch',
@@ -3412,7 +3408,8 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
     };
 
-    let demoARevoked = false;
+    expect(nativeDefinitionHash(toolADrifted)).not.toBe(nativeDefinitionHash(toolA));
+    let demoAMode: 'active' | 'drifted' | 'revoked' = 'active';
     const calls: string[] = [];
     const buildReg = () => {
       const reg = new PluginRegistry();
@@ -3423,10 +3420,11 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
         description: 'Demo A',
         ui: { category: 'work', iconKey: 'demo_a', connectMode: 'shared_credentials' },
         resolveRuntime: async () => {
-          if (demoARevoked) return null;
+          if (demoAMode === 'revoked') return null;
+          const activeTool = demoAMode === 'drifted' ? toolADrifted : toolA;
           return {
             pluginId: 'demo_a',
-            tools: [demoARevoked ? toolADrifted : toolA],
+            tools: [activeTool],
             bindings: {
               'native:demo_a': {
                 pluginId: 'demo_a',
@@ -3436,7 +3434,7 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
               },
             },
             toolBindings: { 'demo_a.dispatch': 'native:demo_a' },
-            approvedDefinitionHashes: { 'demo_a.dispatch': nativeDefinitionHash(toolA) },
+            approvedDefinitionHashes: { 'demo_a.dispatch': nativeDefinitionHash(activeTool) },
             createAdapter: async () => ({
               execute: async (t: string) => {
                 calls.push(t);
@@ -3497,34 +3495,43 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     );
     const planText = JSON.stringify(bound);
     const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
-    const planRow = await planRepo.createPlan({
-      convId: conv.id,
-      planJson: bound,
-      planText,
-      planHash,
-      expiresAt: new Date(Date.now() + 30 * 60_000),
-    });
-    await planRepo.approvePlan(planRow.id, planHash, ownerId);
-    const s1Row = await stepRepo.createStep({
-      planId: planRow.id,
-      stepId: 's1',
-      tool: 'demo_a.dispatch',
-      argsJson: { msg: 'hello' },
-      requestedBy: ownerId,
-    });
-    await stepRepo.updateStepStatus(s1Row.id, 'succeeded', { receiptId: 'rcpt-s1-preserved' });
-    await stepRepo.createStep({
-      planId: planRow.id,
-      stepId: 's2',
-      tool: 'demo_b.dispatch',
-      argsJson: { msg: 'world' },
-      requestedBy: ownerId,
-    });
-    await planRepo.updatePlanStatus(planRow.id, 'reconciliation_required');
 
-    // Revoke demo_a grant after s1 already succeeded
-    demoARevoked = true;
-    const execSvc = new ExecutionService({
+    const seedReconciliationPlan = async () => {
+      const targetConv = await convRepo.createConversation(ownerId, {
+        workspaceMode: 'organization',
+        workspaceId: ws.id,
+      });
+      const seededPlan = await planRepo.createPlan({
+        convId: targetConv.id,
+        planJson: bound,
+        planText,
+        planHash,
+        expiresAt: new Date(Date.now() + 30 * 60_000),
+      });
+      await planRepo.approvePlan(seededPlan.id, planHash, ownerId);
+      const s1Row = await stepRepo.createStep({
+        planId: seededPlan.id,
+        stepId: 's1',
+        tool: 'demo_a.dispatch',
+        argsJson: { msg: 'hello' },
+        requestedBy: ownerId,
+      });
+      await stepRepo.updateStepStatus(s1Row.id, 'succeeded', { receiptId: 'rcpt-s1-preserved' });
+      await stepRepo.createStep({
+        planId: seededPlan.id,
+        stepId: 's2',
+        tool: 'demo_b.dispatch',
+        argsJson: { msg: 'world' },
+        requestedBy: ownerId,
+      });
+      await planRepo.updatePlanStatus(seededPlan.id, 'reconciliation_required');
+      return seededPlan;
+    };
+
+    // Case 1: demo_a definition hash drifts after s1 succeeded (still active, new schema/hash)
+    const driftedPlan = await seedReconciliationPlan();
+    demoAMode = 'drifted';
+    const driftedExecSvc = new ExecutionService({
       runtimeMode: 'live',
       planRepo,
       stepRepo,
@@ -3536,15 +3543,41 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       enforceReportGrounding: false,
     });
 
-    const summary = await execSvc.continueExecution(planRow.id, ownerId);
-    expect(summary.status).toBe('completed');
+    const driftedSummary = await driftedExecSvc.continueExecution(driftedPlan.id, ownerId);
+    expect(driftedSummary.status).toBe('completed');
     expect(calls).toEqual(['demo_b.dispatch']);
-    const persistedSteps = await stepRepo.listSteps(planRow.id, 'planning');
-    const s1After = persistedSteps.find((r) => r.step_id === 's1');
-    const s2After = persistedSteps.find((r) => r.step_id === 's2');
-    expect(s1After?.status).toBe('succeeded');
-    expect(s1After?.output_json).toEqual({ receiptId: 'rcpt-s1-preserved' });
-    expect(s2After?.status).toBe('succeeded');
+    const driftedSteps = await stepRepo.listSteps(driftedPlan.id, 'planning');
+    expect(driftedSteps.find((r) => r.step_id === 's1')?.status).toBe('succeeded');
+    expect(driftedSteps.find((r) => r.step_id === 's1')?.output_json).toEqual({
+      receiptId: 'rcpt-s1-preserved',
+    });
+    expect(driftedSteps.find((r) => r.step_id === 's2')?.status).toBe('succeeded');
+
+    // Case 2: demo_a plugin grant is completely revoked (returns null) after s1 succeeded
+    calls.length = 0;
+    const revokedPlan = await seedReconciliationPlan();
+    demoAMode = 'revoked';
+    const revokedExecSvc = new ExecutionService({
+      runtimeMode: 'live',
+      planRepo,
+      stepRepo,
+      convRepo,
+      workspaceRepo: wsRepo,
+      pool,
+      adapterFactory: { getAdapterForService: async () => { throw new Error('unexpected legacy adapter'); } },
+      pluginRegistry: buildReg(),
+      enforceReportGrounding: false,
+    });
+
+    const revokedSummary = await revokedExecSvc.continueExecution(revokedPlan.id, ownerId);
+    expect(revokedSummary.status).toBe('completed');
+    expect(calls).toEqual(['demo_b.dispatch']);
+    const revokedSteps = await stepRepo.listSteps(revokedPlan.id, 'planning');
+    expect(revokedSteps.find((r) => r.step_id === 's1')?.status).toBe('succeeded');
+    expect(revokedSteps.find((r) => r.step_id === 's1')?.output_json).toEqual({
+      receiptId: 'rcpt-s1-preserved',
+    });
+    expect(revokedSteps.find((r) => r.step_id === 's2')?.status).toBe('succeeded');
   });
 
   it('Task 5 (PG16 skipStep): allows skipping failed pre-dispatch s1 after s1 grant revocation while blocking stop-only unknown s1', async () => {
@@ -3749,7 +3782,7 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     expect(executedB).toEqual(['demo_skip_b.dispatch']);
   });
 
-  it('Task 6 (PG16 HTTP /retry): returns HTTP 503 with PROVENANCE_LOOKUP_FAILED when msgRepo.listMessages throws transiently', async () => {
+  it('Task 6 (PG16 HTTP /retry): returns HTTP 503 with PROVENANCE_LOOKUP_FAILED on transient pool messages query and msgRepo.listMessages errors', async () => {
     const JWT_SECRET = 'phase6-task6-http-retry-secret-0123456789abcdef';
     const userRepo = new UserRepo(pool);
     const sessionRepo = new SessionRepo(pool);
@@ -3849,15 +3882,79 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     });
     await planRepo.updatePlanStatus(planRow.id, 'partial');
 
-    const throwingMsgRepo = {
-      listMessages: vi.fn(async () => {
-        throw new Error('ECONNRESET: transient messages lookup failure');
-      }),
-    } as any;
+    // (a) Production pool.query provenance path: reject queries reading FROM messages
+    let rejectedMessagesQueries = 0;
+    const failingProvenancePool = new Proxy(pool, {
+      get(target, prop, receiver) {
+        if (prop === 'query') {
+          return async (queryTextOrConfig: any, values?: any) => {
+            const sql =
+              typeof queryTextOrConfig === 'string'
+                ? queryTextOrConfig
+                : String(queryTextOrConfig?.text ?? '');
+            if (/FROM\s+messages\b/i.test(sql)) {
+              rejectedMessagesQueries += 1;
+              throw new Error('ECONNRESET: transient PG messages lookup failure');
+            }
+            return (target.query as any)(queryTextOrConfig, values);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as pg.Pool;
 
-    const executionService = new ExecutionService({
+    const poolExecService = new ExecutionService({
       runtimeMode: 'live',
       planRepo,
+      stepRepo,
+      convRepo,
+      pool: failingProvenancePool,
+      workspaceRepo: wsRepo,
+      adapterFactory: { getAdapterForService: async () => { throw new Error('unexpected'); } },
+      pluginRegistry: reg,
+      isExternalReadAllowed: () => true,
+      enforceReportGrounding: false,
+    });
+
+    const poolApp = createApp({
+      jwtSecret: JWT_SECRET,
+      runtimeMode: 'live',
+      userRepo,
+      sessionRepo,
+      convRepo,
+      planRepo,
+      workspaceRepo: wsRepo,
+      executionService: poolExecService,
+    });
+
+    const poolRetryRes = await request(poolApp)
+      .post(`/api/executions/${planRow.id}/steps/s1/retry`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({});
+
+    expect(poolRetryRes.status).toBe(503);
+    expect(poolRetryRes.body).toMatchObject({ code: 'PROVENANCE_LOOKUP_FAILED' });
+    expect(rejectedMessagesQueries).toBe(1);
+    expect((await planRepo.getPlan(planRow.id))?.status).toBe('partial');
+
+    // (b) msgRepo.listMessages fallback path when ExecutionService has no pool
+    const throwingMsgRepo = {
+      listMessages: vi.fn(async () => {
+        throw new Error('ECONNRESET: transient msgRepo.listMessages failure');
+      }),
+    } as any;
+    const planRepoWithoutPool = new Proxy(planRepo, {
+      get(target, prop, receiver) {
+        if (prop === 'pool') return undefined;
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as PlanRepo;
+
+    const msgRepoExecService = new ExecutionService({
+      runtimeMode: 'live',
+      planRepo: planRepoWithoutPool,
       stepRepo,
       convRepo,
       msgRepo: throwingMsgRepo,
@@ -3868,7 +3965,7 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       enforceReportGrounding: false,
     });
 
-    const app = createApp({
+    const msgRepoApp = createApp({
       jwtSecret: JWT_SECRET,
       runtimeMode: 'live',
       userRepo,
@@ -3877,16 +3974,17 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       msgRepo: throwingMsgRepo,
       planRepo,
       workspaceRepo: wsRepo,
-      executionService,
+      executionService: msgRepoExecService,
     });
 
-    const retryRes = await request(app)
+    const msgRetryRes = await request(msgRepoApp)
       .post(`/api/executions/${planRow.id}/steps/s1/retry`)
       .set('Authorization', `Bearer ${ownerToken}`)
       .send({});
 
-    expect(retryRes.status).toBe(503);
-    expect(retryRes.body).toMatchObject({ code: 'PROVENANCE_LOOKUP_FAILED' });
+    expect(msgRetryRes.status).toBe(503);
+    expect(msgRetryRes.body).toMatchObject({ code: 'PROVENANCE_LOOKUP_FAILED' });
+    expect(throwingMsgRepo.listMessages).toHaveBeenCalledTimes(1);
     expect((await planRepo.getPlan(planRow.id))?.status).toBe('partial');
   });
 });

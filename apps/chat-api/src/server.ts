@@ -1262,8 +1262,13 @@ async function bootstrap() {
     rawWorkspaceMode?: 'legacy' | 'personal' | 'organization';
     jiraContext?: boolean;
   }) => {
-    const jiraPlanningAllowed = Boolean(jiraAvailable && env.JIRA_LLM_EGRESS_ENABLED &&
-      actor?.jiraContext === true && actor.workspaceMode === 'organization' && actor.workspaceId);
+    const jiraPlanningAllowed = evaluateRuntimeFeatureFlag('jiraPlanningAllowed', {
+      jiraAvailable,
+      jiraLlmEgressEnabled: env.JIRA_LLM_EGRESS_ENABLED,
+      workspaceMode: actor?.workspaceMode ?? (workspaceRepo ? 'personal' : 'legacy'),
+      workspaceId: actor?.workspaceId ?? null,
+      jiraContext: actor?.jiraContext,
+    });
     const rawProvider = env.RUNTIME_MODE === 'sandbox' && (process.env.SANDBOX_SCENARIO === 'gmail' || process.env.SANDBOX_SCENARIO === 'mycalendar' || process.env.SANDBOX_SCENARIO === 'mysheets') ? createSandboxProvider(process.env.SANDBOX_SCENARIO) : provider;
     const enforceJiraContainment = !(env.RUNTIME_MODE === 'sandbox' && sandboxKeepsSharedJira());
     const guardedProvider = wrapLlmProviderForLegacyBridge(rawProvider, {

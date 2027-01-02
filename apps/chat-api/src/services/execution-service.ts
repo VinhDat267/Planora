@@ -136,8 +136,8 @@ export class ExecutionService {
   private msgRepo?: Pick<MessageRepo, 'createMessage' | 'listMessages'>;
   private jiraLeaseManager?: JiraLeaseManager;
   private jiraNativeVerifier?: any;
-  private jiraAvailable?: boolean;
-  private jiraLlmEgressEnabled?: boolean;
+  private jiraAvailable: boolean;
+  private jiraLlmEgressEnabled: boolean;
   private reportEvidenceStore?: ReportArtifactStore;
   private enforceReportGrounding?: boolean;
   private enforceJiraG2AContainment: boolean;
@@ -171,8 +171,8 @@ export class ExecutionService {
     this.msgRepo = options.msgRepo;
     this.jiraLeaseManager = options.jiraLeaseManager;
     this.jiraNativeVerifier = options.jiraNativeVerifier;
-    this.jiraAvailable = options.jiraAvailable;
-    this.jiraLlmEgressEnabled = options.jiraLlmEgressEnabled;
+    this.jiraAvailable = options.jiraAvailable ?? true;
+    this.jiraLlmEgressEnabled = options.jiraLlmEgressEnabled ?? false;
     this.reportEvidenceStore = options.reportEvidenceStore;
     this.enforceReportGrounding = options.enforceReportGrounding ?? true;
     this.enforceJiraG2AContainment =

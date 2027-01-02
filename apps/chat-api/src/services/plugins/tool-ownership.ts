@@ -94,8 +94,8 @@ export function evaluateRuntimeFeatureFlag(
   }
   if (flag === 'jiraPlanningAllowed') {
     return (
-      ctx.jiraAvailable !== false &&
-      ctx.jiraLlmEgressEnabled !== false &&
+      ctx.jiraAvailable === true &&
+      ctx.jiraLlmEgressEnabled === true &&
       ctx.jiraContext === true &&
       ctx.workspaceMode === 'organization' &&
       Boolean(ctx.workspaceId)
