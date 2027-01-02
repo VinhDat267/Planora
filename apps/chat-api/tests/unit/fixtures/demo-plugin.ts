@@ -1,12 +1,32 @@
+import { createHash } from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
-import { encryptCredentials, decryptCredentials } from '@wap/tool-adapters';
+import { StepError, encryptCredentials, decryptCredentials } from '@wap/tool-adapters';
 import type {
   AdapterExecutor,
+  PluginExecutionContext,
   PluginRuntimeContext,
   ServicePlugin,
   ToolDefinition,
 } from '@wap/tool-schemas';
 import type { CredentialRepo } from '../../../src/db/repositories/credential-repo.js';
+
+function normalizeAllowedProjects(projects: unknown): string[] {
+  if (!Array.isArray(projects)) return [];
+  const unique = new Set<string>();
+  for (const item of projects) {
+    if (typeof item === 'string' && item.trim().length > 0) {
+      unique.add(item.trim());
+    }
+  }
+  return [...unique].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+export function computeDemoScopeHash(projects: readonly string[]): string {
+  const normalized = normalizeAllowedProjects(projects);
+  return createHash('sha256')
+    .update(JSON.stringify({ projects: normalized }), 'utf8')
+    .digest('hex');
+}
 
 export const DEMO_PLUGIN_TOOLS: readonly ToolDefinition[] = [
   {
@@ -60,6 +80,8 @@ export const DEMO_PLUGIN_TOOLS: readonly ToolDefinition[] = [
 export interface DemoPluginOptions {
   credentialRepo?: Pick<CredentialRepo, 'getCredentials' | 'getPersonalCredentials'>;
   encryptionKey?: string;
+  /** When true, missing credentialRepo/encryptionKey fails closed instead of using synthetic defaults. */
+  requireCredentials?: boolean;
   onExecute?: (tool: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
 }
 
@@ -131,40 +153,39 @@ export function createDemoPlugin(options: DemoPluginOptions = {}): ServicePlugin
       let credentialId = 'cred-demo-default';
       let allowedProjects = ['proj-alpha'];
 
-      if (options.credentialRepo && options.encryptionKey) {
+      if (options.credentialRepo || options.encryptionKey || options.requireCredentials) {
+        if (!options.credentialRepo || !options.encryptionKey) {
+          return null;
+        }
         const record =
           ctx.workspaceMode === 'personal' && ctx.userId
             ? await options.credentialRepo.getPersonalCredentials('demo', ctx.userId)
             : await options.credentialRepo.getCredentials('demo', ctx.workspaceId ?? null);
         if (!record) return null;
+        const recordStatus = String(record.status ?? '');
+        if (recordStatus === 'revoked' || recordStatus === 'disabled' || recordStatus === 'invalid') {
+          return null;
+        }
+        if (typeof record.id !== 'string' || record.id.trim().length === 0) return null;
         try {
           const decoded = decryptCredentials<{ apiKey?: string; allowedScope?: { projects?: string[] } }>(
             record.config,
             options.encryptionKey,
           );
           if (!decoded.apiKey) return null;
-          credentialId = record.id || credentialId;
-          allowedProjects = decoded.allowedScope?.projects ?? [];
+          credentialId = record.id.trim();
+          allowedProjects = normalizeAllowedProjects(decoded.allowedScope?.projects);
           if (allowedProjects.length === 0) return null;
         } catch {
           return null;
         }
+      } else {
+        allowedProjects = normalizeAllowedProjects(allowedProjects);
       }
 
       const bindingKey = 'native:demo';
-      const adapter: AdapterExecutor = {
-        execute: async (tool, args, execOpts) => {
-          if (options.onExecute) {
-            return options.onExecute(tool, args, execOpts?.signal);
-          }
-          return {
-            itemId: 'demo-item-1',
-            dispatched: true,
-            projectId: args.projectId,
-            title: args.title,
-          };
-        },
-      };
+      const scopeHash = computeDemoScopeHash(allowedProjects);
+      const activeProjectSet = new Set<string>(allowedProjects);
 
       return {
         pluginId: 'demo',
@@ -175,6 +196,7 @@ export function createDemoPlugin(options: DemoPluginOptions = {}): ServicePlugin
             bindingKey,
             credentialId,
             identityVersion: 1,
+            scopeHash,
             metadata: { allowedProjects },
           },
         },
@@ -182,10 +204,53 @@ export function createDemoPlugin(options: DemoPluginOptions = {}): ServicePlugin
           'demo.list_items': bindingKey,
           'demo.dispatch_item': bindingKey,
         },
-        createAdapter: async (requestedKey) => {
+        createAdapter: async (requestedKey, execCtx?: PluginExecutionContext) => {
           if (requestedKey !== bindingKey) {
             throw new Error(`Unknown bindingKey '${requestedKey}'`);
           }
+          if (
+            typeof execCtx?.binding?.scopeHash === 'string' &&
+            execCtx.binding.scopeHash.length > 0 &&
+            execCtx.binding.scopeHash !== scopeHash
+          ) {
+            throw new StepError({
+              message: 'Demo scopeHash drifted from approved binding',
+              category: 'AUTH_ERROR',
+              code: 'SCOPE_CHANGED',
+              retryable: false,
+            });
+          }
+          const pinnedProjectsRaw = execCtx?.binding?.metadata?.allowedProjects;
+          const pinnedProjectSet = Array.isArray(pinnedProjectsRaw)
+            ? new Set<string>(normalizeAllowedProjects(pinnedProjectsRaw))
+            : null;
+          const adapter: AdapterExecutor = {
+            execute: async (tool, args, execOpts) => {
+              const targetProjectId =
+                typeof args?.projectId === 'string' ? args.projectId.trim() : '';
+              if (
+                !targetProjectId ||
+                !activeProjectSet.has(targetProjectId) ||
+                (pinnedProjectSet && !pinnedProjectSet.has(targetProjectId))
+              ) {
+                throw new StepError({
+                  message: `Project '${targetProjectId || '<missing>'}' is outside approved demo scope`,
+                  category: 'AUTH_ERROR',
+                  code: 'OUT_OF_SCOPE',
+                  retryable: false,
+                });
+              }
+              if (options.onExecute) {
+                return options.onExecute(tool, args, execOpts?.signal);
+              }
+              return {
+                itemId: 'demo-item-1',
+                dispatched: true,
+                projectId: targetProjectId,
+                title: args.title,
+              };
+            },
+          };
           return adapter;
         },
       };

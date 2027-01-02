@@ -821,4 +821,276 @@ describe('Task 1E Phase 1 Exit Gate: Single-Module Plugin Registration End-to-En
     expect(healthyExec).toHaveBeenCalledTimes(2);
     expect(legacyGather).not.toHaveBeenCalled();
   });
+
+  it('Phase 6A.2 A4c (R3-P2-01): enforces scopeHash independently of credentialId, checks target projectId including $ref outputs, and never falls back to default credentials', async () => {
+    const userId = 'user-a4c';
+    const repos = createInMemoryRepos(userId);
+    let storedCred: { id: string; service: string; config: string; status: string } | null = {
+      id: 'cred-demo-fixed',
+      service: 'demo',
+      config: encryptDemoConfig('demo-secret-key', ['proj-alpha'], ENCRYPTION_KEY),
+      status: 'active',
+    };
+
+    const credRepo: any = {
+      getCredentials: vi.fn(async (service: string) => (service === 'demo' ? storedCred : null)),
+      getPersonalCredentials: vi.fn(async (service: string) => (service === 'demo' ? storedCred : null)),
+    };
+
+    const onExecute = vi.fn(async (tool: string, args: Record<string, unknown>) => {
+      if (tool === 'demo.list_items') {
+        return { items: [{ id: 'item-1' }], nextProjectId: 'proj-beta' };
+      }
+      return { itemId: 'item-ok', dispatched: true, projectId: args.projectId };
+    });
+
+    const demoPlugin = createDemoPlugin({
+      credentialRepo: credRepo,
+      encryptionKey: ENCRYPTION_KEY,
+      onExecute,
+    });
+    const registry = new PluginRegistry();
+    registry.register(demoPlugin);
+
+    const execService = new ExecutionService({
+      runtimeMode: 'live',
+      pluginRegistry: registry,
+      planRepo: repos.planRepo,
+      stepRepo: repos.stepRepo,
+      convRepo: repos.convRepo,
+      adapterFactory: { getAdapterForService: vi.fn() } as any,
+      enforceReportGrounding: false,
+    });
+
+    const createStoredPlan = async (steps: PlanResponse['steps']) => {
+      const rt = await registry.resolve({ userId, workspaceMode: 'legacy', phase: 'planning' });
+      const bound = bindPlanToRuntime(
+        { kind: 'plan', thinking: 'A4c test', summary: 'A4c', warnings: [], steps },
+        rt,
+      );
+      const planText = JSON.stringify(bound);
+      const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
+      const row = await repos.planRepo.createPlan({
+        convId: repos.convId,
+        planJson: bound,
+        planText,
+        planHash,
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+      return { bound, row, planHash };
+    };
+
+    // 1. Fixed credentialId + identityVersion, scope changes ['proj-alpha'] -> ['proj-beta'] => SCOPE_CHANGED & 0 writes
+    const planScopeDrift = await createStoredPlan([
+      {
+        id: 's1',
+        tool: 'demo.dispatch_item',
+        description: 'Dispatch alpha',
+        args: { projectId: 'proj-alpha', title: 'Release' },
+        dependsOn: [],
+      },
+    ]);
+    expect(planScopeDrift.bound.connections?.bindings?.['native:demo']?.scopeHash).toMatch(
+      /^[0-9a-f]{64}$/,
+    );
+    storedCred = {
+      id: 'cred-demo-fixed',
+      service: 'demo',
+      config: encryptDemoConfig('demo-secret-key', ['proj-beta'], ENCRYPTION_KEY),
+      status: 'active',
+    };
+    const scopeDriftRes = await execService.approveAndStart(planScopeDrift.row.id, userId, {
+      planHash: planScopeDrift.planHash,
+    });
+    expect(scopeDriftRes).toMatchObject({
+      success: false,
+      status: 409,
+      code: 'SCOPE_CHANGED',
+    });
+    expect(onExecute).not.toHaveBeenCalled();
+
+    // 2. Credential ID changes alone with identical scope => CREDENTIAL_CHANGED & 0 writes
+    storedCred = {
+      id: 'cred-demo-fixed',
+      service: 'demo',
+      config: encryptDemoConfig('demo-secret-key', ['proj-alpha'], ENCRYPTION_KEY),
+      status: 'active',
+    };
+    const planCredDrift = await createStoredPlan([
+      {
+        id: 's1',
+        tool: 'demo.dispatch_item',
+        description: 'Dispatch alpha cred drift',
+        args: { projectId: 'proj-alpha', title: 'Cred rotation' },
+        dependsOn: [],
+      },
+    ]);
+    storedCred = {
+      id: 'cred-demo-rotated',
+      service: 'demo',
+      config: encryptDemoConfig('demo-secret-key', ['proj-alpha'], ENCRYPTION_KEY),
+      status: 'active',
+    };
+    const credDriftRes = await execService.approveAndStart(planCredDrift.row.id, userId, {
+      planHash: planCredDrift.planHash,
+    });
+    expect(credDriftRes).toMatchObject({
+      success: false,
+      status: 409,
+      code: 'CREDENTIAL_CHANGED',
+    });
+    expect(onExecute).not.toHaveBeenCalled();
+
+    // 3. Reordered & duplicated identical scope => identical scopeHash & executes exactly 1 time
+    storedCred = {
+      id: 'cred-demo-fixed',
+      service: 'demo',
+      config: encryptDemoConfig('demo-secret-key', ['proj-alpha', 'proj-beta'], ENCRYPTION_KEY),
+      status: 'active',
+    };
+    const planOrderInvariant = await createStoredPlan([
+      {
+        id: 's1',
+        tool: 'demo.dispatch_item',
+        description: 'Dispatch alpha',
+        args: { projectId: 'proj-alpha', title: 'Order test' },
+        dependsOn: [],
+      },
+    ]);
+    storedCred = {
+      id: 'cred-demo-fixed',
+      service: 'demo',
+      config: encryptDemoConfig(
+        'demo-secret-key',
+        ['proj-beta', 'proj-alpha', 'proj-alpha'],
+        ENCRYPTION_KEY,
+      ),
+      status: 'active',
+    };
+    const reorderedRes = await execService.approveAndStart(planOrderInvariant.row.id, userId, {
+      planHash: planOrderInvariant.planHash,
+    });
+    expect(reorderedRes.success).toBe(true);
+    await vi.waitFor(async () => {
+      expect((await repos.planRepo.getPlan(planOrderInvariant.row.id))?.status).toBe('completed');
+    });
+    expect(onExecute).toHaveBeenCalledTimes(1);
+
+    // 4a. Target outside scope from the start => 0 calls to onExecute
+    onExecute.mockClear();
+    storedCred = {
+      id: 'cred-demo-fixed',
+      service: 'demo',
+      config: encryptDemoConfig('demo-secret-key', ['proj-alpha'], ENCRYPTION_KEY),
+      status: 'active',
+    };
+    const planOutOfScope = await createStoredPlan([
+      {
+        id: 's1',
+        tool: 'demo.dispatch_item',
+        description: 'Out of scope dispatch',
+        args: { projectId: 'proj-beta', title: 'Blocked' },
+        dependsOn: [],
+      },
+    ]);
+    const outOfScopeApprove = await execService.approveAndStart(planOutOfScope.row.id, userId, {
+      planHash: planOutOfScope.planHash,
+    });
+    expect(outOfScopeApprove.success).toBe(true);
+    await vi.waitFor(async () => {
+      const planSteps = await repos.stepRepo.listSteps(planOutOfScope.row.id);
+      expect(planSteps.some((s: any) => s.step_id === 's1' && s.status === 'failed')).toBe(true);
+    });
+    const outOfScopeStep = (await repos.stepRepo.listSteps(planOutOfScope.row.id)).find(
+      (s: any) => s.step_id === 's1',
+    );
+    expect(outOfScopeStep?.error_json).toMatchObject({
+      category: 'AUTH_ERROR',
+      message: expect.stringMatching(/outside approved demo scope/i),
+    });
+    expect(onExecute).not.toHaveBeenCalled();
+
+    // 4b. Out-of-scope target resolved via prior step $ref => read runs once, write dispatch has 0 calls
+    onExecute.mockClear();
+    const planRefEscalation = await createStoredPlan([
+      {
+        id: 's1',
+        tool: 'demo.list_items',
+        description: 'List allowed project',
+        args: { projectId: 'proj-alpha' },
+        dependsOn: [],
+      },
+      {
+        id: 's2',
+        tool: 'demo.dispatch_item',
+        description: 'Dispatch using ref output',
+        args: { projectId: { $ref: 's1.output.nextProjectId' }, title: 'Ref escalation' },
+        dependsOn: ['s1'],
+      },
+    ]);
+    const refApprove = await execService.approveAndStart(planRefEscalation.row.id, userId, {
+      planHash: planRefEscalation.planHash,
+    });
+    expect(refApprove.success).toBe(true);
+    await vi.waitFor(async () => {
+      const planSteps = await repos.stepRepo.listSteps(planRefEscalation.row.id);
+      expect(planSteps.some((s: any) => s.step_id === 's2' && s.status === 'failed')).toBe(true);
+    });
+    const refFailedStep = (await repos.stepRepo.listSteps(planRefEscalation.row.id)).find(
+      (s: any) => s.step_id === 's2',
+    );
+    expect(refFailedStep?.error_json).toMatchObject({
+      category: 'AUTH_ERROR',
+      message: expect.stringMatching(/outside approved demo scope/i),
+    });
+    expect(onExecute).toHaveBeenCalledTimes(1);
+    expect(onExecute).toHaveBeenCalledWith('demo.list_items', { projectId: 'proj-alpha' }, expect.anything());
+
+    // 5. Missing/removed credential or empty record.id never falls back to 'cred-demo-default'
+    onExecute.mockClear();
+    storedCred = null;
+    expect(
+      await demoPlugin.resolveRuntime({ userId, workspaceMode: 'legacy', phase: 'execution' }),
+    ).toBeNull();
+    storedCred = {
+      id: '',
+      service: 'demo',
+      config: encryptDemoConfig('demo-secret-key', ['proj-alpha'], ENCRYPTION_KEY),
+      status: 'active',
+    };
+    expect(
+      await demoPlugin.resolveRuntime({ userId, workspaceMode: 'legacy', phase: 'execution' }),
+    ).toBeNull();
+    const revokedRes = await execService.approveAndStart(planScopeDrift.row.id, userId, {
+      planHash: planScopeDrift.planHash,
+    });
+    expect(revokedRes.success).toBe(false);
+    expect(onExecute).not.toHaveBeenCalled();
+
+    // 6. Control: valid single dispatch executes once
+    onExecute.mockClear();
+    storedCred = {
+      id: 'cred-demo-fixed',
+      service: 'demo',
+      config: encryptDemoConfig('demo-secret-key', ['proj-alpha'], ENCRYPTION_KEY),
+      status: 'active',
+    };
+    const validPlan = await createStoredPlan([
+      {
+        id: 's1',
+        tool: 'demo.dispatch_item',
+        description: 'Valid dispatch',
+        args: { projectId: 'proj-alpha', title: 'Control' },
+        dependsOn: [],
+      },
+    ]);
+    const validRes = await execService.approveAndStart(validPlan.row.id, userId, {
+      planHash: validPlan.planHash,
+    });
+    expect(validRes.success).toBe(true);
+    await vi.waitFor(async () => {
+      expect((await repos.planRepo.getPlan(validPlan.row.id))?.status).toBe('completed');
+    });
+    expect(onExecute).toHaveBeenCalledTimes(1);
+  });
 });
