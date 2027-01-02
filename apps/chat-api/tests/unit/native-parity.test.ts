@@ -3,8 +3,11 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { PluginRuntimeContext, ServicePlugin, ToolDefinition } from '@wap/tool-schemas';
+import { validateSchemaValue } from '@wap/tool-schemas';
+import { canonicalJson, sha256Hex } from '../../src/services/external/policy.js';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
 import { registerServices } from '../../src/services/plugins/register.js';
+import { COMPAT_SAMPLE_STEPS } from '../helpers/phase6-compat.js';
 import {
   EXPECTED_NATIVE_IDS,
   PHASE6_BASE_SHA,
@@ -427,6 +430,43 @@ describe('Phase 6A.1a (A1): native ownership and catalog/runtime parity', () => 
           d.includes('approvedDefinitionHashes.alpha.list'),
         ),
       ).toBe(true);
+
+      // Important #5: computeExpectedNativeDefinitionHash must match canonicalJson({ version: 'native-v1', definition: tool })
+      expect(expectedHash).toBe(
+        sha256Hex(canonicalJson({ version: 'native-v1', definition: before.tools['alpha.list']! })),
+      );
+
+      // Minor #2: expecting a hash for a tool absent from both before & after must flag a diff
+      expect(
+        compareRuntime(before, before, new Set(['alpha']), {
+          expectedDefinitionHashes: { 'alpha.list': expectedHash },
+        }).some((d) => d.includes('approvedDefinitionHashes.alpha.list')),
+      ).toBe(true);
+    });
+  });
+
+  describe('phase6-compat SAMPLE_STEPS schema validity (Critical #4)', () => {
+    it('validates every SAMPLE_STEPS entry against its real ToolDefinition inputSchema', () => {
+      for (const serviceId of PHASE6_BUILTIN_IDS) {
+        const sample = COMPAT_SAMPLE_STEPS[serviceId];
+        expect(sample, `Missing COMPAT_SAMPLE_STEPS entry for '${serviceId}'`).toBeDefined();
+        const baseline = loadPhase6BaselineFixture(serviceId);
+        const allToolDefs = new Map<string, ToolDefinition>();
+        for (const scenario of Object.values(baseline.scenarios)) {
+          for (const [name, def] of Object.entries(scenario.tools)) {
+            allToolDefs.set(name, def);
+          }
+        }
+        const toolDef = allToolDefs.get(sample!.tool);
+        expect(
+          toolDef,
+          `SAMPLE_STEPS.${serviceId}.tool '${sample!.tool}' not found in baseline tools`,
+        ).toBeDefined();
+        const planErr = validateSchemaValue(sample!.args, toolDef!.inputSchema, `${serviceId}.args`, 'plan');
+        expect(planErr, `Invalid plan-mode SAMPLE_STEPS args for ${serviceId}: ${String(planErr)}`).toBeNull();
+        const resolvedErr = validateSchemaValue(sample!.args, toolDef!.inputSchema, `${serviceId}.args`, 'resolved');
+        expect(resolvedErr, `Invalid resolved-mode SAMPLE_STEPS args for ${serviceId}: ${String(resolvedErr)}`).toBeNull();
+      }
     });
   });
 
@@ -488,6 +528,31 @@ describe('Phase 6A.1a (A1): native ownership and catalog/runtime parity', () => 
             `Parity drift for ${serviceId} (${entry.key})`,
           ).toEqual([]);
         }
+      }
+
+      // Minor #1: also verify jira sandbox_four_service_planning scenario against live deterministic capture
+      const prevSandboxScenario = process.env.SANDBOX_SCENARIO;
+      process.env.SANDBOX_SCENARIO = 'four_service';
+      try {
+        const sandboxReg = buildPhase6BaseRegistry(fixtures, { runtimeMode: 'sandbox' });
+        const jiraSandboxFull = await captureRuntime(sandboxReg, {
+          userId: PHASE6_FIXTURE_IDS.userA,
+          workspaceMode: 'legacy',
+          workspaceId: null,
+          phase: 'planning',
+          runtimeMode: 'sandbox',
+        });
+        const jiraBaseline = loadPhase6BaselineFixture('jira');
+        expect(
+          compareRuntime(
+            jiraBaseline.scenarios.sandbox_four_service_planning!,
+            sliceSnapshotForService(jiraSandboxFull, 'jira'),
+            migratedSinceBase,
+          ),
+        ).toEqual([]);
+      } finally {
+        if (prevSandboxScenario === undefined) delete process.env.SANDBOX_SCENARIO;
+        else process.env.SANDBOX_SCENARIO = prevSandboxScenario;
       }
     });
   });

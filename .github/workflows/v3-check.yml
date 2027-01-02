@@ -44,6 +44,57 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
+      - name: Phase 6 database guard tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f scripts/assert-phase6-test-db.test.mjs
+          TAP_FILE="${RUNNER_TEMP}/phase6-db-guard.tap"
+          node --test --test-reporter=tap scripts/assert-phase6-test-db.test.mjs | tee "${TAP_FILE}"
+          node --input-type=module - "${TAP_FILE}" <<'EOF'
+          import { readFileSync } from 'node:fs';
+
+          const tapPath = process.argv[2];
+          const tap = readFileSync(tapPath, 'utf8');
+          const expectedCases = [
+            'accepts valid GitHub Actions CI PostgreSQL 16 test env',
+            'rejects empty DATABASE_URL',
+            'rejects malformed DATABASE_URL without leaking secret or raw URL',
+            'rejects runtime database port 55533',
+            'rejects non-127.0.0.1 host',
+            'rejects wrong database user or database name',
+            'rejects URL with query parameters, fragment, or PGHOST override',
+            'rejects missing CI or GITHUB_ACTIONS runner markers',
+            'fake runner records zero migration calls when guard rejects any invalid env',
+            'verifyPhase6Server checks server_version_num for PostgreSQL 16 and always closes client',
+            'CLI invocation via relative path fails closed without leaking credentials',
+            'verifyPhase6Server closes client when connect fails partway',
+          ];
+
+          const planMatch = tap.match(/^1\.\.(\d+)$/m);
+          if (!planMatch || Number(planMatch[1]) < expectedCases.length) {
+            throw new Error(`Invalid or empty TAP plan in ${tapPath}`);
+          }
+          if (/^\s*not ok\b/m.test(tap)) {
+            throw new Error('TAP report contains failing test cases');
+          }
+          if (/^\s*(?:not )?ok\b[^\r\n]*#\s*(?:SKIP|TODO)\b/im.test(tap)) {
+            throw new Error('TAP report contains skipped or todo test cases');
+          }
+          if (/^#\s*(?:fail|cancelled|skipped|todo)\s+[1-9]\d*$/m.test(tap)) {
+            throw new Error('TAP report summary indicates non-zero fail, cancelled, skipped, or todo tests');
+          }
+          for (const name of expectedCases) {
+            const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const okLine = new RegExp(`^ok \\d+ - ${escaped}$`, 'm');
+            if (!okLine.test(tap)) {
+              throw new Error(`Missing required passing guard test in TAP report: ${name}`);
+            }
+          }
+          console.log(`Verified ${expectedCases.length} required Phase 6 DB guard test cases in TAP report.`);
+          EOF
+      - name: Assert Phase 6 CI test database
+        run: node scripts/assert-phase6-test-db.mjs
       - run: npm run db:migrate:v3
       - run: npm run check
 
@@ -70,6 +121,8 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
+      - name: Assert Phase 6 CI test database
+        run: node scripts/assert-phase6-test-db.mjs
       - run: npm run db:migrate:v3
       - run: npm run admin:provision:v3
       - name: Install Chromium and verify runner libraries
@@ -80,3 +133,214 @@ jobs:
             node --input-type=module -e 'import { chromium } from "@playwright/test"; const browser = await chromium.launch(); await browser.close()'
           fi
       - run: npm run test:browser:v3
+
+  phase6-compat:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ati_v3
+          POSTGRES_PASSWORD: ati_v3_ci_only
+          POSTGRES_DB: ati_v3
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ati_v3 -d ati_v3"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    steps:
+      - name: Checkout base revision
+        uses: actions/checkout@v4
+        with:
+          path: base
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+      - name: Checkout candidate revision
+        uses: actions/checkout@v4
+        with:
+          path: candidate
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            base/package-lock.json
+            candidate/package-lock.json
+      - name: Resolve Phase 6 compatibility mode and target IDs
+        id: compat
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          BASE_ACTUAL=$(git -C base rev-parse HEAD)
+          HEAD_ACTUAL=$(git -C candidate rev-parse HEAD)
+          if [ "${BASE_ACTUAL}" != "${PR_BASE_SHA}" ]; then
+            echo "Base checkout SHA mismatch: expected ${PR_BASE_SHA}, got ${BASE_ACTUAL}" >&2
+            exit 1
+          fi
+          if [ "${HEAD_ACTUAL}" != "${PR_HEAD_SHA}" ]; then
+            echo "Candidate checkout SHA mismatch: expected ${PR_HEAD_SHA}, got ${HEAD_ACTUAL}" >&2
+            exit 1
+          fi
+
+          # Ensure candidate has base commit locally (works for fork PRs too)
+          git -C candidate fetch --no-tags ../base "${PR_BASE_SHA}"
+
+          BASE_HAS_COMPAT=0
+          if [ -f base/apps/chat-api/tests/helpers/phase6-compat.ts ]; then
+            BASE_HAS_COMPAT=1
+          fi
+          BASE_HAS_OWNERS=0
+          if [ -f base/apps/chat-api/tests/helpers/phase6-owners.ts ]; then
+            BASE_HAS_OWNERS=1
+          fi
+
+          META=$(node --input-type=module - "${PR_BASE_SHA}" "${PR_HEAD_SHA}" "${BASE_HAS_COMPAT}" "${BASE_HAS_OWNERS}" <<'EOF'
+          import { execFileSync } from 'node:child_process';
+          import { existsSync, readFileSync } from 'node:fs';
+
+          const [baseSha, headSha, baseHasCompatFlag, baseHasOwnersFlag] = process.argv.slice(2);
+          const baseHasCompat = baseHasCompatFlag === '1';
+          const baseHasOwners = baseHasOwnersFlag === '1';
+
+          const changedFiles = execFileSync(
+            'git',
+            ['-C', 'candidate', 'diff', '--name-only', `${baseSha}...${headSha}`],
+            { encoding: 'utf8' },
+          )
+            .split(/\r?\n/)
+            .filter(Boolean);
+
+          const phase6Triggers = [
+            /^apps\/chat-api\/src\/services\/plugins\//,
+            /^apps\/chat-api\/src\/services\/registered-services\.ts$/,
+            /^apps\/chat-api\/src\/services\/adapter-factory\.ts$/,
+            /^apps\/chat-api\/src\/services\/execution-service\.ts$/,
+            /^apps\/chat-api\/src\/services\/chat-service\.ts$/,
+            /^apps\/chat-api\/src\/db\/repositories\/plan-repo\.ts$/,
+            /^apps\/chat-api\/src\/config\/gmail-tools-runtime\.ts$/,
+            /^apps\/chat-api\/src\/services\/schedules\/legacy-digest-/,
+            /^apps\/chat-api\/tests\/helpers\/(?:phase6-|native-parity\.ts$)/,
+            /^apps\/chat-api\/tests\/integration\/(?:native-|plugin-extension-contract\.test\.ts$|fixtures\/phase6\/)/,
+            /^scripts\/(?:phase6-compat\.mjs$|assert-phase6-test-db|test-phase6-extension\.mjs$)/,
+            /^packages\/tool-schemas\/src\/plugin\.ts$/,
+            /^\.github\/workflows\/v3-check\.yml$/,
+          ];
+
+          const isPhase6Pr = changedFiles.some((f) => phase6Triggers.some((re) => re.test(f)));
+          if (!isPhase6Pr) {
+            console.log(JSON.stringify({ run: false, reason: 'No Phase 6 / plugin compatibility paths modified' }));
+            process.exit(0);
+          }
+
+          const parseExpectedNativeIds = (content) => {
+            const m = content.match(/EXPECTED_NATIVE_IDS[\s\S]*?new Set(?:<[^>]+>)?\(\[([\s\S]*?)\]\)/);
+            if (!m) return new Set();
+            return new Set([...m[1].matchAll(/['"]([a-z][a-z0-9_-]*)['"]/g)].map((x) => x[1]));
+          };
+
+          if (!existsSync('candidate/apps/chat-api/tests/helpers/phase6-owners.ts')) {
+            throw new Error('Missing candidate phase6-owners.ts');
+          }
+
+          let added = [];
+          if (baseHasOwners) {
+            const baseContent = execFileSync(
+              'git',
+              ['-C', 'candidate', 'show', `${baseSha}:apps/chat-api/tests/helpers/phase6-owners.ts`],
+              { encoding: 'utf8' },
+            );
+            const headContent = readFileSync('candidate/apps/chat-api/tests/helpers/phase6-owners.ts', 'utf8');
+            const baseIds = parseExpectedNativeIds(baseContent);
+            const headIds = parseExpectedNativeIds(headContent);
+            added = [...headIds].filter((id) => !baseIds.has(id)).sort();
+          }
+
+          const changedFactories = changedFiles
+            .map((f) => f.match(/^apps\/chat-api\/src\/services\/plugins\/native\/([a-z0-9_-]+)\.ts$/)?.[1])
+            .filter(Boolean);
+
+          const mode = baseHasCompat ? 'two_sha' : 'infra_drill';
+          let ids = [];
+          if (added.length > 0) {
+            const unexpectedFactory = changedFactories.filter((id) => !added.includes(id) && id !== 'github' && id !== 'trello');
+            if (unexpectedFactory.length > 0) {
+              throw new Error(`Native factory changed without EXPECTED_NATIVE_IDS update: ${unexpectedFactory.join(', ')}`);
+            }
+            // If migrating locked service 'jira', also include an active control ID for R3
+            ids = added.includes('jira') && added.length === 1 ? [...added, 'slack'] : added;
+          } else if (!baseHasOwners) {
+            // 6A.1 infrastructure drill: one shared-org ID (slack) + one personal ID (telegram)
+            if (changedFactories.length > 0) {
+              throw new Error(`Phase 6A.1 must not modify native factories: ${changedFactories.join(', ')}`);
+            }
+            ids = ['slack', 'telegram'];
+          } else if (changedFiles.some((f) => f.includes('plugin-extension-contract'))) {
+            // 6C: exercise all 13 built-in IDs
+            ids = ['github', 'trello', 'notion', 'telegram', 'sheets', 'mysheets', 'calendar', 'mycalendar', 'gmail', 'jira', 'myjira', 'slack', 'myslack'];
+          } else {
+            // 6A.2 compatibility PR (or plugin/execution compatibility change): exercise the 4 evidence-table IDs
+            ids = ['notion', 'sheets', 'calendar', 'slack'];
+          }
+
+          if (ids.length === 0) {
+            throw new Error('Resolved empty PHASE6_IDS; failing closed.');
+          }
+          console.log(JSON.stringify({ run: true, mode, ids: ids.join(',') }));
+          EOF
+          )
+
+          SHOULD_RUN=$(node --input-type=module -e "console.log(JSON.parse(process.argv[1]).run ? 'true' : 'false')" "${META}")
+          echo "run=${SHOULD_RUN}" >> "$GITHUB_OUTPUT"
+          if [ "${SHOULD_RUN}" != "true" ]; then
+            echo "Skipping phase6-compat: PR does not touch Phase 6 / plugin compatibility paths."
+            exit 0
+          fi
+
+          MODE=$(node --input-type=module -e "console.log(JSON.parse(process.argv[1]).mode)" "${META}")
+          IDS=$(node --input-type=module -e "console.log(JSON.parse(process.argv[1]).ids)" "${META}")
+
+          if [ "${MODE}" = "two_sha" ]; then
+            echo "mode=two_sha" >> "$GITHUB_OUTPUT"
+            echo "base_sha=${PR_BASE_SHA}" >> "$GITHUB_OUTPUT"
+            echo "head_sha=${PR_HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          else
+            echo "Phase 6A.1 infrastructure drill: base lacks phase6-compat.ts; exercising same candidate SHA on both checkouts."
+            git -C base fetch --no-tags ../candidate "${PR_HEAD_SHA}"
+            git -C base checkout --detach FETCH_HEAD
+            echo "mode=infra_drill" >> "$GITHUB_OUTPUT"
+            echo "base_sha=${PR_HEAD_SHA}" >> "$GITHUB_OUTPUT"
+            echo "head_sha=${PR_HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          fi
+          echo "ids=${IDS}" >> "$GITHUB_OUTPUT"
+          echo "PHASE6_COMPAT_MODE=${MODE} PHASE6_IDS=${IDS}"
+      - name: Install dependencies in base checkout
+        if: steps.compat.outputs.run == 'true'
+        working-directory: base
+        run: npm ci
+      - name: Install dependencies in candidate checkout
+        if: steps.compat.outputs.run == 'true'
+        working-directory: candidate
+        run: npm ci
+      - name: Assert Phase 6 CI test database
+        if: steps.compat.outputs.run == 'true'
+        run: node candidate/scripts/assert-phase6-test-db.mjs
+      - name: Run Phase 6 two-version compatibility & rollback checks (R1-R3)
+        if: steps.compat.outputs.run == 'true'
+        env:
+          PHASE6_BASE_DIR: ${{ github.workspace }}/base
+          PHASE6_HEAD_DIR: ${{ github.workspace }}/candidate
+          PHASE6_BASE_SHA: ${{ steps.compat.outputs.base_sha }}
+          PHASE6_HEAD_SHA: ${{ steps.compat.outputs.head_sha }}
+          PHASE6_COMPAT_MODE: ${{ steps.compat.outputs.mode }}
+          PHASE6_IDS: ${{ steps.compat.outputs.ids }}
+        run: node candidate/scripts/phase6-compat.mjs

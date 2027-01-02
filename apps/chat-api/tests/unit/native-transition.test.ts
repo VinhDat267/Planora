@@ -611,6 +611,7 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
         if (id === 'jira') {
           // Retired in live (0 tools), available only in canned sandbox scenario
           expect(seenToolsByService.get('jira') ?? 0).toBe(0);
+          const prevSandboxScenario = process.env.SANDBOX_SCENARIO;
           process.env.SANDBOX_SCENARIO = 'four_service';
           try {
             const sandboxReg = buildPhase6BaseRegistry(fixtures, { runtimeMode: 'sandbox' });
@@ -628,7 +629,8 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
             );
             expect(jiraSandboxSnap.visibleTools.length).toBeGreaterThan(0);
           } finally {
-            delete process.env.SANDBOX_SCENARIO;
+            if (prevSandboxScenario === undefined) delete process.env.SANDBOX_SCENARIO;
+            else process.env.SANDBOX_SCENARIO = prevSandboxScenario;
           }
         } else {
           expect(

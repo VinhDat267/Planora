@@ -184,9 +184,9 @@ export function stableJsonStringify(value: unknown): string {
 export function computeExpectedNativeDefinitionHash(tool: ToolDefinition): string {
   const payload = {
     version: 'native-v1',
-    definition: canonicalizeJsonValue(tool),
+    definition: tool,
   };
-  return createHash('sha256').update(JSON.stringify(payload), 'utf8').digest('hex');
+  return createHash('sha256').update(stableJsonStringify(payload), 'utf8').digest('hex');
 }
 
 function diffJsonValues(before: unknown, after: unknown, path: string, diffs: string[]): void {
@@ -564,6 +564,7 @@ export function compareRuntime(
       ab.definitionHashes ?? {},
       `bindings.${bKey}.definitionHashes`,
       options?.expectedDefinitionHashes,
+      false,
       diffs,
     );
   }
@@ -577,6 +578,7 @@ export function compareRuntime(
     after.approvedDefinitionHashes,
     'approvedDefinitionHashes',
     options?.expectedDefinitionHashes,
+    true,
     diffs,
   );
 
@@ -588,20 +590,29 @@ function diffHashMap(
   afterHashes: Readonly<Record<string, string>>,
   prefix: string,
   expectedDefinitionHashes: Readonly<Record<string, string>> | undefined,
+  requireExpected: boolean,
   diffs: string[],
 ): void {
   const allTools = Array.from(
-    new Set([...Object.keys(beforeHashes), ...Object.keys(afterHashes)]),
+    new Set([
+      ...Object.keys(beforeHashes),
+      ...Object.keys(afterHashes),
+      ...(requireExpected ? Object.keys(expectedDefinitionHashes ?? {}) : []),
+    ]),
   ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
   for (const toolName of allTools) {
     const bh = beforeHashes[toolName];
     const ah = afterHashes[toolName];
-    if (bh === ah) continue;
     const expected = expectedDefinitionHashes?.[toolName];
-    if (expected !== undefined && ah === expected) {
+    if (expected !== undefined) {
+      if (ah === expected) continue;
+      if (requireExpected || bh !== undefined || ah !== undefined) {
+        diffs.push(`${prefix}.${toolName}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(ah)}`);
+      }
       continue;
     }
+    if (bh === ah) continue;
     diffs.push(`${prefix}.${toolName}: ${JSON.stringify(bh)} -> ${JSON.stringify(ah)}`);
   }
 }
