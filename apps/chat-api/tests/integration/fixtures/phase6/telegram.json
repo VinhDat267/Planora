@@ -1,0 +1,635 @@
+{
+  "schemaVersion": 1,
+  "baseSha": "dd2b4512e0a0fe84af143784abe943641ffab858",
+  "serviceId": "telegram",
+  "expectedInitialKind": "legacy_bridge",
+  "toolDefinitions": {
+    "telegram.list_chats": {
+      "description": "Đọc thông tin chat Telegram trong allowlist bằng getChat; query rỗng liệt kê tối đa 10 chat, query khác lọc tiêu đề.",
+      "discovers": "chat",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 10,
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "maxLength": 2000,
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "listable": true,
+      "name": "telegram.list_chats",
+      "observedFields": [
+        "id",
+        "title",
+        "type"
+      ],
+      "outputSchema": {
+        "items": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "private",
+                "group",
+                "supergroup",
+                "channel"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "title",
+            "type"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "riskLevel": "low",
+      "service": "telegram",
+      "sideEffect": "read"
+    },
+    "telegram.read_messages": {
+      "description": "Đọc các tin nhắn văn bản gần đây trong một nhóm hoặc cuộc trò chuyện Telegram đã được cấp quyền để tổng hợp hoặc tạo công việc.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "chatId": {
+            "pattern": "^-?\\d{1,20}$",
+            "type": "string",
+            "x-resource": "chat"
+          },
+          "limit": {
+            "default": 10,
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "chatId"
+        ],
+        "type": "object"
+      },
+      "name": "telegram.read_messages",
+      "outputSchema": {
+        "properties": {
+          "messages": {
+            "items": {
+              "properties": {
+                "chatId": {
+                  "type": "string"
+                },
+                "date": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "messageId": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "senderName": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "messageId",
+                "chatId",
+                "senderName",
+                "text",
+                "date"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "messages"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "telegram",
+      "sideEffect": "read"
+    },
+    "telegram.send_message": {
+      "description": "Sau khi duyệt, gửi 1–4096 ký tự văn bản thuần vào chat Telegram đã tìm thấy; tắt preview link, không dùng parse_mode hoặc broadcast trả phí.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "chatId": {
+            "pattern": "^-?\\d{1,20}$",
+            "type": "string",
+            "x-resource": "chat"
+          },
+          "text": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "chatId",
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "telegram.send_message",
+      "outputSchema": {
+        "properties": {
+          "chatId": {
+            "type": "string"
+          },
+          "date": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "messageId": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "messageId",
+          "chatId",
+          "date"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "telegram",
+      "sideEffect": "write"
+    }
+  },
+  "scenarios": {
+    "personal_catalog": {
+      "plugins": [
+        {
+          "id": "telegram",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": true,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "telegram.list_chats",
+        "telegram.read_messages",
+        "telegram.send_message"
+      ],
+      "owners": {
+        "telegram.list_chats": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        },
+        "telegram.read_messages": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        },
+        "telegram.send_message": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        }
+      },
+      "bindings": {
+        "native:telegram": {
+          "pluginId": "telegram",
+          "bindingKey": "native:telegram",
+          "credentialId": "30000000-0000-4000-8000-000000000017",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_planning": {
+      "plugins": [
+        {
+          "id": "telegram",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": true,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "telegram.list_chats",
+        "telegram.read_messages",
+        "telegram.send_message"
+      ],
+      "owners": {
+        "telegram.list_chats": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        },
+        "telegram.read_messages": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        },
+        "telegram.send_message": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        }
+      },
+      "bindings": {
+        "native:telegram": {
+          "pluginId": "telegram",
+          "bindingKey": "native:telegram",
+          "credentialId": "30000000-0000-4000-8000-000000000017",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_execution": {
+      "plugins": [
+        {
+          "id": "telegram",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": true,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "telegram.list_chats",
+        "telegram.read_messages",
+        "telegram.send_message"
+      ],
+      "owners": {
+        "telegram.list_chats": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        },
+        "telegram.read_messages": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        },
+        "telegram.send_message": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        }
+      },
+      "bindings": {
+        "native:telegram": {
+          "pluginId": "telegram",
+          "bindingKey": "native:telegram",
+          "credentialId": "30000000-0000-4000-8000-000000000017",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_catalog": {
+      "plugins": [
+        {
+          "id": "telegram",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": true,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "telegram.list_chats",
+        "telegram.read_messages",
+        "telegram.send_message"
+      ],
+      "owners": {
+        "telegram.list_chats": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        },
+        "telegram.read_messages": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        },
+        "telegram.send_message": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        }
+      },
+      "bindings": {
+        "native:telegram": {
+          "pluginId": "telegram",
+          "bindingKey": "native:telegram",
+          "credentialId": "30000000-0000-4000-8000-000000000017",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_planning": {
+      "plugins": [
+        {
+          "id": "telegram",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": true,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "telegram.list_chats",
+        "telegram.read_messages",
+        "telegram.send_message"
+      ],
+      "owners": {
+        "telegram.list_chats": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        },
+        "telegram.read_messages": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        },
+        "telegram.send_message": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        }
+      },
+      "bindings": {
+        "native:telegram": {
+          "pluginId": "telegram",
+          "bindingKey": "native:telegram",
+          "credentialId": "30000000-0000-4000-8000-000000000017",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_execution": {
+      "plugins": [
+        {
+          "id": "telegram",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": true,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "telegram.list_chats",
+        "telegram.read_messages",
+        "telegram.send_message"
+      ],
+      "owners": {
+        "telegram.list_chats": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        },
+        "telegram.read_messages": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        },
+        "telegram.send_message": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        }
+      },
+      "bindings": {
+        "native:telegram": {
+          "pluginId": "telegram",
+          "bindingKey": "native:telegram",
+          "credentialId": "30000000-0000-4000-8000-000000000017",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_catalog": {
+      "plugins": [
+        {
+          "id": "telegram",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": true,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "telegram.list_chats",
+        "telegram.read_messages",
+        "telegram.send_message"
+      ],
+      "owners": {
+        "telegram.list_chats": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        },
+        "telegram.read_messages": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        },
+        "telegram.send_message": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        }
+      },
+      "bindings": {
+        "native:telegram": {
+          "pluginId": "telegram",
+          "bindingKey": "native:telegram",
+          "credentialId": "30000000-0000-4000-8000-000000000017",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_planning": {
+      "plugins": [
+        {
+          "id": "telegram",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": true,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "telegram.list_chats",
+        "telegram.read_messages",
+        "telegram.send_message"
+      ],
+      "owners": {
+        "telegram.list_chats": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        },
+        "telegram.read_messages": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        },
+        "telegram.send_message": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        }
+      },
+      "bindings": {
+        "native:telegram": {
+          "pluginId": "telegram",
+          "bindingKey": "native:telegram",
+          "credentialId": "30000000-0000-4000-8000-000000000017",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_execution": {
+      "plugins": [
+        {
+          "id": "telegram",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": true,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "telegram.list_chats",
+        "telegram.read_messages",
+        "telegram.send_message"
+      ],
+      "owners": {
+        "telegram.list_chats": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        },
+        "telegram.read_messages": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        },
+        "telegram.send_message": {
+          "pluginId": "telegram",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:telegram"
+        }
+      },
+      "bindings": {
+        "native:telegram": {
+          "pluginId": "telegram",
+          "bindingKey": "native:telegram",
+          "credentialId": "30000000-0000-4000-8000-000000000017",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    }
+  }
+}

@@ -1,0 +1,1999 @@
+{
+  "schemaVersion": 1,
+  "baseSha": "dd2b4512e0a0fe84af143784abe943641ffab858",
+  "serviceId": "mycalendar",
+  "expectedInitialKind": "legacy_bridge",
+  "toolDefinitions": {
+    "mycalendar.create_event": {
+      "description": "Sau khi duyệt, tạo sự kiện tối đa 24 giờ trong lịch cá nhân đã tìm thấy; ISO có múi giờ, hỗ trợ tạo phòng họp Google Meet (createMeetLink: true), mời danh sách email người tham dự (attendees), gửi lời mời (sendInvites) và lặp lại định kỳ (recurrence: \"DAILY\" | \"WEEKDAYS\" | \"WEEKLY\" | \"BIWEEKLY\" | \"MONTHLY\" | \"RRULE:...\").",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "attendees": {
+            "description": "Danh sách email người tham dự cuộc họp (tối đa 20 địa chỉ email user@domain)",
+            "items": {
+              "maxLength": 320,
+              "pattern": "^\\s*[^\\s@<>\",;:()\\\\[\\]]+@[^\\s@<>\",;:()\\\\[\\]]+\\.[^\\s@<>\",;:()\\\\[\\]]+\\s*$",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "calendarId": {
+            "pattern": "^(?!primary$)(?!\\.{1,2}$)[A-Za-z0-9_.+#-]{1,254}(?:@[A-Za-z0-9.-]{1,253})?$",
+            "type": "string",
+            "x-resource": "mycalendar"
+          },
+          "createMeetLink": {
+            "type": "boolean"
+          },
+          "description": {
+            "maxLength": 4000,
+            "type": "string"
+          },
+          "end": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?(?:Z|[+-]\\d{2}:\\d{2})$",
+            "type": "string"
+          },
+          "location": {
+            "maxLength": 1000,
+            "type": "string"
+          },
+          "recurrence": {
+            "maxLength": 500,
+            "type": "string"
+          },
+          "sendInvites": {
+            "type": "boolean"
+          },
+          "start": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?(?:Z|[+-]\\d{2}:\\d{2})$",
+            "type": "string"
+          },
+          "summary": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "timeZone": {
+            "description": "Múi giờ IANA của lịch hoặc sự kiện (ví dụ: \"Asia/Ho_Chi_Minh\").",
+            "maxLength": 100,
+            "pattern": "^(?:UTC|GMT|[A-Za-z0-9_+-]+\\/[A-Za-z0-9_+-]+(?:\\/[A-Za-z0-9_+-]+)?)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "calendarId",
+          "summary",
+          "start",
+          "end"
+        ],
+        "type": "object"
+      },
+      "name": "mycalendar.create_event",
+      "outputSchema": {
+        "properties": {
+          "attendees": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "attendeesCount": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "end": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "location": {
+            "type": "string"
+          },
+          "meetLink": {
+            "type": "string"
+          },
+          "recurrence": {
+            "type": "string"
+          },
+          "recurringEventId": {
+            "type": "string"
+          },
+          "selfResponseStatus": {
+            "enum": [
+              "needsAction",
+              "declined",
+              "tentative",
+              "accepted"
+            ],
+            "type": "string"
+          },
+          "start": {
+            "type": "string"
+          },
+          "timeZone": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "start",
+          "end",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "mycalendar",
+      "sideEffect": "write"
+    },
+    "mycalendar.delete_event": {
+      "description": "Sau khi duyệt, xoá hoặc huỷ một sự kiện trong lịch cá nhân theo eventId.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "calendarId": {
+            "pattern": "^(?!primary$)(?!\\.{1,2}$)[A-Za-z0-9_.+#-]{1,254}(?:@[A-Za-z0-9.-]{1,253})?$",
+            "type": "string",
+            "x-resource": "mycalendar"
+          },
+          "eventId": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string",
+            "x-resource": "myevent"
+          }
+        },
+        "required": [
+          "calendarId",
+          "eventId"
+        ],
+        "type": "object"
+      },
+      "name": "mycalendar.delete_event",
+      "outputSchema": {
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "deleted"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "high",
+      "service": "mycalendar",
+      "sideEffect": "write"
+    },
+    "mycalendar.find_free_slots": {
+      "description": "Tìm các khung giờ trống (freeSlots) không bị trùng lịch trong giờ làm việc (mặc định 08:00–18:00) theo thời lượng cuộc họp mong muốn (durationMinutes, mặc định 60 phút). Hỗ trợ timeMin/timeMax hoặc query tự nhiên (\"hôm nay\", \"ngày mai\", \"tuần này\").",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "calendarId": {
+            "pattern": "^(?!primary$)(?!\\.{1,2}$)[A-Za-z0-9_.+#-]{1,254}(?:@[A-Za-z0-9.-]{1,253})?$",
+            "type": "string",
+            "x-resource": "mycalendar"
+          },
+          "durationMinutes": {
+            "default": 60,
+            "maximum": 480,
+            "minimum": 15,
+            "type": "integer"
+          },
+          "limit": {
+            "default": 5,
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "type": "string"
+          },
+          "timeMax": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?(?:Z|[+-]\\d{2}:\\d{2})$",
+            "type": "string"
+          },
+          "timeMin": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?(?:Z|[+-]\\d{2}:\\d{2})$",
+            "type": "string"
+          },
+          "timeZone": {
+            "description": "Múi giờ IANA của lịch hoặc sự kiện (ví dụ: \"Asia/Ho_Chi_Minh\").",
+            "maxLength": 100,
+            "pattern": "^(?:UTC|GMT|[A-Za-z0-9_+-]+\\/[A-Za-z0-9_+-]+(?:\\/[A-Za-z0-9_+-]+)?)$",
+            "type": "string"
+          },
+          "workdayEndHour": {
+            "default": 18,
+            "maximum": 24,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "workdayStartHour": {
+            "default": 8,
+            "maximum": 23,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "calendarId"
+        ],
+        "type": "object"
+      },
+      "name": "mycalendar.find_free_slots",
+      "outputSchema": {
+        "properties": {
+          "busyCount": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "calendarId": {
+            "type": "string"
+          },
+          "coverage": {
+            "properties": {
+              "complete": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "returned": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "totalAvailable": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "complete",
+              "returned",
+              "totalAvailable"
+            ],
+            "type": "object"
+          },
+          "freeSlots": {
+            "items": {
+              "properties": {
+                "durationMinutes": {
+                  "minimum": 15,
+                  "type": "integer"
+                },
+                "end": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "start": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "start",
+                "end",
+                "durationMinutes",
+                "label"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "calendarId",
+          "busyCount",
+          "freeSlots"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "mycalendar",
+      "sideEffect": "read"
+    },
+    "mycalendar.get_event": {
+      "description": "Đọc chi tiết một sự kiện cụ thể trong lịch cá nhân theo eventId, bao gồm toàn bộ nội dung mô tả (description / agenda cuộc họp), danh sách khách mời, link Google Meet, địa điểm và quy tắc lặp lại.",
+      "discovers": "myevent",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "calendarId": {
+            "pattern": "^(?!primary$)(?!\\.{1,2}$)[A-Za-z0-9_.+#-]{1,254}(?:@[A-Za-z0-9.-]{1,253})?$",
+            "type": "string",
+            "x-resource": "mycalendar"
+          },
+          "eventId": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string",
+            "x-resource": "myevent"
+          }
+        },
+        "required": [
+          "calendarId",
+          "eventId"
+        ],
+        "type": "object"
+      },
+      "name": "mycalendar.get_event",
+      "observedFields": [
+        "id",
+        "title",
+        "start",
+        "end",
+        "url",
+        "location",
+        "meetLink",
+        "attendees",
+        "attendeesCount",
+        "recurrence",
+        "recurringEventId",
+        "selfResponseStatus",
+        "timeZone",
+        "calendarId",
+        "description"
+      ],
+      "outputSchema": {
+        "properties": {
+          "attendees": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "attendeesCount": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": {
+            "type": "string"
+          },
+          "end": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "location": {
+            "type": "string"
+          },
+          "meetLink": {
+            "type": "string"
+          },
+          "recurrence": {
+            "type": "string"
+          },
+          "recurringEventId": {
+            "type": "string"
+          },
+          "selfResponseStatus": {
+            "enum": [
+              "needsAction",
+              "declined",
+              "tentative",
+              "accepted"
+            ],
+            "type": "string"
+          },
+          "start": {
+            "type": "string"
+          },
+          "timeZone": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "start",
+          "end",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "mycalendar",
+      "sideEffect": "read"
+    },
+    "mycalendar.list_calendars": {
+      "description": "Liệt kê các lịch của người dùng và lọc theo tên; query rỗng để lấy danh sách.",
+      "discovers": "mycalendar",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 10,
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "listable": true,
+      "name": "mycalendar.list_calendars",
+      "outputSchema": {
+        "items": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "timeZone": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "title",
+            "timeZone"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "riskLevel": "low",
+      "service": "mycalendar",
+      "sideEffect": "read"
+    },
+    "mycalendar.list_event_instances": {
+      "description": "Liệt kê từng buổi họp cụ thể (instances) thuộc một chuỗi sự kiện lặp lại (recurring event) theo eventId của chuỗi hoặc một buổi bất kỳ trong chuỗi, để lấy eventId riêng khi cần dời giờ hoặc huỷ riêng một buổi.",
+      "discovers": "myevent",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "calendarId": {
+            "pattern": "^(?!primary$)(?!\\.{1,2}$)[A-Za-z0-9_.+#-]{1,254}(?:@[A-Za-z0-9.-]{1,253})?$",
+            "type": "string",
+            "x-resource": "mycalendar"
+          },
+          "eventId": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string",
+            "x-resource": "myevent"
+          },
+          "limit": {
+            "default": 10,
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "timeMax": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?(?:Z|[+-]\\d{2}:\\d{2})$",
+            "type": "string"
+          },
+          "timeMin": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?(?:Z|[+-]\\d{2}:\\d{2})$",
+            "type": "string"
+          },
+          "timeZone": {
+            "description": "Múi giờ IANA của lịch hoặc sự kiện (ví dụ: \"Asia/Ho_Chi_Minh\").",
+            "maxLength": 100,
+            "pattern": "^(?:UTC|GMT|[A-Za-z0-9_+-]+\\/[A-Za-z0-9_+-]+(?:\\/[A-Za-z0-9_+-]+)?)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "calendarId",
+          "eventId"
+        ],
+        "type": "object"
+      },
+      "name": "mycalendar.list_event_instances",
+      "observedFields": [
+        "id",
+        "title",
+        "start",
+        "end",
+        "url",
+        "location",
+        "meetLink",
+        "attendees",
+        "attendeesCount",
+        "recurrence",
+        "recurringEventId",
+        "selfResponseStatus",
+        "timeZone",
+        "calendarId"
+      ],
+      "outputSchema": {
+        "properties": {
+          "coverage": {
+            "properties": {
+              "complete": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "returned": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "totalAvailable": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "complete",
+              "returned",
+              "totalAvailable"
+            ],
+            "type": "object"
+          },
+          "events": {
+            "items": {
+              "properties": {
+                "attendees": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "attendeesCount": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "end": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "location": {
+                  "type": "string"
+                },
+                "meetLink": {
+                  "type": "string"
+                },
+                "recurrence": {
+                  "type": "string"
+                },
+                "recurringEventId": {
+                  "type": "string"
+                },
+                "selfResponseStatus": {
+                  "enum": [
+                    "needsAction",
+                    "declined",
+                    "tentative",
+                    "accepted"
+                  ],
+                  "type": "string"
+                },
+                "start": {
+                  "type": "string"
+                },
+                "timeZone": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "start",
+                "end",
+                "url"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "masterEventId": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "masterEventId",
+          "events"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "mycalendar",
+      "sideEffect": "read"
+    },
+    "mycalendar.list_events": {
+      "description": "Xem tối đa 20 sự kiện theo giờ bắt đầu trong một lịch cá nhân đã tìm thấy, khoảng tối đa 31 ngày; thời gian ISO có múi giờ hoặc dùng query tự nhiên (\"hôm nay\", \"ngày mai\", \"tuần này\"). Tiêu đề tối đa 200 ký tự, dài hơn thì bị cắt và kết quả có truncated: true.",
+      "discovers": "myevent",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "calendarId": {
+            "pattern": "^(?!primary$)(?!\\.{1,2}$)[A-Za-z0-9_.+#-]{1,254}(?:@[A-Za-z0-9.-]{1,253})?$",
+            "type": "string",
+            "x-resource": "mycalendar"
+          },
+          "limit": {
+            "default": 20,
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "type": "string"
+          },
+          "timeMax": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?(?:Z|[+-]\\d{2}:\\d{2})$",
+            "type": "string"
+          },
+          "timeMin": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?(?:Z|[+-]\\d{2}:\\d{2})$",
+            "type": "string"
+          },
+          "timeZone": {
+            "description": "Múi giờ IANA của lịch hoặc sự kiện (ví dụ: \"Asia/Ho_Chi_Minh\").",
+            "maxLength": 100,
+            "pattern": "^(?:UTC|GMT|[A-Za-z0-9_+-]+\\/[A-Za-z0-9_+-]+(?:\\/[A-Za-z0-9_+-]+)?)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "calendarId"
+        ],
+        "type": "object"
+      },
+      "name": "mycalendar.list_events",
+      "observedFields": [
+        "id",
+        "title",
+        "start",
+        "end",
+        "url",
+        "location",
+        "meetLink",
+        "attendees",
+        "attendeesCount",
+        "recurrence",
+        "recurringEventId",
+        "selfResponseStatus",
+        "timeZone",
+        "calendarId"
+      ],
+      "outputSchema": {
+        "properties": {
+          "coverage": {
+            "properties": {
+              "complete": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "returned": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "totalAvailable": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "complete",
+              "returned",
+              "totalAvailable"
+            ],
+            "type": "object"
+          },
+          "events": {
+            "items": {
+              "properties": {
+                "attendees": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "attendeesCount": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "end": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "location": {
+                  "type": "string"
+                },
+                "meetLink": {
+                  "type": "string"
+                },
+                "recurrence": {
+                  "type": "string"
+                },
+                "recurringEventId": {
+                  "type": "string"
+                },
+                "selfResponseStatus": {
+                  "enum": [
+                    "needsAction",
+                    "declined",
+                    "tentative",
+                    "accepted"
+                  ],
+                  "type": "string"
+                },
+                "start": {
+                  "type": "string"
+                },
+                "timeZone": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "start",
+                "end",
+                "url"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "events"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "mycalendar",
+      "sideEffect": "read"
+    },
+    "mycalendar.rsvp_event": {
+      "description": "Sau khi duyệt, phản hồi lời mời tham dự cuộc họp trên lịch cá nhân (responseStatus: \"accepted\" | \"declined\" | \"tentative\"), giữ nguyên toàn bộ danh sách khách mời hiện có và hỗ trợ tuỳ chọn ghi chú (comment) hoặc gửi thông báo cập nhật (sendInvites).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "calendarId": {
+            "pattern": "^(?!primary$)(?!\\.{1,2}$)[A-Za-z0-9_.+#-]{1,254}(?:@[A-Za-z0-9.-]{1,253})?$",
+            "type": "string",
+            "x-resource": "mycalendar"
+          },
+          "comment": {
+            "maxLength": 500,
+            "type": "string"
+          },
+          "eventId": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string",
+            "x-resource": "myevent"
+          },
+          "responseStatus": {
+            "enum": [
+              "accepted",
+              "declined",
+              "tentative"
+            ],
+            "type": "string"
+          },
+          "sendInvites": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "calendarId",
+          "eventId",
+          "responseStatus"
+        ],
+        "type": "object"
+      },
+      "name": "mycalendar.rsvp_event",
+      "outputSchema": {
+        "properties": {
+          "attendees": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "attendeesCount": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "end": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "location": {
+            "type": "string"
+          },
+          "meetLink": {
+            "type": "string"
+          },
+          "recurrence": {
+            "type": "string"
+          },
+          "recurringEventId": {
+            "type": "string"
+          },
+          "selfResponseStatus": {
+            "enum": [
+              "needsAction",
+              "declined",
+              "tentative",
+              "accepted"
+            ],
+            "type": "string"
+          },
+          "start": {
+            "type": "string"
+          },
+          "timeZone": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "start",
+          "end",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "mycalendar",
+      "sideEffect": "write"
+    },
+    "mycalendar.schedule_meet": {
+      "description": "Sau khi duyệt, tạo nhanh cuộc họp trực tuyến Google Meet trên lịch cá nhân: tự động khởi tạo phòng họp Google Meet (trả về meetLink), hỗ trợ đính kèm chương trình họp (description), mời danh sách email người tham dự (attendees), gửi lời mời (sendInvites) và cài đặt lịch lặp lại (recurrence).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "attendees": {
+            "description": "Danh sách email người tham dự cuộc họp (tối đa 20 địa chỉ email user@domain)",
+            "items": {
+              "maxLength": 320,
+              "pattern": "^\\s*[^\\s@<>\",;:()\\\\[\\]]+@[^\\s@<>\",;:()\\\\[\\]]+\\.[^\\s@<>\",;:()\\\\[\\]]+\\s*$",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "calendarId": {
+            "pattern": "^(?!primary$)(?!\\.{1,2}$)[A-Za-z0-9_.+#-]{1,254}(?:@[A-Za-z0-9.-]{1,253})?$",
+            "type": "string",
+            "x-resource": "mycalendar"
+          },
+          "description": {
+            "maxLength": 4000,
+            "type": "string"
+          },
+          "end": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?(?:Z|[+-]\\d{2}:\\d{2})$",
+            "type": "string"
+          },
+          "recurrence": {
+            "maxLength": 500,
+            "type": "string"
+          },
+          "sendInvites": {
+            "type": "boolean"
+          },
+          "start": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?(?:Z|[+-]\\d{2}:\\d{2})$",
+            "type": "string"
+          },
+          "summary": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "timeZone": {
+            "description": "Múi giờ IANA của lịch hoặc sự kiện (ví dụ: \"Asia/Ho_Chi_Minh\").",
+            "maxLength": 100,
+            "pattern": "^(?:UTC|GMT|[A-Za-z0-9_+-]+\\/[A-Za-z0-9_+-]+(?:\\/[A-Za-z0-9_+-]+)?)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "calendarId",
+          "summary",
+          "start",
+          "end"
+        ],
+        "type": "object"
+      },
+      "name": "mycalendar.schedule_meet",
+      "outputSchema": {
+        "properties": {
+          "attendees": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "attendeesCount": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "end": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "location": {
+            "type": "string"
+          },
+          "meetLink": {
+            "type": "string"
+          },
+          "recurrence": {
+            "type": "string"
+          },
+          "recurringEventId": {
+            "type": "string"
+          },
+          "selfResponseStatus": {
+            "enum": [
+              "needsAction",
+              "declined",
+              "tentative",
+              "accepted"
+            ],
+            "type": "string"
+          },
+          "start": {
+            "type": "string"
+          },
+          "timeZone": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "start",
+          "end",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "mycalendar",
+      "sideEffect": "write"
+    },
+    "mycalendar.update_event": {
+      "description": "Sau khi duyệt, cập nhật hoặc dời giờ một sự kiện đã có trong lịch cá nhân theo eventId; hỗ trợ bật Google Meet (createMeetLink: true), cập nhật khách mời (attendees) và quy tắc lặp lại (recurrence).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "attendees": {
+            "description": "Danh sách email người tham dự cuộc họp (tối đa 20 địa chỉ email user@domain)",
+            "items": {
+              "maxLength": 320,
+              "pattern": "^\\s*[^\\s@<>\",;:()\\\\[\\]]+@[^\\s@<>\",;:()\\\\[\\]]+\\.[^\\s@<>\",;:()\\\\[\\]]+\\s*$",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "calendarId": {
+            "pattern": "^(?!primary$)(?!\\.{1,2}$)[A-Za-z0-9_.+#-]{1,254}(?:@[A-Za-z0-9.-]{1,253})?$",
+            "type": "string",
+            "x-resource": "mycalendar"
+          },
+          "createMeetLink": {
+            "type": "boolean"
+          },
+          "description": {
+            "maxLength": 4000,
+            "type": "string"
+          },
+          "end": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?(?:Z|[+-]\\d{2}:\\d{2})$",
+            "type": "string"
+          },
+          "eventId": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string",
+            "x-resource": "myevent"
+          },
+          "location": {
+            "maxLength": 1000,
+            "type": "string"
+          },
+          "recurrence": {
+            "maxLength": 500,
+            "type": "string"
+          },
+          "sendInvites": {
+            "type": "boolean"
+          },
+          "start": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?(?:Z|[+-]\\d{2}:\\d{2})$",
+            "type": "string"
+          },
+          "summary": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "timeZone": {
+            "description": "Múi giờ IANA của lịch hoặc sự kiện (ví dụ: \"Asia/Ho_Chi_Minh\").",
+            "maxLength": 100,
+            "pattern": "^(?:UTC|GMT|[A-Za-z0-9_+-]+\\/[A-Za-z0-9_+-]+(?:\\/[A-Za-z0-9_+-]+)?)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "calendarId",
+          "eventId"
+        ],
+        "type": "object"
+      },
+      "name": "mycalendar.update_event",
+      "outputSchema": {
+        "properties": {
+          "attendees": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "attendeesCount": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "end": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "location": {
+            "type": "string"
+          },
+          "meetLink": {
+            "type": "string"
+          },
+          "recurrence": {
+            "type": "string"
+          },
+          "recurringEventId": {
+            "type": "string"
+          },
+          "selfResponseStatus": {
+            "enum": [
+              "needsAction",
+              "declined",
+              "tentative",
+              "accepted"
+            ],
+            "type": "string"
+          },
+          "start": {
+            "type": "string"
+          },
+          "timeZone": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "start",
+          "end",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "mycalendar",
+      "sideEffect": "write"
+    }
+  },
+  "scenarios": {
+    "personal_catalog": {
+      "plugins": [
+        {
+          "id": "mycalendar",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "mycalendar.create_event",
+        "mycalendar.delete_event",
+        "mycalendar.find_free_slots",
+        "mycalendar.get_event",
+        "mycalendar.list_calendars",
+        "mycalendar.list_event_instances",
+        "mycalendar.list_events",
+        "mycalendar.rsvp_event",
+        "mycalendar.schedule_meet",
+        "mycalendar.update_event"
+      ],
+      "owners": {
+        "mycalendar.create_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.delete_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.find_free_slots": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.get_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_calendars": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_event_instances": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_events": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.rsvp_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.schedule_meet": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.update_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        }
+      },
+      "bindings": {
+        "native:mycalendar": {
+          "pluginId": "mycalendar",
+          "bindingKey": "native:mycalendar",
+          "credentialId": "30000000-0000-4000-8000-000000000013",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_planning": {
+      "plugins": [
+        {
+          "id": "mycalendar",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "mycalendar.create_event",
+        "mycalendar.delete_event",
+        "mycalendar.find_free_slots",
+        "mycalendar.get_event",
+        "mycalendar.list_calendars",
+        "mycalendar.list_event_instances",
+        "mycalendar.list_events",
+        "mycalendar.rsvp_event",
+        "mycalendar.schedule_meet",
+        "mycalendar.update_event"
+      ],
+      "owners": {
+        "mycalendar.create_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.delete_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.find_free_slots": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.get_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_calendars": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_event_instances": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_events": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.rsvp_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.schedule_meet": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.update_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        }
+      },
+      "bindings": {
+        "native:mycalendar": {
+          "pluginId": "mycalendar",
+          "bindingKey": "native:mycalendar",
+          "credentialId": "30000000-0000-4000-8000-000000000013",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_execution": {
+      "plugins": [
+        {
+          "id": "mycalendar",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "mycalendar.create_event",
+        "mycalendar.delete_event",
+        "mycalendar.find_free_slots",
+        "mycalendar.get_event",
+        "mycalendar.list_calendars",
+        "mycalendar.list_event_instances",
+        "mycalendar.list_events",
+        "mycalendar.rsvp_event",
+        "mycalendar.schedule_meet",
+        "mycalendar.update_event"
+      ],
+      "owners": {
+        "mycalendar.create_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.delete_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.find_free_slots": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.get_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_calendars": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_event_instances": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_events": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.rsvp_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.schedule_meet": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.update_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        }
+      },
+      "bindings": {
+        "native:mycalendar": {
+          "pluginId": "mycalendar",
+          "bindingKey": "native:mycalendar",
+          "credentialId": "30000000-0000-4000-8000-000000000013",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_catalog": {
+      "plugins": [
+        {
+          "id": "mycalendar",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "mycalendar.create_event",
+        "mycalendar.delete_event",
+        "mycalendar.find_free_slots",
+        "mycalendar.get_event",
+        "mycalendar.list_calendars",
+        "mycalendar.list_event_instances",
+        "mycalendar.list_events",
+        "mycalendar.rsvp_event",
+        "mycalendar.schedule_meet",
+        "mycalendar.update_event"
+      ],
+      "owners": {
+        "mycalendar.create_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.delete_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.find_free_slots": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.get_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_calendars": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_event_instances": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_events": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.rsvp_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.schedule_meet": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.update_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        }
+      },
+      "bindings": {
+        "native:mycalendar": {
+          "pluginId": "mycalendar",
+          "bindingKey": "native:mycalendar",
+          "credentialId": "30000000-0000-4000-8000-000000000013",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_planning": {
+      "plugins": [
+        {
+          "id": "mycalendar",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "mycalendar.create_event",
+        "mycalendar.delete_event",
+        "mycalendar.find_free_slots",
+        "mycalendar.get_event",
+        "mycalendar.list_calendars",
+        "mycalendar.list_event_instances",
+        "mycalendar.list_events",
+        "mycalendar.rsvp_event",
+        "mycalendar.schedule_meet",
+        "mycalendar.update_event"
+      ],
+      "owners": {
+        "mycalendar.create_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.delete_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.find_free_slots": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.get_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_calendars": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_event_instances": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_events": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.rsvp_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.schedule_meet": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.update_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        }
+      },
+      "bindings": {
+        "native:mycalendar": {
+          "pluginId": "mycalendar",
+          "bindingKey": "native:mycalendar",
+          "credentialId": "30000000-0000-4000-8000-000000000013",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_execution": {
+      "plugins": [
+        {
+          "id": "mycalendar",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "mycalendar.create_event",
+        "mycalendar.delete_event",
+        "mycalendar.find_free_slots",
+        "mycalendar.get_event",
+        "mycalendar.list_calendars",
+        "mycalendar.list_event_instances",
+        "mycalendar.list_events",
+        "mycalendar.rsvp_event",
+        "mycalendar.schedule_meet",
+        "mycalendar.update_event"
+      ],
+      "owners": {
+        "mycalendar.create_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.delete_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.find_free_slots": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.get_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_calendars": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_event_instances": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_events": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.rsvp_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.schedule_meet": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.update_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        }
+      },
+      "bindings": {
+        "native:mycalendar": {
+          "pluginId": "mycalendar",
+          "bindingKey": "native:mycalendar",
+          "credentialId": "30000000-0000-4000-8000-000000000013",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_catalog": {
+      "plugins": [
+        {
+          "id": "mycalendar",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "mycalendar.create_event",
+        "mycalendar.delete_event",
+        "mycalendar.find_free_slots",
+        "mycalendar.get_event",
+        "mycalendar.list_calendars",
+        "mycalendar.list_event_instances",
+        "mycalendar.list_events",
+        "mycalendar.rsvp_event",
+        "mycalendar.schedule_meet",
+        "mycalendar.update_event"
+      ],
+      "owners": {
+        "mycalendar.create_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.delete_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.find_free_slots": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.get_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_calendars": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_event_instances": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_events": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.rsvp_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.schedule_meet": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.update_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        }
+      },
+      "bindings": {
+        "native:mycalendar": {
+          "pluginId": "mycalendar",
+          "bindingKey": "native:mycalendar",
+          "credentialId": "30000000-0000-4000-8000-000000000013",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_planning": {
+      "plugins": [
+        {
+          "id": "mycalendar",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "mycalendar.create_event",
+        "mycalendar.delete_event",
+        "mycalendar.find_free_slots",
+        "mycalendar.get_event",
+        "mycalendar.list_calendars",
+        "mycalendar.list_event_instances",
+        "mycalendar.list_events",
+        "mycalendar.rsvp_event",
+        "mycalendar.schedule_meet",
+        "mycalendar.update_event"
+      ],
+      "owners": {
+        "mycalendar.create_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.delete_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.find_free_slots": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.get_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_calendars": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_event_instances": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_events": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.rsvp_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.schedule_meet": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.update_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        }
+      },
+      "bindings": {
+        "native:mycalendar": {
+          "pluginId": "mycalendar",
+          "bindingKey": "native:mycalendar",
+          "credentialId": "30000000-0000-4000-8000-000000000013",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_execution": {
+      "plugins": [
+        {
+          "id": "mycalendar",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "mycalendar.create_event",
+        "mycalendar.delete_event",
+        "mycalendar.find_free_slots",
+        "mycalendar.get_event",
+        "mycalendar.list_calendars",
+        "mycalendar.list_event_instances",
+        "mycalendar.list_events",
+        "mycalendar.rsvp_event",
+        "mycalendar.schedule_meet",
+        "mycalendar.update_event"
+      ],
+      "owners": {
+        "mycalendar.create_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.delete_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.find_free_slots": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.get_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_calendars": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_event_instances": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.list_events": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.rsvp_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.schedule_meet": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        },
+        "mycalendar.update_event": {
+          "pluginId": "mycalendar",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:mycalendar"
+        }
+      },
+      "bindings": {
+        "native:mycalendar": {
+          "pluginId": "mycalendar",
+          "bindingKey": "native:mycalendar",
+          "credentialId": "30000000-0000-4000-8000-000000000013",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    }
+  }
+}

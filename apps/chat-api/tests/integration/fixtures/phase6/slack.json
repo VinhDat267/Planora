@@ -1,0 +1,853 @@
+{
+  "schemaVersion": 1,
+  "baseSha": "dd2b4512e0a0fe84af143784abe943641ffab858",
+  "serviceId": "slack",
+  "expectedInitialKind": "legacy_bridge",
+  "toolDefinitions": {
+    "slack.read_messages": {
+      "description": "Đọc các tin nhắn gần đây trong một kênh Slack được cấp quyền (channel) để tóm tắt thảo luận, bóc tách đầu việc hoặc tra cứu thông tin. Chỉ đọc tin gốc gần nhất (tối đa 25 tin trả về; khi có từ khóa thì quét 100 tin gần nhất), người gửi trả về dạng ID. Khi tin có replyCount > 0, gọi thêm slack.read_thread với threadTs để đọc các phản hồi trong thread. Kết quả có scanned/matched/truncated để báo cáo đúng phạm vi đã đọc.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "channel": {
+            "description": "ID kênh Slack cần đọc tin nhắn",
+            "type": "string",
+            "x-resource": "channel"
+          },
+          "limit": {
+            "default": 15,
+            "description": "Số lượng tin nhắn tối đa cần lấy (1..25, mặc định 15)",
+            "maximum": 25,
+            "minimum": 1,
+            "type": "number"
+          },
+          "query": {
+            "description": "Từ khóa tùy chọn để lọc nội dung tin nhắn",
+            "type": "string"
+          }
+        },
+        "required": [
+          "channel"
+        ],
+        "type": "object"
+      },
+      "name": "slack.read_messages",
+      "outputSchema": {
+        "properties": {
+          "channel": {
+            "type": "string"
+          },
+          "matched": {
+            "description": "Số tin khớp bộ lọc trong phạm vi đã quét",
+            "type": "number"
+          },
+          "messages": {
+            "items": {
+              "properties": {
+                "replyCount": {
+                  "type": "number"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "threadTs": {
+                  "type": "string"
+                },
+                "ts": {
+                  "type": "string"
+                },
+                "user": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ts",
+                "text"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "scanned": {
+            "description": "Số tin gần nhất đã quét",
+            "type": "number"
+          },
+          "truncated": {
+            "description": "true nếu còn tin khớp hoặc tin cũ hơn chưa được trả về",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "channel",
+          "messages"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "slack",
+      "sideEffect": "read"
+    },
+    "slack.read_thread": {
+      "description": "Đọc tin gốc và các câu trả lời trong một thread Slack thuộc kênh được cấp quyền (lấy threadTs từ kết quả slack.read_messages khi replyCount > 0). Tối đa 50 tin trong thread, người gửi trả về dạng ID.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "channel": {
+            "description": "ID kênh Slack chứa thread",
+            "type": "string",
+            "x-resource": "channel"
+          },
+          "limit": {
+            "default": 25,
+            "description": "Số lượng tin tối đa cần lấy trong thread (1..50, mặc định 25)",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "number"
+          },
+          "threadTs": {
+            "description": "Timestamp gốc của thread (ví dụ 1700000001.000100)",
+            "pattern": "^\\d+\\.\\d+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "channel",
+          "threadTs"
+        ],
+        "type": "object"
+      },
+      "name": "slack.read_thread",
+      "outputSchema": {
+        "properties": {
+          "channel": {
+            "type": "string"
+          },
+          "messages": {
+            "items": {
+              "properties": {
+                "isParent": {
+                  "type": "boolean"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "ts": {
+                  "type": "string"
+                },
+                "user": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ts",
+                "text"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "scanned": {
+            "description": "Số tin trong thread đã nhận",
+            "type": "number"
+          },
+          "threadTs": {
+            "type": "string"
+          },
+          "truncated": {
+            "description": "true nếu thread còn nhiều phản hồi hơn giới hạn",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "channel",
+          "threadTs",
+          "messages"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "slack",
+      "sideEffect": "read"
+    },
+    "slack.search_channels": {
+      "description": "Tìm kiếm kênh (channels) trên Slack theo tên để lấy channel ID.",
+      "discovers": "channel",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 10,
+            "description": "Số lượng kết quả tối đa trả về (tối đa 10)",
+            "maximum": 10,
+            "type": "number"
+          },
+          "query": {
+            "description": "Từ khóa tên kênh Slack cần tìm kiếm",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "listable": true,
+      "name": "slack.search_channels",
+      "outputSchema": {
+        "items": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "isPrivate": {
+              "type": "boolean"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "riskLevel": "low",
+      "service": "slack",
+      "sideEffect": "read"
+    },
+    "slack.search_users": {
+      "description": "Tìm thành viên Slack đang hoạt động (bỏ qua bot và tài khoản đã khóa) theo tên hoặc email để lấy Slack user ID (<@U...>) phục vụ nhắc tên trong báo cáo.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "email": {
+            "description": "Tùy chọn: Email chính xác để tra cứu nhanh qua users.lookupByEmail",
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "description": "Số lượng kết quả tối đa trả về (1..200, mặc định 50)",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "number"
+          },
+          "query": {
+            "description": "Từ khóa tên đăng nhập, tên hiển thị, họ tên hoặc email",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "slack.search_users",
+      "outputSchema": {
+        "items": {
+          "properties": {
+            "displayName": {
+              "type": "string"
+            },
+            "email": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "realName": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "riskLevel": "low",
+      "service": "slack",
+      "sideEffect": "read"
+    },
+    "slack.send_message": {
+      "description": "Gửi tin nhắn vào kênh Slack đã chọn.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "blocks": {
+            "description": "Tùy chọn: Danh sách Slack Block Kit blocks (tối đa 50 block) để hiển thị tin nhắn có cấu trúc",
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "channel": {
+            "description": "ID kênh Slack nhận tin nhắn",
+            "type": "string",
+            "x-resource": "channel"
+          },
+          "text": {
+            "description": "Nội dung tin nhắn cần gửi",
+            "type": "string"
+          },
+          "threadTs": {
+            "description": "Tùy chọn: ts của tin gốc để trả lời trong thread (lấy từ slack.read_messages)",
+            "pattern": "^\\d+\\.\\d+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "channel",
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "slack.send_message",
+      "outputSchema": {
+        "properties": {
+          "channel": {
+            "description": "ID kênh Slack đã gửi thành công",
+            "type": "string"
+          },
+          "permalink": {
+            "description": "Link mở tin nhắn trong Slack (có thể thiếu nếu Slack không trả về)",
+            "type": "string"
+          },
+          "ts": {
+            "description": "Timestamp của tin nhắn Slack đã gửi",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ts",
+          "channel"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "slack",
+      "sideEffect": "write"
+    }
+  },
+  "scenarios": {
+    "personal_catalog": {
+      "plugins": [
+        {
+          "id": "slack",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": true,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "slack.search_channels",
+        "slack.send_message"
+      ],
+      "owners": {
+        "slack.search_channels": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.send_message": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        }
+      },
+      "bindings": {
+        "native:slack": {
+          "pluginId": "slack",
+          "bindingKey": "native:slack",
+          "credentialId": "30000000-0000-4000-8000-000000000003",
+          "identityVersion": 1,
+          "authConfigHash": "97f75d61cdd5ab7a6707c15927c1d5cb33c09eafd1579d188431a3624e14d684",
+          "scopeHash": "3a54be5bd8c1d3841aeeaf4f958b5f7c0dddd55a12ffb298144a17b2e8aab5f0",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_planning": {
+      "plugins": [
+        {
+          "id": "slack",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": true,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "slack.read_messages",
+        "slack.read_thread",
+        "slack.search_channels",
+        "slack.search_users",
+        "slack.send_message"
+      ],
+      "owners": {
+        "slack.read_messages": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.read_thread": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.search_channels": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.search_users": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.send_message": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        }
+      },
+      "bindings": {
+        "native:slack": {
+          "pluginId": "slack",
+          "bindingKey": "native:slack",
+          "credentialId": "30000000-0000-4000-8000-000000000003",
+          "identityVersion": 1,
+          "authConfigHash": "97f75d61cdd5ab7a6707c15927c1d5cb33c09eafd1579d188431a3624e14d684",
+          "scopeHash": "3a54be5bd8c1d3841aeeaf4f958b5f7c0dddd55a12ffb298144a17b2e8aab5f0",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_execution": {
+      "plugins": [
+        {
+          "id": "slack",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": true,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "slack.read_messages",
+        "slack.read_thread",
+        "slack.search_channels",
+        "slack.search_users",
+        "slack.send_message"
+      ],
+      "owners": {
+        "slack.read_messages": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.read_thread": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.search_channels": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.search_users": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.send_message": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        }
+      },
+      "bindings": {
+        "native:slack": {
+          "pluginId": "slack",
+          "bindingKey": "native:slack",
+          "credentialId": "30000000-0000-4000-8000-000000000003",
+          "identityVersion": 1,
+          "authConfigHash": "97f75d61cdd5ab7a6707c15927c1d5cb33c09eafd1579d188431a3624e14d684",
+          "scopeHash": "3a54be5bd8c1d3841aeeaf4f958b5f7c0dddd55a12ffb298144a17b2e8aab5f0",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_catalog": {
+      "plugins": [
+        {
+          "id": "slack",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": true,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "slack.search_channels",
+        "slack.send_message"
+      ],
+      "owners": {
+        "slack.search_channels": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.send_message": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        }
+      },
+      "bindings": {
+        "native:slack": {
+          "pluginId": "slack",
+          "bindingKey": "native:slack",
+          "credentialId": "30000000-0000-4000-8000-000000000001",
+          "identityVersion": 1,
+          "authConfigHash": "97f75d61cdd5ab7a6707c15927c1d5cb33c09eafd1579d188431a3624e14d684",
+          "scopeHash": "3a54be5bd8c1d3841aeeaf4f958b5f7c0dddd55a12ffb298144a17b2e8aab5f0",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_planning": {
+      "plugins": [
+        {
+          "id": "slack",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": true,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "slack.read_messages",
+        "slack.read_thread",
+        "slack.search_channels",
+        "slack.search_users",
+        "slack.send_message"
+      ],
+      "owners": {
+        "slack.read_messages": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.read_thread": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.search_channels": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.search_users": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.send_message": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        }
+      },
+      "bindings": {
+        "native:slack": {
+          "pluginId": "slack",
+          "bindingKey": "native:slack",
+          "credentialId": "30000000-0000-4000-8000-000000000001",
+          "identityVersion": 1,
+          "authConfigHash": "97f75d61cdd5ab7a6707c15927c1d5cb33c09eafd1579d188431a3624e14d684",
+          "scopeHash": "3a54be5bd8c1d3841aeeaf4f958b5f7c0dddd55a12ffb298144a17b2e8aab5f0",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_execution": {
+      "plugins": [
+        {
+          "id": "slack",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": true,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "slack.read_messages",
+        "slack.read_thread",
+        "slack.search_channels",
+        "slack.search_users",
+        "slack.send_message"
+      ],
+      "owners": {
+        "slack.read_messages": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.read_thread": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.search_channels": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.search_users": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.send_message": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        }
+      },
+      "bindings": {
+        "native:slack": {
+          "pluginId": "slack",
+          "bindingKey": "native:slack",
+          "credentialId": "30000000-0000-4000-8000-000000000001",
+          "identityVersion": 1,
+          "authConfigHash": "97f75d61cdd5ab7a6707c15927c1d5cb33c09eafd1579d188431a3624e14d684",
+          "scopeHash": "3a54be5bd8c1d3841aeeaf4f958b5f7c0dddd55a12ffb298144a17b2e8aab5f0",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_catalog": {
+      "plugins": [
+        {
+          "id": "slack",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": true,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "slack.search_channels",
+        "slack.send_message"
+      ],
+      "owners": {
+        "slack.search_channels": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.send_message": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        }
+      },
+      "bindings": {
+        "native:slack": {
+          "pluginId": "slack",
+          "bindingKey": "native:slack",
+          "credentialId": "30000000-0000-4000-8000-000000000002",
+          "identityVersion": 1,
+          "authConfigHash": "97f75d61cdd5ab7a6707c15927c1d5cb33c09eafd1579d188431a3624e14d684",
+          "scopeHash": "3a54be5bd8c1d3841aeeaf4f958b5f7c0dddd55a12ffb298144a17b2e8aab5f0",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_planning": {
+      "plugins": [
+        {
+          "id": "slack",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": true,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "slack.read_messages",
+        "slack.read_thread",
+        "slack.search_channels",
+        "slack.search_users",
+        "slack.send_message"
+      ],
+      "owners": {
+        "slack.read_messages": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.read_thread": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.search_channels": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.search_users": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.send_message": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        }
+      },
+      "bindings": {
+        "native:slack": {
+          "pluginId": "slack",
+          "bindingKey": "native:slack",
+          "credentialId": "30000000-0000-4000-8000-000000000002",
+          "identityVersion": 1,
+          "authConfigHash": "97f75d61cdd5ab7a6707c15927c1d5cb33c09eafd1579d188431a3624e14d684",
+          "scopeHash": "3a54be5bd8c1d3841aeeaf4f958b5f7c0dddd55a12ffb298144a17b2e8aab5f0",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_execution": {
+      "plugins": [
+        {
+          "id": "slack",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": true,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "slack.read_messages",
+        "slack.read_thread",
+        "slack.search_channels",
+        "slack.search_users",
+        "slack.send_message"
+      ],
+      "owners": {
+        "slack.read_messages": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.read_thread": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.search_channels": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.search_users": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        },
+        "slack.send_message": {
+          "pluginId": "slack",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:slack"
+        }
+      },
+      "bindings": {
+        "native:slack": {
+          "pluginId": "slack",
+          "bindingKey": "native:slack",
+          "credentialId": "30000000-0000-4000-8000-000000000002",
+          "identityVersion": 1,
+          "authConfigHash": "97f75d61cdd5ab7a6707c15927c1d5cb33c09eafd1579d188431a3624e14d684",
+          "scopeHash": "3a54be5bd8c1d3841aeeaf4f958b5f7c0dddd55a12ffb298144a17b2e8aab5f0",
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    }
+  }
+}

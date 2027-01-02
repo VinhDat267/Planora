@@ -44,6 +44,17 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
+      - name: Phase 6 database guard tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f scripts/assert-phase6-test-db.test.mjs
+          test -f scripts/verify-phase6-tap.mjs
+          TAP_FILE="${RUNNER_TEMP}/phase6-db-guard.tap"
+          node --test --test-reporter=tap scripts/assert-phase6-test-db.test.mjs | tee "${TAP_FILE}"
+          node scripts/verify-phase6-tap.mjs "${TAP_FILE}"
+      - name: Assert Phase 6 CI test database
+        run: node scripts/assert-phase6-test-db.mjs
       - run: npm run db:migrate:v3
       - run: npm run check
 
@@ -70,6 +81,8 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
+      - name: Assert Phase 6 CI test database
+        run: node scripts/assert-phase6-test-db.mjs
       - run: npm run db:migrate:v3
       - run: npm run admin:provision:v3
       - name: Install Chromium and verify runner libraries
@@ -80,3 +93,122 @@ jobs:
             node --input-type=module -e 'import { chromium } from "@playwright/test"; const browser = await chromium.launch(); await browser.close()'
           fi
       - run: npm run test:browser:v3
+
+  phase6-compat:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ati_v3
+          POSTGRES_PASSWORD: ati_v3_ci_only
+          POSTGRES_DB: ati_v3
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ati_v3 -d ati_v3"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    steps:
+      - name: Checkout base revision
+        uses: actions/checkout@v4
+        with:
+          path: base
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+      - name: Checkout candidate revision
+        uses: actions/checkout@v4
+        with:
+          path: candidate
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            base/package-lock.json
+            candidate/package-lock.json
+      - name: Resolve Phase 6 compatibility mode and target IDs
+        id: compat
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          BASE_ACTUAL=$(git -C base rev-parse HEAD)
+          HEAD_ACTUAL=$(git -C candidate rev-parse HEAD)
+          if [ "${BASE_ACTUAL}" != "${PR_BASE_SHA}" ]; then
+            echo "Base checkout SHA mismatch: expected ${PR_BASE_SHA}, got ${BASE_ACTUAL}" >&2
+            exit 1
+          fi
+          if [ "${HEAD_ACTUAL}" != "${PR_HEAD_SHA}" ]; then
+            echo "Candidate checkout SHA mismatch: expected ${PR_HEAD_SHA}, got ${HEAD_ACTUAL}" >&2
+            exit 1
+          fi
+
+          # Ensure candidate has base commit locally (works for fork PRs too)
+          git -C candidate fetch --no-tags ../base "${PR_BASE_SHA}"
+
+          BASE_HAS_COMPAT=0
+          if [ -f base/apps/chat-api/tests/helpers/phase6-compat.ts ]; then
+            BASE_HAS_COMPAT=1
+          fi
+          BASE_HAS_OWNERS=0
+          if [ -f base/apps/chat-api/tests/helpers/phase6-owners.ts ]; then
+            BASE_HAS_OWNERS=1
+          fi
+
+          test -f candidate/scripts/resolve-phase6-compat-meta.mjs
+          META=$(node candidate/scripts/resolve-phase6-compat-meta.mjs candidate "${PR_BASE_SHA}" "${PR_HEAD_SHA}" "${BASE_HAS_COMPAT}" "${BASE_HAS_OWNERS}")
+
+          SHOULD_RUN=$(node --input-type=module -e "console.log(JSON.parse(process.argv[1]).run ? 'true' : 'false')" "${META}")
+          echo "run=${SHOULD_RUN}" >> "$GITHUB_OUTPUT"
+          if [ "${SHOULD_RUN}" != "true" ]; then
+            echo "Skipping phase6-compat: PR does not touch Phase 6 / plugin compatibility paths."
+            exit 0
+          fi
+
+          MODE=$(node --input-type=module -e "console.log(JSON.parse(process.argv[1]).mode)" "${META}")
+          IDS=$(node --input-type=module -e "console.log(JSON.parse(process.argv[1]).ids)" "${META}")
+
+          if [ "${MODE}" = "two_sha" ]; then
+            echo "mode=two_sha" >> "$GITHUB_OUTPUT"
+            echo "base_sha=${PR_BASE_SHA}" >> "$GITHUB_OUTPUT"
+            echo "head_sha=${PR_HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          else
+            echo "Phase 6A.1 infrastructure drill: base lacks phase6-compat.ts; exercising same candidate SHA on both checkouts."
+            git -C base fetch --no-tags ../candidate "${PR_HEAD_SHA}"
+            git -C base checkout --detach FETCH_HEAD
+            echo "mode=infra_drill" >> "$GITHUB_OUTPUT"
+            echo "base_sha=${PR_HEAD_SHA}" >> "$GITHUB_OUTPUT"
+            echo "head_sha=${PR_HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          fi
+          echo "ids=${IDS}" >> "$GITHUB_OUTPUT"
+          echo "PHASE6_COMPAT_MODE=${MODE} PHASE6_IDS=${IDS}"
+      - name: Install dependencies in base checkout
+        if: steps.compat.outputs.run == 'true'
+        working-directory: base
+        run: npm ci
+      - name: Install dependencies in candidate checkout
+        if: steps.compat.outputs.run == 'true'
+        working-directory: candidate
+        run: npm ci
+      - name: Assert Phase 6 CI test database
+        if: steps.compat.outputs.run == 'true'
+        run: node candidate/scripts/assert-phase6-test-db.mjs
+      - name: Run Phase 6 two-version compatibility & rollback checks (R1-R3)
+        if: steps.compat.outputs.run == 'true'
+        env:
+          PHASE6_BASE_DIR: ${{ github.workspace }}/base
+          PHASE6_HEAD_DIR: ${{ github.workspace }}/candidate
+          PHASE6_BASE_SHA: ${{ steps.compat.outputs.base_sha }}
+          PHASE6_HEAD_SHA: ${{ steps.compat.outputs.head_sha }}
+          PHASE6_COMPAT_MODE: ${{ steps.compat.outputs.mode }}
+          PHASE6_IDS: ${{ steps.compat.outputs.ids }}
+        run: node candidate/scripts/phase6-compat.mjs

@@ -1,0 +1,474 @@
+{
+  "schemaVersion": 1,
+  "baseSha": "dd2b4512e0a0fe84af143784abe943641ffab858",
+  "serviceId": "jira",
+  "expectedInitialKind": "legacy_bridge",
+  "toolDefinitions": {
+    "jira.add_comment": {
+      "description": "Sau duyệt, thêm comment văn bản thuần vào issue Jira đã tìm thấy; đọc lại project thật của issue trước khi ghi.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "issueKey": {
+            "pattern": "^[A-Z][A-Z0-9_]{1,9}-[1-9]\\d*$",
+            "type": "string",
+            "x-resource": "jira_issue",
+            "x-resource-field": "key"
+          }
+        },
+        "required": [
+          "issueKey",
+          "body"
+        ],
+        "type": "object"
+      },
+      "name": "jira.add_comment",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "issueKey": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "issueKey",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "jira",
+      "sideEffect": "write"
+    },
+    "jira.create_issue": {
+      "description": "Sau duyệt, tạo issue trong project đã tìm thấy; mô tả là văn bản thuần. Kiểm loại issue thuộc project; mặc định Task hoặc loại chuẩn đầu tiên.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "maxLength": 4000,
+            "type": "string"
+          },
+          "issueType": {
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "projectKey": {
+            "pattern": "^[A-Z][A-Z0-9_]{1,9}$",
+            "type": "string",
+            "x-resource": "project",
+            "x-resource-field": "key"
+          },
+          "summary": {
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "projectKey",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "name": "jira.create_issue",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "key",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "jira",
+      "sideEffect": "write"
+    },
+    "jira.search_issues": {
+      "description": "Tìm tối đa 20 issue trong project đã tìm thấy. Adapter tự dựng JQL; không nhận JQL từ model. Query rỗng đọc các issue cập nhật gần nhất.",
+      "discovers": "jira_issue",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 20,
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "projectKey": {
+            "pattern": "^[A-Z][A-Z0-9_]{1,9}$",
+            "type": "string",
+            "x-resource": "project",
+            "x-resource-field": "key"
+          },
+          "query": {
+            "maxLength": 2000,
+            "type": "string"
+          }
+        },
+        "required": [
+          "projectKey"
+        ],
+        "type": "object"
+      },
+      "name": "jira.search_issues",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "issues": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "key",
+                "url",
+                "title",
+                "status"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "issues"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "jira",
+      "sideEffect": "read"
+    },
+    "jira.search_projects": {
+      "description": "Đọc tên các project Jira trong allowlist; query rỗng liệt kê tối đa 10 project, query khác lọc theo tên/key.",
+      "discovers": "project",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 10,
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "maxLength": 2000,
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "listable": true,
+      "name": "jira.search_projects",
+      "outputSchema": {
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "key",
+            "id",
+            "name"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "riskLevel": "low",
+      "service": "jira",
+      "sideEffect": "read"
+    }
+  },
+  "scenarios": {
+    "personal_catalog": {
+      "plugins": [
+        {
+          "id": "jira",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_planning": {
+      "plugins": [
+        {
+          "id": "jira",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_execution": {
+      "plugins": [
+        {
+          "id": "jira",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_catalog": {
+      "plugins": [
+        {
+          "id": "jira",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_planning": {
+      "plugins": [
+        {
+          "id": "jira",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_execution": {
+      "plugins": [
+        {
+          "id": "jira",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_catalog": {
+      "plugins": [
+        {
+          "id": "jira",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_planning": {
+      "plugins": [
+        {
+          "id": "jira",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_execution": {
+      "plugins": [
+        {
+          "id": "jira",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "sandbox_four_service_planning": {
+      "plugins": [
+        {
+          "id": "jira",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "jira.add_comment",
+        "jira.create_issue",
+        "jira.search_issues",
+        "jira.search_projects"
+      ],
+      "owners": {
+        "jira.add_comment": {
+          "pluginId": "jira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:jira"
+        },
+        "jira.create_issue": {
+          "pluginId": "jira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:jira"
+        },
+        "jira.search_issues": {
+          "pluginId": "jira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:jira"
+        },
+        "jira.search_projects": {
+          "pluginId": "jira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:jira"
+        }
+      },
+      "bindings": {
+        "native:jira": {
+          "pluginId": "jira",
+          "bindingKey": "native:jira",
+          "credentialId": "sandbox:jira",
+          "identityVersion": 1,
+          "sandbox": true,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    }
+  }
+}

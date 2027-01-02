@@ -1,0 +1,1303 @@
+{
+  "schemaVersion": 1,
+  "baseSha": "dd2b4512e0a0fe84af143784abe943641ffab858",
+  "serviceId": "myjira",
+  "expectedInitialKind": "legacy_bridge",
+  "toolDefinitions": {
+    "myjira.add_comment": {
+      "description": "Thêm bình luận văn bản thuần vào issue trong Jira",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "description": "Nội dung bình luận",
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "issueKey": {
+            "description": "Key của Jira issue",
+            "pattern": "^[A-Z][A-Z0-9_]{1,9}-[1-9]\\d*$",
+            "type": "string",
+            "x-resource": "jira_issue",
+            "x-resource-field": "key"
+          },
+          "siteId": {
+            "description": "Opaque handle của Jira site trong workspace",
+            "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+            "type": "string",
+            "x-resource": "jira_site",
+            "x-resource-field": "siteId"
+          }
+        },
+        "required": [
+          "siteId",
+          "issueKey",
+          "body"
+        ],
+        "type": "object"
+      },
+      "name": "myjira.add_comment",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "issueKey": {
+            "type": "string"
+          },
+          "siteId": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "siteId",
+          "id",
+          "issueKey",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "myjira",
+      "sideEffect": "write"
+    },
+    "myjira.create_issue": {
+      "description": "Tạo issue mới trong Jira project (hỗ trợ gắn độ ưu tiên, người phụ trách, nhãn, hạn chót)",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "assigneeAccountId": {
+            "description": "Atlassian accountId của thành viên được giao việc",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string",
+            "x-resource": "jira_user",
+            "x-resource-field": "accountId"
+          },
+          "description": {
+            "description": "Mô tả chi tiết issue",
+            "maxLength": 4000,
+            "type": "string"
+          },
+          "dueDate": {
+            "description": "Hạn chót hoàn thành (định dạng YYYY-MM-DD)",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "type": "string"
+          },
+          "issueType": {
+            "description": "Loại issue (ví dụ: Task, Bug, Story)",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "labels": {
+            "description": "Danh sách nhãn (labels) gắn cho issue (không chứa khoảng trắng)",
+            "items": {
+              "maxLength": 100,
+              "minLength": 1,
+              "pattern": "^[^\\s]+$",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "parentKey": {
+            "description": "Key của Epic hoặc issue cha trong cùng project (tùy chọn)",
+            "pattern": "^[A-Z][A-Z0-9_]{1,9}-[1-9]\\d*$",
+            "type": "string",
+            "x-resource": "jira_issue",
+            "x-resource-field": "key"
+          },
+          "priority": {
+            "description": "Mức độ ưu tiên của issue (Highest, High, Medium, Low, Lowest)",
+            "enum": [
+              "Highest",
+              "High",
+              "Medium",
+              "Low",
+              "Lowest"
+            ],
+            "type": "string"
+          },
+          "projectKey": {
+            "description": "Key của Jira project",
+            "pattern": "^[A-Z][A-Z0-9_]{1,9}$",
+            "type": "string",
+            "x-resource": "jira_project",
+            "x-resource-field": "key"
+          },
+          "siteId": {
+            "description": "Opaque handle của Jira site trong workspace",
+            "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+            "type": "string",
+            "x-resource": "jira_site",
+            "x-resource-field": "siteId"
+          },
+          "summary": {
+            "description": "Tiêu đề tóm tắt issue",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "siteId",
+          "projectKey",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "name": "myjira.create_issue",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "siteId": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "siteId",
+          "id",
+          "key",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "myjira",
+      "sideEffect": "write"
+    },
+    "myjira.get_issue": {
+      "description": "Đọc chi tiết nội dung, trạng thái, người phụ trách, độ ưu tiên và bình luận gần nhất của một Jira issue",
+      "discovers": "jira_issue",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "issueKey": {
+            "description": "Key của Jira issue cần xem chi tiết",
+            "pattern": "^[A-Z][A-Z0-9_]{1,9}-[1-9]\\d*$",
+            "type": "string",
+            "x-resource": "jira_issue",
+            "x-resource-field": "key"
+          },
+          "siteId": {
+            "description": "Opaque handle của Jira site trong workspace",
+            "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+            "type": "string",
+            "x-resource": "jira_site",
+            "x-resource-field": "siteId"
+          }
+        },
+        "required": [
+          "siteId",
+          "issueKey"
+        ],
+        "type": "object"
+      },
+      "listable": false,
+      "name": "myjira.get_issue",
+      "observedFields": [
+        "id",
+        "key",
+        "title",
+        "url",
+        "status",
+        "siteId"
+      ],
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "assignee": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "comments": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "author": {
+                  "type": "string"
+                },
+                "body": {
+                  "type": "string"
+                },
+                "createdAt": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "author",
+                "body",
+                "createdAt"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "description": {
+            "type": "string"
+          },
+          "dueDate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "issueType": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "priority": {
+            "type": "string"
+          },
+          "siteId": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "siteId",
+          "id",
+          "key",
+          "url",
+          "title",
+          "status",
+          "description",
+          "comments"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "myjira",
+      "sideEffect": "read"
+    },
+    "myjira.list_sites": {
+      "description": "Đọc danh mục Jira site trong workspace đã qua xác minh policy và quyền cá nhân",
+      "discovers": "jira_site",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 10,
+            "description": "Số lượng site tối đa trả về (1-10)",
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "description": "Chuỗi tìm kiếm site theo tên hoặc url",
+            "maxLength": 2000,
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "listable": true,
+      "name": "myjira.list_sites",
+      "observedFields": [
+        "id",
+        "siteId",
+        "cloudId",
+        "name",
+        "url"
+      ],
+      "outputSchema": {
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "cloudId": {
+              "type": "string"
+            },
+            "id": {
+              "description": "Alias của siteId phục vụ compaction và observation trong planner/executor",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "siteId": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "siteId",
+            "cloudId",
+            "name",
+            "url"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "riskLevel": "low",
+      "service": "myjira",
+      "sideEffect": "read"
+    },
+    "myjira.search_issues": {
+      "description": "Tìm issue trong Jira site và project cụ thể",
+      "discovers": "jira_issue",
+      "inputSchema": {
+        "additionalProperties": false,
+        "not": {
+          "properties": {
+            "overdueOnly": {
+              "const": true
+            }
+          },
+          "required": [
+            "overdueOnly",
+            "dueWithinDays"
+          ]
+        },
+        "properties": {
+          "dueWithinDays": {
+            "description": "Chỉ trả về các issue chưa hoàn thành sắp đến hạn trong N ngày tới (0-30)",
+            "maximum": 30,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "issueType": {
+            "description": "Lọc theo loại issue (ví dụ: Bug, Task, Story)",
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "default": 20,
+            "description": "Số lượng issue tối đa trả về (1-50)",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "openOnly": {
+            "description": "Chỉ tìm issue đang mở hoặc chưa hoàn thành, bỏ mọi trạng thái thuộc nhóm Done",
+            "type": "boolean"
+          },
+          "overdueOnly": {
+            "description": "Chỉ trả về các issue chưa hoàn thành và đã quá hạn (dueDate < hôm nay)",
+            "type": "boolean"
+          },
+          "priority": {
+            "description": "Lọc theo mức độ ưu tiên (ví dụ: Highest, High, Medium, Low, Lowest)",
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "projectKey": {
+            "description": "Key của Jira project",
+            "pattern": "^[A-Z][A-Z0-9_]{1,9}$",
+            "type": "string",
+            "x-resource": "jira_project",
+            "x-resource-field": "key"
+          },
+          "query": {
+            "description": "Chuỗi tìm kiếm văn bản trong issue",
+            "maxLength": 2000,
+            "type": "string"
+          },
+          "siteId": {
+            "description": "Opaque handle của Jira site trong workspace",
+            "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+            "type": "string",
+            "x-resource": "jira_site",
+            "x-resource-field": "siteId"
+          },
+          "status": {
+            "description": "Lọc theo tên trạng thái issue (ví dụ: To Do, In Progress, Done)",
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "unassignedOnly": {
+            "description": "Chỉ trả về các issue chưa hoàn thành và chưa có người phụ trách",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "siteId",
+          "projectKey"
+        ],
+        "type": "object"
+      },
+      "listable": false,
+      "name": "myjira.search_issues",
+      "observedFields": [
+        "id",
+        "key",
+        "title",
+        "url",
+        "status",
+        "siteId"
+      ],
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "coverage": {
+            "additionalProperties": false,
+            "properties": {
+              "budgetMs": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "completeness": {
+                "enum": [
+                  "COMPLETE",
+                  "PARTIAL",
+                  "UNKNOWN"
+                ],
+                "type": "string"
+              },
+              "elapsedMs": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "itemsReturned": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pagesFetched": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "providerIsLast": {
+                "type": "boolean"
+              },
+              "truncationReason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "completeness",
+              "pagesFetched",
+              "itemsReturned",
+              "budgetMs",
+              "elapsedMs"
+            ],
+            "type": "object"
+          },
+          "issues": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "assignee": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "dueDate": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "issueType": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string"
+                },
+                "priority": {
+                  "type": "string"
+                },
+                "siteId": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "updatedAt": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "siteId",
+                "id",
+                "key",
+                "url",
+                "title",
+                "status"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "issues"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "low",
+      "service": "myjira",
+      "sideEffect": "read"
+    },
+    "myjira.search_projects": {
+      "description": "Tìm project trong Jira site đã qua xác minh policy",
+      "discovers": "jira_project",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 20,
+            "description": "Số lượng project tối đa trả về (1-20)",
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "description": "Chuỗi tìm kiếm project theo key hoặc name",
+            "maxLength": 2000,
+            "type": "string"
+          },
+          "siteId": {
+            "description": "Opaque handle của Jira site trong workspace",
+            "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+            "type": "string",
+            "x-resource": "jira_site",
+            "x-resource-field": "siteId"
+          }
+        },
+        "required": [
+          "siteId",
+          "query"
+        ],
+        "type": "object"
+      },
+      "listable": true,
+      "name": "myjira.search_projects",
+      "observedFields": [
+        "id",
+        "key",
+        "name",
+        "siteId"
+      ],
+      "outputSchema": {
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "siteId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "siteId",
+            "id",
+            "key",
+            "name"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "riskLevel": "low",
+      "service": "myjira",
+      "sideEffect": "read"
+    },
+    "myjira.search_users": {
+      "description": "Tìm kiếm thành viên có thể giao việc (assignable users) trong một Jira project",
+      "discovers": "jira_user",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 10,
+            "description": "Số lượng thành viên tối đa trả về (1-20)",
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "projectKey": {
+            "description": "Key của Jira project",
+            "pattern": "^[A-Z][A-Z0-9_]{1,9}$",
+            "type": "string",
+            "x-resource": "jira_project",
+            "x-resource-field": "key"
+          },
+          "query": {
+            "description": "Tên hiển thị hoặc từ khóa tìm kiếm thành viên",
+            "maxLength": 200,
+            "type": "string"
+          },
+          "siteId": {
+            "description": "Opaque handle của Jira site trong workspace",
+            "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+            "type": "string",
+            "x-resource": "jira_site",
+            "x-resource-field": "siteId"
+          }
+        },
+        "required": [
+          "siteId",
+          "projectKey",
+          "query"
+        ],
+        "type": "object"
+      },
+      "listable": false,
+      "name": "myjira.search_users",
+      "observedFields": [
+        "id",
+        "accountId",
+        "displayName",
+        "siteId"
+      ],
+      "outputSchema": {
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "accountId": {
+              "type": "string"
+            },
+            "displayName": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "siteId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "siteId",
+            "accountId",
+            "displayName"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "riskLevel": "low",
+      "service": "myjira",
+      "sideEffect": "read"
+    },
+    "myjira.transition_issue": {
+      "description": "Chuyển trạng thái (cột workflow) của một Jira issue (ví dụ: To Do, In Progress, In Review, Done), có thể kèm bình luận",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "comment": {
+            "description": "Bình luận đính kèm khi chuyển trạng thái (tùy chọn)",
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "issueKey": {
+            "description": "Key của Jira issue cần chuyển trạng thái",
+            "pattern": "^[A-Z][A-Z0-9_]{1,9}-[1-9]\\d*$",
+            "type": "string",
+            "x-resource": "jira_issue",
+            "x-resource-field": "key"
+          },
+          "siteId": {
+            "description": "Opaque handle của Jira site trong workspace",
+            "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+            "type": "string",
+            "x-resource": "jira_site",
+            "x-resource-field": "siteId"
+          },
+          "status": {
+            "description": "Tên trạng thái đích cần chuyển sang (ví dụ: In Progress, Done, To Do)",
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "siteId",
+          "issueKey",
+          "status"
+        ],
+        "type": "object"
+      },
+      "name": "myjira.transition_issue",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "siteId": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "siteId",
+          "id",
+          "key",
+          "status",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "myjira",
+      "sideEffect": "write"
+    },
+    "myjira.update_issue": {
+      "description": "Cập nhật tiêu đề, mô tả, mức độ ưu tiên, người phụ trách, nhãn hoặc hạn chót của một Jira issue",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "assigneeAccountId": {
+            "description": "Atlassian accountId của thành viên phụ trách mới, hoặc null để gỡ người phụ trách",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-resource": "jira_user",
+            "x-resource-field": "accountId"
+          },
+          "description": {
+            "description": "Mô tả mới của issue (tùy chọn)",
+            "maxLength": 4000,
+            "type": "string"
+          },
+          "dueDate": {
+            "description": "Hạn chót hoàn thành mới (YYYY-MM-DD) hoặc null để xóa hạn chót",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issueKey": {
+            "description": "Key của Jira issue cần cập nhật",
+            "pattern": "^[A-Z][A-Z0-9_]{1,9}-[1-9]\\d*$",
+            "type": "string",
+            "x-resource": "jira_issue",
+            "x-resource-field": "key"
+          },
+          "labels": {
+            "description": "Danh sách nhãn mới của issue",
+            "items": {
+              "maxLength": 100,
+              "minLength": 1,
+              "pattern": "^[^\\s]+$",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "priority": {
+            "description": "Mức độ ưu tiên mới (Highest, High, Medium, Low, Lowest)",
+            "enum": [
+              "Highest",
+              "High",
+              "Medium",
+              "Low",
+              "Lowest"
+            ],
+            "type": "string"
+          },
+          "siteId": {
+            "description": "Opaque handle của Jira site trong workspace",
+            "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+            "type": "string",
+            "x-resource": "jira_site",
+            "x-resource-field": "siteId"
+          },
+          "summary": {
+            "description": "Tiêu đề mới của issue (tùy chọn)",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "siteId",
+          "issueKey"
+        ],
+        "type": "object"
+      },
+      "name": "myjira.update_issue",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "siteId": {
+            "type": "string"
+          },
+          "updatedFields": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "siteId",
+          "id",
+          "key",
+          "url"
+        ],
+        "type": "object"
+      },
+      "riskLevel": "medium",
+      "service": "myjira",
+      "sideEffect": "write"
+    }
+  },
+  "scenarios": {
+    "personal_catalog": {
+      "plugins": [
+        {
+          "id": "myjira",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_planning": {
+      "plugins": [
+        {
+          "id": "myjira",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "personal_execution": {
+      "plugins": [
+        {
+          "id": "myjira",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_catalog": {
+      "plugins": [
+        {
+          "id": "myjira",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "myjira.add_comment",
+        "myjira.create_issue",
+        "myjira.get_issue",
+        "myjira.list_sites",
+        "myjira.search_issues",
+        "myjira.search_projects",
+        "myjira.search_users",
+        "myjira.transition_issue",
+        "myjira.update_issue"
+      ],
+      "owners": {
+        "myjira.add_comment": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.create_issue": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.get_issue": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.list_sites": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.search_issues": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.search_projects": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.search_users": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.transition_issue": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.update_issue": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        }
+      },
+      "bindings": {
+        "native:myjira": {
+          "pluginId": "myjira",
+          "bindingKey": "native:myjira",
+          "credentialId": "myjira:20000000-0000-4000-8000-000000000001",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_planning": {
+      "plugins": [
+        {
+          "id": "myjira",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "myjira.add_comment",
+        "myjira.create_issue",
+        "myjira.get_issue",
+        "myjira.list_sites",
+        "myjira.search_issues",
+        "myjira.search_projects",
+        "myjira.search_users",
+        "myjira.transition_issue",
+        "myjira.update_issue"
+      ],
+      "owners": {
+        "myjira.add_comment": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.create_issue": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.get_issue": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.list_sites": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.search_issues": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.search_projects": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.search_users": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.transition_issue": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.update_issue": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        }
+      },
+      "bindings": {
+        "native:myjira": {
+          "pluginId": "myjira",
+          "bindingKey": "native:myjira",
+          "credentialId": "myjira:20000000-0000-4000-8000-000000000001",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "organization_execution": {
+      "plugins": [
+        {
+          "id": "myjira",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [
+        "myjira.add_comment",
+        "myjira.create_issue",
+        "myjira.get_issue",
+        "myjira.list_sites",
+        "myjira.search_issues",
+        "myjira.search_projects",
+        "myjira.search_users",
+        "myjira.transition_issue",
+        "myjira.update_issue"
+      ],
+      "owners": {
+        "myjira.add_comment": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.create_issue": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.get_issue": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.list_sites": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.search_issues": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.search_projects": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.search_users": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.transition_issue": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        },
+        "myjira.update_issue": {
+          "pluginId": "myjira",
+          "kind": "legacy_bridge",
+          "bindingKey": "native:myjira"
+        }
+      },
+      "bindings": {
+        "native:myjira": {
+          "pluginId": "myjira",
+          "bindingKey": "native:myjira",
+          "credentialId": "myjira:20000000-0000-4000-8000-000000000001",
+          "identityVersion": 1,
+          "sandbox": false,
+          "sourceLabel": "legacy_bridge"
+        }
+      },
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_catalog": {
+      "plugins": [
+        {
+          "id": "myjira",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_planning": {
+      "plugins": [
+        {
+          "id": "myjira",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    },
+    "legacy_execution": {
+      "plugins": [
+        {
+          "id": "myjira",
+          "kind": "legacy_bridge",
+          "capabilities": {
+            "digestSource": false,
+            "digestDestination": false,
+            "hasRoutes": false,
+            "hasScopeCandidates": false,
+            "hasTestConnection": false
+          }
+        }
+      ],
+      "toolNames": [],
+      "owners": {},
+      "bindings": {},
+      "terminalOnlyTools": [],
+      "approvedDefinitionHashes": {}
+    }
+  }
+}
