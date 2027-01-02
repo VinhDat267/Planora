@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { decryptCredentials } from '@wap/tool-adapters';
 import { hasGoogleCredentialOrigin } from './gmail/credential-origin.js';
-import { ToolOwnershipConflictError } from './plugins/tool-ownership.js';
+import { ToolOwnershipConflictError, nativeOwnedServiceIds } from './plugins/tool-ownership.js';
 import {
   ALL_TOOLS,
   GMAIL_TOOLS,
@@ -555,10 +555,12 @@ export async function getConfiguredToolCatalog(
     workspaceId?: string | null;
     userId?: string;
     myjiraEnabled?: boolean;
+    excludeServiceIds?: ReadonlySet<string>;
   }
 ) {
   const available = new Set<string>();
   for (const definition of getRegisteredServices()) {
+    if (scope?.excludeServiceIds?.has(definition.id)) continue;
     if (getServiceMetadata(definition.id)?.supportsSharedFallback === false) continue;
     const resolved = await resolveSharedServiceCatalogEntry(definition, credentialRepo, encryptionKey, scope);
     if (resolved) {
@@ -605,6 +607,8 @@ export interface ToolCatalogOptions {
     getCapabilities: (workspaceId: string, userId: string) => Promise<{ sites?: unknown[] } | null>;
   };
   myjiraConnection?: (userId: string, workspaceId?: string | null) => Promise<any>;
+  /** Optional feature-flag evaluator forwarded to native/external plugins during catalog resolution. */
+  isFeatureEnabled?: (flag: string) => boolean;
   /** Optional PluginRegistry used to merge active non-legacy plugin tools cleanly without affecting legacy output. */
   pluginRegistry?: PluginRegistry;
 }
@@ -625,36 +629,52 @@ export async function resolveToolCatalogFor(
   encryptionKey: string,
   options: ToolCatalogOptions,
 ): Promise<ResolvedToolCatalog> {
+  const nativeOwnedIds = nativeOwnedServiceIds(options.pluginRegistry);
   let catalog = (
     await getConfiguredToolCatalog(credentialRepo, encryptionKey, {
       workspaceMode: options.workspaceMode,
       workspaceId: options.workspaceId,
       userId: options.userId,
       myjiraEnabled: options.myjiraEnabled,
+      excludeServiceIds: nativeOwnedIds,
     })
   ).filter(
-    (tool) => getServiceMetadata(tool.service)?.supportsSharedFallback !== false
+    (tool) =>
+      !nativeOwnedIds.has(tool.service) &&
+      getServiceMetadata(tool.service)?.supportsSharedFallback !== false
   );
   if (options.userId) {
-    const gmail = await resolveGmailCatalogEntry(credentialRepo, encryptionKey, options);
-    if (gmail) catalog = [...catalog, ...gmail.tools];
-
-    const mycal = await resolveMyCalendarCatalogEntry(credentialRepo, encryptionKey, options);
-    if (mycal) catalog = [...catalog, ...mycal.tools];
-
-    const mysheets = await resolveMySheetsCatalogEntry(credentialRepo, encryptionKey, options);
-    if (mysheets) catalog = [...catalog, ...mysheets.tools];
-
-    const telegram = await resolveTelegramCatalogEntry(credentialRepo, encryptionKey, options);
-    if (telegram) catalog = [...catalog, ...telegram.tools];
-
-    const notion = await resolveNotionPersonalCatalogEntry(options);
-    if (notion) {
-      catalog = [...catalog.filter((t) => t.service !== 'notion'), ...notion.tools];
+    if (!nativeOwnedIds.has(GMAIL_TOOLS[0]!.service)) {
+      const gmail = await resolveGmailCatalogEntry(credentialRepo, encryptionKey, options);
+      if (gmail) catalog = [...catalog, ...gmail.tools];
     }
 
-    const myjira = await resolveMyJiraCatalogEntry(options);
-    if (myjira) catalog = [...catalog, ...myjira.tools];
+    if (!nativeOwnedIds.has(MYCALENDAR_TOOLS[0]!.service)) {
+      const mycal = await resolveMyCalendarCatalogEntry(credentialRepo, encryptionKey, options);
+      if (mycal) catalog = [...catalog, ...mycal.tools];
+    }
+
+    if (!nativeOwnedIds.has(MYSHEETS_TOOLS[0]!.service)) {
+      const mysheets = await resolveMySheetsCatalogEntry(credentialRepo, encryptionKey, options);
+      if (mysheets) catalog = [...catalog, ...mysheets.tools];
+    }
+
+    if (!nativeOwnedIds.has(TELEGRAM_TOOLS[0]!.service)) {
+      const telegram = await resolveTelegramCatalogEntry(credentialRepo, encryptionKey, options);
+      if (telegram) catalog = [...catalog, ...telegram.tools];
+    }
+
+    if (!nativeOwnedIds.has(NOTION_TOOLS[0]!.service)) {
+      const notion = await resolveNotionPersonalCatalogEntry(options);
+      if (notion) {
+        catalog = [...catalog.filter((t) => t.service !== 'notion'), ...notion.tools];
+      }
+    }
+
+    if (!nativeOwnedIds.has(MYJIRA_TOOLS[0]!.service)) {
+      const myjira = await resolveMyJiraCatalogEntry(options);
+      if (myjira) catalog = [...catalog, ...myjira.tools];
+    }
   }
 
   const terminalOnlyTools = new Set<string>();
@@ -676,6 +696,7 @@ export async function resolveToolCatalogFor(
         runtimeMode: options.runtimeMode,
         phase: options.phase ?? 'catalog',
         signal: options.signal,
+        ...(options.isFeatureEnabled ? { isFeatureEnabled: options.isFeatureEnabled } : {}),
       };
       const resolvedExtra = await options.pluginRegistry.resolveForPlugins(runtimeCtx, {
         kinds: new Set<PluginKind>(['native', 'external']),

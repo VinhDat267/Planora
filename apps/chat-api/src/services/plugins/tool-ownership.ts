@@ -59,6 +59,97 @@ export function getToolServicePrefix(toolName: string): string {
   return dot === -1 ? toolName : toolName.slice(0, dot);
 }
 
+export interface NativeRegistryInspectable {
+  list(): readonly Pick<ServicePlugin, 'id' | 'kind'>[];
+  getTrustedReplacements?: () => ReadonlyArray<TrustedReplacementRule>;
+}
+
+/**
+ * Returns the set of plugin IDs registered as `kind: 'native'` purely from
+ * registration metadata (even when runtime resolution returns null or empty).
+ * Unlike `resolveNativePluginIds`, this excludes `legacy_bridge` and `external`.
+ */
+export function registeredNativeIds(registry?: NativeRegistryInspectable): ReadonlySet<string> {
+  const ids = new Set<string>();
+  if (!registry) return ids;
+  for (const plugin of registry.list()) {
+    const kind: PluginKind = plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
+    if (kind === 'native') {
+      ids.add(plugin.id);
+    }
+  }
+  return ids;
+}
+
+/**
+ * Returns all service IDs whose authority is owned by a registered native plugin,
+ * including legacy service IDs explicitly delegated via trusted replacement rules.
+ */
+export function nativeOwnedServiceIds(registry?: NativeRegistryInspectable): ReadonlySet<string> {
+  const owned = new Set<string>(registeredNativeIds(registry));
+  if (!registry?.getTrustedReplacements) return owned;
+  for (const rule of registry.getTrustedReplacements()) {
+    if (owned.has(rule.pluginId)) {
+      owned.add(rule.replacesPluginId);
+    }
+  }
+  return owned;
+}
+
+/**
+ * Returns true if `toolName` is owned by a registered native plugin (matching either
+ * the declared ToolDefinition `service` or the tool prefix, plus trusted replacements).
+ */
+export function hasNativeAuthorityForTool(
+  toolName: string,
+  registry?: NativeRegistryInspectable,
+): boolean {
+  if (typeof toolName !== 'string' || toolName.length === 0 || !registry) {
+    return false;
+  }
+  const owned = nativeOwnedServiceIds(registry);
+  if (owned.size === 0) return false;
+  const declaredService = getToolDefinition(toolName)?.service;
+  if (declaredService && owned.has(declaredService)) {
+    return true;
+  }
+  return owned.has(getToolServicePrefix(toolName));
+}
+
+/**
+ * Returns registered native plugin IDs responsible for `toolName` (direct owner or
+ * trusted replacement) so callers can surface plugin-specific resolution errors.
+ */
+export function findNativeOwningPluginIdsForTool(
+  toolName: string,
+  registry?: NativeRegistryInspectable,
+): string[] {
+  if (typeof toolName !== 'string' || toolName.length === 0 || !registry) {
+    return [];
+  }
+  const nativeIds = registeredNativeIds(registry);
+  if (nativeIds.size === 0) return [];
+  const candidateServices = new Set<string>([getToolServicePrefix(toolName)]);
+  const declaredService = getToolDefinition(toolName)?.service;
+  if (declaredService) {
+    candidateServices.add(declaredService);
+  }
+  const owners = new Set<string>();
+  for (const svc of candidateServices) {
+    if (nativeIds.has(svc)) {
+      owners.add(svc);
+    }
+  }
+  if (registry.getTrustedReplacements) {
+    for (const rule of registry.getTrustedReplacements()) {
+      if (candidateServices.has(rule.replacesPluginId) && nativeIds.has(rule.pluginId)) {
+        owners.add(rule.pluginId);
+      }
+    }
+  }
+  return [...owners];
+}
+
 export function isLegacyOwnedTool(
   toolName: string,
   legacyBridgePluginIds?: ReadonlySet<string>,

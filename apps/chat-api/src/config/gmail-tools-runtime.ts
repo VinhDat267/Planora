@@ -4,6 +4,7 @@ import { routeIntent, type ProcessMessageInput } from '@wap/planner';
 import type { CredentialRepo } from '../db/repositories/credential-repo.js';
 import type { AdapterContext } from '../services/adapter-factory.js';
 import type { PluginRegistry } from '../services/plugins/registry.js';
+import { nativeOwnedServiceIds } from '../services/plugins/tool-ownership.js';
 import { pluginToServiceDefinition, resolveToolCatalogFor } from '../services/registered-services.js';
 import { createSandboxAdapter } from '../sandbox/index.js';
 import { createRuntimeAdapterFactory, type RuntimeMode } from './runtime-policy.js';
@@ -103,6 +104,8 @@ export interface RuntimeToolCatalogOptions {
     getCapabilities: (workspaceId: string, userId: string) => Promise<{ sites?: unknown[] } | null>;
   };
   myjiraConnection?: (userId: string, workspaceId?: string | null) => Promise<any>;
+  phase?: 'catalog' | 'planning' | 'execution';
+  isFeatureEnabled?: (flag: string) => boolean;
   pluginRegistry?: PluginRegistry;
 }
 
@@ -112,8 +115,10 @@ export async function runtimeToolCatalogWithMetadata(
   key: string,
   options: RuntimeToolCatalogOptions,
 ): Promise<RuntimeToolCatalogResult> {
+  const nativeOwnedIds = nativeOwnedServiceIds(options.pluginRegistry);
   const resolved = await resolveToolCatalogFor(repo, key, {
     ...options,
+    phase: options.phase ?? 'planning',
     runtimeMode: mode,
   });
   const personal = resolved.tools;
@@ -126,14 +131,18 @@ export async function runtimeToolCatalogWithMetadata(
   if (mode === 'live') {
     const hasSlack = personal.some((t) => t.service === 'slack');
     const hasSheets = personal.some((t) => t.service === 'sheets');
+    const slackServiceId = SLACK_EXTENDED_TOOLS[0]?.service ?? '';
+    const sheetsServiceId = SHEETS_EXTENDED_TOOLS[0]?.service ?? '';
     const unified = [
       ...personal.filter(
         (t) =>
           (!stripSharedCalendar || t.service !== 'calendar') &&
           (!stripSharedSheets || t.service !== 'sheets')
       ),
-      ...(hasSlack ? SLACK_EXTENDED_TOOLS : []),
-      ...(hasSheets && !stripSharedSheets ? SHEETS_EXTENDED_TOOLS : []),
+      ...(hasSlack && !nativeOwnedIds.has(slackServiceId) ? SLACK_EXTENDED_TOOLS : []),
+      ...(hasSheets && !stripSharedSheets && !nativeOwnedIds.has(sheetsServiceId)
+        ? SHEETS_EXTENDED_TOOLS
+        : []),
     ];
     finalTools = Array.from(new Map(unified.map((t) => [t.name, t])).values());
   } else {
@@ -152,7 +161,7 @@ export async function runtimeToolCatalogWithMetadata(
       ...(!stripSharedSheets ? SHEETS_EXTENDED_TOOLS : []),
       ...NOTION_OAUTH_TOOLS,
       ...(process.env.SANDBOX_SCENARIO === 'nine_service' ? GMAIL_TOOLS : []),
-    ];
+    ].filter((t) => !nativeOwnedIds.has(t.service));
     const nonLegacyPluginIds = new Set<string>(
       (options.pluginRegistry?.list() ?? [])
         .filter((plugin) => (plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native')) !== 'legacy_bridge')
@@ -162,16 +171,18 @@ export async function runtimeToolCatalogWithMetadata(
       ...baseTools,
       ...personal.filter(
         (t) =>
-          t.service === 'gmail' ||
-          t.service === 'mycalendar' ||
-          t.service === 'mysheets' ||
-          t.service === 'trello' ||
-          t.service === 'github' ||
-          t.service === 'telegram' ||
-          t.service === 'notion' ||
-          t.service === 'myjira' ||
-          nonLegacyPluginIds.has(t.service) ||
-          (nonLegacyPluginIds.has('external') && t.name.startsWith('ext.'))
+          (!stripSharedCalendar || t.service !== 'calendar') &&
+          (!stripSharedSheets || t.service !== 'sheets') &&
+          (t.service === 'gmail' ||
+            t.service === 'mycalendar' ||
+            t.service === 'mysheets' ||
+            t.service === 'trello' ||
+            t.service === 'github' ||
+            t.service === 'telegram' ||
+            t.service === 'notion' ||
+            t.service === 'myjira' ||
+            nonLegacyPluginIds.has(t.service) ||
+            (nonLegacyPluginIds.has('external') && t.name.startsWith('ext.')))
       ),
     ];
     finalTools = Array.from(new Map(tools.map((t) => [t.name, t])).values());

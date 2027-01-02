@@ -13,6 +13,7 @@ import {
   resolveAndValidateExecutionPlugins,
 } from '../../src/services/plugins/plan-binding.js';
 import { nativeDefinitionHash } from '../../src/services/plugins/native-definition-hash.js';
+import { registeredNativeIds } from '../../src/services/plugins/tool-ownership.js';
 import { createPluginAwareGatherSearch } from '../../src/services/plugins/gather-dispatch.js';
 import { runtimeToolCatalogWithMetadata } from '../../src/config/gmail-tools-runtime.js';
 import { createDemoPlugin, DEMO_PLUGIN_TOOLS } from './fixtures/demo-plugin.js';
@@ -398,8 +399,8 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
     });
   });
 
-  describe('P1-02: dual-authority catalog leak and legacyGather fallback when native Notion denies or throws', () => {
-    it('detects leaked catalog tools, legacyGather fallback, and duplicate lookups on simulated native Notion', async () => {
+  describe('P1-02 (Phase 6A.2 A5): single source of authority across catalog, Gather, and execution', () => {
+    it('enforces 0 leaked tools, 0 legacy lookups, 0 legacyGather fallbacks when native Notion returns null/throws/empty, 1 lookup when valid, and forwards jiraContext for MyJira Gather', async () => {
       const fixtures = createPhase6BaseFixtures();
       let legacyLookupCount = 0;
       const countingNotionConnection = async (uid: string) => {
@@ -410,6 +411,10 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
         ...fixtures,
         notionConnection: countingNotionConnection,
       });
+
+      // registeredNativeIds reflects registration only (excludes legacy_bridge and external)
+      const baseNativeIds = registeredNativeIds(baseWithCounter);
+      expect([...baseNativeIds].sort()).toEqual(['github', 'trello']);
 
       const ctx: PluginRuntimeContext = {
         userId: PHASE6_FIXTURE_IDS.userA,
@@ -425,19 +430,21 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
         new Map([['notion', 'native']]),
         new Map([['notion', async () => null]]),
       );
+      expect(registeredNativeIds(nativeNullReg).has('notion')).toBe(true);
 
       let legacyGatherCalls = 0;
       const gatherOnNull = createPluginAwareGatherSearch({
         pluginRegistry: nativeNullReg,
         hasWorkspaceRepo: true,
         runtimeMode: 'live',
-        legacyGather: async () => {
+        legacyGather: async ({ tool }) => {
           legacyGatherCalls += 1;
-          return { databases: [{ id: PHASE6_FIXTURE_IDS.notionDbPersonal }] };
+          return { legacyTool: tool };
         },
       });
 
-      const catalogOnNull = await runtimeToolCatalogWithMetadata(
+      legacyLookupCount = 0;
+      const liveCatalogOnNull = await runtimeToolCatalogWithMetadata(
         'live',
         fixtures.credentialRepo,
         PHASE6_FIXTURE_ENCRYPTION_KEY,
@@ -451,18 +458,45 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
           pluginRegistry: nativeNullReg,
         },
       );
-      const leakedNotionTools = catalogOnNull.tools.filter((t) => t.service === 'notion');
-      await gatherOnNull({
-        tool: 'notion.search_databases',
-        args: { query: 'sprint' },
-        actor: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'personal', workspaceId: null },
-      });
+      expect(liveCatalogOnNull.tools.filter((t) => t.service === 'notion')).toEqual([]);
+      expect(legacyLookupCount).toBe(0);
 
-      // Evidence on base dd2b4512: catalog still exposes 11 Notion tools and Gather falls back once
-      expect(leakedNotionTools).toHaveLength(11);
+      // Sandbox mode must ALSO exclude denied native Notion tools (no ALL_TOOLS/NOTION_OAUTH_TOOLS leak)
+      const sandboxCatalogOnNull = await runtimeToolCatalogWithMetadata(
+        'sandbox',
+        fixtures.credentialRepo,
+        PHASE6_FIXTURE_ENCRYPTION_KEY,
+        {
+          userId: PHASE6_FIXTURE_IDS.userA,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          gmailEnabled: false,
+          notionEnabled: true,
+          notionConnection: countingNotionConnection,
+          pluginRegistry: nativeNullReg,
+        },
+      );
+      expect(sandboxCatalogOnNull.tools.filter((t) => t.service === 'notion')).toEqual([]);
+      expect(legacyLookupCount).toBe(0);
+
+      await expect(
+        gatherOnNull({
+          tool: 'notion.search_databases',
+          args: { query: 'sprint' },
+          actor: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'personal', workspaceId: null },
+        }),
+      ).rejects.toThrow(/TOOL_UNAVAILABLE/);
+      expect(legacyGatherCalls).toBe(0);
+
+      // Unmigrated legacy_bridge control ID (slack) still delegates cleanly to legacyGather
+      const controlLegacyOut = await gatherOnNull({
+        tool: 'slack.search_channels',
+        args: { query: 'general' },
+        actor: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'organization', workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg },
+      });
+      expect(controlLegacyOut).toEqual({ legacyTool: 'slack.search_channels' });
       expect(legacyGatherCalls).toBe(1);
 
-      // Capture comparator detects divergence from expected denied snapshot (0 tools, 0 fallback calls)
       const expectedDeniedSnapshot: BehaviorSnapshot = {
         caseId: 'p1-02:notion-denied',
         phase: 'planning',
@@ -474,17 +508,17 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
         branchCalled: 'blocked_denied',
         outputShape: 'error',
         nextPageToken: null,
-        policyCheck: { ok: false, code: 'TOOL_UNAVAILABLE' },
+        policyCheck: { ok: true },
         counts: { legacyLookupCalls: 0, adapterCalls: 0, transportCalls: 0, reads: 0, writes: 0 },
-        receiptStatus: 'blocked',
+        receiptStatus: 'none',
       };
-      const simulatedNullSnapshot = await captureBehavior(
+      const fixedNullSnapshot = await captureBehavior(
         nativeNullReg,
         ctx,
         'p1-02:notion-denied',
         {
           serviceFilter: 'notion',
-          catalogProbe: async () => catalogOnNull.tools.filter((t) => t.service === 'notion'),
+          catalogProbe: async () => liveCatalogOnNull.tools.filter((t) => t.service === 'notion'),
           gatherProbe: {
             tool: 'notion.search_databases',
             args: { query: 'sprint' },
@@ -492,11 +526,9 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
           },
         },
       );
-      const nullDiffs = compareBehavior(expectedDeniedSnapshot, simulatedNullSnapshot);
-      expect(nullDiffs.some((d) => d.includes('visibleTools'))).toBe(true);
-      expect(nullDiffs.some((d) => d.includes('branchCalled'))).toBe(true);
+      expect(compareBehavior(expectedDeniedSnapshot, fixedNullSnapshot)).toEqual([]);
 
-      // 2. Simulated native throws while legacy lookup reports connected
+      // 2. Simulated native throws while legacy lookup reports connected -> 0 tools, 0 legacyGather, error surfaced
       const nativeThrowReg = cloneWithSimulatedKind(
         baseWithCounter,
         new Map([['notion', 'native']]),
@@ -509,6 +541,23 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
           ],
         ]),
       );
+      legacyLookupCount = 0;
+      const liveCatalogOnThrow = await runtimeToolCatalogWithMetadata(
+        'live',
+        fixtures.credentialRepo,
+        PHASE6_FIXTURE_ENCRYPTION_KEY,
+        {
+          userId: PHASE6_FIXTURE_IDS.userA,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          gmailEnabled: false,
+          notionEnabled: true,
+          notionConnection: countingNotionConnection,
+          pluginRegistry: nativeThrowReg,
+        },
+      );
+      expect(liveCatalogOnThrow.tools.filter((t) => t.service === 'notion')).toEqual([]);
+      expect(legacyLookupCount).toBe(0);
       const simulatedThrowSnapshot = await captureBehavior(
         nativeThrowReg,
         ctx,
@@ -525,13 +574,66 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
       expect(simulatedThrowSnapshot.resolverStatus.errorsByPlugin.notion).toContain(
         'NOTION_NATIVE_BACKEND_DOWN',
       );
-      expect(simulatedThrowSnapshot.branchCalled).toBe('legacy_gather');
-      expect(simulatedThrowSnapshot.counts.legacyLookupCalls).toBe(1);
+      expect(simulatedThrowSnapshot.branchCalled).toBe('blocked_error');
+      expect(simulatedThrowSnapshot.counts.legacyLookupCalls).toBe(0);
 
-      // 3. Valid connected case: legacy path + simulated native path double-invokes notionConnection
+      // 3. Simulated native returns empty tools: [] -> 0 tools, 0 legacyGather
+      const nativeEmptyReg = cloneWithSimulatedKind(
+        baseWithCounter,
+        new Map([['notion', 'native']]),
+        new Map([
+          [
+            'notion',
+            async () => ({
+              pluginId: 'notion',
+              tools: [],
+              bindings: {},
+              toolBindings: {},
+              createAdapter: async () => ({ execute: async () => ({}) }),
+            }),
+          ],
+        ]),
+      );
+      legacyLookupCount = 0;
+      const liveCatalogOnEmpty = await runtimeToolCatalogWithMetadata(
+        'live',
+        fixtures.credentialRepo,
+        PHASE6_FIXTURE_ENCRYPTION_KEY,
+        {
+          userId: PHASE6_FIXTURE_IDS.userA,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          gmailEnabled: false,
+          notionEnabled: true,
+          notionConnection: countingNotionConnection,
+          pluginRegistry: nativeEmptyReg,
+        },
+      );
+      expect(liveCatalogOnEmpty.tools.filter((t) => t.service === 'notion')).toEqual([]);
+      expect(legacyLookupCount).toBe(0);
+      let emptyLegacyGatherCalls = 0;
+      const gatherOnEmpty = createPluginAwareGatherSearch({
+        pluginRegistry: nativeEmptyReg,
+        hasWorkspaceRepo: true,
+        runtimeMode: 'live',
+        legacyGather: async () => {
+          emptyLegacyGatherCalls += 1;
+          return { databases: [] };
+        },
+      });
+      await expect(
+        gatherOnEmpty({
+          tool: 'notion.search_databases',
+          args: { query: 'sprint' },
+          actor: { userId: PHASE6_FIXTURE_IDS.userA, workspaceMode: 'personal', workspaceId: null },
+        }),
+      ).rejects.toThrow(/TOOL_UNAVAILABLE/);
+      expect(emptyLegacyGatherCalls).toBe(0);
+
+      // 4. Valid connected simulated native Notion: single lookup call during catalog build (no double lookup!)
       legacyLookupCount = 0;
       const nativeValidReg = cloneWithSimulatedKind(baseWithCounter, new Map([['notion', 'native']]));
-      await runtimeToolCatalogWithMetadata(
+      const validCatalog = await runtimeToolCatalogWithMetadata(
         'live',
         fixtures.credentialRepo,
         PHASE6_FIXTURE_ENCRYPTION_KEY,
@@ -545,7 +647,118 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
           pluginRegistry: nativeValidReg,
         },
       );
-      expect(legacyLookupCount).toBe(2);
+      expect(validCatalog.tools.filter((t) => t.service === 'notion').length).toBeGreaterThan(0);
+      expect(legacyLookupCount).toBe(1);
+
+      // 5. Conflicting native plugins claiming same tool block contested tool while healthy plugin still works
+      const conflictReg = cloneWithSimulatedKind(baseWithCounter, new Map([['notion', 'native']]));
+      conflictReg.allowTrustedReplacement('notion_shadow', 'notion');
+      conflictReg.register({
+        id: 'notion_shadow',
+        kind: 'native',
+        displayName: 'Notion Shadow',
+        description: 'Conflicting Notion claimant',
+        ui: { category: 'knowledge_base', iconKey: 'notion', connectMode: 'oauth2' },
+        resolveRuntime: async (rCtx) => {
+          const orig = await nativeValidReg.get('notion')!.resolveRuntime(rCtx);
+          if (!orig) return null;
+          return {
+            ...orig,
+            pluginId: 'notion_shadow',
+            bindings: {
+              'native:notion_shadow': {
+                ...Object.values(orig.bindings)[0]!,
+                pluginId: 'notion_shadow',
+                bindingKey: 'native:notion_shadow',
+              },
+            },
+            toolBindings: Object.fromEntries(orig.tools.map((t) => [t.name, 'native:notion_shadow'])),
+          };
+        },
+      });
+      conflictReg.register(createDemoPlugin());
+      const conflictCatalog = await runtimeToolCatalogWithMetadata(
+        'live',
+        fixtures.credentialRepo,
+        PHASE6_FIXTURE_ENCRYPTION_KEY,
+        {
+          userId: PHASE6_FIXTURE_IDS.userA,
+          workspaceMode: 'personal',
+          workspaceId: null,
+          gmailEnabled: false,
+          notionEnabled: true,
+          notionConnection: countingNotionConnection,
+          pluginRegistry: conflictReg,
+        },
+      );
+      expect(conflictCatalog.tools.some((t) => t.name === 'notion.search_databases')).toBe(false);
+      expect(conflictCatalog.tools.some((t) => t.name === 'demo.list_items')).toBe(true);
+
+      // 6. Simulated native MyJira in Gather receives verified jiraContext (allowed when true, blocked before HTTP & legacyGather when false/missing)
+      const myjiraHttpCalls: Array<{ tool: string; args: unknown }> = [];
+      let myjiraLegacyGatherCalls = 0;
+      const nativeMyJiraReg = cloneWithSimulatedKind(
+        baseWithCounter,
+        new Map([['myjira', 'native']]),
+        new Map([
+          [
+            'myjira',
+            async (rCtx) => {
+              const orig = await baseWithCounter.get('myjira')!.resolveRuntime(rCtx);
+              if (!orig) return null;
+              return {
+                ...orig,
+                createAdapter: async () => ({
+                  execute: async (t, a) => {
+                    myjiraHttpCalls.push({ tool: t, args: a });
+                    return { issues: [{ key: 'ATIT-1' }] };
+                  },
+                }),
+              };
+            },
+          ],
+        ]),
+      );
+      const myjiraGather = createPluginAwareGatherSearch({
+        pluginRegistry: nativeMyJiraReg,
+        hasWorkspaceRepo: true,
+        runtimeMode: 'live',
+        legacyGather: async () => {
+          myjiraLegacyGatherCalls += 1;
+          return { issues: [] };
+        },
+      });
+
+      // Missing / false jiraContext -> blocked before both native adapter & legacyGather
+      await expect(
+        myjiraGather({
+          tool: 'myjira.search_issues',
+          args: { jql: 'project = ATIT' },
+          actor: {
+            userId: PHASE6_FIXTURE_IDS.userA,
+            workspaceMode: 'organization',
+            workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
+            jiraContext: false,
+          },
+        }),
+      ).rejects.toThrow(/TOOL_UNAVAILABLE/);
+      expect(myjiraHttpCalls).toHaveLength(0);
+      expect(myjiraLegacyGatherCalls).toBe(0);
+
+      // Verified jiraContext: true -> executes through native adapter with 0 legacyGather calls
+      const myjiraOut = await myjiraGather({
+        tool: 'myjira.search_issues',
+        args: { jql: 'project = ATIT' },
+        actor: {
+          userId: PHASE6_FIXTURE_IDS.userA,
+          workspaceMode: 'organization',
+          workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
+          jiraContext: true,
+        },
+      });
+      expect(myjiraOut).toEqual({ issues: [{ key: 'ATIT-1' }] });
+      expect(myjiraHttpCalls).toHaveLength(1);
+      expect(myjiraLegacyGatherCalls).toBe(0);
     });
   });
 
