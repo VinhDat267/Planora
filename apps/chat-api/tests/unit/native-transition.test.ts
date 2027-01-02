@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createGmailToolAdapter, GMAIL_SEARCH_PAGE_TOOL } from '@wap/tool-adapters';
 import {
   GMAIL_TOOLS,
+  MYJIRA_TOOLS,
   validateSchemaValue,
   type PlanResponse,
   type PluginRuntimeContext,
@@ -13,6 +14,7 @@ import {
   type ToolDefinition,
 } from '@wap/tool-schemas';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
+import { ChatService } from '../../src/services/chat-service.js';
 import { ExecutionService } from '../../src/services/execution-service.js';
 import {
   bindPlanToRuntime,
@@ -20,7 +22,10 @@ import {
   resolveAndValidateExecutionPlugins,
 } from '../../src/services/plugins/plan-binding.js';
 import { nativeDefinitionHash } from '../../src/services/plugins/native-definition-hash.js';
-import { registeredNativeIds } from '../../src/services/plugins/tool-ownership.js';
+import {
+  evaluateRuntimeFeatureFlag,
+  registeredNativeIds,
+} from '../../src/services/plugins/tool-ownership.js';
 import { createPluginAwareGatherSearch } from '../../src/services/plugins/gather-dispatch.js';
 import { runtimeToolCatalogWithMetadata } from '../../src/config/gmail-tools-runtime.js';
 import { createDemoPlugin, DEMO_PLUGIN_TOOLS } from './fixtures/demo-plugin.js';
@@ -740,6 +745,14 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
         pluginRegistry: nativeMyJiraReg,
         hasWorkspaceRepo: true,
         runtimeMode: 'live',
+        isFeatureEnabled: (flag, a) =>
+          evaluateRuntimeFeatureFlag(flag, {
+            jiraAvailable: true,
+            jiraLlmEgressEnabled: true,
+            workspaceMode: a?.workspaceMode,
+            workspaceId: a?.workspaceId,
+            jiraContext: a?.jiraContext,
+          }),
         legacyGather: async () => {
           myjiraLegacyGatherCalls += 1;
           return { issues: [] };
@@ -2165,6 +2178,284 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
         expect(res.error).toContain(raceStatus);
         expect(res.repreviewRequired).toBeUndefined();
       }
+    });
+  });
+
+  describe('Task 7 (G2A jiraPlanningAllowed): enforces fail-closed feature flag across Gather, ChatService, and ExecutionService', () => {
+    it('blocks native myjira when jiraContext=true but jiraLlmEgressEnabled=false or workspaceMode=personal across Gather, ChatService, and ExecutionService with 0 adapter and 0 legacyGather calls', async () => {
+      const myjiraSearchTool = MYJIRA_TOOLS.find((t) => t.name === 'myjira.search_issues')!;
+      const myjiraCommentTool = MYJIRA_TOOLS.find((t) => t.name === 'myjira.add_comment')!;
+      const adapterCalls: Array<{ tool: string; args: unknown }> = [];
+      let legacyGatherCalls = 0;
+
+      // Simulated native myjira plugin that relies strictly on ctx.isFeatureEnabled('jiraPlanningAllowed') === true
+      const strictG2AMyJiraReg = new PluginRegistry();
+      strictG2AMyJiraReg.register({
+        id: 'myjira',
+        kind: 'native',
+        displayName: 'MyJira',
+        description: 'Simulated native MyJira honoring jiraPlanningAllowed',
+        ui: { category: 'work', iconKey: 'myjira', connectMode: 'personal_oauth' },
+        resolveRuntime: async (ctx) => {
+          if (ctx.isFeatureEnabled?.('jiraPlanningAllowed') !== true) {
+            return null;
+          }
+          return {
+            pluginId: 'myjira',
+            tools: [myjiraSearchTool, myjiraCommentTool],
+            bindings: {
+              'native:myjira': {
+                pluginId: 'myjira',
+                bindingKey: 'native:myjira',
+                credentialId: 'cred-myjira-g2a',
+                identityVersion: 1,
+                metadata: { workspaceId: ctx.workspaceId ?? PHASE6_FIXTURE_IDS.workspaceOrg },
+              },
+            },
+            toolBindings: {
+              'myjira.search_issues': 'native:myjira',
+              'myjira.add_comment': 'native:myjira',
+            },
+            createAdapter: async () => ({
+              execute: async (tool: string, args: unknown) => {
+                adapterCalls.push({ tool, args });
+                return { issues: [{ key: 'ATIT-7' }] };
+              },
+            }),
+          };
+        },
+      });
+
+      // 1. Gather with jiraLlmEgressEnabled=false (and default fail-closed) blocks even when jiraContext=true
+      const gatherEgressOff = createPluginAwareGatherSearch({
+        pluginRegistry: strictG2AMyJiraReg,
+        hasWorkspaceRepo: true,
+        runtimeMode: 'live',
+        isFeatureEnabled: (flag, a) =>
+          evaluateRuntimeFeatureFlag(flag, {
+            jiraAvailable: true,
+            jiraLlmEgressEnabled: false,
+            workspaceMode: a?.workspaceMode,
+            workspaceId: a?.workspaceId,
+            jiraContext: a?.jiraContext,
+          }),
+        legacyGather: async () => {
+          legacyGatherCalls += 1;
+          return { issues: [] };
+        },
+      });
+      await expect(
+        gatherEgressOff({
+          tool: 'myjira.search_issues',
+          args: { jql: 'project = ATIT' },
+          actor: {
+            userId: PHASE6_FIXTURE_IDS.userA,
+            workspaceMode: 'organization',
+            workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
+            jiraContext: true,
+          },
+        }),
+      ).rejects.toThrow(/TOOL_UNAVAILABLE/);
+
+      // Gather with egress ON but personal workspaceMode also blocks
+      const gatherEgressOn = createPluginAwareGatherSearch({
+        pluginRegistry: strictG2AMyJiraReg,
+        hasWorkspaceRepo: true,
+        runtimeMode: 'live',
+        isFeatureEnabled: (flag, a) =>
+          evaluateRuntimeFeatureFlag(flag, {
+            jiraAvailable: true,
+            jiraLlmEgressEnabled: true,
+            workspaceMode: a?.workspaceMode,
+            workspaceId: a?.workspaceId,
+            jiraContext: a?.jiraContext,
+          }),
+        legacyGather: async () => {
+          legacyGatherCalls += 1;
+          return { issues: [] };
+        },
+      });
+      await expect(
+        gatherEgressOn({
+          tool: 'myjira.search_issues',
+          args: { jql: 'project = ATIT' },
+          actor: {
+            userId: PHASE6_FIXTURE_IDS.userA,
+            workspaceMode: 'personal',
+            workspaceId: null,
+            jiraContext: true,
+          },
+        }),
+      ).rejects.toThrow(/TOOL_UNAVAILABLE/);
+      expect(adapterCalls).toHaveLength(0);
+      expect(legacyGatherCalls).toBe(0);
+
+      // 2. ChatService plan-binding with jiraLlmEgressEnabled=false & conv.jira_context=true blocks myjira plan preview
+      const createdPlans: any[] = [];
+      const chatEvents: Array<{ event: string; payload: any }> = [];
+      const chatSvc = new ChatService({
+        pluginRegistry: strictG2AMyJiraReg,
+        jiraLlmEgressEnabled: false,
+        enforceJiraG2AContainment: false,
+        convRepo: {
+          getConversation: async () => ({
+            id: '60000000-0000-4000-8000-000000000701',
+            user_id: PHASE6_FIXTURE_IDS.userA,
+            workspace_mode: 'organization',
+            workspace_id: PHASE6_FIXTURE_IDS.workspaceOrg,
+            jira_context: true,
+          }),
+          updateTitle: async () => {},
+          touch: async () => {},
+        } as any,
+        workspaceRepo: {
+          findMember: async () => ({ status: 'active', role: 'admin' }),
+          getMembership: async () => ({ status: 'active', role: 'admin' }),
+        } as any,
+        msgRepo: {
+          createMessage: async (_convId: string, role: string, content: string, metadata?: any) => ({
+            id: `m-${Date.now()}`,
+            role,
+            content,
+            metadata,
+          }),
+          listMessages: async () => [],
+        } as any,
+        planRepo: {
+          createPlan: async (p: any) => {
+            createdPlans.push(p);
+            return { id: 'p-1', ...p };
+          },
+          getLatestPendingPlan: async () => null,
+        } as any,
+        planner: {
+          processMessage: async () => ({
+            kind: 'plan',
+            thinking: 'Jira comment',
+            summary: 'Comment on Jira issue',
+            warnings: [],
+            steps: [
+              {
+                id: 's1',
+                tool: 'myjira.add_comment',
+                description: 'Comment',
+                args: { siteId: 'site-1', issueKey: 'ATIT-7', body: 'hi' },
+                dependsOn: [],
+              },
+            ],
+          }),
+        } as any,
+        eventEmitter: {
+          emit: (event, payload) => chatEvents.push({ event, payload }),
+        },
+      });
+      await chatSvc.handleUserMessage({
+        conversationId: '60000000-0000-4000-8000-000000000701',
+        userId: PHASE6_FIXTURE_IDS.userA,
+        content: 'Comment on ATIT-7',
+      });
+      await vi.waitFor(() =>
+        expect(chatEvents.some((e) => e.event === 'refusal' || e.event === 'error' || e.event === 'plan_preview')).toBe(
+          true,
+        ),
+      );
+      expect(createdPlans).toHaveLength(0);
+      expect(chatEvents.some((e) => e.event === 'refusal')).toBe(true);
+      expect(chatEvents.some((e) => e.event === 'plan_preview')).toBe(false);
+
+      // 3. ExecutionService with jiraLlmEgressEnabled=false (or personal workspace) blocks previously bound myjira plan
+      const allowedRt = await strictG2AMyJiraReg.resolve({
+        userId: PHASE6_FIXTURE_IDS.userA,
+        workspaceMode: 'organization',
+        workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
+        phase: 'planning',
+        isFeatureEnabled: (flag) =>
+          evaluateRuntimeFeatureFlag(flag, {
+            jiraAvailable: true,
+            jiraLlmEgressEnabled: true,
+            workspaceMode: 'organization',
+            workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
+            jiraContext: true,
+          }),
+      });
+      const boundMyJiraPlan = bindPlanToRuntime(
+        {
+          kind: 'plan',
+          thinking: 'Jira comment',
+          summary: 'Comment on Jira issue',
+          warnings: [],
+          steps: [
+            {
+              id: 's1',
+              tool: 'myjira.add_comment',
+              description: 'Comment',
+              args: { siteId: 'site-1', issueKey: 'ATIT-7', body: 'hi' },
+              dependsOn: [],
+            },
+          ],
+        },
+        allowedRt,
+      );
+      const planText = JSON.stringify(boundMyJiraPlan);
+      const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
+
+      const execCases = [
+        {
+          label: 'jiraLlmEgressEnabled=false',
+          jiraLlmEgressEnabled: false,
+          workspaceMode: 'organization' as const,
+          workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg,
+        },
+        {
+          label: 'workspaceMode=personal',
+          jiraLlmEgressEnabled: true,
+          workspaceMode: 'personal' as const,
+          workspaceId: null,
+        },
+      ];
+      for (const ec of execCases) {
+        const planId = `50000000-0000-4000-8000-00000000070${ec.jiraLlmEgressEnabled ? '2' : '1'}`;
+        const conv = {
+          id: '60000000-0000-4000-8000-000000000702',
+          user_id: PHASE6_FIXTURE_IDS.userA,
+          workspace_mode: ec.workspaceMode,
+          workspace_id: ec.workspaceId,
+          jira_context: true,
+        };
+        const execSvc = new ExecutionService({
+          runtimeMode: 'live',
+          pluginRegistry: strictG2AMyJiraReg,
+          jiraLlmEgressEnabled: ec.jiraLlmEgressEnabled,
+          enforceReportGrounding: false,
+          enforceJiraG2AContainment: false,
+          adapterFactory: { getAdapterForService: async () => { throw new Error('unexpected'); } },
+          workspaceRepo: {
+            findMember: async () => ({ status: 'active', role: 'admin' }),
+            getMembership: async () => ({ status: 'active', role: 'admin' }),
+          } as any,
+          convRepo: { getConversation: async () => conv } as any,
+          planRepo: {
+            getPlan: async () => ({
+              id: planId,
+              conv_id: conv.id,
+              plan_json: boundMyJiraPlan,
+              plan_text: planText,
+              plan_hash: planHash,
+              status: 'pending',
+              expires_at: new Date(Date.now() + 30 * 60_000),
+              decided_at: null,
+            }),
+            approvePlan: async () => true,
+            updatePlanStatus: async () => {},
+          } as any,
+          stepRepo: { listSteps: async () => [] } as any,
+        });
+        const approveRes = await execSvc.approveAndStart(planId, PHASE6_FIXTURE_IDS.userA, { planHash });
+        expect(approveRes.success, `Expected ExecutionService to block myjira under ${ec.label}`).toBe(false);
+        expect(approveRes.status).toBe(409);
+      }
+      expect(adapterCalls).toHaveLength(0);
+      expect(legacyGatherCalls).toBe(0);
     });
   });
 });

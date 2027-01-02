@@ -34,8 +34,16 @@ import {
   revalidateStepBinding,
   stripForgedPluginBindings,
 } from '../../src/services/plugins/plan-binding.js';
-import { nativeDefinitionHash } from '../../src/services/plugins/native-definition-hash.js';
-import { computeExpectedNativeDefinitionHash } from '../helpers/native-parity.js';
+import {
+  buildNativeDefinitionHashMap,
+  nativeDefinitionHash,
+} from '../../src/services/plugins/native-definition-hash.js';
+import {
+  PHASE6_FIXTURE_IDS,
+  buildPhase6BaseRegistry,
+  computeExpectedNativeDefinitionHash,
+  createPhase6BaseFixtures,
+} from '../helpers/native-parity.js';
 import { ChatService } from '../../src/services/chat-service.js';
 import { encryptCredentials } from '@wap/tool-adapters';
 import { createPluginRegistry } from '../../src/services/plugins/register.js';
@@ -2786,5 +2794,51 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
         notionRuntime,
       ),
     ).toMatchObject({ valid: false, code: 'IDENTITY_VERSION_CHANGED', requiresRepreview: true });
+  });
+
+  it('Task 7 (A4b hash map & cross-phase parity): verifies buildNativeDefinitionHashMap and planning === execution hashes across all 13 built-in services', async () => {
+    expect(buildNativeDefinitionHashMap([])).toEqual({});
+    const sampleTools = [ALL_TOOLS[0]!, GMAIL_TOOLS[0]!, MYSLACK_DECLARED_TOOLS[0] as unknown as ToolDefinition];
+    const hashMap = buildNativeDefinitionHashMap(sampleTools);
+    expect(Object.keys(hashMap).sort()).toEqual(sampleTools.map((t) => t.name).sort());
+    for (const tool of sampleTools) {
+      expect(hashMap[tool.name]).toBe(nativeDefinitionHash(tool));
+      expect(hashMap[tool.name]).toBe(computeExpectedNativeDefinitionHash(tool));
+    }
+
+    const fixtures = createPhase6BaseFixtures();
+    const registry = buildPhase6BaseRegistry(fixtures, {
+      enableMySheetsDriveWriteTools: true,
+      myslackWritesEnabled: true,
+    });
+
+    const modes: Array<{ workspaceMode: 'personal' | 'organization'; workspaceId: string | null }> = [
+      { workspaceMode: 'personal', workspaceId: null },
+      { workspaceMode: 'organization', workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg },
+    ];
+
+    let comparedTools = 0;
+    for (const { workspaceMode, workspaceId } of modes) {
+      const baseCtx = {
+        userId: PHASE6_FIXTURE_IDS.userA,
+        workspaceMode,
+        workspaceId,
+        runtimeMode: 'live' as const,
+        isFeatureEnabled: (flag: string) => flag === 'jiraPlanningAllowed' || flag === 'jiraContext',
+      };
+      const planningRt = await registry.resolve({ ...baseCtx, phase: 'planning' });
+      const executionRt = await registry.resolve({ ...baseCtx, phase: 'execution' });
+
+      for (const [toolName, planningDef] of planningRt.toolMap) {
+        const execDef = executionRt.toolMap.get(toolName);
+        if (!execDef) continue;
+        comparedTools += 1;
+        expect(
+          nativeDefinitionHash(planningDef),
+          `Planning vs execution nativeDefinitionHash drift for '${toolName}' in ${workspaceMode} mode`,
+        ).toBe(nativeDefinitionHash(execDef));
+      }
+    }
+    expect(comparedTools).toBeGreaterThan(50);
   });
 });

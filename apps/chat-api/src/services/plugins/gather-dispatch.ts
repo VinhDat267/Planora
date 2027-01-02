@@ -18,10 +18,11 @@ import type {
 import type { PluginRegistry, ScopedPluginResolution } from './registry.js';
 import {
   ToolOwnershipConflictError,
+  evaluateRuntimeFeatureFlag,
   findNativeOwningPluginIdsForTool,
   getToolServicePrefix,
-  hasNativeAuthorityForTool,
   isLegacyOwnedTool,
+  resolvePluginKind,
 } from './tool-ownership.js';
 
 export interface GatherActor {
@@ -82,10 +83,7 @@ export interface PluginAwareGatherSearchDeps {
   runtimeMode?: 'sandbox' | 'live';
   legacyGather: (request: GatherSearchRequest) => Promise<unknown>;
   externalReadAllowed?: (context: ExternalReadPolicyContext) => Promise<boolean> | boolean;
-}
-
-function resolvePluginKind(plugin: { id: string; kind?: PluginKind }): PluginKind {
-  return plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
+  isFeatureEnabled?: (flag: string, actor?: GatherActor) => boolean;
 }
 
 /**
@@ -423,9 +421,15 @@ export function createPluginAwareGatherSearch(
           actorId: actor?.userId,
           signal,
           isFeatureEnabled: (flag: string) =>
-            flag === 'jiraContext' || flag === 'jiraPlanningAllowed'
-              ? actor?.jiraContext === true
-              : false,
+            deps.isFeatureEnabled
+              ? deps.isFeatureEnabled(flag, actor)
+              : evaluateRuntimeFeatureFlag(flag, {
+                  jiraAvailable: false,
+                  jiraLlmEgressEnabled: false,
+                  workspaceMode,
+                  workspaceId,
+                  jiraContext: actor?.jiraContext,
+                }),
         },
         { kinds: new Set<PluginKind>(['native', 'external']), faultIsolate: true },
       );
@@ -480,8 +484,9 @@ export function createPluginAwareGatherSearch(
       }
 
       const serviceName = getToolServicePrefix(tool);
-      if (hasNativeAuthorityForTool(tool, registry)) {
-        for (const ownerId of findNativeOwningPluginIdsForTool(tool, registry)) {
+      const nativeOwners = findNativeOwningPluginIdsForTool(tool, registry);
+      if (nativeOwners.length > 0) {
+        for (const ownerId of nativeOwners) {
           const ownerErr = nativeRes.errorsByPlugin.get(ownerId);
           if (ownerErr) {
             throw ownerErr;

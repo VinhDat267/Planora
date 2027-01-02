@@ -15,6 +15,7 @@ import {
   isPlainObject,
   type PluginKind,
   type ServicePlugin,
+  type WorkspaceMode,
 } from '@wap/tool-schemas';
 
 export const EXT_BINDING_KEY_PATTERN =
@@ -64,6 +65,45 @@ export interface NativeRegistryInspectable {
   getTrustedReplacements?: () => ReadonlyArray<TrustedReplacementRule>;
 }
 
+export interface RuntimeFeatureFlagContext {
+  readonly jiraAvailable?: boolean;
+  readonly jiraLlmEgressEnabled?: boolean;
+  readonly workspaceMode?: WorkspaceMode;
+  readonly workspaceId?: string | null;
+  readonly jiraContext?: boolean;
+}
+
+/**
+ * Resolves a plugin's effective kind, defaulting non-external plugins with omitted
+ * `kind` to `'native'` and `'external'` to `'external'`.
+ */
+export function resolvePluginKind(plugin: Pick<ServicePlugin, 'id' | 'kind'>): PluginKind {
+  return plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
+}
+
+/**
+ * Unified server-side feature-flag evaluator enforcing G2A containment across
+ * catalog resolution, Gather, ChatService plan-binding, and ExecutionService.
+ */
+export function evaluateRuntimeFeatureFlag(
+  flag: string,
+  ctx: RuntimeFeatureFlagContext,
+): boolean {
+  if (flag === 'jiraContext') {
+    return ctx.jiraContext === true;
+  }
+  if (flag === 'jiraPlanningAllowed') {
+    return (
+      ctx.jiraAvailable !== false &&
+      ctx.jiraLlmEgressEnabled !== false &&
+      ctx.jiraContext === true &&
+      ctx.workspaceMode === 'organization' &&
+      Boolean(ctx.workspaceId)
+    );
+  }
+  return false;
+}
+
 /**
  * Returns the set of plugin IDs registered as `kind: 'native'` purely from
  * registration metadata (even when runtime resolution returns null or empty).
@@ -73,8 +113,7 @@ export function registeredNativeIds(registry?: NativeRegistryInspectable): Reado
   const ids = new Set<string>();
   if (!registry) return ids;
   for (const plugin of registry.list()) {
-    const kind: PluginKind = plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
-    if (kind === 'native') {
+    if (resolvePluginKind(plugin) === 'native') {
       ids.add(plugin.id);
     }
   }
@@ -104,16 +143,7 @@ export function hasNativeAuthorityForTool(
   toolName: string,
   registry?: NativeRegistryInspectable,
 ): boolean {
-  if (typeof toolName !== 'string' || toolName.length === 0 || !registry) {
-    return false;
-  }
-  const owned = nativeOwnedServiceIds(registry);
-  if (owned.size === 0) return false;
-  const declaredService = getToolDefinition(toolName)?.service;
-  if (declaredService && owned.has(declaredService)) {
-    return true;
-  }
-  return owned.has(getToolServicePrefix(toolName));
+  return findNativeOwningPluginIdsForTool(toolName, registry).length > 0;
 }
 
 /**

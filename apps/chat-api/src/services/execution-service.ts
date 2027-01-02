@@ -71,7 +71,10 @@ import {
   resolveNativePluginIds,
   type ResolveExecutionPluginsOptions,
 } from './plugins/plan-binding.js';
-import { extractExternalConnectorUuid } from './plugins/tool-ownership.js';
+import {
+  evaluateRuntimeFeatureFlag,
+  extractExternalConnectorUuid,
+} from './plugins/tool-ownership.js';
 
 export interface ApproveResult {
   success: boolean;
@@ -105,6 +108,8 @@ export interface ExecutionServiceOptions {
   };
   jiraLeaseManager?: JiraLeaseManager;
   jiraNativeVerifier?: any;
+  jiraAvailable?: boolean;
+  jiraLlmEgressEnabled?: boolean;
   reportEvidenceStore?: ReportArtifactStore;
   enforceReportGrounding?: boolean;
   enforceJiraG2AContainment?: boolean;
@@ -131,6 +136,8 @@ export class ExecutionService {
   private msgRepo?: Pick<MessageRepo, 'createMessage' | 'listMessages'>;
   private jiraLeaseManager?: JiraLeaseManager;
   private jiraNativeVerifier?: any;
+  private jiraAvailable?: boolean;
+  private jiraLlmEgressEnabled?: boolean;
   private reportEvidenceStore?: ReportArtifactStore;
   private enforceReportGrounding?: boolean;
   private enforceJiraG2AContainment: boolean;
@@ -164,6 +171,8 @@ export class ExecutionService {
     this.msgRepo = options.msgRepo;
     this.jiraLeaseManager = options.jiraLeaseManager;
     this.jiraNativeVerifier = options.jiraNativeVerifier;
+    this.jiraAvailable = options.jiraAvailable;
+    this.jiraLlmEgressEnabled = options.jiraLlmEgressEnabled;
     this.reportEvidenceStore = options.reportEvidenceStore;
     this.enforceReportGrounding = options.enforceReportGrounding ?? true;
     this.enforceJiraG2AContainment =
@@ -273,9 +282,13 @@ export class ExecutionService {
       planId,
       signal,
       isFeatureEnabled: (flag: string) =>
-        flag === 'jiraContext' || flag === 'jiraPlanningAllowed'
-          ? Boolean(conversation?.jira_context)
-          : false,
+        evaluateRuntimeFeatureFlag(flag, {
+          jiraAvailable: this.jiraAvailable,
+          jiraLlmEgressEnabled: this.jiraLlmEgressEnabled,
+          workspaceMode,
+          workspaceId,
+          jiraContext: Boolean(conversation?.jira_context),
+        }),
     };
   }
 

@@ -111,6 +111,10 @@ import {
   resolveNativePluginIds,
   stripForgedPluginBindings,
 } from './plugins/plan-binding.js';
+import {
+  evaluateRuntimeFeatureFlag,
+  resolvePluginKind,
+} from './plugins/tool-ownership.js';
 
 /** Drop server-owned fields from model plans and history sent back to the model. */
 const PERSONAL_NOTION_TOOL_NAMES = new Set(NOTION_OAUTH_TOOLS.map((tool) => tool.name));
@@ -271,6 +275,8 @@ export interface ChatServiceOptions {
   jiraPolicyService?: JiraPolicyService;
   /** LOCK-03 (D09-LLM-OFF): Jira AI chat egress is disabled by default in G2A. */
   jiraLlmEgressEnabled?: boolean;
+  /** Whether Jira OAuth + DB configuration is enabled on this server instance. */
+  jiraAvailable?: boolean;
   /** LOCK-04: Enforces server-side legacy Jira & cross-service Jira write containment. */
   enforceJiraG2AContainment?: boolean;
   /** Scheduled workflows (SCHEDULES_ENABLED); absent, conversations have no schedule. */
@@ -348,6 +354,7 @@ export class ChatService {
   private jiraHistorySanitizer?: JiraHistorySanitizer;
   private jiraPolicyService?: JiraPolicyService;
   private jiraLlmEgressEnabled: boolean;
+  private jiraAvailable: boolean;
   private enforceJiraG2AContainment: boolean;
   private schedules?: ChatServiceOptions['schedules'];
   private getAdapter?: ChatServiceOptions['getAdapter'];
@@ -379,6 +386,7 @@ export class ChatService {
     this.jiraHistorySanitizer = options.jiraHistorySanitizer;
     this.jiraPolicyService = options.jiraPolicyService;
     this.jiraLlmEgressEnabled = options.jiraLlmEgressEnabled ?? false;
+    this.jiraAvailable = options.jiraAvailable ?? true;
     this.enforceJiraG2AContainment =
       options.enforceJiraG2AContainment ?? Boolean(options.jiraBinder);
     this.getAdapter = options.getAdapter;
@@ -2524,25 +2532,30 @@ export class ChatService {
     signal?: AbortSignal,
   ): Promise<ReadonlySet<string> | undefined> {
     if (!this.pluginRegistry) return undefined;
-    const hasNonLegacy = this.pluginRegistry.list().some((plugin) => {
-      const kind = plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
-      return kind !== 'legacy_bridge';
-    });
+    const hasNonLegacy = this.pluginRegistry
+      .list()
+      .some((plugin) => resolvePluginKind(plugin) !== 'legacy_bridge');
     if (!hasNonLegacy) return undefined;
+    const workspaceMode = actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy');
+    const workspaceId = actor.workspaceId ?? null;
     const resolved = await this.pluginRegistry.resolveForPlugins(
       {
         userId: actor.userId,
-        workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
+        workspaceMode,
         ...(actor.rawWorkspaceMode !== undefined ? { rawWorkspaceMode: actor.rawWorkspaceMode } : {}),
-        workspaceId: actor.workspaceId ?? null,
+        workspaceId,
         phase: 'planning',
         actorId: actor.userId,
         conversationId: conv?.id,
         signal,
         isFeatureEnabled: (flag: string) =>
-          flag === 'jiraContext' || flag === 'jiraPlanningAllowed'
-            ? Boolean(conv?.jira_context)
-            : false,
+          evaluateRuntimeFeatureFlag(flag, {
+            jiraAvailable: this.jiraAvailable,
+            jiraLlmEgressEnabled: this.jiraLlmEgressEnabled,
+            workspaceMode,
+            workspaceId,
+            jiraContext: Boolean(conv?.jira_context),
+          }),
       },
       { kinds: new Set<PluginKind>(['native', 'external']), faultIsolate: true },
     );
@@ -2825,20 +2838,31 @@ export class ChatService {
         response = await bindPlanWithScopedRegistry(
           response,
           this.pluginRegistry,
-          () => ({
-            userId: target.userId,
-            workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
-            ...(actor.rawWorkspaceMode !== undefined ? { rawWorkspaceMode: actor.rawWorkspaceMode } : {}),
-            workspaceId: actor.workspaceId ?? null,
-            phase: 'planning',
-            actorId: target.userId,
-            conversationId,
-            signal,
-            isFeatureEnabled: (flag: string) =>
-              flag === 'jiraContext' || flag === 'jiraPlanningAllowed'
-                ? Boolean(conv?.jira_context)
-                : false,
-          }),
+          () => {
+            const workspaceMode =
+              actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy');
+            const workspaceId = actor.workspaceId ?? null;
+            return {
+              userId: target.userId,
+              workspaceMode,
+              ...(actor.rawWorkspaceMode !== undefined
+                ? { rawWorkspaceMode: actor.rawWorkspaceMode }
+                : {}),
+              workspaceId,
+              phase: 'planning',
+              actorId: target.userId,
+              conversationId,
+              signal,
+              isFeatureEnabled: (flag: string) =>
+                evaluateRuntimeFeatureFlag(flag, {
+                  jiraAvailable: this.jiraAvailable,
+                  jiraLlmEgressEnabled: this.jiraLlmEgressEnabled,
+                  workspaceMode,
+                  workspaceId,
+                  jiraContext: Boolean(conv?.jira_context),
+                }),
+            };
+          },
           {
             computeApprovalRequiredStepIds: (_tools, runtimeToolMap, runtime) =>
               computeApprovalsForCatalog(
@@ -2971,20 +2995,31 @@ export class ChatService {
             boundStage2 = await bindPlanWithScopedRegistry(
               boundStage2,
               this.pluginRegistry,
-              () => ({
-                userId: target.userId,
-                workspaceMode: actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy'),
-                ...(actor.rawWorkspaceMode !== undefined ? { rawWorkspaceMode: actor.rawWorkspaceMode } : {}),
-                workspaceId: actor.workspaceId ?? null,
-                phase: 'planning',
-                actorId: target.userId,
-                conversationId,
-                signal,
-                isFeatureEnabled: (flag: string) =>
-                  flag === 'jiraContext' || flag === 'jiraPlanningAllowed'
-                    ? Boolean(conv?.jira_context)
-                    : false,
-              }),
+              () => {
+                const workspaceMode =
+                  actor.workspaceMode ?? (this.workspaceRepo ? 'personal' : 'legacy');
+                const workspaceId = actor.workspaceId ?? null;
+                return {
+                  userId: target.userId,
+                  workspaceMode,
+                  ...(actor.rawWorkspaceMode !== undefined
+                    ? { rawWorkspaceMode: actor.rawWorkspaceMode }
+                    : {}),
+                  workspaceId,
+                  phase: 'planning',
+                  actorId: target.userId,
+                  conversationId,
+                  signal,
+                  isFeatureEnabled: (flag: string) =>
+                    evaluateRuntimeFeatureFlag(flag, {
+                      jiraAvailable: this.jiraAvailable,
+                      jiraLlmEgressEnabled: this.jiraLlmEgressEnabled,
+                      workspaceMode,
+                      workspaceId,
+                      jiraContext: Boolean(conv?.jira_context),
+                    }),
+                };
+              },
               {
                 computeApprovalRequiredStepIds: (_tools, runtimeToolMap, runtime) =>
                   computeApprovalsForCatalog(

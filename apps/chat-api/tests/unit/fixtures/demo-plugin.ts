@@ -223,6 +223,7 @@ export function createDemoPlugin(options: DemoPluginOptions = {}): ServicePlugin
               category: 'AUTH_ERROR',
               code: 'SCOPE_CHANGED',
               retryable: false,
+              details: { requestSent: false },
             });
           }
           const pinnedProjectsRaw = execCtx?.binding?.metadata?.allowedProjects;
@@ -243,6 +244,7 @@ export function createDemoPlugin(options: DemoPluginOptions = {}): ServicePlugin
                   category: 'AUTH_ERROR',
                   code: 'OUT_OF_SCOPE',
                   retryable: false,
+                  details: { requestSent: false },
                 });
               }
               if (options.onExecute) {

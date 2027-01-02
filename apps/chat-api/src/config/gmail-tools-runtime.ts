@@ -4,7 +4,10 @@ import { routeIntent, type ProcessMessageInput } from '@wap/planner';
 import type { CredentialRepo } from '../db/repositories/credential-repo.js';
 import type { AdapterContext } from '../services/adapter-factory.js';
 import type { PluginRegistry } from '../services/plugins/registry.js';
-import { nativeOwnedServiceIds } from '../services/plugins/tool-ownership.js';
+import {
+  nativeOwnedServiceIds,
+  resolvePluginKind,
+} from '../services/plugins/tool-ownership.js';
 import { pluginToServiceDefinition, resolveToolCatalogFor } from '../services/registered-services.js';
 import { createSandboxAdapter } from '../sandbox/index.js';
 import { createRuntimeAdapterFactory, type RuntimeMode } from './runtime-policy.js';
@@ -36,7 +39,7 @@ export const serviceRegistryForRuntime = (
   const seenIds = new Set(base.map((s) => s.id));
   const extra: ServiceDefinition[] = [];
   for (const plugin of pluginRegistry.list()) {
-    const kind = plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
+    const kind = resolvePluginKind(plugin);
     if (kind === 'legacy_bridge' || kind === 'external' || seenIds.has(plugin.id)) continue;
     seenIds.add(plugin.id);
     extra.push(pluginToServiceDefinition(plugin));
@@ -162,10 +165,8 @@ export async function runtimeToolCatalogWithMetadata(
       ...NOTION_OAUTH_TOOLS,
       ...(process.env.SANDBOX_SCENARIO === 'nine_service' ? GMAIL_TOOLS : []),
     ].filter((t) => !nativeOwnedIds.has(t.service));
-    const nonLegacyPluginIds = new Set<string>(
-      (options.pluginRegistry?.list() ?? [])
-        .filter((plugin) => (plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native')) !== 'legacy_bridge')
-        .map((plugin) => plugin.id),
+    const hasExternalPlugin = (options.pluginRegistry?.list() ?? []).some(
+      (plugin) => resolvePluginKind(plugin) === 'external',
     );
     const tools = [
       ...baseTools,
@@ -182,7 +183,7 @@ export async function runtimeToolCatalogWithMetadata(
             t.service === 'notion' ||
             t.service === 'myjira' ||
             nativeOwnedIds.has(t.service) ||
-            (nonLegacyPluginIds.has('external') && t.name.startsWith('ext.')))
+            (hasExternalPlugin && t.name.startsWith('ext.')))
       ),
     ];
     finalTools = Array.from(new Map(tools.map((t) => [t.name, t])).values());
