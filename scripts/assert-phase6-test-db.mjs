@@ -1,4 +1,5 @@
-import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 
@@ -8,19 +9,31 @@ const FORBIDDEN_PG_OVERRIDE_VARS = [
   'PGPORT',
   'PGDATABASE',
   'PGUSER',
+  'PGPASSWORD',
   'PGPASSFILE',
   'PGSERVICE',
   'PGSERVICEFILE',
   'PGOPTIONS',
   'PGSSLMODE',
+  'PGSSLNEGOTIATION',
+  'PGREPLICATION',
+  'PGSSLROOTCERT',
+  'PGSSLCERT',
+  'PGSSLKEY',
 ];
+
+const CANONICAL_CI_DB_URL_RE =
+  /^postgresql:\/\/ati_v3:[^@/?#%\s\x00-\x1f\x7f]+@127\.0\.0\.1:5432\/ati_v3$/;
 
 /**
  * Synchronously validates that the process environment targets ONLY the dedicated
  * GitHub Actions CI PostgreSQL 16 test database (`postgresql://ati_v3:***@127.0.0.1:5432/ati_v3`).
  * Never loads `.env` and never includes raw URLs, credentials, or parser errors in thrown messages.
+ *
+ * @param {NodeJS.ProcessEnv} [env]
+ * @param {{ checkDotEnv?: boolean; checkDirs?: readonly string[] }} [options]
  */
-export function assertPhase6TestDb(env = process.env) {
+export function assertPhase6TestDb(env = process.env, options = {}) {
   if (!env || typeof env !== 'object') {
     throw new Error('Phase 6 DB guard: missing environment object.');
   }
@@ -33,7 +46,7 @@ export function assertPhase6TestDb(env = process.env) {
 
   for (const varName of FORBIDDEN_PG_OVERRIDE_VARS) {
     const val = env[varName];
-    if (typeof val === 'string' && val.trim().length > 0) {
+    if (typeof val === 'string' && val.length > 0) {
       throw new Error(
         `Phase 6 DB guard: endpoint override environment variable '${varName}' is forbidden.`,
       );
@@ -43,6 +56,12 @@ export function assertPhase6TestDb(env = process.env) {
   const rawUrl = env.DATABASE_URL;
   if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) {
     throw new Error('Phase 6 DB guard: DATABASE_URL must be explicitly set and non-empty.');
+  }
+
+  if (/[\s\x00-\x1f\x7f]/.test(rawUrl)) {
+    throw new Error(
+      'Phase 6 DB guard: DATABASE_URL must not contain whitespace or control characters.',
+    );
   }
 
   if (rawUrl.includes('?')) {
@@ -92,6 +111,32 @@ export function assertPhase6TestDb(env = process.env) {
   if (parsed.hash !== '') {
     throw new Error('Phase 6 DB guard: DATABASE_URL must not contain a URL fragment.');
   }
+
+  if (!CANONICAL_CI_DB_URL_RE.test(rawUrl)) {
+    throw new Error(
+      'Phase 6 DB guard: DATABASE_URL does not match canonical CI connection format.',
+    );
+  }
+
+  if (options?.checkDotEnv === true) {
+    const scriptRepoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+    const dirsToCheck = options.checkDirs
+      ? [...options.checkDirs]
+      : [process.cwd(), scriptRepoRoot, env.PHASE6_BASE_DIR, env.PHASE6_HEAD_DIR].filter(
+          (d) => typeof d === 'string' && d.trim().length > 0,
+        );
+    const seen = new Set();
+    for (const dir of dirsToCheck) {
+      const normalized = resolve(dir);
+      if (seen.has(normalized)) continue;
+      seen.add(normalized);
+      if (existsSync(resolve(normalized, '.env'))) {
+        throw new Error(
+          'Phase 6 DB guard: unexpected .env file detected in CI checkout directory.',
+        );
+      }
+    }
+  }
 }
 
 /**
@@ -100,7 +145,10 @@ export function assertPhase6TestDb(env = process.env) {
  * database `ati_v3` as user `ati_v3`, always closing the connection before returning.
  */
 export async function verifyPhase6Server(env = process.env, options = {}) {
-  assertPhase6TestDb(env);
+  assertPhase6TestDb(env, {
+    checkDotEnv: options?.checkDotEnv === true,
+    checkDirs: options?.checkDirs,
+  });
 
   const client = options.createClient
     ? options.createClient(env.DATABASE_URL)
@@ -136,7 +184,7 @@ const isDirectExecution =
   fileURLToPath(import.meta.url) === resolve(process.argv[1]);
 
 if (isDirectExecution) {
-  verifyPhase6Server(process.env).catch((err) => {
+  verifyPhase6Server(process.env, { checkDotEnv: true }).catch((err) => {
     const msg = err instanceof Error ? err.message : 'Phase 6 DB guard failed.';
     console.error(msg);
     process.exit(1);

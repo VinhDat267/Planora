@@ -1,10 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   assertPhase6TestDb,
   verifyPhase6Server,
 } from './assert-phase6-test-db.mjs';
+import {
+  REQUIRED_PHASE6_DB_GUARD_CASES,
+  verifyPhase6TapReport,
+} from './verify-phase6-tap.mjs';
+import { resolvePhase6CompatMeta } from './resolve-phase6-compat-meta.mjs';
 
 const VALID_CI_ENV = Object.freeze({
   CI: 'true',
@@ -271,4 +279,218 @@ test('verifyPhase6Server closes client when connect fails partway', async () => 
     /ECONNREFUSED/,
   );
   assert.equal(closed, true);
+});
+
+test('rejects whitespace, control chars, percent-encoded user/host/db, extra PG overrides, and unexpected .env file', async () => {
+  const badUrls = [
+    ` ${VALID_CI_ENV.DATABASE_URL}`,
+    `${VALID_CI_ENV.DATABASE_URL} `,
+    `${VALID_CI_ENV.DATABASE_URL}\n`,
+    `${VALID_CI_ENV.DATABASE_URL}\r`,
+    'postgresql://ati_v3:ci\tpass@127.0.0.1:5432/ati_v3',
+    'postgresql://ati_v3:ci\x00pass@127.0.0.1:5432/ati_v3',
+    'postgresql://%61ti_v3:ati_v3_ci_only@127.0.0.1:5432/ati_v3',
+    'postgresql://ati_v3:ati_v3_ci_only@127.0.0.1:5432/%61ti_v3',
+    'postgresql://ati_v3:pass%40evil@127.0.0.1:5432/ati_v3',
+    'postgresql://ati_v3:ati_v3_ci_only@0177.0.0.1:5432/ati_v3',
+    'postgresql://ati_v3:ati_v3_ci_only@0x7f000001:5432/ati_v3',
+    'postgresql://ati_v3:@127.0.0.1:5432/ati_v3',
+    'postgresql://ati_v3@127.0.0.1:5432/ati_v3',
+  ];
+
+  for (const url of badUrls) {
+    assert.throws(
+      () => assertPhase6TestDb({ ...VALID_CI_ENV, DATABASE_URL: url }),
+      (err) => {
+        assert.ok(err instanceof Error);
+        assert.ok(!err.message.includes(url), 'Error message must never leak raw URL');
+        return true;
+      },
+      `Expected URL to be rejected: ${JSON.stringify(url)}`,
+    );
+  }
+
+  for (const varName of [
+    'PGPASSWORD',
+    'PGSSLNEGOTIATION',
+    'PGREPLICATION',
+    'PGSSLROOTCERT',
+    'PGSSLCERT',
+    'PGSSLKEY',
+  ]) {
+    assert.throws(
+      () => assertPhase6TestDb({ ...VALID_CI_ENV, [varName]: 'override-val' }),
+      new RegExp(`${varName}|override`, 'i'),
+      `Expected ${varName} to be rejected`,
+    );
+  }
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'phase6-db-guard-dotenv-'));
+  try {
+    writeFileSync(join(tmpDir, '.env'), 'DATABASE_URL=postgresql://prod:secret@10.0.0.1:5432/prod\n');
+
+    assert.throws(
+      () => assertPhase6TestDb({ ...VALID_CI_ENV }, { checkDotEnv: true, checkDirs: [tmpDir] }),
+      /\.env/i,
+    );
+
+    // Programmatic default (checkDotEnv: false) stays green even when dev repo has a .env
+    let closed = false;
+    await verifyPhase6Server(
+      { ...VALID_CI_ENV },
+      {
+        checkDirs: [tmpDir],
+        createClient: () => ({
+          connect: async () => {},
+          query: async () => ({
+            rows: [{ server_version_num: '160004', db_name: 'ati_v3', db_user: 'ati_v3' }],
+          }),
+          end: async () => {
+            closed = true;
+          },
+        }),
+      },
+    );
+    assert.equal(closed, true);
+
+    // URL validation runs before .env check so port 55533 still reports the port violation
+    assert.throws(
+      () =>
+        assertPhase6TestDb(
+          { ...VALID_CI_ENV, DATABASE_URL: 'postgresql://ati_v3:pass@127.0.0.1:55533/ati_v3' },
+          { checkDotEnv: true, checkDirs: [tmpDir] },
+        ),
+      /55533|5432|port/i,
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('verifyPhase6TapReport blocks empty, failing, skipped, todo, or incomplete TAP before migration', () => {
+  const buildValidTap = (names) => [
+    'TAP version 13',
+    ...names.map((name, idx) => `ok ${idx + 1} - ${name}`),
+    `1..${names.length}`,
+    `# tests ${names.length}`,
+    `# pass ${names.length}`,
+    '# fail 0',
+    '# cancelled 0',
+    '# skipped 0',
+    '# todo 0',
+  ].join('\n');
+
+  const invalidTaps = [
+    '',
+    'TAP version 13\n1..0\n',
+    buildValidTap(REQUIRED_PHASE6_DB_GUARD_CASES.slice(0, -1)),
+    `${buildValidTap(REQUIRED_PHASE6_DB_GUARD_CASES)}\nnot ok 99 - extra failure\n`,
+    buildValidTap(REQUIRED_PHASE6_DB_GUARD_CASES).replace('ok 1 - ', 'ok 1 - ') + '\nok 99 - skipped # SKIP\n',
+    buildValidTap(REQUIRED_PHASE6_DB_GUARD_CASES) + '\nok 99 - todo case # TODO\n',
+    buildValidTap(REQUIRED_PHASE6_DB_GUARD_CASES).replace('# fail 0', '# fail 1'),
+  ];
+
+  let migrations = 0;
+  const runGuarded = (tap) => {
+    verifyPhase6TapReport(tap);
+    migrations += 1;
+  };
+
+  for (const tap of invalidTaps) {
+    assert.throws(() => runGuarded(tap));
+  }
+  assert.equal(migrations, 0);
+
+  runGuarded(buildValidTap(REQUIRED_PHASE6_DB_GUARD_CASES));
+  assert.equal(migrations, 1);
+});
+
+test('resolvePhase6CompatMeta enforces factory ownership, post-6B native bugfixes, infra_drill, and expanded triggers', () => {
+  const ownersTemplate = (nativeIds) => `
+export const PHASE6_6A2_COMPAT_IDS = ['notion', 'sheets', 'calendar', 'slack', 'gmail'] as const;
+export const EXPECTED_NATIVE_IDS: ReadonlySet<string> = new Set<string>([
+  ${nativeIds.map((id) => `'${id}'`).join(', ')},
+]);
+`;
+
+  const basePilots = ownersTemplate(['github', 'trello']);
+  const withNotion = ownersTemplate(['github', 'trello', 'notion']);
+
+  // 6A.1 (baseHasOwners: false) -> infra_drill slack,telegram
+  assert.deepEqual(
+    resolvePhase6CompatMeta({
+      changedFiles: ['apps/chat-api/tests/helpers/phase6-compat.ts'],
+      baseHasCompat: false,
+      baseHasOwners: false,
+      headOwnersContent: basePilots,
+    }),
+    { run: true, mode: 'infra_drill', ids: 'slack,telegram' },
+  );
+
+  // 6A.1 must reject modifying any native factory
+  assert.throws(
+    () =>
+      resolvePhase6CompatMeta({
+        changedFiles: ['apps/chat-api/src/services/plugins/native/notion.ts'],
+        baseHasCompat: false,
+        baseHasOwners: false,
+        headOwnersContent: basePilots,
+      }),
+    /Phase 6A\.1|native factories/i,
+  );
+
+  // 6B+: modifying native/notion.ts while EXPECTED_NATIVE_IDS lacks 'notion' must fail closed
+  assert.throws(
+    () =>
+      resolvePhase6CompatMeta({
+        changedFiles: ['apps/chat-api/src/services/plugins/native/notion.ts'],
+        baseHasCompat: true,
+        baseHasOwners: true,
+        baseOwnersContent: basePilots,
+        headOwnersContent: basePilots,
+      }),
+    /EXPECTED_NATIVE_IDS/,
+  );
+
+  // Post-6B.01 bugfix PR: both base and head already own 'notion' (added = []), modifying native/notion.ts must pass and select 'notion'
+  assert.deepEqual(
+    resolvePhase6CompatMeta({
+      changedFiles: ['apps/chat-api/src/services/plugins/native/notion.ts'],
+      baseHasCompat: true,
+      baseHasOwners: true,
+      baseOwnersContent: withNotion,
+      headOwnersContent: withNotion,
+    }),
+    { run: true, mode: 'two_sha', ids: 'notion' },
+  );
+
+  // Expanded triggers (server.ts, tool-schemas, planner, db/v3) -> 6A.2 compat IDs
+  for (const file of [
+    'apps/chat-api/src/server.ts',
+    'packages/tool-schemas/src/types.ts',
+    'packages/planner/src/planner.ts',
+    'db/v3/0054_x.sql',
+  ]) {
+    assert.deepEqual(
+      resolvePhase6CompatMeta({
+        changedFiles: [file],
+        baseHasCompat: true,
+        baseHasOwners: true,
+        baseOwnersContent: basePilots,
+        headOwnersContent: basePilots,
+      }),
+      { run: true, mode: 'two_sha', ids: 'notion,sheets,calendar,slack,gmail' },
+      `Expected expanded trigger match for ${file}`,
+    );
+  }
+
+  // Unrelated docs PR -> skip
+  const docsResult = resolvePhase6CompatMeta({
+    changedFiles: ['README.md'],
+    baseHasCompat: true,
+    baseHasOwners: true,
+    baseOwnersContent: basePilots,
+    headOwnersContent: basePilots,
+  });
+  assert.equal(docsResult.run, false);
 });

@@ -38,6 +38,18 @@ export const PHASE6_BUILTIN_IDS = [
 export type Phase6BuiltinId = (typeof PHASE6_BUILTIN_IDS)[number];
 
 /**
+ * Default service IDs exercised by `phase6-compat` in 6A.2 compatibility PRs
+ * and core plugin/execution compatibility changes.
+ */
+export const PHASE6_6A2_COMPAT_IDS = [
+  'notion',
+  'sheets',
+  'calendar',
+  'slack',
+  'gmail',
+] as const;
+
+/**
  * Independent test-only allowlist of built-in IDs expected to be owned by
  * `kind: 'native'` plugins at the current commit.
  * Each 6B PR adds exactly one ID here.
