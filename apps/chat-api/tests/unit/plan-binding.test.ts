@@ -2841,4 +2841,173 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
     }
     expect(comparedTools).toBeGreaterThan(50);
   });
+
+  it('Task 5 (skippedStepIds vs completedStepIds): skips revalidating revoked skipped steps while still rejecting $ref to skipped steps with UNRESOLVED_EXTERNAL_APPROVAL_ARGS', async () => {
+    const extReadTool: ToolDefinition = {
+      name: 'ext.crm_skip.lookup',
+      service: 'external',
+      description: 'Lookup CRM record',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      inputSchema: {
+        type: 'object',
+        properties: { email: { type: 'string' } },
+        required: ['email'],
+        additionalProperties: false,
+      },
+      outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    };
+    const nativeStepTool: ToolDefinition = {
+      name: 'demo_skip_unit.fetch',
+      service: 'demo_skip_unit',
+      description: 'Fetch record',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      outputSchema: { type: 'object', properties: { email: { type: 'string' } } },
+    };
+    const defHash = 'e'.repeat(64);
+    const uuid = '44444444-4444-4444-8444-444444444444';
+    const key = `ext:${uuid}`;
+
+    let revokeNative = false;
+    const makeReg = () => {
+      const reg = new PluginRegistry();
+      reg.register({
+        id: 'demo_skip_unit',
+        kind: 'native',
+        displayName: 'Demo Skip',
+        description: 'Demo Skip',
+        ui: { category: 'work', iconKey: 'demo', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => {
+          if (revokeNative) throw new Error('demo_skip_unit grant revoked');
+          return {
+            pluginId: 'demo_skip_unit',
+            tools: [nativeStepTool],
+            bindings: {
+              'native:demo_skip_unit': {
+                pluginId: 'demo_skip_unit',
+                bindingKey: 'native:demo_skip_unit',
+                credentialId: 'cred-demo-skip',
+                identityVersion: 1,
+              },
+            },
+            toolBindings: { 'demo_skip_unit.fetch': 'native:demo_skip_unit' },
+            createAdapter: async () => ({ execute: async () => ({ email: 'a@example.test' }) }),
+          };
+        },
+      });
+      reg.register({
+        id: 'external',
+        kind: 'external',
+        displayName: 'External',
+        description: 'External',
+        ui: { category: 'ops', iconKey: 'external', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => ({
+          pluginId: 'external',
+          tools: [extReadTool],
+          bindings: {
+            [key]: {
+              pluginId: 'external',
+              bindingKey: key,
+              credentialId: 'cred-ext-skip',
+              identityVersion: 1,
+              connectorId: uuid,
+              endpointOrigin: 'https://crm-skip.example.test',
+              policyVersion: 1,
+              definitionHashes: { 'ext.crm_skip.lookup': defHash },
+            },
+          },
+          toolBindings: { 'ext.crm_skip.lookup': key },
+          approvedDefinitionHashes: { 'ext.crm_skip.lookup': defHash },
+          createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+        }),
+      });
+      return reg;
+    };
+
+    const ctx = {
+      userId: PHASE6_FIXTURE_IDS.userA,
+      workspaceMode: 'personal' as const,
+      workspaceId: null,
+      phase: 'planning' as const,
+    };
+    const planRt = await makeReg().resolve(ctx);
+
+    // (a) Independent s2 (no $ref to s1) passes when s1 is in skippedStepIds even if s1 plugin throws
+    const independentPlan = bindPlanToRuntime(
+      {
+        kind: 'plan',
+        thinking: 'Independent steps',
+        summary: 'Skip s1 run s2',
+        warnings: [],
+        steps: [
+          { id: 's1', tool: 'demo_skip_unit.fetch', description: 'Fetch', args: {}, dependsOn: [] },
+          {
+            id: 's2',
+            tool: 'ext.crm_skip.lookup',
+            description: 'Lookup',
+            args: { email: 'concrete@example.test' },
+            dependsOn: [],
+          },
+        ],
+      },
+      planRt,
+      { approvalRequiredStepIds: new Set(['s2']) },
+    );
+
+    // (b) Dependent s2 ($ref to s1.output) MUST STILL FAIL with UNRESOLVED_EXTERNAL_APPROVAL_ARGS when s1 is skipped
+    const dependentPlan = bindPlanToRuntime(
+      {
+        kind: 'plan',
+        thinking: 'Dependent steps',
+        summary: 's2 refs s1',
+        warnings: [],
+        steps: [
+          { id: 's1', tool: 'demo_skip_unit.fetch', description: 'Fetch', args: {}, dependsOn: [] },
+          {
+            id: 's2',
+            tool: 'ext.crm_skip.lookup',
+            description: 'Lookup',
+            args: { email: { $ref: 's1.output.email' } },
+            dependsOn: ['s1'],
+          },
+        ],
+      },
+      planRt,
+      { approvalRequiredStepIds: new Set(['s2']) },
+    );
+
+    revokeNative = true;
+    const indepRes = await resolveAndValidateExecutionPlugins(
+      makeReg(),
+      independentPlan,
+      () => ({ ...ctx, phase: 'execution' as const }),
+      undefined,
+      { skippedStepIds: new Set(['s1']) },
+    );
+    expect(indepRes.ok).toBe(true);
+
+    const depSkippedRes = await resolveAndValidateExecutionPlugins(
+      makeReg(),
+      dependentPlan,
+      () => ({ ...ctx, phase: 'execution' as const }),
+      undefined,
+      { skippedStepIds: new Set(['s1']) },
+    );
+    expect(depSkippedRes).toMatchObject({
+      ok: false,
+      code: 'UNRESOLVED_EXTERNAL_APPROVAL_ARGS',
+    });
+
+    // Control: when s1 actually succeeded (completedStepIds), dependentPlan passes
+    const depCompletedRes = await resolveAndValidateExecutionPlugins(
+      makeReg(),
+      dependentPlan,
+      () => ({ ...ctx, phase: 'execution' as const }),
+      undefined,
+      { completedStepIds: new Set(['s1']) },
+    );
+    expect(depCompletedRes.ok).toBe(true);
+  });
 });

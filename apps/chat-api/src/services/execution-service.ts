@@ -387,6 +387,7 @@ export class ExecutionService {
     turnSources: ReadonlySet<SourceKind>,
     completedStepIds?: ReadonlySet<string>,
     stepPolicies?: Record<string, unknown>,
+    skippedStepIds?: ReadonlySet<string>,
   ): NonNullable<ResolveExecutionPluginsOptions['computeExpectedRequiresApprovalByStepId']> {
     return (runtime, pluginKindById) =>
       buildExpectedApprovalMap(
@@ -410,6 +411,7 @@ export class ExecutionService {
             return this.isExternalReadAllowed(tool, { approvedDefinitionHash }) === true;
           },
           completedStepIds,
+          skippedStepIds,
           stepPolicies,
         },
       );
@@ -423,7 +425,7 @@ export class ExecutionService {
     convId?: string,
     extraOptions?: Pick<
       ResolveExecutionPluginsOptions,
-      'completedStepIds' | 'enforceAllStepArgsResolved'
+      'completedStepIds' | 'skippedStepIds' | 'enforceAllStepArgsResolved'
     >,
   ): Promise<
     | { ok: true }
@@ -456,6 +458,7 @@ export class ExecutionService {
           turnSources,
           extraOptions?.completedStepIds,
           connections?.stepPolicies,
+          extraOptions?.skippedStepIds,
         ),
       },
     );
@@ -890,13 +893,21 @@ export class ExecutionService {
         };
       }
     }
-    if (planRow.status === 'pending' && existingStepRows.length > 0) {
+    if (
+      planRow.status === 'pending' &&
+      existingStepRows.some((r) => r.status === 'running' || r.status === 'unknown')
+    ) {
       return {
         success: false,
         status: 409,
-        error: 'Pending plan already has persisted execution steps',
+        error: 'Pending plan has non-terminal persisted execution steps',
       };
     }
+    const preCompletedStepIds = new Set<string>(
+      existingStepRows
+        .filter((r) => r.status === 'succeeded' || r.status === 'completed')
+        .map((r) => r.step_id),
+    );
     const verifiedHash = suppliedHash ?? planRow.plan_hash;
     const pluginCheck = await this.revalidatePlanPluginsForExecution(
       planJson,
@@ -904,6 +915,7 @@ export class ExecutionService {
       planRow.conversation,
       planId,
       planRow.conv_id,
+      { completedStepIds: preCompletedStepIds },
     );
     if (!pluginCheck.ok) {
       if (pluginCheck.status === 503) {
@@ -1101,9 +1113,12 @@ export class ExecutionService {
           }
           const turnSources = turnSourcesRes.sources;
           const backfillCompletedStepIds = new Set<string>(outputs.keys());
+          const backfillSkippedStepIds = new Set<string>();
           for (const state of Object.values(controller.getAllStepStates())) {
-            if (state.status === 'succeeded' || state.status === 'skipped') {
+            if (state.status === 'succeeded') {
               backfillCompletedStepIds.add(state.stepId);
+            } else if (state.status === 'skipped') {
+              backfillSkippedStepIds.add(state.stepId);
             }
           }
           const stepPluginCheck = await resolveAndValidateExecutionPlugins(
@@ -1127,6 +1142,7 @@ export class ExecutionService {
                 turnSources,
                 backfillCompletedStepIds,
                 stepPolicies as Record<string, unknown> | undefined,
+                backfillSkippedStepIds,
               ),
             },
           );
@@ -1408,16 +1424,16 @@ export class ExecutionService {
     validateRecoveryAction(plan.status, before.states, stepId, action, steps);
     const recoveryCompletedStepIds = new Set<string>(
       existingRecoveryRows
-        .filter(
-          (row) =>
-            row.status === 'succeeded' ||
-            row.status === 'completed' ||
-            row.status === 'skipped',
-        )
+        .filter((row) => row.status === 'succeeded' || row.status === 'completed')
+        .map((row) => row.step_id),
+    );
+    const recoverySkippedStepIds = new Set<string>(
+      existingRecoveryRows
+        .filter((row) => row.status === 'skipped')
         .map((row) => row.step_id),
     );
     if (action === 'skip' && stepId) {
-      recoveryCompletedStepIds.add(stepId);
+      recoverySkippedStepIds.add(stepId);
     }
     const fullRecoveryPlan = { ...rawPlanJson, steps, connections };
     if (this.isExternalReportEvidence(fullRecoveryPlan.reportEvidence)) {
@@ -1444,7 +1460,7 @@ export class ExecutionService {
       (plan as any).conversation,
       plan.id,
       plan.conv_id,
-      { completedStepIds: recoveryCompletedStepIds },
+      { completedStepIds: recoveryCompletedStepIds, skippedStepIds: recoverySkippedStepIds },
     );
     if (!pluginRecoveryCheck.ok) {
       if (pluginRecoveryCheck.status === 503) {
@@ -2123,11 +2139,16 @@ export class ExecutionService {
       const states = controller.getAllStepStates();
       const reuseCompletedStepIds = new Set<string>(
         Object.values(states)
-          .filter((s) => s.status === 'succeeded' || s.status === 'skipped')
+          .filter((s) => s.status === 'succeeded')
+          .map((s) => s.stepId),
+      );
+      const reuseSkippedStepIds = new Set<string>(
+        Object.values(states)
+          .filter((s) => s.status === 'skipped')
           .map((s) => s.stepId),
       );
       if (action === 'skip' && stepId) {
-        reuseCompletedStepIds.add(stepId);
+        reuseSkippedStepIds.add(stepId);
       }
       const pluginRecoveryCheck = await this.revalidatePlanPluginsForExecution(
         planJsonForCheck,
@@ -2135,7 +2156,7 @@ export class ExecutionService {
         (planRow as any).conversation,
         planId,
         planRow.conv_id,
-        { completedStepIds: reuseCompletedStepIds },
+        { completedStepIds: reuseCompletedStepIds, skippedStepIds: reuseSkippedStepIds },
       );
       if (!pluginRecoveryCheck.ok) {
         if (pluginRecoveryCheck.status === 503) {

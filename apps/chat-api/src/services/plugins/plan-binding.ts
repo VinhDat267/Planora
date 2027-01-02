@@ -125,13 +125,14 @@ export function buildExpectedApprovalMap(
     nativePluginIds?: ReadonlySet<string>;
     isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
     completedStepIds?: ReadonlySet<string>;
+    skippedStepIds?: ReadonlySet<string>;
     stepPolicies?: Record<string, unknown>;
   },
 ): Map<string, boolean> {
   let effectiveCatalog: ReadonlyMap<string, ToolDefinition> = catalog;
   if (
-    options?.completedStepIds &&
-    options.completedStepIds.size > 0 &&
+    ((options?.completedStepIds && options.completedStepIds.size > 0) ||
+      (options?.skippedStepIds && options.skippedStepIds.size > 0)) &&
     isPlainObject(options.stepPolicies)
   ) {
     let cloned: Map<string, ToolDefinition> | null = null;
@@ -140,7 +141,7 @@ export function buildExpectedApprovalMap(
         !step ||
         typeof step.id !== 'string' ||
         typeof step.tool !== 'string' ||
-        !options.completedStepIds.has(step.id) ||
+        (!options.completedStepIds?.has(step.id) && !options.skippedStepIds?.has(step.id)) ||
         (cloned ?? effectiveCatalog).has(step.tool)
       ) {
         continue;
@@ -321,8 +322,10 @@ export interface RevalidateBindingOptions {
   expectedRequiresApproval?: boolean;
   /** Per-step map of server-derived approval requirements. */
   expectedRequiresApprovalByStepId?: ReadonlyMap<string, boolean> | Record<string, boolean>;
-  /** Completed step IDs available before execution or dispatch. */
+  /** Completed step IDs that produced a persisted output before execution or dispatch. */
   completedStepIds?: ReadonlySet<string>;
+  /** Skipped step IDs excluded from plugin binding revalidation (never treated as resolved $ref outputs). */
+  skippedStepIds?: ReadonlySet<string>;
   /** Require $ref/$template resolution even for external write steps (pre-dispatch). */
   enforceAllStepArgsResolved?: boolean;
   /** Enforce non-empty native definition hash even when neither side emitted one. */
@@ -351,6 +354,7 @@ export interface ResolveExecutionPluginsOptions extends Pick<
   | 'expectedRequiresApproval'
   | 'expectedRequiresApprovalByStepId'
   | 'completedStepIds'
+  | 'skippedStepIds'
   | 'enforceAllStepArgsResolved'
   | 'requireNativeDefinitionHash'
 > {
@@ -1486,7 +1490,7 @@ export function revalidatePlanBindings(
   }
 
   for (const step of steps) {
-    if (options?.completedStepIds?.has(step.id)) {
+    if (options?.completedStepIds?.has(step.id) || options?.skippedStepIds?.has(step.id)) {
       continue;
     }
     const res = revalidateStepBinding(step, planJson, runtime, options);
@@ -1840,8 +1844,10 @@ export async function resolveAndValidateExecutionPlugins(
     ? [targetStep]
     : rawSteps.filter((s): s is PlanStep => isPlainObject(s) && typeof s.tool === 'string');
   const pendingStepsToCheck: PlanStep[] =
-    !targetStep && options?.completedStepIds?.size
-      ? stepsToCheck.filter((s) => !options.completedStepIds!.has(s.id))
+    !targetStep && (options?.completedStepIds?.size || options?.skippedStepIds?.size)
+      ? stepsToCheck.filter(
+          (s) => !options.completedStepIds?.has(s.id) && !options.skippedStepIds?.has(s.id),
+        )
       : stepsToCheck;
 
   const connections = isPlainObject(planJson.connections) ? planJson.connections : undefined;
@@ -2142,6 +2148,9 @@ export async function resolveAndValidateExecutionPlugins(
       : {}),
     ...(options?.completedStepIds !== undefined
       ? { completedStepIds: options.completedStepIds }
+      : {}),
+    ...(options?.skippedStepIds !== undefined
+      ? { skippedStepIds: options.skippedStepIds }
       : {}),
     ...(options?.enforceAllStepArgsResolved !== undefined
       ? { enforceAllStepArgsResolved: options.enforceAllStepArgsResolved }

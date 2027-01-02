@@ -9,6 +9,7 @@ import {
   MYJIRA_TOOLS,
   validateSchemaValue,
   type PlanResponse,
+  type PlanStep,
   type PluginRuntimeContext,
   type ServicePlugin,
   type ToolDefinition,
@@ -2497,6 +2498,227 @@ describe('Phase 6A.1b (A2): runtime behavior capture and transition guards', () 
       }
       expect(adapterCalls).toHaveLength(0);
       expect(legacyGatherCalls).toBe(0);
+    });
+  });
+
+  describe('Task 5 (R2-03 read-approval compatibility): separates completedStepIds from skippedStepIds across approveAndStart and retryStep', () => {
+    it('allows approveAndStart with pre-completed upstream step, rejects pre-skipped upstream $ref with UNRESOLVED_EXTERNAL_APPROVAL_ARGS on both approveAndStart and retryStep', async () => {
+      const extReadTool: ToolDefinition = {
+        name: 'ext.crm_r203.lookup',
+        service: 'external',
+        description: 'Lookup CRM record',
+        sideEffect: 'read',
+        riskLevel: 'low',
+        inputSchema: {
+          type: 'object',
+          properties: { email: { type: 'string' } },
+          required: ['email'],
+          additionalProperties: false,
+        },
+        outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+      };
+      const defHash = 'f'.repeat(64);
+      const uuid = '55555555-5555-4555-8555-555555555555';
+      const key = `ext:${uuid}`;
+      let extCalls = 0;
+
+      const reg = new PluginRegistry();
+      reg.register({
+        id: 'external',
+        kind: 'external',
+        displayName: 'External',
+        description: 'External',
+        ui: { category: 'ops', iconKey: 'external', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => ({
+          pluginId: 'external',
+          tools: [extReadTool],
+          bindings: {
+            [key]: {
+              pluginId: 'external',
+              bindingKey: key,
+              credentialId: 'cred-r203',
+              identityVersion: 1,
+              connectorId: uuid,
+              endpointOrigin: 'https://crm-r203.example.test',
+              policyVersion: 1,
+              definitionHashes: { 'ext.crm_r203.lookup': defHash },
+            },
+          },
+          toolBindings: { 'ext.crm_r203.lookup': key },
+          approvedDefinitionHashes: { 'ext.crm_r203.lookup': defHash },
+          createAdapter: async () => ({
+            execute: async () => {
+              extCalls += 1;
+              return { ok: true };
+            },
+          }),
+        }),
+      });
+
+      const rt = await reg.resolve({
+        userId: PHASE6_FIXTURE_IDS.userA,
+        workspaceMode: 'personal',
+        workspaceId: null,
+        phase: 'planning',
+      });
+      const steps: PlanStep[] = [
+        {
+          id: 'step_1',
+          tool: 'gmail.search_threads',
+          description: 'Search Gmail',
+          args: { query: 'renewal' },
+          dependsOn: [],
+        },
+        {
+          id: 'step_2',
+          tool: 'ext.crm_r203.lookup',
+          description: 'Lookup CRM',
+          args: { email: { $ref: 'step_1.output.0.from' } },
+          dependsOn: ['step_1'],
+        },
+      ];
+      const boundPlan = bindPlanToRuntime(
+        {
+          kind: 'plan',
+          thinking: 'R2-03 pre-completed vs skipped',
+          summary: 'Lookup CRM',
+          warnings: [],
+          steps,
+        },
+        rt,
+        { approvalRequiredStepIds: new Set(['step_2']) },
+      );
+      const planText = JSON.stringify(boundPlan);
+      const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
+
+      const conv = {
+        id: '60000000-0000-4000-8000-000000000599',
+        user_id: PHASE6_FIXTURE_IDS.userA,
+        workspace_mode: 'personal',
+        workspace_id: null,
+      };
+
+      const makeSvc = (planStatus: string, rows: any[]) => {
+        let currentStatus = planStatus;
+        const stepRows = [...rows];
+        let resolveDone!: (d: any) => void;
+        const donePromise = new Promise<any>((r) => {
+          resolveDone = r;
+        });
+        const svc = new ExecutionService({
+          runtimeMode: 'live',
+          pluginRegistry: reg,
+          enforceReportGrounding: false,
+          adapterFactory: { getAdapterForService: async () => ({ execute: async () => [] }) },
+          convRepo: { getConversation: async () => conv } as any,
+          planRepo: {
+            getPlan: async (id: string) => ({
+              id,
+              conv_id: conv.id,
+              plan_json: boundPlan,
+              plan_text: planText,
+              plan_hash: planHash,
+              status: currentStatus,
+              expires_at: new Date(Date.now() + 30 * 60_000),
+              decided_at: null,
+              conversation: conv,
+            }),
+            approvePlan: async () => {
+              currentStatus = 'approved';
+              return true;
+            },
+            claimRecovery: async () => true,
+            updatePlanStatus: async (_id: string, status: string) => {
+              currentStatus = status;
+            },
+          } as any,
+          stepRepo: {
+            listSteps: async () => [...stepRows],
+            createStep: async (s: any) => {
+              const row = { id: `db-${s.stepId}`, step_id: s.stepId, tool: s.tool, status: 'pending', output_json: null, error_json: null };
+              stepRows.push(row);
+              return row;
+            },
+            updateStepStatus: async () => {},
+          } as any,
+          sseManager: {
+            emitEvent: (_cid: string, ev: string, data: any) => {
+              if (ev === 'exec_done') resolveDone(data);
+            },
+          },
+        });
+        return { svc, donePromise };
+      };
+
+      // (1) approveAndStart with pre-completed step_1 succeeds (200) and runs step_2 without re-running step_1
+      const preCompleted = makeSvc('pending', [
+        {
+          id: 'db-step_1',
+          step_id: 'step_1',
+          tool: 'gmail.search_threads',
+          status: 'succeeded',
+          output_json: [{ id: 't1', from: 'bob@example.test' }],
+          error_json: null,
+        },
+      ]);
+      const okApprove = await preCompleted.svc.approveAndStart(
+        '50000000-0000-4000-8000-000000000591',
+        PHASE6_FIXTURE_IDS.userA,
+        { planHash },
+      );
+      expect(okApprove).toMatchObject({ success: true, status: 200 });
+      const done = await preCompleted.donePromise;
+      expect(done.status).toBe('completed');
+      expect(extCalls).toBe(1);
+
+      // (2) approveAndStart with pre-skipped step_1 rejects with 409 UNRESOLVED_EXTERNAL_APPROVAL_ARGS
+      const preSkipped = makeSvc('pending', [
+        {
+          id: 'db-step_1',
+          step_id: 'step_1',
+          tool: 'gmail.search_threads',
+          status: 'skipped',
+          output_json: null,
+          error_json: null,
+        },
+      ]);
+      const skippedApprove = await preSkipped.svc.approveAndStart(
+        '50000000-0000-4000-8000-000000000592',
+        PHASE6_FIXTURE_IDS.userA,
+        { planHash },
+      );
+      expect(skippedApprove.success).toBe(false);
+      expect(skippedApprove.status).toBe(409);
+      expect(skippedApprove.error).toMatch(/UNRESOLVED_EXTERNAL_APPROVAL_ARGS/);
+      expect(extCalls).toBe(1);
+
+      // (3) retryStep via restoreController when step_1 is 'skipped' & step_2 is 'failed' rejects with UNRESOLVED_EXTERNAL_APPROVAL_ARGS
+      const partialSkipped = makeSvc('partial', [
+        {
+          id: 'db-step_1',
+          step_id: 'step_1',
+          tool: 'gmail.search_threads',
+          status: 'skipped',
+          output_json: null,
+          error_json: null,
+        },
+        {
+          id: 'db-step_2',
+          step_id: 'step_2',
+          tool: 'ext.crm_r203.lookup',
+          status: 'failed',
+          output_json: null,
+          error_json: { message: 'prev err' },
+        },
+      ]);
+      await expect(
+        partialSkipped.svc.retryStep(
+          '50000000-0000-4000-8000-000000000593',
+          'step_2',
+          PHASE6_FIXTURE_IDS.userA,
+        ),
+      ).rejects.toThrow(/UNRESOLVED_EXTERNAL_APPROVAL_ARGS/);
+      expect(extCalls).toBe(1);
     });
   });
 });

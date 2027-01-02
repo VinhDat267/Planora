@@ -3763,8 +3763,14 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
     });
     await stepRepo.updateStepStatus(uS1.id, 'unknown', undefined, {
       category: 'UNKNOWN',
+      retryable: false,
       message: 'Accepted asynchronously',
-      details: { acceptedAsync: true },
+      details: {
+        code: 'ACCEPTED_ASYNC',
+        deliveryState: 'accepted_async',
+        requestSent: true,
+        statusCode: 202,
+      },
     });
     await stepRepo.createStep({
       planId: unknownPlan.id,
