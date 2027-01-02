@@ -438,41 +438,39 @@ export class PluginRegistry {
         }
       }
 
-      if (pluginKind === 'external') {
-        for (const [toolName, targetBindingKey] of stagedToolBindings) {
-          const runtimeHash = runtimeHashMap.get(toolName);
-          const targetBinding = runtime.bindings[targetBindingKey] as unknown as Record<
-            string,
-            unknown
-          >;
-          const bindingHashes = isPlainObject(targetBinding?.definitionHashes)
-            ? (targetBinding.definitionHashes as Record<string, unknown>)
+      for (const [toolName, targetBindingKey] of stagedToolBindings) {
+        const runtimeHash = runtimeHashMap.get(toolName);
+        const targetBinding = runtime.bindings[targetBindingKey] as unknown as Record<
+          string,
+          unknown
+        >;
+        const bindingHashes = isPlainObject(targetBinding?.definitionHashes)
+          ? (targetBinding.definitionHashes as Record<string, unknown>)
+          : undefined;
+        const bindingHash =
+          bindingHashes && Object.hasOwn(bindingHashes, toolName)
+            ? bindingHashes[toolName]
             : undefined;
-          const bindingHash =
-            bindingHashes && Object.hasOwn(bindingHashes, toolName)
-              ? bindingHashes[toolName]
-              : undefined;
-          if (
-            runtimeHash !== undefined &&
-            typeof bindingHash === 'string' &&
-            bindingHash.length > 0 &&
-            runtimeHash !== bindingHash
-          ) {
-            throw new Error(
-              `Plugin '${plugin.id}' approvedDefinitionHashes['${toolName}'] mismatches binding.definitionHashes['${toolName}']`,
-            );
-          }
-          const effectiveHash =
-            runtimeHash ??
-            (typeof bindingHash === 'string' && bindingHash.length > 0 ? bindingHash : undefined);
-          if (!effectiveHash) {
-            throw new Error(
-              `External tool '${toolName}' from plugin '${plugin.id}' is missing a non-empty approvedDefinitionHash`,
-            );
-          }
-          if (!runtimeHashMap.has(toolName)) {
-            stagedHashes.push([toolName, effectiveHash]);
-          }
+        if (
+          runtimeHash !== undefined &&
+          typeof bindingHash === 'string' &&
+          bindingHash.length > 0 &&
+          runtimeHash !== bindingHash
+        ) {
+          throw new Error(
+            `Plugin '${plugin.id}' approvedDefinitionHashes['${toolName}'] mismatches binding.definitionHashes['${toolName}']`,
+          );
+        }
+        const effectiveHash =
+          runtimeHash ??
+          (typeof bindingHash === 'string' && bindingHash.length > 0 ? bindingHash : undefined);
+        if (pluginKind === 'external' && !effectiveHash) {
+          throw new Error(
+            `External tool '${toolName}' from plugin '${plugin.id}' is missing a non-empty approvedDefinitionHash`,
+          );
+        }
+        if (effectiveHash && !runtimeHashMap.has(toolName)) {
+          stagedHashes.push([toolName, effectiveHash]);
         }
       }
 

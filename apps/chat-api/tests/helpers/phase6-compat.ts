@@ -25,7 +25,7 @@ import {
 import { certifyScheduleFixture } from '../../src/services/slack/slack-schedule-origin.js';
 import { reconcileInterruptedExecutions } from '../../src/services/startup-reconciliation.js';
 import { resolveMigrationDirectory } from './jira-test-db.js';
-import { PHASE6_BUILTIN_IDS } from './phase6-owners.js';
+import { PHASE6_6A2_COMPAT_IDS, PHASE6_BUILTIN_IDS } from './phase6-owners.js';
 import {
   PHASE6_FIXTURE_ENCRYPTION_KEY,
   PHASE6_FIXTURE_IDS,
@@ -75,6 +75,7 @@ export interface CompatStageOutput {
   schema: string;
   currentSchema: string;
   lockedService: boolean;
+  simulatedNativeKind?: boolean;
   state: CompatSeededState;
   a4Labels: Record<string, A4Label>;
   planStatuses: Record<string, string | null>;
@@ -83,6 +84,8 @@ export interface CompatStageOutput {
     success: boolean;
     status: number;
     code?: string;
+    repreviewRequired?: boolean;
+    superseded?: boolean;
   };
   lostAckApprovalResult?: {
     success: boolean;
@@ -506,9 +509,14 @@ async function saveBoundPlan(
   };
 }
 
-function classifyA4Check(check: { ok: boolean; code?: string }): A4Label {
+function classifyA4Check(check: {
+  ok: boolean;
+  code?: string;
+  requiresRepreview?: boolean;
+}): A4Label {
   if (check.ok) return 'resumed';
   if (
+    check.requiresRepreview === true ||
     check.code === 'MISSING_STEP_POLICY' ||
     check.code === 'DEFINITION_HASH_MISMATCH' ||
     check.code === 'SCOPE_CHANGED' ||
@@ -517,6 +525,38 @@ function classifyA4Check(check: { ok: boolean; code?: string }): A4Label {
     return 'repreview_required';
   }
   return 'blocked';
+}
+
+const SIMULATED_6A2_NATIVE_IDS = new Set<string>(PHASE6_6A2_COMPAT_IDS);
+
+/**
+ * In Phase 6A.2 (`mode === 'two_sha'` while production still registers unmigrated services
+ * as `legacy_bridge`), simulates flipping `serviceId` to `kind: 'native'` strictly inside
+ * test configuration during candidate verification so real `ExecutionService.approveAndStart`
+ * and `PlanRepo.supersedePendingForRepreview` run on PostgreSQL 16.
+ * Automatically no-ops once a 6B PR migrates `serviceId` to production `kind: 'native'`.
+ */
+function maybeSimulateNativeFor6A2Verify(
+  registry: PluginRegistry,
+  serviceId: string,
+  mode: CompatMode,
+  scenario: CompatScenario,
+): { registry: PluginRegistry; simulatedNativeKind: boolean } {
+  if (mode !== 'two_sha' || (scenario !== 'R1' && scenario !== 'R3')) {
+    return { registry, simulatedNativeKind: false };
+  }
+  const existing = registry.get(serviceId);
+  if (!existing || existing.kind !== 'legacy_bridge' || !SIMULATED_6A2_NATIVE_IDS.has(serviceId)) {
+    return { registry, simulatedNativeKind: false };
+  }
+  const simulated = new PluginRegistry();
+  for (const plugin of registry.list()) {
+    simulated.register(plugin.id === serviceId ? { ...plugin, kind: 'native' } : plugin);
+  }
+  for (const rule of registry.getTrustedReplacements()) {
+    simulated.allowTrustedReplacement(rule.pluginId, rule.replacesPluginId);
+  }
+  return { registry: simulated, simulatedNativeKind: true };
 }
 
 async function waitForPlanTerminalStatus(
@@ -783,12 +823,18 @@ async function runVerify(
   if (!state) throw new Error('verify stage requires seeded state on stdin');
 
   const activeVerifyPlanId = state.r3Plan?.id;
-  const { registry, credentialRepo, adapterFactory } = buildCompatRegistry(
+  const { registry: rawRegistry, credentialRepo, adapterFactory } = buildCompatRegistry(
     pool,
     serviceId,
     input.scenario,
     input.fixtureUrl,
     () => activeVerifyPlanId,
+  );
+  const { registry, simulatedNativeKind } = maybeSimulateNativeFor6A2Verify(
+    rawRegistry,
+    serviceId,
+    input.mode,
+    input.scenario,
   );
   const planRepo = new PlanRepo(pool);
   const stepRepo = new StepRepo(pool);
@@ -861,6 +907,8 @@ async function runVerify(
         success: res.success,
         status: res.status,
         ...(res.code ? { code: res.code } : {}),
+        ...(res.repreviewRequired !== undefined ? { repreviewRequired: res.repreviewRequired } : {}),
+        ...(res.superseded !== undefined ? { superseded: res.superseded } : {}),
       };
     }
 
@@ -882,6 +930,7 @@ async function runVerify(
       schema,
       currentSchema,
       lockedService: false,
+      simulatedNativeKind,
       state,
       a4Labels,
       planStatuses,
@@ -994,6 +1043,7 @@ async function runVerify(
     schema,
     currentSchema,
     lockedService: false,
+    simulatedNativeKind,
     state,
     a4Labels,
     planStatuses,

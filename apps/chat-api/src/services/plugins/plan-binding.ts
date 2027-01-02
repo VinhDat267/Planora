@@ -30,6 +30,7 @@ import {
   type SourceKind,
 } from '@wap/planner';
 import type { MergedPluginRuntime, PluginRegistry } from './registry.js';
+import { nativeDefinitionHash } from './native-definition-hash.js';
 import {
   EXT_BINDING_KEY_PATTERN,
   ToolOwnershipConflictError,
@@ -123,9 +124,63 @@ export function buildExpectedApprovalMap(
   options?: {
     nativePluginIds?: ReadonlySet<string>;
     isExternalReadAllowed?: (tool: ToolDefinition) => boolean;
+    completedStepIds?: ReadonlySet<string>;
+    skippedStepIds?: ReadonlySet<string>;
+    stepPolicies?: Record<string, unknown>;
   },
 ): Map<string, boolean> {
-  const required = requiredApprovals(steps, catalog, turnSources, {
+  let effectiveCatalog: ReadonlyMap<string, ToolDefinition> = catalog;
+  if (
+    ((options?.completedStepIds && options.completedStepIds.size > 0) ||
+      (options?.skippedStepIds && options.skippedStepIds.size > 0)) &&
+    isPlainObject(options.stepPolicies)
+  ) {
+    let cloned: Map<string, ToolDefinition> | null = null;
+    for (const step of steps) {
+      if (
+        !step ||
+        typeof step.id !== 'string' ||
+        typeof step.tool !== 'string' ||
+        (!options.completedStepIds?.has(step.id) && !options.skippedStepIds?.has(step.id)) ||
+        (cloned ?? effectiveCatalog).has(step.tool)
+      ) {
+        continue;
+      }
+      const policy = Object.hasOwn(options.stepPolicies, step.id)
+        ? options.stepPolicies[step.id]
+        : undefined;
+      if (
+        !isPlainObject(policy) ||
+        typeof policy.pluginId !== 'string' ||
+        !policy.pluginId ||
+        (policy.sideEffect !== 'read' && policy.sideEffect !== 'write')
+      ) {
+        continue;
+      }
+      if (!cloned) {
+        cloned = new Map<string, ToolDefinition>(effectiveCatalog);
+      }
+      const isExternal = step.tool.startsWith('ext.') || policy.pluginId === 'external';
+      const riskLevel =
+        policy.riskLevel === 'low' || policy.riskLevel === 'medium' || policy.riskLevel === 'high'
+          ? policy.riskLevel
+          : 'low';
+      cloned.set(step.tool, {
+        name: step.tool,
+        service: isExternal ? 'external' : policy.pluginId,
+        sideEffect: policy.sideEffect,
+        riskLevel,
+        description: '',
+        inputSchema: { type: 'object', properties: {} },
+        outputSchema: { type: 'object', properties: {} },
+      });
+    }
+    if (cloned) {
+      effectiveCatalog = cloned;
+    }
+  }
+
+  const required = requiredApprovals(steps, effectiveCatalog, turnSources, {
     nativePluginIds: options?.nativePluginIds,
     isExternalReadAllowed: (tool) =>
       options?.isExternalReadAllowed ? options.isExternalReadAllowed(tool) === true : false,
@@ -267,10 +322,14 @@ export interface RevalidateBindingOptions {
   expectedRequiresApproval?: boolean;
   /** Per-step map of server-derived approval requirements. */
   expectedRequiresApprovalByStepId?: ReadonlyMap<string, boolean> | Record<string, boolean>;
-  /** Completed step IDs available before execution or dispatch. */
+  /** Completed step IDs that produced a persisted output before execution or dispatch. */
   completedStepIds?: ReadonlySet<string>;
+  /** Skipped step IDs excluded from plugin binding revalidation (never treated as resolved $ref outputs). */
+  skippedStepIds?: ReadonlySet<string>;
   /** Require $ref/$template resolution even for external write steps (pre-dispatch). */
   enforceAllStepArgsResolved?: boolean;
+  /** Enforce non-empty native definition hash even when neither side emitted one. */
+  requireNativeDefinitionHash?: boolean;
 }
 
 export interface ScopedPlanBindOptions {
@@ -295,7 +354,9 @@ export interface ResolveExecutionPluginsOptions extends Pick<
   | 'expectedRequiresApproval'
   | 'expectedRequiresApprovalByStepId'
   | 'completedStepIds'
+  | 'skippedStepIds'
   | 'enforceAllStepArgsResolved'
+  | 'requireNativeDefinitionHash'
 > {
   computeExpectedRequiresApprovalByStepId?: (
     runtime: MergedPluginRuntime,
@@ -305,7 +366,47 @@ export interface ResolveExecutionPluginsOptions extends Pick<
 
 export type PlanBindingValidationResult =
   | { valid: true }
-  | { valid: false; code: string; reason: string };
+  | { valid: false; code: string; reason: string; requiresRepreview?: boolean };
+
+export type StoredStepClassification = 'pinned' | 'legacy_connection' | 'missing_proof';
+
+/**
+ * Classifies a stored plan step before any adapter is created.
+ * Pure classification only — never grants authority and never trusts prefix,
+ * timestamps, or model-supplied fields as proof.
+ */
+export function classifyStoredStep(
+  step: PlanStep,
+  planJson: unknown,
+  _runtime: MergedPluginRuntime,
+): StoredStepClassification {
+  const connections =
+    isPlainObject(planJson) && isPlainObject(planJson.connections)
+      ? planJson.connections
+      : undefined;
+  const rawPolicies = connections?.stepPolicies;
+  if (isPlainObject(rawPolicies) && Object.hasOwn(rawPolicies, step.id)) {
+    return 'pinned';
+  }
+  if (
+    !planHasPluginBindingsOrExternalSteps(planJson) &&
+    typeof step.tool === 'string' &&
+    !step.tool.startsWith('ext.') &&
+    isKnownLegacyTool(step.tool)
+  ) {
+    const prefix = getToolServicePrefix(step.tool);
+    const legacyConn =
+      connections && Object.hasOwn(connections, prefix) ? connections[prefix] : undefined;
+    if (
+      isPlainObject(legacyConn) &&
+      typeof legacyConn.credentialId === 'string' &&
+      legacyConn.credentialId.trim().length > 0
+    ) {
+      return 'legacy_connection';
+    }
+  }
+  return 'missing_proof';
+}
 
 const FORGED_PLAN_APPROVAL_KEYS = ['requiresApproval', 'approvalRequiredStepIds', 'stepPolicies'] as const;
 const FORGED_STEP_POLICY_KEYS = [
@@ -414,6 +515,7 @@ function validateLegacyNativeStepConnection(
       valid: false,
       code: 'MISSING_STEP_POLICY',
       reason: `Step '${step.id}' (${step.tool}) is missing pinned stepPolicy`,
+      requiresRepreview: true,
     };
   }
   const connections =
@@ -428,6 +530,7 @@ function validateLegacyNativeStepConnection(
       valid: false,
       code: 'MISSING_STEP_POLICY',
       reason: `Step '${step.id}' (${step.tool}) is missing pinned stepPolicy or legacy connection binding`,
+      requiresRepreview: true,
     };
   }
 
@@ -451,19 +554,67 @@ function validateLegacyNativeStepConnection(
       valid: false,
       code: 'CREDENTIAL_CHANGED',
       reason: `Credential for '${prefix}' changed since plan preview`,
+      requiresRepreview: true,
+    };
+  }
+
+  if (
+    typeof legacyConn.identityVersion === 'number' &&
+    typeof liveBinding.identityVersion === 'number' &&
+    legacyConn.identityVersion !== liveBinding.identityVersion
+  ) {
+    return {
+      valid: false,
+      code: 'IDENTITY_VERSION_CHANGED',
+      reason: `Account identityVersion for '${prefix}' changed since plan preview`,
+      requiresRepreview: true,
     };
   }
 
   const liveMeta = isPlainObject(liveBinding.metadata) ? liveBinding.metadata : undefined;
-  const identityKeys = new Set<string>(['accountId', 'userId', 'login', 'memberId', 'username']);
+  const IMMUTABLE_PRINCIPAL_KEYS = new Set<string>([
+    'accountId',
+    'userId',
+    'memberId',
+    'botId',
+    'email',
+  ]);
+  const MUTABLE_PRINCIPAL_ALIASES = new Set<string>(['login', 'username']);
+
+  const liveImmutableKeys = new Set<string>();
   if (liveMeta) {
     for (const key of Object.keys(liveMeta)) {
-      if (key.endsWith('UserId')) {
-        identityKeys.add(key);
+      if (IMMUTABLE_PRINCIPAL_KEYS.has(key) || key.endsWith('UserId')) {
+        const liveVal = liveMeta[key];
+        if (typeof liveVal === 'string' && liveVal.trim().length > 0) {
+          liveImmutableKeys.add(key);
+        }
       }
     }
   }
-  for (const key of identityKeys) {
+
+  for (const key of liveImmutableKeys) {
+    const legacyVal = Object.hasOwn(legacyConn, key) ? legacyConn[key] : undefined;
+    const liveVal = liveMeta![key] as string;
+    if (typeof legacyVal !== 'string' || legacyVal.trim().length === 0) {
+      return {
+        valid: false,
+        code: 'MISSING_STEP_POLICY',
+        reason: `Step '${step.id}' (${step.tool}) is missing immutable principal '${key}' on legacy connection`,
+        requiresRepreview: true,
+      };
+    }
+    if (legacyVal.trim() !== liveVal.trim()) {
+      return {
+        valid: false,
+        code: 'IDENTITY_VERSION_CHANGED',
+        reason: `Account identity for '${prefix}' changed since plan preview`,
+        requiresRepreview: true,
+      };
+    }
+  }
+
+  for (const key of [...MUTABLE_PRINCIPAL_ALIASES, 'workspaceId']) {
     const legacyVal = Object.hasOwn(legacyConn, key) ? legacyConn[key] : undefined;
     const liveVal = liveMeta && Object.hasOwn(liveMeta, key) ? liveMeta[key] : undefined;
     if (
@@ -477,9 +628,12 @@ function validateLegacyNativeStepConnection(
         valid: false,
         code: 'IDENTITY_VERSION_CHANGED',
         reason: `Account identity for '${prefix}' changed since plan preview`,
+        requiresRepreview: true,
       };
     }
   }
+
+  let verifiedScope = false;
 
   if (
     typeof legacyConn.trelloWorkspaceId === 'string' &&
@@ -492,78 +646,84 @@ function validateLegacyNativeStepConnection(
       valid: false,
       code: 'SCOPE_CHANGED',
       reason: `Workspace scope for '${prefix}' changed since plan preview`,
+      requiresRepreview: true,
     };
   }
 
-  if (Array.isArray(liveMeta?.boardIds)) {
-    const legacyBoards = Array.isArray(legacyConn.boardIds)
-      ? legacyConn.boardIds.filter(
-          (b): b is string => typeof b === 'string' && b.trim().length > 0,
-        )
+  const scopedArrayChecks: ReadonlyArray<{
+    metaKey: string;
+    legacyKey: string;
+    stepKey: string;
+    argKey: string;
+    label: string;
+    caseInsensitive?: boolean;
+  }> = [
+    { metaKey: 'boardIds', legacyKey: 'boardIds', stepKey: 'boardId', argKey: 'boardId', label: 'board' },
+    { metaKey: 'repos', legacyKey: 'repos', stepKey: 'repo', argKey: 'repo', label: 'repository', caseInsensitive: true },
+    { metaKey: 'databaseIds', legacyKey: 'databaseIds', stepKey: 'databaseId', argKey: 'databaseId', label: 'database' },
+    { metaKey: 'chatIds', legacyKey: 'chatIds', stepKey: 'chatId', argKey: 'chatId', label: 'chat' },
+    { metaKey: 'allowedCalendars', legacyKey: 'allowedCalendars', stepKey: 'calendarId', argKey: 'calendarId', label: 'schedule resource' },
+    { metaKey: 'allowedSpreadsheets', legacyKey: 'allowedSpreadsheets', stepKey: 'spreadsheetId', argKey: 'spreadsheetId', label: 'spreadsheet' },
+  ];
+  for (const check of scopedArrayChecks) {
+    if (!Array.isArray(liveMeta?.[check.metaKey])) continue;
+    verifiedScope = true;
+    const norm = (value: string) =>
+      check.caseInsensitive ? value.trim().toLowerCase() : value.trim();
+    const rawLegacy = legacyConn[check.legacyKey];
+    const legacyValues = Array.isArray(rawLegacy)
+      ? rawLegacy.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map(norm)
       : [];
-    const liveBoardSet = new Set<string>(
-      liveMeta.boardIds
-        .filter((b): b is string => typeof b === 'string' && b.trim().length > 0)
-        .map((b) => b.trim()),
+    const liveSet = new Set<string>(
+      (liveMeta![check.metaKey] as unknown[])
+        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        .map(norm),
     );
-    const legacyBoardSet = new Set<string>(legacyBoards.map((b) => b.trim()));
-    if (legacyBoards.length === 0 || !legacyBoards.some((b) => liveBoardSet.has(b.trim()))) {
+    const legacySet = new Set<string>(legacyValues);
+    if (legacyValues.length === 0 || !legacyValues.some((v) => liveSet.has(v))) {
       return {
         valid: false,
         code: 'SCOPE_CHANGED',
-        reason: `Allowed scope for '${prefix}' no longer includes any approved board`,
+        reason: `Allowed scope for '${prefix}' no longer includes any approved ${check.label}`,
+        requiresRepreview: true,
       };
     }
-    const targetBoardId =
-      typeof (step as any).boardId === 'string' && (step as any).boardId.trim()
-        ? (step as any).boardId.trim()
-        : isPlainObject(step.args) &&
-            typeof step.args.boardId === 'string' &&
-            step.args.boardId.trim() &&
-            !step.args.boardId.startsWith('$')
-          ? step.args.boardId.trim()
+    const rawStepTarget = (step as unknown as Record<string, unknown>)[check.stepKey];
+    const rawArgTarget = isPlainObject(step.args) ? step.args[check.argKey] : undefined;
+    const targetVal =
+      typeof rawStepTarget === 'string' && rawStepTarget.trim()
+        ? rawStepTarget.trim()
+        : typeof rawArgTarget === 'string' && rawArgTarget.trim() && !rawArgTarget.startsWith('$')
+          ? rawArgTarget.trim()
           : undefined;
-    if (targetBoardId && (!legacyBoardSet.has(targetBoardId) || !liveBoardSet.has(targetBoardId))) {
+    if (targetVal) {
+      const normalizedTarget = norm(targetVal);
+      if (!legacySet.has(normalizedTarget) || !liveSet.has(normalizedTarget)) {
+        return {
+          valid: false,
+          code: 'SCOPE_CHANGED',
+          reason: `Target ${check.label} '${targetVal}' is outside approved or active scope`,
+          requiresRepreview: true,
+        };
+      }
+    } else if (!legacyValues.every((v) => liveSet.has(v))) {
       return {
         valid: false,
         code: 'SCOPE_CHANGED',
-        reason: `Board '${targetBoardId}' is outside approved or active scope`,
+        reason: `Allowed scope for '${prefix}' narrowed since plan preview`,
+        requiresRepreview: true,
       };
     }
   }
 
-  if (Array.isArray(liveMeta?.repos)) {
-    const legacyRepos = Array.isArray(legacyConn.repos)
-      ? legacyConn.repos.filter(
-          (r): r is string => typeof r === 'string' && r.trim().length > 0,
-        )
-      : [];
-    const liveSet = new Set<string>(
-      liveMeta.repos
-        .filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
-        .map((r) => r.toLowerCase()),
-    );
-    const legacySet = new Set<string>(legacyRepos.map((r) => r.toLowerCase()));
-    if (legacyRepos.length === 0 || !legacyRepos.some((r) => liveSet.has(r.toLowerCase()))) {
-      return {
-        valid: false,
-        code: 'SCOPE_CHANGED',
-        reason: `Allowed scope for '${prefix}' no longer includes any approved repository`,
-      };
-    }
-    const targetRepo =
-      typeof (step as any).repo === 'string' && (step as any).repo.trim()
-        ? (step as any).repo.trim()
-        : isPlainObject(step.args) && typeof step.args.repo === 'string' && !step.args.repo.startsWith('$')
-          ? step.args.repo.trim()
-          : undefined;
-    if (targetRepo && (!legacySet.has(targetRepo.toLowerCase()) || !liveSet.has(targetRepo.toLowerCase()))) {
-      return {
-        valid: false,
-        code: 'SCOPE_CHANGED',
-        reason: `Repository '${targetRepo}' is outside approved or active scope`,
-      };
-    }
+  // Do not accept matching credentialId alone when live binding requires scoped authority that legacyConn did not prove.
+  if (typeof liveBinding.scopeHash === 'string' && liveBinding.scopeHash.length > 0 && !verifiedScope) {
+    return {
+      valid: false,
+      code: 'MISSING_STEP_POLICY',
+      reason: `Step '${step.id}' (${step.tool}) lacks service-specific scope proof for legacy connection`,
+      requiresRepreview: true,
+    };
   }
 
   return { valid: true };
@@ -861,7 +1021,8 @@ export function revalidateStepBinding(
     };
   }
 
-  const hasPinnedPolicy = Boolean(rawPolicies && Object.hasOwn(rawPolicies, step.id));
+  const classification = classifyStoredStep(step, planJson, runtime);
+  const hasPinnedPolicy = classification === 'pinned';
   const isExternal = step.tool.startsWith('ext.');
   const runtimeKind = runtime.pluginKindByTool.get(step.tool);
   const isNonLegacy = runtimeKind !== undefined && runtimeKind !== 'legacy_bridge';
@@ -878,16 +1039,18 @@ export function revalidateStepBinding(
         valid: false,
         code: 'MISSING_STEP_POLICY',
         reason: `Step '${step.id}' (${step.tool}) is missing pinned stepPolicy`,
+        requiresRepreview: true,
       };
     }
     if (isNonLegacy) {
-      if (runtimeKind === 'native') {
+      if (classification === 'legacy_connection' && runtimeKind === 'native') {
         return validateLegacyNativeStepConnection(step, planJson, runtime);
       }
       return {
         valid: false,
         code: 'MISSING_STEP_POLICY',
         reason: `Step '${step.id}' (${step.tool}) is missing pinned stepPolicy`,
+        requiresRepreview: true,
       };
     }
     return { valid: true };
@@ -1042,6 +1205,7 @@ export function revalidateStepBinding(
       valid: false,
       code: 'SIDE_EFFECT_MISMATCH',
       reason: `Tool '${step.tool}' sideEffect changed from '${policy.sideEffect}' to '${liveTool.sideEffect}'`,
+      requiresRepreview: true,
     };
   }
   if ((liveTool.riskLevel ?? undefined) !== (policy.riskLevel ?? undefined)) {
@@ -1049,6 +1213,7 @@ export function revalidateStepBinding(
       valid: false,
       code: 'RISK_LEVEL_MISMATCH',
       reason: `Tool '${step.tool}' riskLevel changed from '${String(policy.riskLevel)}' to '${String(liveTool.riskLevel)}'`,
+      requiresRepreview: true,
     };
   }
 
@@ -1060,6 +1225,7 @@ export function revalidateStepBinding(
       valid: false,
       code: 'TOOL_BINDING_MISMATCH',
       reason: `Tool '${step.tool}' now resolves to '${String(liveBindingKey)}' instead of pinned '${bindingKey}'`,
+      requiresRepreview: true,
     };
   }
 
@@ -1092,6 +1258,7 @@ export function revalidateStepBinding(
       valid: false,
       code: 'CREDENTIAL_CHANGED',
       reason: `Credential for '${bindingKey}' changed since plan preview`,
+      requiresRepreview: true,
     };
   }
   if (pinnedBinding.identityVersion !== liveBinding.identityVersion) {
@@ -1099,6 +1266,7 @@ export function revalidateStepBinding(
       valid: false,
       code: 'IDENTITY_VERSION_CHANGED',
       reason: `Credential identityVersion for '${bindingKey}' changed since plan preview`,
+      requiresRepreview: true,
     };
   }
   if (pinnedBinding.endpointOrigin !== liveBinding.endpointOrigin) {
@@ -1106,6 +1274,7 @@ export function revalidateStepBinding(
       valid: false,
       code: 'ENDPOINT_ORIGIN_CHANGED',
       reason: `Endpoint origin for '${bindingKey}' changed since plan preview`,
+      requiresRepreview: true,
     };
   }
   if (pinnedBinding.authConfigHash !== liveBinding.authConfigHash) {
@@ -1113,6 +1282,7 @@ export function revalidateStepBinding(
       valid: false,
       code: 'AUTH_CONFIG_CHANGED',
       reason: `Auth configuration for '${bindingKey}' changed since plan preview`,
+      requiresRepreview: true,
     };
   }
   if (pinnedBinding.scopeHash !== liveBinding.scopeHash) {
@@ -1120,6 +1290,7 @@ export function revalidateStepBinding(
       valid: false,
       code: 'SCOPE_CHANGED',
       reason: `Allowed scope for '${bindingKey}' changed since plan preview`,
+      requiresRepreview: true,
     };
   }
   if (pinnedBinding.connectorId !== liveBinding.connectorId) {
@@ -1127,6 +1298,7 @@ export function revalidateStepBinding(
       valid: false,
       code: 'CONNECTOR_CHANGED',
       reason: `Connector ID for '${bindingKey}' changed since plan preview`,
+      requiresRepreview: true,
     };
   }
   if (pinnedBinding.policyVersion !== liveBinding.policyVersion) {
@@ -1134,6 +1306,7 @@ export function revalidateStepBinding(
       valid: false,
       code: 'POLICY_VERSION_CHANGED',
       reason: `Policy version for '${bindingKey}' changed since plan preview`,
+      requiresRepreview: true,
     };
   }
   if (
@@ -1144,6 +1317,7 @@ export function revalidateStepBinding(
       valid: false,
       code: 'CREDENTIAL_BINDING_CHANGED',
       reason: `CredentialBinding for '${bindingKey}' changed since plan preview`,
+      requiresRepreview: true,
     };
   }
 
@@ -1163,18 +1337,43 @@ export function revalidateStepBinding(
 
   const typedLiveBinding = liveBinding as unknown as GenericConnectionBinding;
   const liveDefHash = resolveDefinitionHash(step.tool, typedLiveBinding, runtime);
-  if (effectiveExternal && (typeof liveDefHash !== 'string' || liveDefHash.length === 0)) {
-    return {
-      valid: false,
-      code: 'MISSING_DEFINITION_HASH',
-      reason: `External tool '${step.tool}' is missing a non-empty live approvedDefinitionHash`,
-    };
-  }
-  if (pinnedDefHash !== liveDefHash) {
+  if (effectiveExternal) {
+    if (typeof liveDefHash !== 'string' || liveDefHash.length === 0) {
+      return {
+        valid: false,
+        code: 'MISSING_DEFINITION_HASH',
+        reason: `External tool '${step.tool}' is missing a non-empty live approvedDefinitionHash`,
+      };
+    }
+    if (pinnedDefHash !== liveDefHash) {
+      return {
+        valid: false,
+        code: 'DEFINITION_HASH_MISMATCH',
+        reason: `Approved tool definition hash for '${step.tool}' drifted since plan preview`,
+        requiresRepreview: true,
+      };
+    }
+  } else if (typeof pinnedDefHash === 'string' && pinnedDefHash.length > 0) {
+    // Read-before-write: verify pinned native hash against explicit live hash when provided,
+    // or directly against the live ToolDefinition hash (including legacy_bridge rollback runtimes).
+    const effectiveLiveDefHash = liveDefHash ?? nativeDefinitionHash(liveTool);
+    if (pinnedDefHash !== effectiveLiveDefHash) {
+      return {
+        valid: false,
+        code: 'DEFINITION_HASH_MISMATCH',
+        reason: `Approved tool definition hash for '${step.tool}' drifted since plan preview`,
+        requiresRepreview: true,
+      };
+    }
+  } else if (
+    (typeof liveDefHash === 'string' && liveDefHash.length > 0) ||
+    options?.requireNativeDefinitionHash === true
+  ) {
     return {
       valid: false,
       code: 'DEFINITION_HASH_MISMATCH',
-      reason: `Approved tool definition hash for '${step.tool}' drifted since plan preview`,
+      reason: `Step '${step.id}' (${step.tool}) is missing a pinned approvedDefinitionHash required by live runtime`,
+      requiresRepreview: true,
     };
   }
 
@@ -1192,6 +1391,7 @@ export function revalidateStepBinding(
       valid: false,
       code: 'APPROVAL_POLICY_CHANGED',
       reason: `Step '${step.id}' (${step.tool}) requires approval under live policy, but pinned stepPolicy had requiresApproval=${String(policy.requiresApproval)}`,
+      requiresRepreview: true,
     };
   }
 
@@ -1290,6 +1490,9 @@ export function revalidatePlanBindings(
   }
 
   for (const step of steps) {
+    if (options?.completedStepIds?.has(step.id) || options?.skippedStepIds?.has(step.id)) {
+      continue;
+    }
     const res = revalidateStepBinding(step, planJson, runtime, options);
     if (!res.valid) {
       return res;
@@ -1618,6 +1821,7 @@ export type ExecutionPluginCheckResult =
       code: string;
       reason: string;
       isAbort?: boolean;
+      requiresRepreview?: boolean;
     };
 
 /**
@@ -1639,6 +1843,12 @@ export async function resolveAndValidateExecutionPlugins(
   const stepsToCheck: PlanStep[] = targetStep
     ? [targetStep]
     : rawSteps.filter((s): s is PlanStep => isPlainObject(s) && typeof s.tool === 'string');
+  const pendingStepsToCheck: PlanStep[] =
+    !targetStep && (options?.completedStepIds?.size || options?.skippedStepIds?.size)
+      ? stepsToCheck.filter(
+          (s) => !options.completedStepIds?.has(s.id) && !options.skippedStepIds?.has(s.id),
+        )
+      : stepsToCheck;
 
   const connections = isPlainObject(planJson.connections) ? planJson.connections : undefined;
   const rawStepPolicies = isPlainObject(connections?.stepPolicies)
@@ -1675,27 +1885,32 @@ export async function resolveAndValidateExecutionPlugins(
       needsExternal = true;
     }
   } else {
-    if (rawStepPolicies) {
-      for (const policy of Object.values(rawStepPolicies)) {
+    for (const step of pendingStepsToCheck) {
+      if (rawStepPolicies && Object.hasOwn(rawStepPolicies, step.id)) {
+        const policy = rawStepPolicies[step.id];
         if (isPlainObject(policy) && typeof policy.pluginId === 'string' && policy.pluginId) {
           referencedPluginIds.add(policy.pluginId);
         }
-      }
-    }
-    if (rawBindings) {
-      for (const binding of Object.values(rawBindings)) {
-        if (isPlainObject(binding) && typeof binding.pluginId === 'string' && binding.pluginId) {
-          referencedPluginIds.add(binding.pluginId);
+        if (
+          isPlainObject(policy) &&
+          typeof policy.bindingKey === 'string' &&
+          rawBindings &&
+          Object.hasOwn(rawBindings, policy.bindingKey)
+        ) {
+          const binding = rawBindings[policy.bindingKey];
+          if (isPlainObject(binding) && typeof binding.pluginId === 'string' && binding.pluginId) {
+            referencedPluginIds.add(binding.pluginId);
+          }
         }
       }
     }
-    if (stepsToCheck.some((step) => step.tool.startsWith('ext.'))) {
+    if (pendingStepsToCheck.some((step) => step.tool.startsWith('ext.'))) {
       needsExternal = true;
     }
   }
 
   if (planHasPluginOrExt && registry) {
-    for (const step of stepsToCheck) {
+    for (const step of pendingStepsToCheck) {
       if (rawStepPolicies && Object.hasOwn(rawStepPolicies, step.id)) {
         continue;
       }
@@ -1720,7 +1935,7 @@ export async function resolveAndValidateExecutionPlugins(
     }
   }
 
-  const suspiciousUnpinnedSteps = stepsToCheck.filter((step) => {
+  const suspiciousUnpinnedSteps = pendingStepsToCheck.filter((step) => {
     if (typeof step.tool !== 'string' || !step.tool) return false;
     if (step.tool.startsWith('ext.')) return false;
     if (rawStepPolicies && Object.hasOwn(rawStepPolicies, step.id)) return false;
@@ -1803,7 +2018,7 @@ export async function resolveAndValidateExecutionPlugins(
       };
     }
 
-    for (const step of stepsToCheck) {
+    for (const step of pendingStepsToCheck) {
       const conflictFailure = findStepOwnershipConflict(
         step.tool,
         resolvedConflicts,
@@ -1934,8 +2149,14 @@ export async function resolveAndValidateExecutionPlugins(
     ...(options?.completedStepIds !== undefined
       ? { completedStepIds: options.completedStepIds }
       : {}),
+    ...(options?.skippedStepIds !== undefined
+      ? { skippedStepIds: options.skippedStepIds }
+      : {}),
     ...(options?.enforceAllStepArgsResolved !== undefined
       ? { enforceAllStepArgsResolved: options.enforceAllStepArgsResolved }
+      : {}),
+    ...(options?.requireNativeDefinitionHash !== undefined
+      ? { requireNativeDefinitionHash: options.requireNativeDefinitionHash }
       : {}),
   };
 
@@ -1943,7 +2164,12 @@ export async function resolveAndValidateExecutionPlugins(
     ? revalidateStepBinding(targetStep, planJson, runtime, revalidateOptions)
     : revalidatePlanBindings(planJson, runtime, revalidateOptions);
   if (!check.valid) {
-    return { ok: false, code: check.code, reason: check.reason };
+    return {
+      ok: false,
+      code: check.code,
+      reason: check.reason,
+      ...(check.requiresRepreview === true ? { requiresRepreview: true } : {}),
+    };
   }
   if (targetStep && runtime.terminalOnlyTools && runtime.terminalOnlyTools.size > 0) {
     const asyncOrderError = validateAsyncOrder(

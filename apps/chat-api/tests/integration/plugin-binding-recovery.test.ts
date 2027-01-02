@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type pg from 'pg';
 import type {
@@ -13,10 +14,14 @@ import {
   createSyntheticUser,
   type IsolatedTestContext,
 } from '../helpers/jira-test-db.js';
+import { createApp } from '../../src/app.js';
+import { generateAccessToken } from '../../src/auth/jwt.js';
 import { ConversationRepo } from '../../src/db/repositories/conversation-repo.js';
 import { CredentialRepo } from '../../src/db/repositories/credential-repo.js';
 import { PlanRepo } from '../../src/db/repositories/plan-repo.js';
+import { SessionRepo } from '../../src/db/repositories/session-repo.js';
 import { StepRepo } from '../../src/db/repositories/step-repo.js';
+import { UserRepo } from '../../src/db/repositories/user-repo.js';
 import { WorkspaceRepo } from '../../src/db/repositories/workspace-repo.js';
 import { ChatService } from '../../src/services/chat-service.js';
 import { ExecutionService } from '../../src/services/execution-service.js';
@@ -26,6 +31,7 @@ import { encryptCredentials } from '@wap/tool-adapters';
 import { PluginRegistry } from '../../src/services/plugins/registry.js';
 import { createPluginRegistry } from '../../src/services/plugins/register.js';
 import { bindPlanToRuntime } from '../../src/services/plugins/plan-binding.js';
+import { nativeDefinitionHash } from '../../src/services/plugins/native-definition-hash.js';
 import { getToolCatalogFor } from '../../src/services/registered-services.js';
 
 const UUID_A = '11111111-1111-4111-8111-111111111111';
@@ -286,66 +292,85 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       [convId, ownerId, workspaceId],
     );
 
-    let savedPlanId = '';
-    let savedPlanHash = '';
-    const chat = new ChatService({
-      pluginRegistry: registry,
-      msgRepo: {
-        createMessage: async (_c: string, role: string, content: string, metadata?: any) => {
-          if (metadata?.planId) savedPlanId = metadata.planId;
-          if (metadata?.planHash) savedPlanHash = metadata.planHash;
-          return { id: randomUUID(), role, content, metadata };
-        },
-        listMessages: async () => [],
-      } as any,
-      convRepo,
-      planRepo,
-      workspaceRepo,
-      planner: {
-        processMessage: async (): Promise<PlanResponse> => ({
-          kind: 'plan',
-          thinking: 'Refund via CRM + Billing',
-          summary: 'Search CRM then refund',
-          warnings: [],
-          steps: [
-            { id: 'step_1', tool: 'ext.crm.search', description: 'CRM', args: { customerId: 'c1' }, dependsOn: [] },
-            { id: 'step_2', tool: 'ext.billing.refund', description: 'Refund', args: { invoiceId: { $ref: 'step_1.output.invoiceId' }, amount: 25 }, dependsOn: ['step_1'] },
-          ],
-        }),
-      } as any,
-      eventEmitter: { emit: () => {} },
-      enforceJiraG2AContainment: false,
-    });
+    const createPendingExtPlan = async () => {
+      let planId = '';
+      let planHash = '';
+      const chat = new ChatService({
+        pluginRegistry: registry,
+        msgRepo: {
+          createMessage: async (_c: string, role: string, content: string, metadata?: any) => {
+            if (metadata?.planId) planId = metadata.planId;
+            if (metadata?.planHash) planHash = metadata.planHash;
+            return { id: randomUUID(), role, content, metadata };
+          },
+          listMessages: async () => [],
+        } as any,
+        convRepo,
+        planRepo,
+        workspaceRepo,
+        planner: {
+          processMessage: async (): Promise<PlanResponse> => ({
+            kind: 'plan',
+            thinking: 'Refund via CRM + Billing',
+            summary: 'Search CRM then refund',
+            warnings: [],
+            steps: [
+              { id: 'step_1', tool: 'ext.crm.search', description: 'CRM', args: { customerId: 'c1' }, dependsOn: [] },
+              { id: 'step_2', tool: 'ext.billing.refund', description: 'Refund', args: { invoiceId: { $ref: 'step_1.output.invoiceId' }, amount: 25 }, dependsOn: ['step_1'] },
+            ],
+          }),
+        } as any,
+        eventEmitter: { emit: () => {} },
+        enforceJiraG2AContainment: false,
+      });
 
-    await chat.handleUserMessage({ conversationId: convId, userId: ownerId, content: 'refund c1' });
-    await vi.waitFor(() => expect(savedPlanId).not.toBe(''));
+      await chat.handleUserMessage({ conversationId: convId, userId: ownerId, content: 'refund c1' });
+      await vi.waitFor(() => expect(planId).not.toBe(''));
+      return { planId, planHash };
+    };
 
-    // 1. Missing pluginRegistry -> 409
-    const noRegExec = makeExecService(undefined);
-    expect((await noRegExec.approveAndStart(savedPlanId, ownerId, { planHash: savedPlanHash })).status).toBe(409);
-
-    // 2. Credential version bumped -> 409
-    state.billingIdentityVersion = 2;
     const exec = makeExecService(registry);
-    expect((await exec.approveAndStart(savedPlanId, ownerId, { planHash: savedPlanHash })).status).toBe(409);
+
+    // 1. Missing pluginRegistry (non-permanent) -> 409, plan remains pending
+    const firstPlan = await createPendingExtPlan();
+    const noRegExec = makeExecService(undefined);
+    expect((await noRegExec.approveAndStart(firstPlan.planId, ownerId, { planHash: firstPlan.planHash })).status).toBe(409);
+    expect((await planRepo.getPlan(firstPlan.planId))?.status).toBe('pending');
+    expect(await stepRepo.listSteps(firstPlan.planId)).toHaveLength(0);
+
+    // 2. Credential version bumped -> 409 + permanently superseded (A4a)
+    state.billingIdentityVersion = 2;
+    const verDriftRes = await exec.approveAndStart(firstPlan.planId, ownerId, { planHash: firstPlan.planHash });
+    expect(verDriftRes).toMatchObject({ success: false, status: 409, repreviewRequired: true, superseded: true });
+    expect((await planRepo.getPlan(firstPlan.planId))?.status).toBe('superseded');
+    expect(await stepRepo.listSteps(firstPlan.planId)).toHaveLength(0);
     state.billingIdentityVersion = 1;
 
-    // 3. Slug renamed & reused by another connector UUID -> 409
+    // 3. Slug renamed & reused by another connector UUID -> 409 + permanently superseded
+    const slugPlan = await createPendingExtPlan();
     state.crmOwnerKey = KEY_B;
-    expect((await exec.approveAndStart(savedPlanId, ownerId, { planHash: savedPlanHash })).status).toBe(409);
+    const slugRes = await exec.approveAndStart(slugPlan.planId, ownerId, { planHash: slugPlan.planHash });
+    expect(slugRes).toMatchObject({ success: false, status: 409, repreviewRequired: true, superseded: true });
+    expect((await planRepo.getPlan(slugPlan.planId))?.status).toBe('superseded');
+    expect(await stepRepo.listSteps(slugPlan.planId)).toHaveLength(0);
     state.crmOwnerKey = KEY_A;
 
-    // 4. Policy sideEffect changed -> 409
+    // 4. Policy sideEffect changed -> 409 + permanently superseded
+    const sideEffectPlan = await createPendingExtPlan();
     state.billingSideEffect = 'read';
-    expect((await exec.approveAndStart(savedPlanId, ownerId, { planHash: savedPlanHash })).status).toBe(409);
+    const sideEffectRes = await exec.approveAndStart(sideEffectPlan.planId, ownerId, { planHash: sideEffectPlan.planHash });
+    expect(sideEffectRes).toMatchObject({ success: false, status: 409, repreviewRequired: true, superseded: true });
+    expect((await planRepo.getPlan(sideEffectPlan.planId))?.status).toBe('superseded');
+    expect(await stepRepo.listSteps(sideEffectPlan.planId)).toHaveLength(0);
     state.billingSideEffect = 'write';
 
-    // 5. approvedDefinitionHash changed -> 409
+    // 5. approvedDefinitionHash changed -> 409 + permanently superseded
+    const hashPlan = await createPendingExtPlan();
     state.billingDefHash = '0'.repeat(64);
-    expect((await exec.approveAndStart(savedPlanId, ownerId, { planHash: savedPlanHash })).status).toBe(409);
-
-    expect((await planRepo.getPlan(savedPlanId))?.status).toBe('pending');
-    expect(await stepRepo.listSteps(savedPlanId)).toHaveLength(0);
+    const hashRes = await exec.approveAndStart(hashPlan.planId, ownerId, { planHash: hashPlan.planHash });
+    expect(hashRes).toMatchObject({ success: false, status: 409, repreviewRequired: true, superseded: true });
+    expect((await planRepo.getPlan(hashPlan.planId))?.status).toBe('superseded');
+    expect(await stepRepo.listSteps(hashPlan.planId)).toHaveLength(0);
   });
 
   it('revalidates before EVERY step: mid-plan credential revocation between step 1 and step 2 blocks step 2 pre-dispatch and blocks retry/continue', async () => {
@@ -1793,38 +1818,58 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       { service: 'slack', tool: 'slack.send_message', args: { channel: 'C1', text: 'Done' } },
     ]);
 
-    // 2. Preview with credential A, rotate Slack credential A -> B, approve with old planHash -> 409 & 0 dispatches
+    // 2. Preview with credential A, rotate Slack credential A -> B, approve with old planHash -> 409, superseded & 0 dispatches
     dispatches.length = 0;
     const second = await createMixedPlan();
     activeSlackCred = credB;
     const rotatedRes = await execService.approveAndStart(second.planId, ownerId, { planHash: second.planHash });
-    expect(rotatedRes.success).toBe(false);
-    expect(rotatedRes.status).toBe(409);
+    expect(rotatedRes).toMatchObject({
+      success: false,
+      status: 409,
+      code: 'CREDENTIAL_CHANGED',
+      repreviewRequired: true,
+      superseded: true,
+    });
     expect(dispatches).toEqual([]);
-    expect((await planRepo.getPlan(second.planId))?.status).toBe('pending');
+    expect((await planRepo.getPlan(second.planId))?.status).toBe('superseded');
 
-    // 3. In-place token rotation & scope drift on same credential id ('cred-slack-A') -> 409 & 0 dispatches
+    // 3. In-place token rotation & scope drift on same credential id ('cred-slack-A') -> 409, superseded & 0 dispatches
+    activeSlackCred = credA;
+    const third = await createMixedPlan();
     activeSlackCred = {
       id: 'cred-slack-A',
       service: 'slack',
       config: encryptCredentials({ botToken: 'xoxb-secret-A-rotated-inplace', allowedScope: { channels: ['C1'] } }, encKey),
       status: 'active',
     };
-    const authDriftedRes = await execService.approveAndStart(second.planId, ownerId, { planHash: second.planHash });
-    expect(authDriftedRes.success).toBe(false);
-    expect(authDriftedRes.status).toBe(409);
+    const authDriftedRes = await execService.approveAndStart(third.planId, ownerId, { planHash: third.planHash });
+    expect(authDriftedRes).toMatchObject({
+      success: false,
+      status: 409,
+      code: 'AUTH_CONFIG_CHANGED',
+      repreviewRequired: true,
+      superseded: true,
+    });
+    expect((await planRepo.getPlan(third.planId))?.status).toBe('superseded');
 
+    activeSlackCred = credA;
+    const fourth = await createMixedPlan();
     activeSlackCred = {
       id: 'cred-slack-A',
       service: 'slack',
       config: encryptCredentials({ botToken: 'xoxb-secret-A', allowedScope: { channels: ['C2'] } }, encKey),
       status: 'active',
     };
-    const scopeDriftedRes = await execService.approveAndStart(second.planId, ownerId, { planHash: second.planHash });
-    expect(scopeDriftedRes.success).toBe(false);
-    expect(scopeDriftedRes.status).toBe(409);
+    const scopeDriftedRes = await execService.approveAndStart(fourth.planId, ownerId, { planHash: fourth.planHash });
+    expect(scopeDriftedRes).toMatchObject({
+      success: false,
+      status: 409,
+      code: 'SCOPE_CHANGED',
+      repreviewRequired: true,
+      superseded: true,
+    });
     expect(dispatches).toEqual([]);
-    expect((await planRepo.getPlan(second.planId))?.status).toBe('pending');
+    expect((await planRepo.getPlan(fourth.planId))?.status).toBe('superseded');
   });
 
   it('P1-05 (PG16 two-connection TOCTOU): blocks cross-session credential swap and same-ID token mutation between revalidateStepBinding and AdapterFactory with 0 Slack HTTP calls', async () => {
@@ -3011,5 +3056,941 @@ describe('Task 1C integration: per-step binding, revalidation & recovery on real
       await pool.query('DELETE FROM trello_team_scope WHERE id IN ($1, $2)', ['default', `personal:${ownerId}`]);
       await pool.query('DELETE FROM service_credentials WHERE service = $1 AND user_id = $2', ['trello', ownerId]);
     }
+  });
+
+  it('Phase 6A.2 A4a (R3-P1-01): persists superseded on permanent re-preview, blocks rollback re-approval, and serializes concurrent approve vs supersede on PostgreSQL 16', async () => {
+    const encKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const ownerId = await createSyntheticUser(pool, 'A4a Owner', 'a4a_owner');
+    const outsiderId = await createSyntheticUser(pool, 'A4a Outsider', 'a4a_outsider');
+    const convRepo = new ConversationRepo(pool);
+    const planRepo = new PlanRepo(pool);
+    const stepRepo = new StepRepo(pool);
+    const credRepo = new CredentialRepo(pool);
+    const wsRepo = new WorkspaceRepo(pool);
+
+    const ws = await wsRepo.create(ownerId, 'A4a Workspace', false);
+    const slackEnc = encryptCredentials(
+      { botToken: 'fixture-a4a-slack-bot', allowedScope: { channels: ['C01234567'] } },
+      encKey,
+    );
+    await credRepo.upsertCredentials('slack', slackEnc, 'active', undefined, ws.id);
+
+    const baseReg = createPluginRegistry({
+      legacyBridgeDeps: { credentialRepo: credRepo, encryptionKey: encKey, runtimeMode: 'live' },
+    });
+    const candidateReg = new PluginRegistry();
+    for (const p of baseReg.list()) {
+      candidateReg.register(p.id === 'slack' ? { ...p, kind: 'native' } : p);
+    }
+
+    const createPendingSlackPlan = async () => {
+      const conv = await convRepo.createConversation(ownerId, {
+        workspaceMode: 'organization',
+        workspaceId: ws.id,
+      });
+      const planJson: PlanResponse = {
+        kind: 'plan',
+        thinking: 'Pre-migration slack write',
+        summary: 'Notify Slack',
+        warnings: [],
+        steps: [
+          {
+            id: 's1',
+            tool: 'slack.send_message',
+            description: 'Send message',
+            args: { channel: 'C01234567', text: 'A4a durable test' },
+            dependsOn: [],
+          },
+        ],
+      };
+      const planText = JSON.stringify(planJson);
+      const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
+      const row = await planRepo.createPlan({
+        convId: conv.id,
+        planJson,
+        planText,
+        planHash,
+        expiresAt: new Date(Date.now() + 30 * 60_000),
+      });
+      return { conv, row, planHash };
+    };
+
+    const writes: string[] = [];
+    const adapterFactory = {
+      getAdapterForService: async () => ({
+        execute: async (tool: string) => {
+          writes.push(tool);
+          return { ok: true, ts: '1700000000.000100' };
+        },
+      }),
+    };
+
+    const candidateExec = new ExecutionService({
+      runtimeMode: 'live',
+      planRepo,
+      stepRepo,
+      convRepo,
+      credentialRepo: credRepo,
+      workspaceRepo: wsRepo,
+      pool,
+      adapterFactory,
+      pluginRegistry: candidateReg,
+      enforceReportGrounding: false,
+    });
+    const baseExec = new ExecutionService({
+      runtimeMode: 'live',
+      planRepo,
+      stepRepo,
+      convRepo,
+      credentialRepo: credRepo,
+      workspaceRepo: wsRepo,
+      pool,
+      adapterFactory,
+      pluginRegistry: baseReg,
+      enforceReportGrounding: false,
+    });
+
+    // 1. Target plan + sibling pending plan in another conversation
+    const target = await createPendingSlackPlan();
+    const sibling = await createPendingSlackPlan();
+
+    // Non-owner and wrong hash cannot supersede target
+    expect(await planRepo.supersedePendingForRepreview(target.row.id, target.planHash, outsiderId)).toBe(false);
+    expect(await planRepo.supersedePendingForRepreview(target.row.id, '0'.repeat(64), ownerId)).toBe(false);
+    expect((await planRepo.getPlan(target.row.id))?.status).toBe('pending');
+
+    // Candidate approveAndStart permanently supersedes target -> 409 + 0 writes; sibling stays pending
+    const candRes = await candidateExec.approveAndStart(target.row.id, ownerId, { planHash: target.planHash });
+    expect(candRes).toMatchObject({
+      success: false,
+      status: 409,
+      code: 'MISSING_STEP_POLICY',
+      repreviewRequired: true,
+      superseded: true,
+    });
+    const afterCand = await planRepo.getPlan(target.row.id);
+    expect(afterCand?.status).toBe('superseded');
+    expect(afterCand?.plan_hash).toBe(target.planHash);
+    expect((await planRepo.getPlan(sibling.row.id))?.status).toBe('pending');
+    expect(writes).toHaveLength(0);
+
+    // Rollback to base: attempting to approve exact same ID + hash fails with 409 & 0 writes
+    const rollbackRes = await baseExec.approveAndStart(target.row.id, ownerId, { planHash: target.planHash });
+    expect(rollbackRes.success).toBe(false);
+    expect(rollbackRes.status).toBe(409);
+    expect((await planRepo.getPlan(target.row.id))?.status).toBe('superseded');
+    expect(writes).toHaveLength(0);
+
+    // 2. Concurrent PG16 race between approvePlan and supersedePendingForRepreview on two distinct pools
+    const workerPoolA = ctx.createWorkerPool({ max: 2, applicationName: 'a4a_race_approve' });
+    const workerPoolB = ctx.createWorkerPool({ max: 2, applicationName: 'a4a_race_supersede' });
+    const raceRepoA = new PlanRepo(workerPoolA);
+    const raceRepoB = new PlanRepo(workerPoolB);
+
+    const racePlan = await createPendingSlackPlan();
+    const [approveWon, supersedeWon] = await Promise.all([
+      raceRepoA.approvePlan(racePlan.row.id, racePlan.planHash, ownerId),
+      raceRepoB.supersedePendingForRepreview(racePlan.row.id, racePlan.planHash, ownerId),
+    ]);
+    // Exactly one transition wins atomically
+    expect(Number(approveWon) + Number(supersedeWon)).toBe(1);
+    const finalRaceRow = await planRepo.getPlan(racePlan.row.id);
+    if (supersedeWon) {
+      expect(finalRaceRow?.status).toBe('superseded');
+      expect(await planRepo.approvePlan(racePlan.row.id, racePlan.planHash, ownerId)).toBe(false);
+    } else {
+      expect(finalRaceRow?.status).toBe('approved');
+      expect(await planRepo.supersedePendingForRepreview(racePlan.row.id, racePlan.planHash, ownerId)).toBe(false);
+    }
+
+    // 3. Plan with existing executed/unknown step cannot be superseded
+    const executed = await createPendingSlackPlan();
+    await stepRepo.createStep({
+      planId: executed.row.id,
+      stepId: 's1',
+      tool: 'slack.send_message',
+      argsJson: { channel: 'C01234567', text: 'A4a durable test' },
+      requestedBy: ownerId,
+    });
+    expect(await planRepo.supersedePendingForRepreview(executed.row.id, executed.planHash, ownerId)).toBe(false);
+
+    // 4. Expired pending plan cannot be superseded on PG16
+    const expired = await createPendingSlackPlan();
+    await pool.query(`UPDATE plans SET expires_at = now() - interval '1 minute' WHERE id = $1`, [expired.row.id]);
+    expect(await planRepo.supersedePendingForRepreview(expired.row.id, expired.planHash, ownerId)).toBe(false);
+    expect((await planRepo.getPlan(expired.row.id))?.status).toBe('pending');
+  });
+
+  it('Phase 6A.2 A4b (R3-P1-02): pins native definition hash on PostgreSQL 16, blocks schema drift with supersede, and verifies read-before-write on legacy_bridge', async () => {
+    const ownerId = await createSyntheticUser(pool, 'A4b Owner', 'a4b_owner');
+    const convRepo = new ConversationRepo(pool);
+    const planRepo = new PlanRepo(pool);
+    const stepRepo = new StepRepo(pool);
+    const wsRepo = new WorkspaceRepo(pool);
+    const ws = await wsRepo.create(ownerId, 'A4b Workspace', false);
+
+    const toolA: ToolDefinition = {
+      name: 'demo.dispatch_item',
+      service: 'demo',
+      description: 'Dispatch demo item',
+      sideEffect: 'write',
+      riskLevel: 'high',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string', minLength: 1 },
+          title: { type: 'string', minLength: 1, maxLength: 100 },
+        },
+        required: ['projectId', 'title'],
+        additionalProperties: false,
+      },
+      outputSchema: {
+        type: 'object',
+        properties: { itemId: { type: 'string' }, dispatched: { type: 'boolean' } },
+        required: ['itemId'],
+      },
+    };
+    const toolB: ToolDefinition = {
+      ...toolA,
+      inputSchema: {
+        ...toolA.inputSchema,
+        properties: {
+          ...toolA.inputSchema.properties,
+          title: { type: 'string', minLength: 1, maxLength: 20 },
+        },
+      },
+    };
+
+    const writes: string[] = [];
+    const buildReg = (tool: ToolDefinition, kind: 'native' | 'legacy_bridge', emitHash: boolean) => {
+      const reg = new PluginRegistry();
+      reg.register({
+        id: 'demo',
+        kind,
+        displayName: 'Demo',
+        description: 'Demo',
+        ui: { category: 'work', iconKey: 'demo', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => ({
+          pluginId: 'demo',
+          tools: [tool],
+          bindings: {
+            'native:demo': {
+              pluginId: 'demo',
+              bindingKey: 'native:demo',
+              credentialId: 'cred-a4b-1',
+              identityVersion: 1,
+            },
+          },
+          toolBindings: { 'demo.dispatch_item': 'native:demo' },
+          ...(emitHash ? { approvedDefinitionHashes: { 'demo.dispatch_item': nativeDefinitionHash(tool) } } : {}),
+          createAdapter: async () => ({
+            execute: async (t: string) => {
+              writes.push(t);
+              return { itemId: 'item-a4b', dispatched: true };
+            },
+          }),
+        }),
+      });
+      return reg;
+    };
+
+    const createHashedPlan = async () => {
+      const conv = await convRepo.createConversation(ownerId, {
+        workspaceMode: 'organization',
+        workspaceId: ws.id,
+      });
+      const rt = await buildReg(toolA, 'native', true).resolve({
+        userId: ownerId,
+        workspaceMode: 'organization',
+        workspaceId: ws.id,
+        phase: 'planning',
+      });
+      const bound = bindPlanToRuntime(
+        {
+          kind: 'plan',
+          thinking: 'A4b test',
+          summary: 'Dispatch item',
+          warnings: [],
+          steps: [
+            {
+              id: 's1',
+              tool: 'demo.dispatch_item',
+              description: 'Dispatch',
+              args: { projectId: 'proj-alpha', title: 'Test' },
+              dependsOn: [],
+            },
+          ],
+        },
+        rt,
+      );
+      const planText = JSON.stringify(bound);
+      const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
+      const row = await planRepo.createPlan({
+        convId: conv.id,
+        planJson: bound,
+        planText,
+        planHash,
+        expiresAt: new Date(Date.now() + 30 * 60_000),
+      });
+      return { row, planHash };
+    };
+
+    // 1. Schema drift (maxLength 100 -> 20, title='Test' still valid) blocks & supersedes with 0 writes
+    const drifted = await createHashedPlan();
+    const driftedExec = new ExecutionService({
+      runtimeMode: 'live',
+      planRepo,
+      stepRepo,
+      convRepo,
+      workspaceRepo: wsRepo,
+      pool,
+      adapterFactory: { getAdapterForService: async () => { throw new Error('unexpected legacy adapter'); } },
+      pluginRegistry: buildReg(toolB, 'native', true),
+      enforceReportGrounding: false,
+    });
+    const driftRes = await driftedExec.approveAndStart(drifted.row.id, ownerId, { planHash: drifted.planHash });
+    expect(driftRes).toMatchObject({
+      success: false,
+      status: 409,
+      code: 'DEFINITION_HASH_MISMATCH',
+      repreviewRequired: true,
+      superseded: true,
+    });
+    expect((await planRepo.getPlan(drifted.row.id))?.status).toBe('superseded');
+    expect(writes).toHaveLength(0);
+
+    // 2. Read-before-write on legacy_bridge (emitting NO hash) with matching toolA approves & executes once
+    const valid = await createHashedPlan();
+    const bridgeSameExec = new ExecutionService({
+      runtimeMode: 'live',
+      planRepo,
+      stepRepo,
+      convRepo,
+      workspaceRepo: wsRepo,
+      pool,
+      adapterFactory: { getAdapterForService: async () => { throw new Error('unexpected legacy adapter'); } },
+      pluginRegistry: buildReg(toolA, 'legacy_bridge', false),
+      enforceReportGrounding: false,
+    });
+    const okRes = await bridgeSameExec.approveAndStart(valid.row.id, ownerId, { planHash: valid.planHash });
+    expect(okRes.success).toBe(true);
+    await vi.waitFor(() => expect(writes).toHaveLength(1), { timeout: 5000 });
+  });
+
+  it('Task 5 (PG16 recovery): continueExecution runs s2 after s1 succeeded even when s1 plugin grant is revoked and definition hash drifts', async () => {
+    const ownerId = await createSyntheticUser(pool, 'T5 Cont Owner', 't5_cont_owner');
+    const convRepo = new ConversationRepo(pool);
+    const planRepo = new PlanRepo(pool);
+    const stepRepo = new StepRepo(pool);
+    const wsRepo = new WorkspaceRepo(pool);
+    const ws = await wsRepo.create(ownerId, 'T5 Cont WS', false);
+
+    const toolA: ToolDefinition = {
+      name: 'demo_a.dispatch',
+      service: 'demo_a',
+      description: 'Step A write',
+      sideEffect: 'write',
+      riskLevel: 'high',
+      inputSchema: { type: 'object', properties: { msg: { type: 'string', maxLength: 100 } }, required: ['msg'], additionalProperties: false },
+      outputSchema: { type: 'object', properties: { receiptId: { type: 'string' } } },
+    };
+    const toolADrifted: ToolDefinition = {
+      ...toolA,
+      inputSchema: { type: 'object', properties: { msg: { type: 'string', maxLength: 10 } }, required: ['msg'], additionalProperties: false },
+    };
+    const toolB: ToolDefinition = {
+      name: 'demo_b.dispatch',
+      service: 'demo_b',
+      description: 'Step B write',
+      sideEffect: 'write',
+      riskLevel: 'high',
+      inputSchema: { type: 'object', properties: { msg: { type: 'string' } }, required: ['msg'], additionalProperties: false },
+      outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    };
+
+    expect(nativeDefinitionHash(toolADrifted)).not.toBe(nativeDefinitionHash(toolA));
+    let demoAMode: 'active' | 'drifted' | 'revoked' = 'active';
+    const calls: string[] = [];
+    const buildReg = () => {
+      const reg = new PluginRegistry();
+      reg.register({
+        id: 'demo_a',
+        kind: 'native',
+        displayName: 'Demo A',
+        description: 'Demo A',
+        ui: { category: 'work', iconKey: 'demo_a', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => {
+          if (demoAMode === 'revoked') return null;
+          const activeTool = demoAMode === 'drifted' ? toolADrifted : toolA;
+          return {
+            pluginId: 'demo_a',
+            tools: [activeTool],
+            bindings: {
+              'native:demo_a': {
+                pluginId: 'demo_a',
+                bindingKey: 'native:demo_a',
+                credentialId: 'cred-a-1',
+                identityVersion: 1,
+              },
+            },
+            toolBindings: { 'demo_a.dispatch': 'native:demo_a' },
+            approvedDefinitionHashes: { 'demo_a.dispatch': nativeDefinitionHash(activeTool) },
+            createAdapter: async () => ({
+              execute: async (t: string) => {
+                calls.push(t);
+                return { receiptId: 'rcpt-live-a' };
+              },
+            }),
+          };
+        },
+      });
+      reg.register({
+        id: 'demo_b',
+        kind: 'native',
+        displayName: 'Demo B',
+        description: 'Demo B',
+        ui: { category: 'work', iconKey: 'demo_b', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => ({
+          pluginId: 'demo_b',
+          tools: [toolB],
+          bindings: {
+            'native:demo_b': {
+              pluginId: 'demo_b',
+              bindingKey: 'native:demo_b',
+              credentialId: 'cred-b-1',
+              identityVersion: 1,
+            },
+          },
+          toolBindings: { 'demo_b.dispatch': 'native:demo_b' },
+          approvedDefinitionHashes: { 'demo_b.dispatch': nativeDefinitionHash(toolB) },
+          createAdapter: async () => ({
+            execute: async (t: string) => {
+              calls.push(t);
+              return { ok: true };
+            },
+          }),
+        }),
+      });
+      return reg;
+    };
+
+    const planRt = await buildReg().resolve({
+      userId: ownerId,
+      workspaceMode: 'organization',
+      workspaceId: ws.id,
+      phase: 'planning',
+    });
+    const bound = bindPlanToRuntime(
+      {
+        kind: 'plan',
+        thinking: 'Two-step continuation',
+        summary: 'Run A then B',
+        warnings: [],
+        steps: [
+          { id: 's1', tool: 'demo_a.dispatch', description: 'Run A', args: { msg: 'hello' }, dependsOn: [] },
+          { id: 's2', tool: 'demo_b.dispatch', description: 'Run B', args: { msg: 'world' }, dependsOn: ['s1'] },
+        ],
+      },
+      planRt,
+    );
+    const planText = JSON.stringify(bound);
+    const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
+
+    const seedReconciliationPlan = async () => {
+      const targetConv = await convRepo.createConversation(ownerId, {
+        workspaceMode: 'organization',
+        workspaceId: ws.id,
+      });
+      const seededPlan = await planRepo.createPlan({
+        convId: targetConv.id,
+        planJson: bound,
+        planText,
+        planHash,
+        expiresAt: new Date(Date.now() + 30 * 60_000),
+      });
+      await planRepo.approvePlan(seededPlan.id, planHash, ownerId);
+      const s1Row = await stepRepo.createStep({
+        planId: seededPlan.id,
+        stepId: 's1',
+        tool: 'demo_a.dispatch',
+        argsJson: { msg: 'hello' },
+        requestedBy: ownerId,
+      });
+      await stepRepo.updateStepStatus(s1Row.id, 'succeeded', { receiptId: 'rcpt-s1-preserved' });
+      await stepRepo.createStep({
+        planId: seededPlan.id,
+        stepId: 's2',
+        tool: 'demo_b.dispatch',
+        argsJson: { msg: 'world' },
+        requestedBy: ownerId,
+      });
+      await planRepo.updatePlanStatus(seededPlan.id, 'reconciliation_required');
+      return seededPlan;
+    };
+
+    // Case 1: demo_a definition hash drifts after s1 succeeded (still active, new schema/hash)
+    const driftedPlan = await seedReconciliationPlan();
+    demoAMode = 'drifted';
+    const driftedExecSvc = new ExecutionService({
+      runtimeMode: 'live',
+      planRepo,
+      stepRepo,
+      convRepo,
+      workspaceRepo: wsRepo,
+      pool,
+      adapterFactory: { getAdapterForService: async () => { throw new Error('unexpected legacy adapter'); } },
+      pluginRegistry: buildReg(),
+      enforceReportGrounding: false,
+    });
+
+    const driftedSummary = await driftedExecSvc.continueExecution(driftedPlan.id, ownerId);
+    expect(driftedSummary.status).toBe('completed');
+    expect(calls).toEqual(['demo_b.dispatch']);
+    const driftedSteps = await stepRepo.listSteps(driftedPlan.id, 'planning');
+    expect(driftedSteps.find((r) => r.step_id === 's1')?.status).toBe('succeeded');
+    expect(driftedSteps.find((r) => r.step_id === 's1')?.output_json).toEqual({
+      receiptId: 'rcpt-s1-preserved',
+    });
+    expect(driftedSteps.find((r) => r.step_id === 's2')?.status).toBe('succeeded');
+
+    // Case 2: demo_a plugin grant is completely revoked (returns null) after s1 succeeded
+    calls.length = 0;
+    const revokedPlan = await seedReconciliationPlan();
+    demoAMode = 'revoked';
+    const revokedExecSvc = new ExecutionService({
+      runtimeMode: 'live',
+      planRepo,
+      stepRepo,
+      convRepo,
+      workspaceRepo: wsRepo,
+      pool,
+      adapterFactory: { getAdapterForService: async () => { throw new Error('unexpected legacy adapter'); } },
+      pluginRegistry: buildReg(),
+      enforceReportGrounding: false,
+    });
+
+    const revokedSummary = await revokedExecSvc.continueExecution(revokedPlan.id, ownerId);
+    expect(revokedSummary.status).toBe('completed');
+    expect(calls).toEqual(['demo_b.dispatch']);
+    const revokedSteps = await stepRepo.listSteps(revokedPlan.id, 'planning');
+    expect(revokedSteps.find((r) => r.step_id === 's1')?.status).toBe('succeeded');
+    expect(revokedSteps.find((r) => r.step_id === 's1')?.output_json).toEqual({
+      receiptId: 'rcpt-s1-preserved',
+    });
+    expect(revokedSteps.find((r) => r.step_id === 's2')?.status).toBe('succeeded');
+  });
+
+  it('Task 5 (PG16 skipStep): allows skipping failed pre-dispatch s1 after s1 grant revocation while blocking stop-only unknown s1', async () => {
+    const ownerId = await createSyntheticUser(pool, 'T5 Skip Owner', 't5_skip_owner');
+    const convRepo = new ConversationRepo(pool);
+    const planRepo = new PlanRepo(pool);
+    const stepRepo = new StepRepo(pool);
+    const wsRepo = new WorkspaceRepo(pool);
+    const ws = await wsRepo.create(ownerId, 'T5 Skip WS', false);
+
+    const toolA: ToolDefinition = {
+      name: 'demo_skip_a.dispatch',
+      service: 'demo_skip_a',
+      description: 'Step A write',
+      sideEffect: 'write',
+      riskLevel: 'high',
+      inputSchema: { type: 'object', properties: { msg: { type: 'string' } }, required: ['msg'], additionalProperties: false },
+      outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    };
+    const toolB: ToolDefinition = {
+      name: 'demo_skip_b.dispatch',
+      service: 'demo_skip_b',
+      description: 'Step B write',
+      sideEffect: 'write',
+      riskLevel: 'high',
+      inputSchema: { type: 'object', properties: { msg: { type: 'string' } }, required: ['msg'], additionalProperties: false },
+      outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    };
+
+    let revokeA = false;
+    const executedB: string[] = [];
+    const buildReg = () => {
+      const reg = new PluginRegistry();
+      reg.register({
+        id: 'demo_skip_a',
+        kind: 'native',
+        displayName: 'Demo Skip A',
+        description: 'Demo Skip A',
+        ui: { category: 'work', iconKey: 'demo_skip_a', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => {
+          if (revokeA) return null;
+          return {
+            pluginId: 'demo_skip_a',
+            tools: [toolA],
+            bindings: {
+              'native:demo_skip_a': {
+                pluginId: 'demo_skip_a',
+                bindingKey: 'native:demo_skip_a',
+                credentialId: 'cred-skip-a',
+                identityVersion: 1,
+              },
+            },
+            toolBindings: { 'demo_skip_a.dispatch': 'native:demo_skip_a' },
+            createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+          };
+        },
+      });
+      reg.register({
+        id: 'demo_skip_b',
+        kind: 'native',
+        displayName: 'Demo Skip B',
+        description: 'Demo Skip B',
+        ui: { category: 'work', iconKey: 'demo_skip_b', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => ({
+          pluginId: 'demo_skip_b',
+          tools: [toolB],
+          bindings: {
+            'native:demo_skip_b': {
+              pluginId: 'demo_skip_b',
+              bindingKey: 'native:demo_skip_b',
+              credentialId: 'cred-skip-b',
+              identityVersion: 1,
+            },
+          },
+          toolBindings: { 'demo_skip_b.dispatch': 'native:demo_skip_b' },
+          createAdapter: async () => ({
+            execute: async (t: string) => {
+              executedB.push(t);
+              return { ok: true };
+            },
+          }),
+        }),
+      });
+      return reg;
+    };
+
+    const planRt = await buildReg().resolve({
+      userId: ownerId,
+      workspaceMode: 'organization',
+      workspaceId: ws.id,
+      phase: 'planning',
+    });
+
+    // (a) s1 failed pre-dispatch (requestSent: false) -> revoke demo_skip_a -> skipStep(planId, 's1') completes s2
+    const convFailed = await convRepo.createConversation(ownerId, {
+      workspaceMode: 'organization',
+      workspaceId: ws.id,
+    });
+    const boundFailed = bindPlanToRuntime(
+      {
+        kind: 'plan',
+        thinking: 'Skip failed step',
+        summary: 'A then B',
+        warnings: [],
+        steps: [
+          { id: 's1', tool: 'demo_skip_a.dispatch', description: 'Run A', args: { msg: 'fail' }, dependsOn: [] },
+          { id: 's2', tool: 'demo_skip_b.dispatch', description: 'Run B', args: { msg: 'ok' }, dependsOn: [] },
+        ],
+      },
+      planRt,
+    );
+    const failedText = JSON.stringify(boundFailed);
+    const failedHash = createHash('sha256').update(failedText, 'utf8').digest('hex');
+    const failedPlan = await planRepo.createPlan({
+      convId: convFailed.id,
+      planJson: boundFailed,
+      planText: failedText,
+      planHash: failedHash,
+      expiresAt: new Date(Date.now() + 30 * 60_000),
+    });
+    await planRepo.approvePlan(failedPlan.id, failedHash, ownerId);
+    const fS1 = await stepRepo.createStep({
+      planId: failedPlan.id,
+      stepId: 's1',
+      tool: 'demo_skip_a.dispatch',
+      argsJson: { msg: 'fail' },
+      requestedBy: ownerId,
+    });
+    await stepRepo.updateStepStatus(fS1.id, 'failed', undefined, {
+      category: 'AUTH_ERROR',
+      message: 'Pre-dispatch scope rejection',
+      details: { requestSent: false },
+    });
+    await stepRepo.createStep({
+      planId: failedPlan.id,
+      stepId: 's2',
+      tool: 'demo_skip_b.dispatch',
+      argsJson: { msg: 'ok' },
+      requestedBy: ownerId,
+    });
+    await planRepo.updatePlanStatus(failedPlan.id, 'partial');
+
+    revokeA = true;
+    const execSvc = new ExecutionService({
+      runtimeMode: 'live',
+      planRepo,
+      stepRepo,
+      convRepo,
+      workspaceRepo: wsRepo,
+      pool,
+      adapterFactory: { getAdapterForService: async () => { throw new Error('unexpected legacy adapter'); } },
+      pluginRegistry: buildReg(),
+      enforceReportGrounding: false,
+    });
+
+    const skipRes = await execSvc.skipStep(failedPlan.id, 's1', ownerId);
+    expect(skipRes.status).toBe('completed');
+    expect(executedB).toEqual(['demo_skip_b.dispatch']);
+    const afterSkipSteps = await stepRepo.listSteps(failedPlan.id, 'planning');
+    expect(afterSkipSteps.find((r) => r.step_id === 's1')?.status).toBe('skipped');
+    expect(afterSkipSteps.find((r) => r.step_id === 's2')?.status).toBe('succeeded');
+
+    // (b) Stop-only unknown step (ACCEPTED_ASYNC) MUST still reject skipStep with 409
+    revokeA = false;
+    const convUnknown = await convRepo.createConversation(ownerId, {
+      workspaceMode: 'organization',
+      workspaceId: ws.id,
+    });
+    const unknownPlan = await planRepo.createPlan({
+      convId: convUnknown.id,
+      planJson: boundFailed,
+      planText: failedText,
+      planHash: failedHash,
+      expiresAt: new Date(Date.now() + 30 * 60_000),
+    });
+    await planRepo.approvePlan(unknownPlan.id, failedHash, ownerId);
+    const uS1 = await stepRepo.createStep({
+      planId: unknownPlan.id,
+      stepId: 's1',
+      tool: 'demo_skip_a.dispatch',
+      argsJson: { msg: 'async' },
+      requestedBy: ownerId,
+    });
+    await stepRepo.updateStepStatus(uS1.id, 'unknown', undefined, {
+      category: 'UNKNOWN',
+      retryable: false,
+      message: 'Accepted asynchronously',
+      details: {
+        code: 'ACCEPTED_ASYNC',
+        deliveryState: 'accepted_async',
+        requestSent: true,
+        statusCode: 202,
+      },
+    });
+    await stepRepo.createStep({
+      planId: unknownPlan.id,
+      stepId: 's2',
+      tool: 'demo_skip_b.dispatch',
+      argsJson: { msg: 'ok' },
+      requestedBy: ownerId,
+    });
+    await planRepo.updatePlanStatus(unknownPlan.id, 'reconciliation_required');
+
+    await expect(execSvc.skipStep(unknownPlan.id, 's1', ownerId)).rejects.toMatchObject({
+      status: 409,
+      code: 'ACCEPTED_ASYNC',
+    });
+    expect(executedB).toEqual(['demo_skip_b.dispatch']);
+  });
+
+  it('Task 6 (PG16 HTTP /retry): returns HTTP 503 with PROVENANCE_LOOKUP_FAILED on transient pool messages query and msgRepo.listMessages errors', async () => {
+    const JWT_SECRET = 'phase6-task6-http-retry-secret-0123456789abcdef';
+    const userRepo = new UserRepo(pool);
+    const sessionRepo = new SessionRepo(pool);
+    const convRepo = new ConversationRepo(pool);
+    const planRepo = new PlanRepo(pool);
+    const stepRepo = new StepRepo(pool);
+    const wsRepo = new WorkspaceRepo(pool);
+
+    const ownerId = await createSyntheticUser(pool, 'T6 Retry Owner', 't6_retry_owner');
+    const userRow = (await userRepo.findById(ownerId))!;
+    const { sessionId } = await sessionRepo.create(ownerId, 'task6-retry-agent');
+    const ownerToken = generateAccessToken(
+      { id: ownerId, email: userRow.email, name: userRow.name, role: 'member', status: 'active' },
+      JWT_SECRET,
+      sessionId,
+    ).accessToken;
+
+    const conv = await convRepo.createConversation(ownerId, { workspaceMode: 'personal' });
+    const reg = new PluginRegistry();
+    const extRead: ToolDefinition = {
+      name: 'ext.crm_t6_http.lookup',
+      service: 'external',
+      description: 'Lookup CRM record',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+      outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    };
+    const defHash = 'd'.repeat(64);
+    reg.register({
+      id: 'external',
+      kind: 'external',
+      displayName: 'External',
+      description: 'External',
+      ui: { category: 'ops', iconKey: 'external', connectMode: 'shared_credentials' },
+      resolveRuntime: async () => ({
+        pluginId: 'external',
+        tools: [extRead],
+        bindings: {
+          [KEY_A]: {
+            pluginId: 'external',
+            bindingKey: KEY_A,
+            credentialId: 'cred-t6-http',
+            identityVersion: 1,
+            connectorId: UUID_A,
+            endpointOrigin: 'https://crm-t6-http.example.test',
+            policyVersion: 1,
+            definitionHashes: { 'ext.crm_t6_http.lookup': defHash },
+          },
+        },
+        toolBindings: { 'ext.crm_t6_http.lookup': KEY_A },
+        approvedDefinitionHashes: { 'ext.crm_t6_http.lookup': defHash },
+        createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+      }),
+    });
+
+    const rt = await reg.resolve({
+      userId: ownerId,
+      workspaceMode: 'personal',
+      workspaceId: null,
+      phase: 'planning',
+    });
+    const bound = bindPlanToRuntime(
+      {
+        kind: 'plan',
+        thinking: 'Task 6 HTTP retry',
+        summary: 'Lookup CRM',
+        warnings: [],
+        steps: [
+          { id: 's1', tool: 'ext.crm_t6_http.lookup', description: 'Lookup', args: { id: '1' }, dependsOn: [] },
+        ],
+      },
+      rt,
+      { approvalRequiredStepIds: new Set<string>() },
+    );
+    const planText = JSON.stringify(bound);
+    const planHash = createHash('sha256').update(planText, 'utf8').digest('hex');
+    const planRow = await planRepo.createPlan({
+      convId: conv.id,
+      planJson: bound,
+      planText,
+      planHash,
+      expiresAt: new Date(Date.now() + 30 * 60_000),
+    });
+    await planRepo.approvePlan(planRow.id, planHash, ownerId);
+    const s1Row = await stepRepo.createStep({
+      planId: planRow.id,
+      stepId: 's1',
+      tool: 'ext.crm_t6_http.lookup',
+      argsJson: { id: '1' },
+      requestedBy: ownerId,
+    });
+    await stepRepo.updateStepStatus(s1Row.id, 'failed', undefined, {
+      category: 'NETWORK',
+      message: 'Initial transient timeout',
+      details: { requestSent: false },
+    });
+    await planRepo.updatePlanStatus(planRow.id, 'partial');
+
+    // (a) Production pool.query provenance path: reject queries reading FROM messages
+    let rejectedMessagesQueries = 0;
+    const failingProvenancePool = new Proxy(pool, {
+      get(target, prop, receiver) {
+        if (prop === 'query') {
+          return async (queryTextOrConfig: any, values?: any) => {
+            const sql =
+              typeof queryTextOrConfig === 'string'
+                ? queryTextOrConfig
+                : String(queryTextOrConfig?.text ?? '');
+            if (/FROM\s+messages\b/i.test(sql)) {
+              rejectedMessagesQueries += 1;
+              throw new Error('ECONNRESET: transient PG messages lookup failure');
+            }
+            return (target.query as any)(queryTextOrConfig, values);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as pg.Pool;
+
+    const poolExecService = new ExecutionService({
+      runtimeMode: 'live',
+      planRepo,
+      stepRepo,
+      convRepo,
+      pool: failingProvenancePool,
+      workspaceRepo: wsRepo,
+      adapterFactory: { getAdapterForService: async () => { throw new Error('unexpected'); } },
+      pluginRegistry: reg,
+      isExternalReadAllowed: () => true,
+      enforceReportGrounding: false,
+    });
+
+    const poolApp = createApp({
+      jwtSecret: JWT_SECRET,
+      runtimeMode: 'live',
+      userRepo,
+      sessionRepo,
+      convRepo,
+      planRepo,
+      workspaceRepo: wsRepo,
+      executionService: poolExecService,
+    });
+
+    const poolRetryRes = await request(poolApp)
+      .post(`/api/executions/${planRow.id}/steps/s1/retry`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({});
+
+    expect(poolRetryRes.status).toBe(503);
+    expect(poolRetryRes.body).toMatchObject({ code: 'PROVENANCE_LOOKUP_FAILED' });
+    expect(rejectedMessagesQueries).toBe(1);
+    expect((await planRepo.getPlan(planRow.id))?.status).toBe('partial');
+
+    // (b) msgRepo.listMessages fallback path when ExecutionService has no pool
+    const throwingMsgRepo = {
+      listMessages: vi.fn(async () => {
+        throw new Error('ECONNRESET: transient msgRepo.listMessages failure');
+      }),
+    } as any;
+    const planRepoWithoutPool = new Proxy(planRepo, {
+      get(target, prop, receiver) {
+        if (prop === 'pool') return undefined;
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as PlanRepo;
+
+    const msgRepoExecService = new ExecutionService({
+      runtimeMode: 'live',
+      planRepo: planRepoWithoutPool,
+      stepRepo,
+      convRepo,
+      msgRepo: throwingMsgRepo,
+      workspaceRepo: wsRepo,
+      adapterFactory: { getAdapterForService: async () => { throw new Error('unexpected'); } },
+      pluginRegistry: reg,
+      isExternalReadAllowed: () => true,
+      enforceReportGrounding: false,
+    });
+
+    const msgRepoApp = createApp({
+      jwtSecret: JWT_SECRET,
+      runtimeMode: 'live',
+      userRepo,
+      sessionRepo,
+      convRepo,
+      msgRepo: throwingMsgRepo,
+      planRepo,
+      workspaceRepo: wsRepo,
+      executionService: msgRepoExecService,
+    });
+
+    const msgRetryRes = await request(msgRepoApp)
+      .post(`/api/executions/${planRow.id}/steps/s1/retry`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({});
+
+    expect(msgRetryRes.status).toBe(503);
+    expect(msgRetryRes.body).toMatchObject({ code: 'PROVENANCE_LOOKUP_FAILED' });
+    expect(throwingMsgRepo.listMessages).toHaveBeenCalledTimes(1);
+    expect((await planRepo.getPlan(planRow.id))?.status).toBe('partial');
   });
 });

@@ -1,22 +1,49 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
-import type {
-  GenericConnectionBinding,
-  PlanResponse,
-  PluginRuntimeContext,
-  ServicePlugin,
-  ToolDefinition,
+import {
+  ALL_TOOLS,
+  GITHUB_OAUTH_TOOLS,
+  GMAIL_TOOLS,
+  MYCALENDAR_TOOLS,
+  MYJIRA_TOOLS,
+  MYSHEETS_TOOLS,
+  MYSLACK_DECLARED_TOOLS,
+  NOTION_OAUTH_TOOLS,
+  SHEETS_EXTENDED_TOOLS,
+  SLACK_EXTENDED_TOOLS,
+  TELEGRAM_OAUTH_TOOLS,
+  TRELLO_OAUTH_TOOLS,
+  type GenericConnectionBinding,
+  type PlanResponse,
+  type PlanStep,
+  type PluginRuntimeContext,
+  type ServicePlugin,
+  type ToolDefinition,
 } from '@wap/tool-schemas';
-import { PluginRegistry } from '../../src/services/plugins/registry.js';
+import { PluginRegistry, type MergedPluginRuntime } from '../../src/services/plugins/registry.js';
 import {
   PlanBindingError,
   bindPlanToRuntime,
   bindPlanWithScopedRegistry,
+  buildExpectedApprovalMap,
+  classifyStoredStep,
+  mergeToolCatalogWithRuntime,
   resolveAndValidateExecutionPlugins,
+  resolveNativePluginIds,
   revalidatePlanBindings,
   revalidateStepBinding,
   stripForgedPluginBindings,
 } from '../../src/services/plugins/plan-binding.js';
+import {
+  buildNativeDefinitionHashMap,
+  nativeDefinitionHash,
+} from '../../src/services/plugins/native-definition-hash.js';
+import {
+  PHASE6_FIXTURE_IDS,
+  buildPhase6BaseRegistry,
+  computeExpectedNativeDefinitionHash,
+  createPhase6BaseFixtures,
+} from '../helpers/native-parity.js';
 import { ChatService } from '../../src/services/chat-service.js';
 import { encryptCredentials } from '@wap/tool-adapters';
 import { createPluginRegistry } from '../../src/services/plugins/register.js';
@@ -1767,5 +1794,1220 @@ describe('Task 1C: Dynamic Per-Step Plan Binding & Revalidation', () => {
     }, badTargetStep.args), ctx, badTargetStep);
     expect(badTarget.ok).toBe(false);
     if (!badTarget.ok) expect(badTarget.code).toBe('SCOPE_CHANGED');
+  });
+
+  it('Phase 6A.2 A4/A4a: classifyStoredStep distinguishes pinned, legacy_connection, and missing_proof, setting requiresRepreview only on permanent failures', async () => {
+    const reg = new PluginRegistry();
+    reg.register({
+      id: 'notion',
+      kind: 'native',
+      displayName: 'Notion',
+      description: 'Simulated native Notion',
+      ui: { category: 'knowledge_base', iconKey: 'notion', connectMode: 'oauth2' },
+      resolveRuntime: async () => ({
+        pluginId: 'notion',
+        tools: [makeTool('notion.create_page', 'notion', 'write', 'medium')],
+        bindings: {
+          'native:notion': {
+            pluginId: 'notion',
+            bindingKey: 'native:notion',
+            credentialId: 'cred-notion-1',
+            identityVersion: 2,
+            scopeHash: 's'.repeat(64),
+            metadata: { databaseIds: ['db-1'], workspaceId: 'ws-notion-1' },
+          },
+        },
+        toolBindings: { 'notion.create_page': 'native:notion' },
+        createAdapter: async () => ({ execute: async () => ({ id: 'page-1' }) }),
+      }),
+    });
+    reg.register({
+      id: 'slack',
+      kind: 'legacy_bridge',
+      displayName: 'Slack',
+      description: 'Unmigrated Slack bridge',
+      ui: { category: 'messaging', iconKey: 'slack', connectMode: 'shared_credentials' },
+      resolveRuntime: async () => ({
+        pluginId: 'slack',
+        tools: [makeTool('slack.send_message', 'slack', 'write', 'high')],
+        bindings: {
+          'native:slack': {
+            pluginId: 'slack',
+            bindingKey: 'native:slack',
+            credentialId: 'cred-slack-1',
+            identityVersion: 1,
+          },
+        },
+        toolBindings: { 'slack.send_message': 'native:slack' },
+        createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+      }),
+    });
+
+    const rt = await reg.resolve({ userId: 'u1', workspaceMode: 'organization', workspaceId: 'ws-1', phase: 'execution' });
+    const notionStep = { id: 's1', tool: 'notion.create_page', description: 'Create page', args: { databaseId: 'db-1', title: 'A' }, dependsOn: [] };
+    const slackStep = { id: 's1', tool: 'slack.send_message', description: 'Send slack', args: { channel: 'C1', text: 'hi' }, dependsOn: [] };
+
+    const toA4Outcome = (
+      res: { valid?: boolean; ok?: boolean; requiresRepreview?: boolean },
+      planStatus: 'pending' | 'reconciliation_required' = 'pending',
+    ): 'resumed' | 'repreview_required' | 'blocked' | 'reconcile_only' => {
+      if (planStatus === 'reconciliation_required') return 'reconcile_only';
+      if (res.valid === true || res.ok === true) return 'resumed';
+      if (res.requiresRepreview === true) return 'repreview_required';
+      return 'blocked';
+    };
+
+    // 1. Pure-legacy plan for migrated native Notion without connections -> missing_proof + repreview_required
+    const pureLegacyNotion: PlanResponse = { kind: 'plan', thinking: 't', summary: 's', warnings: [], steps: [notionStep] };
+    expect(classifyStoredStep(notionStep, pureLegacyNotion, rt)).toBe('missing_proof');
+    const missingProofCheck = revalidateStepBinding(notionStep, pureLegacyNotion, rt);
+    expect(missingProofCheck).toMatchObject({ valid: false, code: 'MISSING_STEP_POLICY', requiresRepreview: true });
+    expect(toA4Outcome(missingProofCheck)).toBe('repreview_required');
+
+    // 1b. Unknown/reconciliation_required plan stays reconcile_only (never suggests re-preview)
+    expect(toA4Outcome(missingProofCheck, 'reconciliation_required')).toBe('reconcile_only');
+
+    // 2. Legacy connection with matching credentialId + databaseIds + workspaceId -> legacy_connection -> resumed
+    const validLegacyConnNotion: PlanResponse = {
+      kind: 'plan',
+      thinking: 't',
+      summary: 's',
+      warnings: [],
+      connections: {
+        notion: {
+          credentialId: 'cred-notion-1',
+          workspaceId: 'ws-notion-1',
+          workspaceName: 'Acme',
+          botId: 'bot-1',
+          identityVersion: 2,
+          databaseIds: ['db-1'],
+        },
+      },
+      steps: [notionStep],
+    };
+    expect(classifyStoredStep(notionStep, validLegacyConnNotion, rt)).toBe('legacy_connection');
+    const validLegacyCheck = revalidateStepBinding(notionStep, validLegacyConnNotion, rt);
+    expect(validLegacyCheck).toEqual({ valid: true });
+    expect(toA4Outcome(validLegacyCheck)).toBe('resumed');
+
+    // 2b. Legacy connection with matching credentialId ONLY (missing databaseIds when live binding requires scopeHash) -> repreview_required
+    const bareCredOnlyNotion: PlanResponse = {
+      ...validLegacyConnNotion,
+      connections: {
+        notion: {
+          credentialId: 'cred-notion-1',
+          workspaceId: 'ws-notion-1',
+          workspaceName: 'Acme',
+          botId: 'bot-1',
+          identityVersion: 2,
+        } as any,
+      },
+    };
+    const bareCredCheck = revalidateStepBinding(notionStep, bareCredOnlyNotion, rt);
+    expect(bareCredCheck).toMatchObject({ valid: false, code: 'SCOPE_CHANGED', requiresRepreview: true });
+    expect(toA4Outcome(bareCredCheck)).toBe('repreview_required');
+
+    // 3. Legacy connection with matching credentialId ONLY (narrowed/mismatched databaseIds) -> repreview_required
+    const narrowedLegacyConnNotion: PlanResponse = {
+      ...validLegacyConnNotion,
+      connections: {
+        notion: {
+          ...validLegacyConnNotion.connections!.notion!,
+          databaseIds: ['db-other'],
+        },
+      },
+    };
+    const narrowedCheck = revalidateStepBinding(notionStep, narrowedLegacyConnNotion, rt);
+    expect(narrowedCheck).toMatchObject({
+      valid: false,
+      code: 'SCOPE_CHANGED',
+      requiresRepreview: true,
+    });
+    expect(toA4Outcome(narrowedCheck)).toBe('repreview_required');
+
+    // 3b. Legacy connection with bumped numeric identityVersion -> IDENTITY_VERSION_CHANGED + requiresRepreview
+    const identityBumpedNotion: PlanResponse = {
+      ...validLegacyConnNotion,
+      connections: {
+        notion: {
+          ...validLegacyConnNotion.connections!.notion!,
+          identityVersion: 1,
+        },
+      },
+    };
+    expect(revalidateStepBinding(notionStep, identityBumpedNotion, rt)).toMatchObject({
+      valid: false,
+      code: 'IDENTITY_VERSION_CHANGED',
+      requiresRepreview: true,
+    });
+
+    // 3c. Legacy connection scope narrowed on an indirect / $ref target -> SCOPE_CHANGED + requiresRepreview
+    const refTargetStep = {
+      id: 's1',
+      tool: 'notion.create_page',
+      description: 'Create page via ref',
+      args: { databaseId: { $ref: 's0.output.id' }, title: 'A' },
+      dependsOn: [],
+    };
+    const narrowedRefPlan: PlanResponse = {
+      ...validLegacyConnNotion,
+      connections: {
+        notion: {
+          ...validLegacyConnNotion.connections!.notion!,
+          databaseIds: ['db-1', 'db-2'],
+        },
+      },
+      steps: [refTargetStep],
+    };
+    expect(revalidateStepBinding(refTargetStep, narrowedRefPlan, rt)).toMatchObject({
+      valid: false,
+      code: 'SCOPE_CHANGED',
+      requiresRepreview: true,
+    });
+
+    // 4. Pinned step -> 'pinned' -> resumed
+    const pinnedNotion = bindPlanToRuntime(pureLegacyNotion, rt);
+    expect(classifyStoredStep(notionStep, pinnedNotion, rt)).toBe('pinned');
+    const pinnedCheck = revalidateStepBinding(notionStep, pinnedNotion, rt);
+    expect(pinnedCheck).toEqual({ valid: true });
+    expect(toA4Outcome(pinnedCheck)).toBe('resumed');
+
+    // 4b. Mixed plan where one step is missing stepPolicy -> never falls back to looser legacy check
+    const mixedMissingPolicy: PlanResponse = {
+      ...pinnedNotion,
+      steps: [
+        notionStep,
+        { id: 's2', tool: 'slack.send_message', description: 'Unpinned sibling', args: { channel: 'C1', text: 'hi' }, dependsOn: ['s1'] },
+      ],
+    };
+    const mixedCheck = revalidateStepBinding(mixedMissingPolicy.steps[1]!, mixedMissingPolicy, rt, {
+      legacyBridgePluginIds: new Set(['slack']),
+    });
+    expect(mixedCheck).toMatchObject({ valid: false, code: 'MISSING_STEP_POLICY', requiresRepreview: true });
+
+    // 5. Unmigrated legacy_bridge pure-legacy plan retains base behavior -> resumed
+    const pureLegacySlack: PlanResponse = { kind: 'plan', thinking: 't', summary: 's', warnings: [], steps: [slackStep] };
+    const bridgeCheck = revalidateStepBinding(slackStep, pureLegacySlack, rt);
+    expect(bridgeCheck).toEqual({ valid: true });
+    expect(toA4Outcome(bridgeCheck)).toBe('resumed');
+
+    // 6. Transient resolver failure must NOT set requiresRepreview=true -> blocked (not repreview_required)
+    const transientReg = new PluginRegistry();
+    transientReg.register({
+      id: 'notion',
+      kind: 'native',
+      displayName: 'Notion',
+      description: 'Temporarily failing Notion',
+      ui: { category: 'knowledge_base', iconKey: 'notion', connectMode: 'oauth2' },
+      resolveRuntime: async () => {
+        throw new Error('ECONNRESET_TRANSIENT');
+      },
+    });
+    const transientCheck = await resolveAndValidateExecutionPlugins(
+      transientReg,
+      pureLegacyNotion,
+      () => ({ userId: 'u1', workspaceMode: 'organization', workspaceId: 'ws-1', phase: 'execution' }),
+    );
+    expect(transientCheck.ok).toBe(false);
+    if (!transientCheck.ok) {
+      expect(transientCheck.code).toBe('PLUGIN_RESOLVE_FAILED');
+      expect(transientCheck.requiresRepreview).not.toBe(true);
+      expect(toA4Outcome(transientCheck)).toBe('blocked');
+    }
+  });
+
+  it('Phase 6A.2 A4b (R3-P1-02): hashes server-side native definitions canonically and enforces read-before-write verification across native and legacy_bridge runtimes', async () => {
+    const toolA: ToolDefinition = {
+      name: 'demo.dispatch_item',
+      service: 'demo',
+      description: 'Dispatch item',
+      sideEffect: 'write',
+      riskLevel: 'high',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string', minLength: 1 },
+          title: { type: 'string', minLength: 1, maxLength: 100 },
+        },
+        required: ['projectId', 'title'],
+        additionalProperties: false,
+      },
+      outputSchema: {
+        type: 'object',
+        properties: { itemId: { type: 'string' }, dispatched: { type: 'boolean' } },
+        required: ['itemId'],
+      },
+    };
+    const toolAReordered: ToolDefinition = {
+      outputSchema: {
+        required: ['itemId'],
+        properties: { dispatched: { type: 'boolean' }, itemId: { type: 'string' } },
+        type: 'object',
+      },
+      inputSchema: {
+        additionalProperties: false,
+        required: ['projectId', 'title'],
+        properties: {
+          title: { maxLength: 100, minLength: 1, type: 'string' },
+          projectId: { minLength: 1, type: 'string' },
+        },
+        type: 'object',
+      },
+      riskLevel: 'high',
+      sideEffect: 'write',
+      description: 'Dispatch item',
+      service: 'demo',
+      name: 'demo.dispatch_item',
+    };
+    const toolBSchemaDrift: ToolDefinition = {
+      ...toolA,
+      inputSchema: {
+        ...toolA.inputSchema,
+        properties: {
+          ...toolA.inputSchema.properties,
+          title: { type: 'string', minLength: 1, maxLength: 20 },
+        },
+      },
+    };
+    const toolCOutputDrift: ToolDefinition = {
+      ...toolA,
+      outputSchema: {
+        type: 'object',
+        properties: { itemId: { type: 'number' }, dispatched: { type: 'boolean' } },
+        required: ['itemId'],
+      },
+    };
+
+    const hashA = nativeDefinitionHash(toolA);
+    expect(hashA).toMatch(/^[0-9a-f]{64}$/);
+    expect(hashA).toBe(computeExpectedNativeDefinitionHash(toolA));
+    expect(nativeDefinitionHash(toolAReordered)).toBe(hashA);
+    expect(nativeDefinitionHash(toolBSchemaDrift)).not.toBe(hashA);
+    expect(nativeDefinitionHash(toolCOutputDrift)).not.toBe(hashA);
+    // Extra non-ToolDefinition runtime properties (e.g. accidental secrets) are excluded
+    const pollutedTool = { ...toolA, accessToken: 'secret-should-not-affect-hash' } as unknown as ToolDefinition;
+    expect(nativeDefinitionHash(pollutedTool)).toBe(hashA);
+
+    const makeReg = (tool: ToolDefinition, kind: 'native' | 'legacy_bridge', emitHash: boolean) => {
+      const reg = new PluginRegistry();
+      reg.register({
+        id: 'demo',
+        kind,
+        displayName: 'Demo',
+        description: 'Demo plugin',
+        ui: { category: 'work', iconKey: 'demo', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => ({
+          pluginId: 'demo',
+          tools: [tool],
+          bindings: {
+            'native:demo': {
+              pluginId: 'demo',
+              bindingKey: 'native:demo',
+              credentialId: 'cred-demo-1',
+              identityVersion: 1,
+            },
+          },
+          toolBindings: { 'demo.dispatch_item': 'native:demo' },
+          ...(emitHash ? { approvedDefinitionHashes: { 'demo.dispatch_item': nativeDefinitionHash(tool) } } : {}),
+          createAdapter: async () => ({ execute: async () => ({ itemId: 'i1', dispatched: true }) }),
+        }),
+      });
+      return reg;
+    };
+
+    const plan: PlanResponse = {
+      kind: 'plan',
+      thinking: 'Dispatch',
+      summary: 'Dispatch',
+      warnings: [],
+      steps: [
+        {
+          id: 's1',
+          tool: 'demo.dispatch_item',
+          description: 'Dispatch',
+          args: { projectId: 'proj-alpha', title: 'Test' },
+          dependsOn: [],
+        },
+      ],
+    };
+    const planCtx = { userId: 'u1', workspaceMode: 'personal' as const, workspaceId: null, phase: 'planning' as const };
+    const execCtx = { ...planCtx, phase: 'execution' as const };
+
+    // 1. Bind with simulated native plugin emitting nativeDefinitionHash -> pins approvedDefinitionHash
+    const pinnedWithHash = await bindPlanWithScopedRegistry(plan, makeReg(toolA, 'native', true), () => planCtx);
+    expect(pinnedWithHash.connections?.stepPolicies?.s1?.approvedDefinitionHash).toBe(hashA);
+
+    // 2. Read-before-write rollback compatibility: legacy_bridge (emitting NO hash) verifies pinned hash against live tool definition
+    const bridgeSameDef = await resolveAndValidateExecutionPlugins(
+      makeReg(toolAReordered, 'legacy_bridge', false),
+      pinnedWithHash,
+      () => execCtx,
+    );
+    expect(bridgeSameDef.ok).toBe(true);
+
+    // 3. Read-before-write catches drift even on legacy_bridge when live definition changed
+    const bridgeDriftedDef = await resolveAndValidateExecutionPlugins(
+      makeReg(toolBSchemaDrift, 'legacy_bridge', false),
+      pinnedWithHash,
+      () => execCtx,
+    );
+    expect(bridgeDriftedDef).toMatchObject({
+      ok: false,
+      code: 'DEFINITION_HASH_MISMATCH',
+      requiresRepreview: true,
+    });
+
+    // 4. Native plugin with schema drift or outputSchema drift blocks with DEFINITION_HASH_MISMATCH + requiresRepreview
+    const nativeSchemaDrift = await resolveAndValidateExecutionPlugins(
+      makeReg(toolBSchemaDrift, 'native', true),
+      pinnedWithHash,
+      () => execCtx,
+    );
+    expect(nativeSchemaDrift).toMatchObject({
+      ok: false,
+      code: 'DEFINITION_HASH_MISMATCH',
+      requiresRepreview: true,
+    });
+    const nativeOutputDrift = await resolveAndValidateExecutionPlugins(
+      makeReg(toolCOutputDrift, 'native', true),
+      pinnedWithHash,
+      () => execCtx,
+    );
+    expect(nativeOutputDrift).toMatchObject({
+      ok: false,
+      code: 'DEFINITION_HASH_MISMATCH',
+      requiresRepreview: true,
+    });
+
+    // 5. Stored pinned plan MISSING hash vs live native plugin WITH hash -> blocked with requiresRepreview
+    const pinnedWithoutHash = await bindPlanWithScopedRegistry(plan, makeReg(toolA, 'native', false), () => planCtx);
+    expect(pinnedWithoutHash.connections?.stepPolicies?.s1?.approvedDefinitionHash).toBeUndefined();
+    const missingPinnedVsLiveHash = await resolveAndValidateExecutionPlugins(
+      makeReg(toolA, 'native', true),
+      pinnedWithoutHash,
+      () => execCtx,
+    );
+    expect(missingPinnedVsLiveHash).toMatchObject({
+      ok: false,
+      code: 'DEFINITION_HASH_MISMATCH',
+      requiresRepreview: true,
+    });
+
+    // 6. Both missing when requireNativeDefinitionHash is enforced (direct & via resolveAndValidateExecutionPlugins) -> blocked
+    const liveUnhashedReg = makeReg(toolA, 'native', false);
+    const liveUnhashedRt = await liveUnhashedReg.resolve(execCtx);
+    expect(
+      revalidateStepBinding(pinnedWithoutHash.steps[0]!, pinnedWithoutHash, liveUnhashedRt, {
+        requireNativeDefinitionHash: true,
+      }),
+    ).toMatchObject({
+      valid: false,
+      code: 'DEFINITION_HASH_MISMATCH',
+      requiresRepreview: true,
+    });
+    expect(
+      await resolveAndValidateExecutionPlugins(liveUnhashedReg, pinnedWithoutHash, () => execCtx, undefined, {
+        requireNativeDefinitionHash: true,
+      }),
+    ).toMatchObject({
+      ok: false,
+      code: 'DEFINITION_HASH_MISMATCH',
+      requiresRepreview: true,
+    });
+
+    // 6b. Exact parity with computeExpectedNativeDefinitionHash across ALL 123 built-in tools (including MYSLACK_DECLARED_TOOLS metadata)
+    const allBuiltInTools: ToolDefinition[] = [
+      ...ALL_TOOLS,
+      ...GITHUB_OAUTH_TOOLS,
+      ...TRELLO_OAUTH_TOOLS,
+      ...TELEGRAM_OAUTH_TOOLS,
+      ...NOTION_OAUTH_TOOLS,
+      ...SLACK_EXTENDED_TOOLS,
+      ...SHEETS_EXTENDED_TOOLS,
+      ...GMAIL_TOOLS,
+      ...MYCALENDAR_TOOLS,
+      ...MYSHEETS_TOOLS,
+      ...MYJIRA_TOOLS,
+      ...(MYSLACK_DECLARED_TOOLS as unknown as ToolDefinition[]),
+    ];
+    for (const builtInTool of allBuiltInTools) {
+      expect(
+        nativeDefinitionHash(builtInTool),
+        `nativeDefinitionHash diverged from computeExpectedNativeDefinitionHash on ${builtInTool.name}`,
+      ).toBe(computeExpectedNativeDefinitionHash(builtInTool));
+    }
+    const sampleMySlack = MYSLACK_DECLARED_TOOLS[0]!;
+    expect(
+      nativeDefinitionHash({
+        ...(sampleMySlack as unknown as ToolDefinition),
+        method: 'chat.delete',
+      } as unknown as ToolDefinition),
+    ).not.toBe(nativeDefinitionHash(sampleMySlack as unknown as ToolDefinition));
+    expect(
+      nativeDefinitionHash({
+        ...(sampleMySlack as unknown as ToolDefinition),
+        userScopes: ['admin:write'],
+      } as unknown as ToolDefinition),
+    ).not.toBe(nativeDefinitionHash(sampleMySlack as unknown as ToolDefinition));
+
+    // 7. Conflicting runtime.approvedDefinitionHashes vs binding.definitionHashes on native plugin is rejected by PluginRegistry
+    const conflictReg = new PluginRegistry();
+    conflictReg.register({
+      id: 'demo',
+      kind: 'native',
+      displayName: 'Demo',
+      description: 'Conflicting hash plugin',
+      ui: { category: 'work', iconKey: 'demo', connectMode: 'shared_credentials' },
+      resolveRuntime: async () => ({
+        pluginId: 'demo',
+        tools: [toolA],
+        bindings: {
+          'native:demo': {
+            pluginId: 'demo',
+            bindingKey: 'native:demo',
+            credentialId: 'cred-demo-1',
+            identityVersion: 1,
+            definitionHashes: { 'demo.dispatch_item': 'a'.repeat(64) },
+          },
+        },
+        toolBindings: { 'demo.dispatch_item': 'native:demo' },
+        approvedDefinitionHashes: { 'demo.dispatch_item': 'b'.repeat(64) },
+        createAdapter: async () => ({ execute: async () => ({ itemId: 'i1', dispatched: true }) }),
+      }),
+    });
+    await expect(conflictReg.resolve(execCtx)).rejects.toThrow(/mismatches binding\.definitionHashes/);
+  });
+
+  it('Task 5 (recovery completedStepIds): ignores completed step rawBindings while preserving static ORPHAN_BINDING checks', async () => {
+    const demoOldWriteTool: ToolDefinition = {
+      name: 'demo_old.write',
+      service: 'demo_old',
+      description: 'Legacy-completed native write',
+      sideEffect: 'write',
+      riskLevel: 'high',
+      inputSchema: {
+        type: 'object',
+        properties: { text: { type: 'string' } },
+        required: ['text'],
+        additionalProperties: false,
+      },
+      outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    };
+    const githubIssueTool =
+      ALL_TOOLS.find((t) => t.name === 'github.create_issue') ??
+      GITHUB_OAUTH_TOOLS.find((t) => t.name === 'github.add_comment')!;
+
+    const makeDemoOldPlugin = (mode: 'ok' | 'throws'): ServicePlugin => ({
+      id: 'demo_old',
+      kind: 'native',
+      displayName: 'Demo Old',
+      description: 'Demo old plugin',
+      ui: { category: 'work', iconKey: 'demo_old', connectMode: 'shared_credentials' },
+      resolveRuntime: async () => {
+        if (mode === 'throws') throw new Error('demo_old credential revoked after s1 succeeded');
+        return {
+          pluginId: 'demo_old',
+          tools: [demoOldWriteTool],
+          bindings: {
+            'native:demo_old': {
+              pluginId: 'demo_old',
+              bindingKey: 'native:demo_old',
+              credentialId: 'cred-demo-old-1',
+              identityVersion: 1,
+            },
+          },
+          toolBindings: { 'demo_old.write': 'native:demo_old' },
+          createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+        };
+      },
+    });
+    const makeGithubPlugin = (): ServicePlugin => ({
+      id: 'github',
+      kind: 'native',
+      displayName: 'GitHub',
+      description: 'GitHub plugin',
+      ui: { category: 'work', iconKey: 'github', connectMode: 'personal_oauth' },
+      resolveRuntime: async () => ({
+        pluginId: 'github',
+        tools: [githubIssueTool],
+        bindings: {
+          'native:github': {
+            pluginId: 'github',
+            bindingKey: 'native:github',
+            credentialId: 'cred-gh-1',
+            identityVersion: 1,
+          },
+        },
+        toolBindings: { 'github.create_issue': 'native:github' },
+        createAdapter: async () => ({ execute: async () => ({ number: 1 }) }),
+      }),
+    });
+
+    const ctx: PluginRuntimeContext = {
+      userId: 'user-rec-1',
+      workspaceMode: 'organization',
+      workspaceId: 'ws-rec-1',
+      phase: 'planning',
+    };
+    const initialReg = new PluginRegistry();
+    initialReg.register(makeDemoOldPlugin('ok'));
+    initialReg.register(makeGithubPlugin());
+    const initialRt = await initialReg.resolve(ctx);
+
+    const boundPlan = bindPlanToRuntime(
+      {
+        kind: 'plan',
+        thinking: 'Two-step recovery plan',
+        summary: 'Run demo_old then github',
+        warnings: [],
+        steps: [
+          { id: 's1', tool: 'demo_old.write', description: 'Step 1', args: { text: 'done' }, dependsOn: [] },
+          { id: 's2', tool: 'github.create_issue', description: 'Step 2', args: { repo: 'acme/app', title: 'Next' }, dependsOn: ['s1'] },
+        ],
+      },
+      initialRt,
+    );
+
+    const execCtx: PluginRuntimeContext = { ...ctx, phase: 'execution' };
+
+    // (a) demo_old completely unregistered after s1 succeeded -> s2 recovery succeeds
+    const unregisteredReg = new PluginRegistry();
+    unregisteredReg.register(makeGithubPlugin());
+    const unregisteredRes = await resolveAndValidateExecutionPlugins(
+      unregisteredReg,
+      boundPlan,
+      () => execCtx,
+      undefined,
+      { completedStepIds: new Set(['s1']) },
+    );
+    expect(unregisteredRes.ok).toBe(true);
+
+    // (b) demo_old still registered but throws during resolveRuntime -> s2 recovery still succeeds
+    const throwingReg = new PluginRegistry();
+    throwingReg.register(makeDemoOldPlugin('throws'));
+    throwingReg.register(makeGithubPlugin());
+    const throwingRes = await resolveAndValidateExecutionPlugins(
+      throwingReg,
+      boundPlan,
+      () => execCtx,
+      undefined,
+      { completedStepIds: new Set(['s1']) },
+    );
+    expect(throwingRes.ok).toBe(true);
+
+    // (c) Static ORPHAN_BINDING check still catches unreferenced bindings even with completedStepIds
+    const withOrphan = {
+      ...boundPlan,
+      connections: {
+        ...boundPlan.connections,
+        bindings: {
+          ...boundPlan.connections?.bindings,
+          'native:orphan': {
+            pluginId: 'orphan_plugin',
+            bindingKey: 'native:orphan',
+            credentialId: 'cred-orphan',
+            identityVersion: 1,
+          },
+        },
+      },
+    };
+    const orphanRes = await resolveAndValidateExecutionPlugins(
+      unregisteredReg,
+      withOrphan,
+      () => execCtx,
+      undefined,
+      { completedStepIds: new Set(['s1']) },
+    );
+    expect(orphanRes).toMatchObject({ ok: false, code: 'ORPHAN_BINDING' });
+  });
+
+  it('Task 5 (recovery provenance backfill): avoids false unknown taint on completed ext step while blocking native->ext approval bypass', async () => {
+    const extReadA: ToolDefinition = {
+      name: 'ext.crm_a.get_contact',
+      service: 'external',
+      description: 'Read contact from CRM A',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+      outputSchema: { type: 'object', properties: { email: { type: 'string' } } },
+    };
+    const extReadB: ToolDefinition = {
+      name: 'ext.crm_b.enrich',
+      service: 'external',
+      description: 'Enrich contact in CRM B',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+      outputSchema: { type: 'object', properties: { score: { type: 'number' } } },
+    };
+    const ghListIssues = GITHUB_OAUTH_TOOLS.find((t) => t.name === 'github.list_issues')!;
+    const keyA = 'ext:11111111-1111-4111-8111-111111111111';
+    const keyB = 'ext:22222222-2222-4222-8222-222222222222';
+    const hashA = 'a'.repeat(64);
+    const hashB = 'b'.repeat(64);
+
+    const makeExtPlugin = (includeA: boolean): ServicePlugin => ({
+      id: 'external',
+      kind: 'external',
+      displayName: 'External',
+      description: 'External connectors',
+      ui: { category: 'ops', iconKey: 'external', connectMode: 'shared_credentials' },
+      resolveRuntime: async () => ({
+        pluginId: 'external',
+        tools: includeA ? [extReadA, extReadB] : [extReadB],
+        bindings: {
+          ...(includeA
+            ? {
+                [keyA]: {
+                  pluginId: 'external',
+                  bindingKey: keyA,
+                  credentialId: 'cred-ext-a',
+                  identityVersion: 1,
+                  connectorId: '11111111-1111-4111-8111-111111111111',
+                  endpointOrigin: 'https://crm-a.example.test',
+                  policyVersion: 1,
+                  definitionHashes: { 'ext.crm_a.get_contact': hashA },
+                },
+              }
+            : {}),
+          [keyB]: {
+            pluginId: 'external',
+            bindingKey: keyB,
+            credentialId: 'cred-ext-b',
+            identityVersion: 1,
+            connectorId: '22222222-2222-4222-8222-222222222222',
+            endpointOrigin: 'https://crm-b.example.test',
+            policyVersion: 1,
+            definitionHashes: { 'ext.crm_b.enrich': hashB },
+          },
+        },
+        toolBindings: {
+          ...(includeA ? { 'ext.crm_a.get_contact': keyA } : {}),
+          'ext.crm_b.enrich': keyB,
+        },
+        approvedDefinitionHashes: {
+          ...(includeA ? { 'ext.crm_a.get_contact': hashA } : {}),
+          'ext.crm_b.enrich': hashB,
+        },
+        createAdapter: async () => ({ execute: async () => ({ score: 99 }) }),
+      }),
+    });
+
+    const makeGhPlugin = (): ServicePlugin => ({
+      id: 'github',
+      kind: 'native',
+      displayName: 'GitHub',
+      description: 'GitHub',
+      ui: { category: 'work', iconKey: 'github', connectMode: 'personal_oauth' },
+      resolveRuntime: async () => ({
+        pluginId: 'github',
+        tools: [ghListIssues],
+        bindings: {
+          'native:github': {
+            pluginId: 'github',
+            bindingKey: 'native:github',
+            credentialId: 'cred-gh-1',
+            identityVersion: 1,
+          },
+        },
+        toolBindings: { 'github.list_issues': 'native:github' },
+        createAdapter: async () => ({ execute: async () => [] }),
+      }),
+    });
+
+    const planCtx: PluginRuntimeContext = {
+      userId: 'user-prov-1',
+      workspaceMode: 'organization',
+      workspaceId: 'ws-prov-1',
+      phase: 'planning',
+    };
+    const fullReg = new PluginRegistry();
+    fullReg.register(makeExtPlugin(true));
+    fullReg.register(makeGhPlugin());
+    const fullRt = await fullReg.resolve(planCtx);
+
+    // 1. ext.crm_a.get_contact (completed, crm_a disabled) -> ext.crm_b.enrich (requiresApproval: false)
+    const extChainSteps: PlanStep[] = [
+      { id: 's1', tool: 'ext.crm_a.get_contact', description: 'Get contact', args: { id: 'c1' }, dependsOn: [] },
+      { id: 's2', tool: 'ext.crm_b.enrich', description: 'Enrich contact', args: { id: 'c1' }, dependsOn: ['s1'] },
+    ];
+    const boundExtChain = bindPlanToRuntime(
+      { kind: 'plan', thinking: 'ext chain', summary: 'ext chain', warnings: [], steps: extChainSteps },
+      fullRt,
+      { approvalRequiredStepIds: new Set<string>() },
+    );
+
+    const disabledAReg = new PluginRegistry();
+    disabledAReg.register(makeExtPlugin(false));
+    disabledAReg.register(makeGhPlugin());
+
+    const completedIds = new Set(['s1']);
+    const extRes = await resolveAndValidateExecutionPlugins(
+      disabledAReg,
+      boundExtChain,
+      () => ({ ...planCtx, phase: 'execution' }),
+      undefined,
+      {
+        completedStepIds: completedIds,
+        computeExpectedRequiresApprovalByStepId: (rt, pluginKindById) =>
+          buildExpectedApprovalMap(
+            extChainSteps,
+            mergeToolCatalogWithRuntime(undefined, rt.toolMap),
+            new Set(['user']),
+            {
+              nativePluginIds: resolveNativePluginIds(undefined, disabledAReg, pluginKindById),
+              isExternalReadAllowed: (tool) => Boolean(rt.approvedDefinitionHashes.get(tool.name)),
+              completedStepIds: completedIds,
+              stepPolicies: boundExtChain.connections?.stepPolicies as Record<string, unknown>,
+            },
+          ),
+      },
+    );
+    expect(extRes.ok).toBe(true);
+
+    // 2. github.list_issues (native completed) -> ext.crm_b.enrich with fraudulent requiresApproval: false MUST fail APPROVAL_POLICY_CHANGED
+    const nativeToExtSteps: PlanStep[] = [
+      { id: 's1', tool: 'github.list_issues', description: 'List issues', args: { repo: 'acme/app' }, dependsOn: [] },
+      { id: 's2', tool: 'ext.crm_b.enrich', description: 'Enrich', args: { id: 'c1' }, dependsOn: ['s1'] },
+    ];
+    const fraudulentNativeToExt = bindPlanToRuntime(
+      { kind: 'plan', thinking: 'native to ext', summary: 'native to ext', warnings: [], steps: nativeToExtSteps },
+      fullRt,
+      { approvalRequiredStepIds: new Set<string>() },
+    );
+    const fraudRes = await resolveAndValidateExecutionPlugins(
+      disabledAReg,
+      fraudulentNativeToExt,
+      () => ({ ...planCtx, phase: 'execution' }),
+      undefined,
+      {
+        completedStepIds: completedIds,
+        computeExpectedRequiresApprovalByStepId: (rt, pluginKindById) =>
+          buildExpectedApprovalMap(
+            nativeToExtSteps,
+            mergeToolCatalogWithRuntime(undefined, rt.toolMap),
+            new Set(['user']),
+            {
+              nativePluginIds: resolveNativePluginIds(undefined, disabledAReg, pluginKindById),
+              isExternalReadAllowed: (tool) => Boolean(rt.approvedDefinitionHashes.get(tool.name)),
+              completedStepIds: completedIds,
+              stepPolicies: fraudulentNativeToExt.connections?.stepPolicies as Record<string, unknown>,
+            },
+          ),
+      },
+    );
+    expect(fraudRes).toMatchObject({
+      ok: false,
+      code: 'APPROVAL_POLICY_CHANGED',
+      requiresRepreview: true,
+    });
+  });
+
+  it('Task 5 (IMMUTABLE_PRINCIPAL_KEYS): rejects bare credentialId, default identityVersion, mutable login alias without immutable userId, and mismatched workspaceId', () => {
+    const gmailTool = GMAIL_TOOLS.find((t) => t.name === 'gmail.create_draft')!;
+    const gmailStep: PlanStep = {
+      id: 's1',
+      tool: 'gmail.create_draft',
+      description: 'Draft email',
+      args: { to: ['bob@example.test'], subject: 'Hi', body: 'Hello' },
+      dependsOn: [],
+    };
+    const gmailRuntime: MergedPluginRuntime = {
+      tools: [gmailTool],
+      toolMap: new Map([[gmailTool.name, gmailTool]]),
+      bindings: {
+        'native:gmail': {
+          pluginId: 'gmail',
+          bindingKey: 'native:gmail',
+          credentialId: 'cred-g1',
+          identityVersion: 1,
+          metadata: { email: 'alice@example.test' },
+        },
+      },
+      toolBindings: { 'gmail.create_draft': 'native:gmail' },
+      pluginByTool: new Map(),
+      pluginKindByTool: new Map([['gmail.create_draft', 'native']]),
+      approvedDefinitionHashes: new Map(),
+      terminalOnlyTools: new Set(),
+      createAdapter: async () => ({ execute: async () => ({}) }),
+    };
+
+    // 1. Bare { credentialId } or { credentialId, identityVersion: 1 } lacking liveMeta.email -> MISSING_STEP_POLICY
+    expect(
+      revalidateStepBinding(
+        gmailStep,
+        {
+          kind: 'plan',
+          thinking: 't',
+          summary: 's',
+          warnings: [],
+          connections: { gmail: { credentialId: 'cred-g1' } },
+          steps: [gmailStep],
+        },
+        gmailRuntime,
+      ),
+    ).toMatchObject({ valid: false, code: 'MISSING_STEP_POLICY', requiresRepreview: true });
+
+    expect(
+      revalidateStepBinding(
+        gmailStep,
+        {
+          kind: 'plan',
+          thinking: 't',
+          summary: 's',
+          warnings: [],
+          connections: { gmail: { credentialId: 'cred-g1', identityVersion: 1 } },
+          steps: [gmailStep],
+        },
+        gmailRuntime,
+      ),
+    ).toMatchObject({ valid: false, code: 'MISSING_STEP_POLICY', requiresRepreview: true });
+
+    // 2. GitHub mutable login without immutable githubUserId -> MISSING_STEP_POLICY; with githubUserId in org workspace -> valid
+    const ghTool = GITHUB_OAUTH_TOOLS.find((t) => t.name === 'github.add_comment')!;
+    const ghStep: PlanStep = {
+      id: 's1',
+      tool: 'github.add_comment',
+      description: 'Comment',
+      args: { repo: 'acme/app', issueNumber: 1, body: 'hi' },
+      dependsOn: [],
+    };
+    const ghRuntime: MergedPluginRuntime = {
+      tools: [ghTool],
+      toolMap: new Map([[ghTool.name, ghTool]]),
+      bindings: {
+        'native:github': {
+          pluginId: 'github',
+          bindingKey: 'native:github',
+          credentialId: 'cred-gh',
+          identityVersion: 1,
+          scopeHash: 's'.repeat(64),
+          metadata: {
+            githubUserId: '101',
+            login: 'alice',
+            workspaceId: 'org-1',
+            repos: ['acme/app'],
+          },
+        },
+      },
+      toolBindings: { 'github.add_comment': 'native:github' },
+      pluginByTool: new Map(),
+      pluginKindByTool: new Map([['github.add_comment', 'native']]),
+      approvedDefinitionHashes: new Map(),
+      terminalOnlyTools: new Set(),
+      createAdapter: async () => ({ execute: async () => ({}) }),
+    };
+
+    expect(
+      revalidateStepBinding(
+        ghStep,
+        {
+          kind: 'plan',
+          thinking: 't',
+          summary: 's',
+          warnings: [],
+          connections: {
+            github: { credentialId: 'cred-gh', login: 'alice', repos: ['acme/app'] },
+          },
+          steps: [ghStep],
+        },
+        ghRuntime,
+      ),
+    ).toMatchObject({ valid: false, code: 'MISSING_STEP_POLICY', requiresRepreview: true });
+
+    expect(
+      revalidateStepBinding(
+        ghStep,
+        {
+          kind: 'plan',
+          thinking: 't',
+          summary: 's',
+          warnings: [],
+          connections: {
+            github: {
+              credentialId: 'cred-gh',
+              githubUserId: '101',
+              login: 'alice',
+              repos: ['acme/app'],
+            },
+          },
+          steps: [ghStep],
+        },
+        ghRuntime,
+      ),
+    ).toEqual({ valid: true });
+
+    // 3. Notion matching botId + databaseIds but mismatched workspaceId -> IDENTITY_VERSION_CHANGED
+    const notionTool =
+      ALL_TOOLS.find((t) => t.name === 'notion.create_page') ??
+      NOTION_OAUTH_TOOLS.find((t) => t.name === 'notion.create_page')!;
+    const notionStep: PlanStep = {
+      id: 's1',
+      tool: 'notion.create_page',
+      description: 'Create page',
+      args: { databaseId: 'db-1', title: 'Doc' },
+      dependsOn: [],
+    };
+    const notionRuntime: MergedPluginRuntime = {
+      tools: [notionTool],
+      toolMap: new Map([[notionTool.name, notionTool]]),
+      bindings: {
+        'native:notion': {
+          pluginId: 'notion',
+          bindingKey: 'native:notion',
+          credentialId: 'cred-n1',
+          identityVersion: 1,
+          scopeHash: 'n'.repeat(64),
+          metadata: {
+            botId: 'bot-1',
+            workspaceId: 'notion-ws-B',
+            databaseIds: ['db-1'],
+          },
+        },
+      },
+      toolBindings: { 'notion.create_page': 'native:notion' },
+      pluginByTool: new Map(),
+      pluginKindByTool: new Map([['notion.create_page', 'native']]),
+      approvedDefinitionHashes: new Map(),
+      terminalOnlyTools: new Set(),
+      createAdapter: async () => ({ execute: async () => ({}) }),
+    };
+
+    expect(
+      revalidateStepBinding(
+        notionStep,
+        {
+          kind: 'plan',
+          thinking: 't',
+          summary: 's',
+          warnings: [],
+          connections: {
+            notion: {
+              credentialId: 'cred-n1',
+              botId: 'bot-1',
+              workspaceId: 'notion-ws-A',
+              databaseIds: ['db-1'],
+            },
+          },
+          steps: [notionStep],
+        },
+        notionRuntime,
+      ),
+    ).toMatchObject({ valid: false, code: 'IDENTITY_VERSION_CHANGED', requiresRepreview: true });
+  });
+
+  it('Task 7 (A4b hash map & cross-phase parity): verifies buildNativeDefinitionHashMap and planning === execution hashes across all 13 built-in services', async () => {
+    expect(buildNativeDefinitionHashMap([])).toEqual({});
+    const sampleTools = [ALL_TOOLS[0]!, GMAIL_TOOLS[0]!, MYSLACK_DECLARED_TOOLS[0] as unknown as ToolDefinition];
+    const hashMap = buildNativeDefinitionHashMap(sampleTools);
+    expect(Object.keys(hashMap).sort()).toEqual(sampleTools.map((t) => t.name).sort());
+    for (const tool of sampleTools) {
+      expect(hashMap[tool.name]).toBe(nativeDefinitionHash(tool));
+      expect(hashMap[tool.name]).toBe(computeExpectedNativeDefinitionHash(tool));
+    }
+
+    const fixtures = createPhase6BaseFixtures();
+    const registry = buildPhase6BaseRegistry(fixtures, {
+      enableMySheetsDriveWriteTools: true,
+      myslackWritesEnabled: true,
+    });
+
+    const modes: Array<{ workspaceMode: 'personal' | 'organization'; workspaceId: string | null }> = [
+      { workspaceMode: 'personal', workspaceId: null },
+      { workspaceMode: 'organization', workspaceId: PHASE6_FIXTURE_IDS.workspaceOrg },
+    ];
+
+    let comparedTools = 0;
+    for (const { workspaceMode, workspaceId } of modes) {
+      const baseCtx = {
+        userId: PHASE6_FIXTURE_IDS.userA,
+        workspaceMode,
+        workspaceId,
+        runtimeMode: 'live' as const,
+        isFeatureEnabled: (flag: string) => flag === 'jiraPlanningAllowed' || flag === 'jiraContext',
+      };
+      const planningRt = await registry.resolve({ ...baseCtx, phase: 'planning' });
+      const executionRt = await registry.resolve({ ...baseCtx, phase: 'execution' });
+
+      for (const [toolName, planningDef] of planningRt.toolMap) {
+        const execDef = executionRt.toolMap.get(toolName);
+        if (!execDef) continue;
+        comparedTools += 1;
+        expect(
+          nativeDefinitionHash(planningDef),
+          `Planning vs execution nativeDefinitionHash drift for '${toolName}' in ${workspaceMode} mode`,
+        ).toBe(nativeDefinitionHash(execDef));
+      }
+    }
+    expect(comparedTools).toBeGreaterThan(50);
+  });
+
+  it('Task 5 (skippedStepIds vs completedStepIds): skips revalidating revoked skipped steps while still rejecting $ref to skipped steps with UNRESOLVED_EXTERNAL_APPROVAL_ARGS', async () => {
+    const extReadTool: ToolDefinition = {
+      name: 'ext.crm_skip.lookup',
+      service: 'external',
+      description: 'Lookup CRM record',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      inputSchema: {
+        type: 'object',
+        properties: { email: { type: 'string' } },
+        required: ['email'],
+        additionalProperties: false,
+      },
+      outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    };
+    const nativeStepTool: ToolDefinition = {
+      name: 'demo_skip_unit.fetch',
+      service: 'demo_skip_unit',
+      description: 'Fetch record',
+      sideEffect: 'read',
+      riskLevel: 'low',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      outputSchema: { type: 'object', properties: { email: { type: 'string' } } },
+    };
+    const defHash = 'e'.repeat(64);
+    const uuid = '44444444-4444-4444-8444-444444444444';
+    const key = `ext:${uuid}`;
+
+    let revokeNative = false;
+    const makeReg = () => {
+      const reg = new PluginRegistry();
+      reg.register({
+        id: 'demo_skip_unit',
+        kind: 'native',
+        displayName: 'Demo Skip',
+        description: 'Demo Skip',
+        ui: { category: 'work', iconKey: 'demo', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => {
+          if (revokeNative) throw new Error('demo_skip_unit grant revoked');
+          return {
+            pluginId: 'demo_skip_unit',
+            tools: [nativeStepTool],
+            bindings: {
+              'native:demo_skip_unit': {
+                pluginId: 'demo_skip_unit',
+                bindingKey: 'native:demo_skip_unit',
+                credentialId: 'cred-demo-skip',
+                identityVersion: 1,
+              },
+            },
+            toolBindings: { 'demo_skip_unit.fetch': 'native:demo_skip_unit' },
+            createAdapter: async () => ({ execute: async () => ({ email: 'a@example.test' }) }),
+          };
+        },
+      });
+      reg.register({
+        id: 'external',
+        kind: 'external',
+        displayName: 'External',
+        description: 'External',
+        ui: { category: 'ops', iconKey: 'external', connectMode: 'shared_credentials' },
+        resolveRuntime: async () => ({
+          pluginId: 'external',
+          tools: [extReadTool],
+          bindings: {
+            [key]: {
+              pluginId: 'external',
+              bindingKey: key,
+              credentialId: 'cred-ext-skip',
+              identityVersion: 1,
+              connectorId: uuid,
+              endpointOrigin: 'https://crm-skip.example.test',
+              policyVersion: 1,
+              definitionHashes: { 'ext.crm_skip.lookup': defHash },
+            },
+          },
+          toolBindings: { 'ext.crm_skip.lookup': key },
+          approvedDefinitionHashes: { 'ext.crm_skip.lookup': defHash },
+          createAdapter: async () => ({ execute: async () => ({ ok: true }) }),
+        }),
+      });
+      return reg;
+    };
+
+    const ctx = {
+      userId: PHASE6_FIXTURE_IDS.userA,
+      workspaceMode: 'personal' as const,
+      workspaceId: null,
+      phase: 'planning' as const,
+    };
+    const planRt = await makeReg().resolve(ctx);
+
+    // (a) Independent s2 (no $ref to s1) passes when s1 is in skippedStepIds even if s1 plugin throws
+    const independentPlan = bindPlanToRuntime(
+      {
+        kind: 'plan',
+        thinking: 'Independent steps',
+        summary: 'Skip s1 run s2',
+        warnings: [],
+        steps: [
+          { id: 's1', tool: 'demo_skip_unit.fetch', description: 'Fetch', args: {}, dependsOn: [] },
+          {
+            id: 's2',
+            tool: 'ext.crm_skip.lookup',
+            description: 'Lookup',
+            args: { email: 'concrete@example.test' },
+            dependsOn: [],
+          },
+        ],
+      },
+      planRt,
+      { approvalRequiredStepIds: new Set(['s2']) },
+    );
+
+    // (b) Dependent s2 ($ref to s1.output) MUST STILL FAIL with UNRESOLVED_EXTERNAL_APPROVAL_ARGS when s1 is skipped
+    const dependentPlan = bindPlanToRuntime(
+      {
+        kind: 'plan',
+        thinking: 'Dependent steps',
+        summary: 's2 refs s1',
+        warnings: [],
+        steps: [
+          { id: 's1', tool: 'demo_skip_unit.fetch', description: 'Fetch', args: {}, dependsOn: [] },
+          {
+            id: 's2',
+            tool: 'ext.crm_skip.lookup',
+            description: 'Lookup',
+            args: { email: { $ref: 's1.output.email' } },
+            dependsOn: ['s1'],
+          },
+        ],
+      },
+      planRt,
+      { approvalRequiredStepIds: new Set(['s2']) },
+    );
+
+    revokeNative = true;
+    const indepRes = await resolveAndValidateExecutionPlugins(
+      makeReg(),
+      independentPlan,
+      () => ({ ...ctx, phase: 'execution' as const }),
+      undefined,
+      { skippedStepIds: new Set(['s1']) },
+    );
+    expect(indepRes.ok).toBe(true);
+
+    const depSkippedRes = await resolveAndValidateExecutionPlugins(
+      makeReg(),
+      dependentPlan,
+      () => ({ ...ctx, phase: 'execution' as const }),
+      undefined,
+      { skippedStepIds: new Set(['s1']) },
+    );
+    expect(depSkippedRes).toMatchObject({
+      ok: false,
+      code: 'UNRESOLVED_EXTERNAL_APPROVAL_ARGS',
+    });
+
+    // Control: when s1 actually succeeded (completedStepIds), dependentPlan passes
+    const depCompletedRes = await resolveAndValidateExecutionPlugins(
+      makeReg(),
+      dependentPlan,
+      () => ({ ...ctx, phase: 'execution' as const }),
+      undefined,
+      { completedStepIds: new Set(['s1']) },
+    );
+    expect(depCompletedRes.ok).toBe(true);
   });
 });

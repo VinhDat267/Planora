@@ -337,17 +337,38 @@ describe.skipIf(!process.env.DATABASE_URL)(
       expect(missingHashRes.status).toBe(400);
       expect(callsBeforeApproval).toBe(0);
 
-      // 3. Mutate endpoint / connector target after preview -> 409, 0 calls
+      // 3. Mutate endpoint / connector target after preview -> 409 + permanently superseded (A4a), 0 calls
+      const driftConv = await convRepo.createConversation(ownerId, { workspaceMode: 'personal' });
+      const driftedPlan = await planRepo.createPlan({
+        convId: driftConv.id,
+        planJson: pendingPlan.plan_json,
+        planText: pendingPlan.plan_text ?? undefined,
+        planHash: pendingPlan.plan_hash,
+        expiresAt: pendingPlan.expires_at ?? new Date(Date.now() + 30 * 60_000),
+      });
       ctrl.endpointOrigin = 'https://evil-crm.example.test';
       const driftedTargetRes = await request(app)
-        .post(`/api/plans/${pendingPlan.id}/approve`)
+        .post(`/api/plans/${driftedPlan.id}/approve`)
         .set('Authorization', `Bearer ${ownerToken}`)
-        .send({ planHash: pendingPlan.plan_hash });
+        .send({ planHash: driftedPlan.plan_hash });
       expect(driftedTargetRes.status).toBe(409);
+      expect(driftedTargetRes.body).toMatchObject({
+        code: 'ENDPOINT_ORIGIN_CHANGED',
+        repreviewRequired: true,
+        superseded: true,
+      });
+      expect((await planRepo.getPlan(driftedPlan.id))?.status).toBe('superseded');
       expect(callsBeforeApproval).toBe(0);
       ctrl.endpointOrigin = 'https://crm.example.test';
+      // Restoring endpointOrigin must NOT resurrect the superseded plan
+      const reapproveSupersededRes = await request(app)
+        .post(`/api/plans/${driftedPlan.id}/approve`)
+        .set('Authorization', `Bearer ${ownerToken}`)
+        .send({ planHash: driftedPlan.plan_hash });
+      expect(reapproveSupersededRes.status).toBe(409);
+      expect(callsBeforeApproval).toBe(0);
 
-      // 4. Approve with exact planHash -> executes ext.crm.lookup ONCE, 0 Gather calls after approval
+      // 4. Approve unaffected pendingPlan with exact planHash -> executes ext.crm.lookup ONCE, 0 Gather calls after approval
       approvedReached = true;
       const approveRes = await request(app)
         .post(`/api/plans/${pendingPlan.id}/approve`)

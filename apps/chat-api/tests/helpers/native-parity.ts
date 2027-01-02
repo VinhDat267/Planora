@@ -1135,6 +1135,8 @@ export async function captureBehavior(
       nextPageToken = null;
       if (err instanceof ToolOwnershipConflictError) {
         branchCalled = 'blocked_conflict';
+      } else if ((err as any)?.code === 'TOOL_UNAVAILABLE') {
+        branchCalled = 'blocked_denied';
       } else {
         branchCalled = 'blocked_error';
       }

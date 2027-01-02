@@ -30,6 +30,8 @@ function handleStepRecoveryError(res: Response, err: any, fallbackMessage: strin
   const msg = err?.message || '';
   if (isStopOnlyRecoveryError(err)) {
     res.status(409).json({ error: msg, ...(err?.code ? { code: err.code } : {}) });
+  } else if (err?.status === 503) {
+    res.status(503).json({ error: msg || fallbackMessage, ...(err?.code ? { code: err.code } : {}) });
   } else if (err?.status === 403 || msg.startsWith('Forbidden')) {
     res.status(403).json({ error: msg });
   } else if (msg.includes('not found') || msg.includes('No active')) {

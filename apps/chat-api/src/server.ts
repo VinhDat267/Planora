@@ -130,6 +130,7 @@ import {
   createDefaultExternalReadPolicy,
   createPluginAwareGatherSearch,
 } from './services/plugins/gather-dispatch.js';
+import { evaluateRuntimeFeatureFlag } from './services/plugins/tool-ownership.js';
 import type { PluginRegistry } from './services/plugins/registry.js';
 import { extractLiveExternalReportAuthority } from './services/report-evidence-guard.js';
 import {
@@ -891,6 +892,14 @@ async function bootstrap() {
     runtimeMode: env.RUNTIME_MODE,
     legacyGather: legacyGatherSearch,
     externalReadAllowed: externalReadPolicy.externalReadAllowed,
+    isFeatureEnabled: (flag, actor) =>
+      evaluateRuntimeFeatureFlag(flag, {
+        jiraAvailable,
+        jiraLlmEgressEnabled: env.JIRA_LLM_EGRESS_ENABLED,
+        workspaceMode: actor?.workspaceMode ?? (workspaceRepo ? 'personal' : 'legacy'),
+        workspaceId: actor?.workspaceId ?? null,
+        jiraContext: actor?.jiraContext,
+      }),
   });
   // Sandbox providers return canned plans without reading working memory, so
   // resource grounding would reject every plan; live planning always enforces it.
@@ -1253,8 +1262,13 @@ async function bootstrap() {
     rawWorkspaceMode?: 'legacy' | 'personal' | 'organization';
     jiraContext?: boolean;
   }) => {
-    const jiraPlanningAllowed = Boolean(jiraAvailable && env.JIRA_LLM_EGRESS_ENABLED &&
-      actor?.jiraContext === true && actor.workspaceMode === 'organization' && actor.workspaceId);
+    const jiraPlanningAllowed = evaluateRuntimeFeatureFlag('jiraPlanningAllowed', {
+      jiraAvailable,
+      jiraLlmEgressEnabled: env.JIRA_LLM_EGRESS_ENABLED,
+      workspaceMode: actor?.workspaceMode ?? (workspaceRepo ? 'personal' : 'legacy'),
+      workspaceId: actor?.workspaceId ?? null,
+      jiraContext: actor?.jiraContext,
+    });
     const rawProvider = env.RUNTIME_MODE === 'sandbox' && (process.env.SANDBOX_SCENARIO === 'gmail' || process.env.SANDBOX_SCENARIO === 'mycalendar' || process.env.SANDBOX_SCENARIO === 'mysheets') ? createSandboxProvider(process.env.SANDBOX_SCENARIO) : provider;
     const enforceJiraContainment = !(env.RUNTIME_MODE === 'sandbox' && sandboxKeepsSharedJira());
     const guardedProvider = wrapLlmProviderForLegacyBridge(rawProvider, {
@@ -1296,6 +1310,15 @@ async function bootstrap() {
       myjiraEnabled: jiraPlanningAllowed,
       myjiraConnection: myjiraDigestConnection,
       jiraWorkspaceRepo: jiraWorkspaceRepo ?? undefined,
+      phase: 'planning',
+      isFeatureEnabled: (flag: string) =>
+        evaluateRuntimeFeatureFlag(flag, {
+          jiraAvailable,
+          jiraLlmEgressEnabled: env.JIRA_LLM_EGRESS_ENABLED,
+          workspaceMode: actor?.workspaceMode ?? (workspaceRepo ? 'personal' : 'legacy'),
+          workspaceId: actor?.workspaceId ?? null,
+          jiraContext: actor?.jiraContext,
+        }),
       pluginRegistry,
     });
 
@@ -1399,6 +1422,7 @@ async function bootstrap() {
     jiraHistorySanitizer,
     jiraPolicyService,
     myjiraDigestConnection,
+    jiraAvailable,
     jiraLlmEgressEnabled: env.JIRA_LLM_EGRESS_ENABLED,
     enforceJiraG2AContainment: !(env.RUNTIME_MODE === 'sandbox' && sandboxKeepsSharedJira()),
     reportEvidenceStore,
@@ -1710,6 +1734,8 @@ async function bootstrap() {
     pluginRegistry,
     nativePluginIds,
     isExternalReadAllowed: externalReadPolicy.isExternalReadAllowed,
+    jiraAvailable,
+    jiraLlmEgressEnabled: env.JIRA_LLM_EGRESS_ENABLED,
     slackRead:personalSlackReads?.execution,
     slackWrite:personalSlackWrites,
     planRepo,

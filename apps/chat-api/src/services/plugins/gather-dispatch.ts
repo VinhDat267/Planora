@@ -18,8 +18,11 @@ import type {
 import type { PluginRegistry, ScopedPluginResolution } from './registry.js';
 import {
   ToolOwnershipConflictError,
+  evaluateRuntimeFeatureFlag,
+  findNativeOwningPluginIdsForTool,
   getToolServicePrefix,
   isLegacyOwnedTool,
+  resolvePluginKind,
 } from './tool-ownership.js';
 
 export interface GatherActor {
@@ -80,10 +83,7 @@ export interface PluginAwareGatherSearchDeps {
   runtimeMode?: 'sandbox' | 'live';
   legacyGather: (request: GatherSearchRequest) => Promise<unknown>;
   externalReadAllowed?: (context: ExternalReadPolicyContext) => Promise<boolean> | boolean;
-}
-
-function resolvePluginKind(plugin: { id: string; kind?: PluginKind }): PluginKind {
-  return plugin.kind ?? (plugin.id === 'external' ? 'external' : 'native');
+  isFeatureEnabled?: (flag: string, actor?: GatherActor) => boolean;
 }
 
 /**
@@ -349,6 +349,7 @@ async function executeGuardedExternalGather(
     workspaceId,
     runtimeMode: deps.runtimeMode,
     phase: 'planning',
+    gatherInvocation: true,
     actorId: actor.userId,
     binding,
     signal,
@@ -419,6 +420,16 @@ export function createPluginAwareGatherSearch(
           phase: 'planning',
           actorId: actor?.userId,
           signal,
+          isFeatureEnabled: (flag: string) =>
+            deps.isFeatureEnabled
+              ? deps.isFeatureEnabled(flag, actor)
+              : evaluateRuntimeFeatureFlag(flag, {
+                  jiraAvailable: false,
+                  jiraLlmEgressEnabled: false,
+                  workspaceMode,
+                  workspaceId,
+                  jiraContext: actor?.jiraContext,
+                }),
         },
         { kinds: new Set<PluginKind>(['native', 'external']), faultIsolate: true },
       );
@@ -460,6 +471,7 @@ export function createPluginAwareGatherSearch(
           workspaceId,
           runtimeMode: deps.runtimeMode,
           phase: 'planning',
+          gatherInvocation: true,
           actorId: actor?.userId,
           binding,
           signal,
@@ -472,6 +484,22 @@ export function createPluginAwareGatherSearch(
       }
 
       const serviceName = getToolServicePrefix(tool);
+      const nativeOwners = findNativeOwningPluginIdsForTool(tool, registry);
+      if (nativeOwners.length > 0) {
+        for (const ownerId of nativeOwners) {
+          const ownerErr = nativeRes.errorsByPlugin.get(ownerId);
+          if (ownerErr) {
+            throw ownerErr;
+          }
+        }
+        throw Object.assign(
+          new Error(
+            `TOOL_UNAVAILABLE: Tool '${tool}' is not available from its registered native plugin`,
+          ),
+          { code: 'TOOL_UNAVAILABLE' },
+        );
+      }
+
       const legacyBridgePluginIds = new Set(
         registry
           .list()
